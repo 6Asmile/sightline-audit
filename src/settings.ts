@@ -1,0 +1,140 @@
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { parseEnv } from 'node:util';
+import { AuditError, config, type Config } from './config.ts';
+import { modelUrl } from './models.ts';
+
+const modelFields = [
+  'OPENAI_BASE_URL', 'DASHSCOPE_BASE_URL', 'AUDIT_VISION_MODEL', 'AUDIT_RULE_MODEL', 'AUDIT_OCR_MODEL', 'AUDIT_OCR_TASK',
+  'AUDIT_MODEL_CONCURRENCY', 'AUDIT_MODEL_TIMEOUT_SECONDS', 'AUDIT_PLUGIN_TIMEOUT_SECONDS', 'DASHSCOPE_API_KEY',
+] as const;
+const pgFields = ['PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD'] as const;
+const fields = [...modelFields, ...pgFields];
+const writable = new Set<string>(fields);
+const secrets = new Set<string>(['DASHSCOPE_API_KEY', 'PGPASSWORD']);
+const numericBounds: Record<string, number> = {
+  PGPORT: 65535, AUDIT_MODEL_CONCURRENCY: 64, AUDIT_MODEL_TIMEOUT_SECONDS: 1800, AUDIT_PLUGIN_TIMEOUT_SECONDS: 1800,
+};
+
+function runtimeValues(cfg: Config) {
+  return {
+    OPENAI_BASE_URL: cfg.model.compatibleUrl,
+    DASHSCOPE_BASE_URL: cfg.model.nativeUrl,
+    AUDIT_VISION_MODEL: cfg.model.vision,
+    AUDIT_RULE_MODEL: cfg.model.rule,
+    AUDIT_OCR_MODEL: cfg.model.ocr,
+    AUDIT_OCR_TASK: cfg.model.ocrTask,
+    AUDIT_MODEL_CONCURRENCY: String(cfg.modelConcurrency),
+    AUDIT_MODEL_TIMEOUT_SECONDS: String(cfg.modelTimeout / 1000),
+    AUDIT_PLUGIN_TIMEOUT_SECONDS: String(cfg.pluginTimeout / 1000),
+    DASHSCOPE_API_KEY: cfg.model.key,
+  };
+}
+
+function validate(key: string, raw: unknown) {
+  if (typeof raw !== 'string' || raw.length > 2048 || /[\r\n\x00-\x1f\x7f]/.test(raw)) {
+    throw new AuditError('bad_request', `${key} 需要单行文本`);
+  }
+  const value = secrets.has(key) ? raw : raw.trim();
+  if (!value || (secrets.has(key) && !value.trim())) throw new AuditError('bad_request', `${key} 不能为空`);
+  if (numericBounds[key] && (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > numericBounds[key])) {
+    throw new AuditError('bad_request', `${key} 需要在 1 到 ${numericBounds[key]} 之间`);
+  }
+  if (key.endsWith('_BASE_URL')) {
+    try { return modelUrl(value); }
+    catch { throw new AuditError('bad_request', `${key} 需要 HTTPS API 地址，且不能附带凭据或查询参数`); }
+  }
+  if (key === 'PGHOST' && !/^\/?[A-Za-z0-9.:_/-]+$/.test(value)) throw new AuditError('bad_request', 'PGHOST 需要主机名、IP 或 Unix socket 目录');
+  return value;
+}
+
+function encode(key: string, value: string) {
+  for (const delimiter of ['', "'", '"', '`']) {
+    const line = `${key}=${delimiter}${value}${delimiter}`;
+    const parsed = parseEnv(line);
+    if (Object.keys(parsed).length === 1 && parsed[key] === value) return line;
+  }
+  throw new AuditError('bad_request', `${key} 含有 .env 无法保存的引号组合`);
+}
+
+function displayValue(key: string, value: string) {
+  if (!key.endsWith('_BASE_URL')) return value;
+  try { return modelUrl(value); }
+  catch { return ''; }
+}
+
+function updateSource(source: string, changes: Record<string, string>) {
+  const pending = new Map(Object.entries(changes).map(([key, value]) => [key, encode(key, value)]));
+  const lines = source.split(/(?<=\n)/).flatMap((line) => {
+    const key = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)[ \t]*=/.exec(line)?.[1];
+    if (!key || !Object.hasOwn(changes, key)) return [line];
+    const replacement = pending.get(key);
+    if (!replacement) return [];
+    pending.delete(key);
+    return [replacement + (line.endsWith('\r\n') ? '\r\n' : line.endsWith('\n') ? '\n' : '')];
+  });
+  let next = lines.join('');
+  if (pending.size) next = `${next && !next.endsWith('\n') ? `${next}\n` : next}${[...pending.values()].join('\n')}\n`;
+  const expected = { ...parseEnv(source), ...changes };
+  const actual = parseEnv(next);
+  if (Object.keys(expected).length !== Object.keys(actual).length || Object.entries(expected).some(([key, value]) => actual[key] !== value)) {
+    throw new AuditError('settings_file_invalid', '这份 .env 包含需要手动编辑的多行配置');
+  }
+  return next;
+}
+
+export class WorkbenchSettings {
+  private readonly path: string;
+  private readonly revisionKey = randomBytes(32);
+  private readonly pgAtStartup = Object.fromEntries(pgFields.map((key) => [key, process.env[key] ?? '']));
+
+  constructor(path: string) { this.path = path; }
+
+  private source() {
+    const stat = lstatSync(this.path, { throwIfNoEntry: false });
+    if (!stat) return '';
+    if (!stat.isFile() || stat.size > 128 * 1024) throw new AuditError('settings_file_invalid', '.env 必须是常规配置文件');
+    return readFileSync(this.path, 'utf8');
+  }
+
+  private revision(source: string) { return createHmac('sha256', this.revisionKey).update(source).digest('hex'); }
+
+  private view(source: string, cfg: Config) {
+    const values = parseEnv(source);
+    const fallback: Record<string, string | undefined> = { ...this.pgAtStartup, ...runtimeValues(cfg) };
+    return {
+      revision: this.revision(source),
+      values: Object.fromEntries(fields.filter((key) => !secrets.has(key)).map((key) => [key, displayValue(key, values[key] ?? fallback[key] ?? '')])),
+      configured: Object.fromEntries([...secrets].map((key) => [key, Boolean(values[key] ?? fallback[key])])),
+      postgresRestartRequired: pgFields.some((key) => Object.hasOwn(values, key) && values[key] !== this.pgAtStartup[key]),
+    };
+  }
+
+  read(cfg: Config) { return this.view(this.source(), cfg); }
+
+  save(cfg: Config, payload: Record<string, unknown>) {
+    const source = this.source();
+    if (payload.revision !== this.revision(source)) throw new AuditError('settings_conflict', '配置已变更，请刷新后再保存');
+    if (!payload.values || typeof payload.values !== 'object' || Array.isArray(payload.values)) {
+      throw new AuditError('bad_request', '配置内容无效');
+    }
+    const changes = Object.fromEntries(Object.entries(payload.values).map(([key, value]) => {
+      if (!writable.has(key)) throw new AuditError('bad_request', '包含不支持在界面编辑的配置项');
+      return [key, validate(key, value)];
+    }));
+    const modelCfg = config({ ...runtimeValues(cfg), ...changes });
+    const live = { ...cfg, model: modelCfg.model, modelConcurrency: modelCfg.modelConcurrency,
+      modelTimeout: modelCfg.modelTimeout, pluginTimeout: modelCfg.pluginTimeout };
+    if (!Object.keys(changes).length) return { live, response: this.view(source, live) };
+    const next = updateSource(source, changes);
+    const temporary = `${this.path}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, next, { flag: 'wx', mode: 0o600 });
+      if (this.source() !== source) throw new AuditError('settings_conflict', '配置已变更，请刷新后再保存');
+      renameSync(temporary, this.path);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+    return { live, response: this.view(next, live) };
+  }
+}

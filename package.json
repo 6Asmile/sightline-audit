@@ -1,0 +1,34 @@
+{
+  "name": "shein-o2-audit",
+  "private": true,
+  "type": "module",
+  "pi": { "skills": ["./skills"] },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "audit": "bash run.sh",
+    "test": "node --env-file-if-exists=.env --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "web": "bash run.sh serve",
+    "desktop": "electron desktop/main.mjs",
+    "db:install": "bash scripts/postgres.sh install",
+    "db:start": "bash scripts/postgres.sh start",
+    "db:status": "bash scripts/postgres.sh status",
+    "db:stop": "bash scripts/postgres.sh stop"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@earendil-works/pi-tui": "1.6.0",
+    "ajv": "8.20.0",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/pg": "8.23.1",
+    "electron": "45.4.1",
+    "typescript": "5.9.3"
+  }
+}

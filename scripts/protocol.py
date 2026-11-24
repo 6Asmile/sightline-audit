@@ -1,0 +1,87 @@
+"""Adapter for the published O2 validation and scoring functions."""
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from contracts import bbox_ok, iou, nonempty, prediction_errors, read_rows, regular_bytes, strict_loads, visual_evidence_required
+from quality import gate, index_inputs, metric, score_annotations
+from artifact_hash import path_digest
+
+
+def compare(inputs, baseline, candidate, references, plan=None):
+    tasks = index_inputs(inputs)
+    versions = (plan or {}).get('versions', {})
+    selected = set(plan['repair_ids'] + plan['protected_ids']) if plan else None
+    if selected is not None:
+        references = [r for r in references if r['audit_unit_id'] in selected]
+        if {r['audit_unit_id'] for r in references} != selected:
+            raise ValueError('Public reference coverage differs from comparison plan')
+    old = metric(references, baseline, tasks, versions.get('baseline'))
+    new = metric(references, candidate, tasks, versions.get('candidate'))
+    old_ok, new_ok = set(old['correct_ids']), set(new['correct_ids'])
+    result = {
+        'baseline': old, 'candidate': new,
+        'fixed_ids': sorted(new_ok - old_ok), 'new_error_ids': sorted(old_ok - new_ok),
+        'unchanged_ids': sorted(set(old['outcomes']) - (old_ok ^ new_ok)),
+    }
+    if plan:
+        repair = set(plan['repair_ids'])
+        protected = set(plan['protected_ids'])
+        if not repair or not protected or repair & protected:
+            raise ValueError('Public regression groups must be nonempty and disjoint')
+        groups = {name: [r for r in references if r['audit_unit_id'] in ids]
+                  for name, ids in [('repair', repair), ('protected', protected)]}
+        outputs = {f'{version}_{name}': [row for row in predictions if row['audit_unit_id'] in ids]
+                   for version, predictions in [('baseline', baseline), ('candidate', candidate)]
+                   for name, ids in [('repair', repair), ('protected', protected)]}
+        result['gate'] = gate(groups['repair'], tasks, groups['protected'], tasks, outputs, versions)
+        result['gate']['promotion_eligible'] &= not any(old[k] or new[k] for k in ('extraneous', 'unidentified_invalid_records'))
+    return result
+
+
+def main(command, *paths):
+    if command == 'rows':
+        return read_rows(paths[0], missing_ok=False)
+    if command == 'json':
+        return strict_loads(regular_bytes(paths[0]).decode('utf-8'))
+    if command == 'tasks':
+        tasks = index_inputs(read_rows(paths[0], missing_ok=False))
+        return [[task, visual_evidence_required(task, 'applicable')] for task in tasks.values()]
+    if command == 'hash':
+        return path_digest(paths[0])
+    if command in ('quality', 'quality_subset'):
+        inputs, outputs, references = [read_rows(path, missing_ok=False) for path in paths]
+        if command == 'quality_subset':
+            selected = {task['audit_unit_id'] for task in inputs}
+            references = [r for r in references if r['audit_unit_id'] in selected]
+            if {r['audit_unit_id'] for r in references} != selected:
+                raise ValueError('Public reference coverage differs from plugin inputs')
+        return metric(references, outputs, inputs)
+    if command == 'compare':
+        datasets = [read_rows(path, missing_ok=False) for path in paths[:4]]
+        plan = strict_loads(regular_bytes(paths[4]).decode('utf-8')) if len(paths) == 5 else None
+        return compare(*datasets, plan)
+    if command == 'annotation_score':
+        inputs, outputs, references = [read_rows(path, missing_ok=False) for path in paths]
+        _, details = score_annotations(references, outputs, inputs)
+        expected = {row['annotation_id']: row['expected_bbox'] for row in references}
+        for detail in details:
+            boxes = [row.get('bbox') for row in outputs if row.get('annotation_id') == detail['annotation_id']]
+            detail['iou'] = iou(expected[detail['annotation_id']], boxes[0]) if len(boxes) == 1 and bbox_ok(boxes[0]) else None
+        return {'total': len(details), 'correct': sum(detail['correct'] for detail in details), 'details': details}
+    if command == 'evidence':
+        inputs, outputs = [read_rows(path, missing_ok=False) for path in paths]
+        tasks = index_inputs(inputs)
+        return [
+            [row, prediction_errors(row, tasks[row['audit_unit_id']])]
+            if isinstance(row, dict) and nonempty(row.get('audit_unit_id')) and row['audit_unit_id'] in tasks
+            else [row, ['unknown_audit_unit']]
+            for row in outputs
+        ]
+    raise ValueError('Unknown protocol command')
+
+
+try:
+    print(json.dumps(main(*sys.argv[2:]), ensure_ascii=True, allow_nan=False))
+except (ValueError, OSError) as error:
+    sys.exit(str(error))

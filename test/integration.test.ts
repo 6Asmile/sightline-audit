@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { parseEnv } from 'node:util';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { config } from '../src/config.ts';
+import { build, loadArtifacts } from '../src/artifacts.ts';
+import { auditUnit } from '../src/audit.ts';
+import { analyze } from '../src/sessions.ts';
+import { annotate, infer, iterate, evaluatePlugin } from '../src/operations.ts';
+import { packagePath, official, type Task } from '../src/protocol.ts';
+import { startWorkbench } from '../src/workbench.ts';
+import { runAgent } from '../src/runtime.ts';
+
+async function workspace(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'o2-integration-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cfg = config();
+  cfg.data = join(root, 'state');
+  cfg.model.key = 'test-fixture';
+  return { root, cfg };
+}
+
+type ChatRequest = { model: string; messages: { role: string; content: string | { text?: string; type: string }[] }[]; tools?: { function: { name: string } }[] };
+
+async function fakeDashScope(t: TestContext, handler: (request: ChatRequest) => object | undefined) {
+  let ocrCalls = 0;
+  const chats: ChatRequest[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (request.headers.authorization !== 'Bearer test-fixture') { response.writeHead(401).end(); return; }
+    const message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (request.url?.endsWith('/multimodal-generation/generation')) {
+      ++ocrCalls;
+      if (message.parameters.ocr_options.task !== 'advanced_recognition') { response.writeHead(400).end(); return; }
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ output: { choices: [{ message: { content: [{ text: '型号 EDU-9' }] } }] }, usage: { input_tokens: 2, output_tokens: 3 } }));
+      return;
+    }
+    if (request.url !== '/v1/chat/completions' || message.stream !== true || message.enable_thinking !== false) {
+      response.writeHead(400).end();
+      return;
+    }
+    if (message.model === 'missing-fixture-model') {
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { code: 'model_not_found', message: 'The requested model does not exist' } }));
+      return;
+    }
+    chats.push(message);
+    const delta = handler(message);
+    if (!delta) return;
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const common = { id: 'fixture', object: 'chat.completion.chunk', created: 1, model: message.model };
+    const chunk = { ...common, choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: 'tool_calls' in delta ? 'tool_calls' : 'stop' }] };
+    response.end(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify({ ...common, choices: [], usage: { prompt_tokens: 7, completion_tokens: 4, total_tokens: 11 } })}\n\ndata: [DONE]\n\n`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return { url: `http://127.0.0.1:${address.port}`, chats, ocrCalls: () => ocrCalls };
+}
+
+test('frozen rule version reaches Pi, OCR tool runs, and output points to original material', async (t) => {
+  const { root, cfg } = await workspace(t);
+  let evidenceCalls = 0;
+  const mock = await fakeDashScope(t, (chat) => {
+    const transcript = JSON.stringify(chat.messages);
+    if (transcript.includes('目标：测试标注')) return { content: JSON.stringify({ value: 'EDU-9', status: 'value', bbox: [0.1, 0.2, 0.4, 0.7] }) };
+    if (transcript.includes('核验图像证据是否支持')) {
+      if (++evidenceCalls === 1) return { content: 'fixture malformed output' };
+      return { content: JSON.stringify({ grounded: false, reason: '夹具判定不支持' }) };
+    }
+    if (!chat.messages.some((message) => message.role === 'tool')) {
+      return { tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: { name: 'ocr_material', arguments: '{"image_index":1}' } }] };
+    }
+    const isV3_1 = JSON.stringify(chat.messages).includes('指定规则 B001@3.1');
+    return { content: JSON.stringify({ label: isV3_1 ? 'reject' : 'pass', applicability: 'applicable', reason_code: 'fixture', reason: '接口夹具',
+      evidence: [{ material_id: 'photo-1', page_index: 1, fact: '标签', bbox: [0.1, 0.2, 0.4, 0.7] }] }) };
+  });
+  cfg.model.compatibleUrl = `${mock.url}/v1`;
+  cfg.model.nativeUrl = `${mock.url}/api/v1`;
+  const artifactRoot = join(root, 'artifacts');
+  const rules = packagePath(cfg, '01_规则包', '基础规则版本.jsonl');
+  const settings = packagePath(cfg, '04_最小对接样例', 'config.json');
+  const initial = await build(cfg, rules, settings, artifactRoot);
+  assert.equal(initial.count, 2);
+  assert.deepEqual(await build(cfg, rules, settings, artifactRoot), { ...initial, reused: true });
+  await writeFile(join(root, 'tag.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/u6kAAAAASUVORK5CYII=', 'base64'));
+  const task: Task = { audit_unit_id: 'unit', sample_id: 'sample', rule_id: 'B001', rule_version: '3.0', review_date: '2026-06-15',
+    metadata: { market: 'Q', category: '桌面灯', power_mode: '可充电' },
+    materials: [{ material_id: 'photo-1', relative_path: 'tag.png', media_type: 'image/png', role: 'package_photos', page_index: 1 }] };
+  const artifacts = loadArtifacts(artifactRoot);
+  const old = await auditUnit(cfg, task, true, root, artifacts);
+  const fresh = await auditUnit(cfg, { ...task, rule_version: '3.1' }, true, root, artifacts);
+  assert.equal(old.prediction.label, 'pass', JSON.stringify(old));
+  assert.equal(fresh.prediction.label, 'reject', JSON.stringify(fresh));
+  assert.notEqual(old.prediction.artifact_version, fresh.prediction.artifact_version);
+  assert.equal(old.prediction.evidence[0].material_id, 'photo-1');
+  assert.equal(mock.ocrCalls(), 2);
+  assert.deepEqual(mock.chats[0].tools?.map((tool) => tool.function.name), ['ocr_material']);
+  assert.ok(old.trace.events.some((event) => event.type === 'tool_end' && event.ok));
+  assert.ok(old.trace.events.some((event) => event.usage?.input === 7));
+  const tasksFile = join(root, 'tasks.jsonl');
+  await writeFile(tasksFile, `${JSON.stringify(task)}\n`);
+  const targetFile = join(root, 'targets.jsonl');
+  const annotationOut = join(root, 'annotations.jsonl');
+  await writeFile(targetFile, `${JSON.stringify({ annotation_id: 'a1', audit_unit_id: 'unit', material_id: 'photo-1', page_index: 1,
+    target: '测试标注', value_type: 'string_or_null', normalization: 'unicode_nfkc_strip', bbox_format: 'normalized_xyxy' })}\n`);
+  assert.deepEqual(await annotate(cfg, tasksFile, targetFile, artifactRoot, annotationOut), { rows: 1, errors: 0 });
+  assert.equal(JSON.parse(await readFile(annotationOut, 'utf8')).label, 'pass');
+  const predictionFile = join(root, 'predictions.jsonl');
+  await writeFile(predictionFile, `${JSON.stringify(old.prediction)}\n`);
+  const evidence = await evaluatePlugin(cfg, 'evidence', tasksFile, predictionFile, 'unreadable-reference-path');
+  assert.equal(evidence.metrics.valid_structure_count, 1);
+  assert.equal(evidence.metrics.grounded_rate, 0);
+  assert.equal(evidence.metrics.format_retries, 1);
+  assert.equal(evidenceCalls, 2);
+  cfg.model.key = undefined;
+  const output = join(root, 'out.jsonl');
+  assert.deepEqual(await infer(cfg, tasksFile, artifactRoot, output), { rows: 1, errors: 1 });
+  assert.equal(JSON.parse(await readFile(output, 'utf8')).error_code, 'model_key_missing');
+  const feedback = join(root, 'feedback.json');
+  const candidate = join(root, 'candidate');
+  await writeFile(feedback, JSON.stringify({ schema_version: '1.3.1', feedback_id: 'fixture', base_artifact_sha256: initial.digest, items: [] }));
+  assert.equal((await iterate(cfg, artifactRoot, feedback, tasksFile, candidate)).action, 'no_change');
+  assert.equal(official(cfg, 'hash', [artifactRoot]), initial.digest);
+  assert.equal(loadArtifacts(candidate).resolve('B001', '3.0').entry.sha256, artifacts.resolve('B001', '3.0').entry.sha256);
+});
+
+test('analysis resumes a Pi transcript and runtime can cancel an in-flight request', async (t) => {
+  const { cfg } = await workspace(t);
+  const mock = await fakeDashScope(t, (chat) => JSON.stringify(chat.messages).includes('hang-please') ? undefined : { content: '回复' });
+  cfg.model.compatibleUrl = `${mock.url}/v1`;
+  const first = await analyze(cfg, '保存首轮内容');
+  const second = await analyze(cfg, '继续分析', first.sessionId);
+  assert.equal(first.sessionId, second.sessionId);
+  assert.equal(first.piSessionId, second.piSessionId);
+  assert.ok(JSON.stringify(mock.chats[1].messages).includes('保存首轮内容'));
+  const signal = AbortSignal.timeout(350);
+  await assert.rejects(runAgent(cfg, { role: 'rule', system: 'testing', prompt: 'hang-please', signal }), { code: 'cancelled' });
+  await assert.rejects(runAgent(cfg, { role: 'rule', system: 'testing', prompt: '检查不存在的模型', modelId: 'missing-fixture-model' }), { code: 'model_not_found' });
+});
+
+async function workbenchClient(url: string) {
+  const credentials = { username: 'o2-test', password: 'test-fixture-password' };
+  const setup = await fetch(url + '/api/auth/setup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(credentials) });
+  assert.equal(setup.status, 201);
+  const cookieHeader = setup.headers.get('set-cookie')!;
+  assert.match(cookieHeader, /HttpOnly; SameSite=Strict/);
+  const cookie = cookieHeader.split(';')[0];
+  return { credentials, fetch(path: string, opts: RequestInit = {}) {
+    const headers = new Headers(opts.headers);
+    headers.set('cookie', cookie);
+    return fetch(url + path, { ...opts, headers });
+  } };
+}
+
+test('local workbench serves status and denies a foreign Origin', async (t) => {
+  const { cfg, root } = await workspace(t);
+  const artifacts = join(root, 'workbench-artifacts');
+  await build(cfg, packagePath(cfg, '01_规则包', '基础规则版本.jsonl'), packagePath(cfg, '04_最小对接样例', 'config.json'), artifacts);
+  const input = packagePath(cfg, '03_公开开发集', 'inputs', 'audit_inputs.jsonl');
+  const app = await startWorkbench(cfg, { port: 0, artifacts, input });
+  t.after(async () => { app.close(); await app.closed; });
+  assert.match(await (await fetch(app.url)).text(), /商品审核工作台/);
+  assert.equal((await fetch(app.url + '/api/settings')).status, 401);
+  assert.equal((await fetch(app.url + '/api/drafts')).status, 401);
+  const client = await workbenchClient(app.url);
+  const status = await (await client.fetch('/api/status')).json();
+  assert.equal(status.modelReady, true);
+  assert.equal(status.taskCount, 64);
+  assert.equal(status.ruleCount, 2);
+  assert.equal((await fetch(`${app.url}/api/analyze`, { method: 'POST', headers: { origin: 'https://example.com' } })).status, 403);
+  const tasks = await (await client.fetch('/api/tasks')).json();
+  const unit = tasks.find((task: Task) => task.rule_id === 'B001');
+  const preflight = await client.fetch('/api/preflight', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ audit_unit_id: unit.audit_unit_id }) });
+  assert.equal(preflight.status, 200);
+  const result = await preflight.json();
+  const events = await (await client.fetch(`/api/traces/${result.trace_id}`)).json();
+  assert.deepEqual(events.map((event: { action: string }) => event.action), ['preflight.start', 'artifact.verify', 'material.verify', 'preflight.finish']);
+  const logs = await (await client.fetch(`/api/logs?q=${result.trace_id}`)).json();
+  assert.equal(logs.length, 4);
+  const metrics = await (await client.fetch('/api/metrics?range=7d')).json();
+  assert.equal(metrics.total, 0);
+  for (const [path, code] of [
+    ['/api/traces/00000000-0000-4000-8000-000000000000', 'trace_missing'],
+    ['/api/task?unit=not-a-real-unit', 'task_missing'],
+    ['/api/rule?id=B001&version=404', 'rule_missing'],
+    ['/api/material?unit=not-a-real-unit&id=missing', 'material_missing'],
+  ]) {
+    const missing = await client.fetch(path);
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json()).code, code);
+  }
+  assert.equal((await client.fetch('/api/material?unit=not-a-real-unit&id=missing', { method: 'HEAD' })).status, 404);
+});
+
+test('workbench settings keep secrets out of responses and save validated changes to a private file', async (t) => {
+  const { cfg, root } = await workspace(t);
+  const settingsFile = join(root, '.env');
+  await writeFile(settingsFile, '# fixture\nUNMANAGED=keep\nAUDIT_MODEL_CONCURRENCY=4\nPGPASSWORD=default-fixture\n', { mode: 0o600 });
+  cfg.model.key = undefined;
+  const app = await startWorkbench(cfg, { settingsFile, port: 0 });
+  t.after(async () => { app.close(); await app.closed; });
+  const client = await workbenchClient(app.url);
+  const initial = await (await client.fetch('/api/settings')).json();
+  assert.equal(initial.configured.PGPASSWORD, true);
+  assert.equal(initial.values.PGPASSWORD, undefined);
+  const patch = (revision: string, values: Record<string, string>, origin = app.url) => client.fetch('/api/settings', {
+    method: 'PATCH', headers: { 'content-type': 'application/json', origin }, body: JSON.stringify({ revision, values }),
+  });
+  assert.equal((await patch(initial.revision, { AUDIT_MODEL_CONCURRENCY: '5' }, 'https://example.com')).status, 403);
+  assert.equal((await patch(initial.revision, { OPENAI_BASE_URL: 'file:///tmp/something' })).status, 400);
+  assert.equal((await patch(initial.revision, { PATH: '/tmp' })).status, 400);
+  const pgSecret = 'fixture # value " and \' and $literal';
+  const updated = await patch(initial.revision, { AUDIT_MODEL_CONCURRENCY: '7', DASHSCOPE_API_KEY: 'new-fixture-key', PGPORT: '55436', PGPASSWORD: pgSecret });
+  assert.equal(updated.status, 200);
+  const body = await updated.text();
+  assert.ok(!body.includes(pgSecret) && !body.includes('new-fixture-key') && !body.includes('default-fixture'));
+  assert.equal(JSON.parse(body).postgresRestartRequired, true);
+  assert.equal(JSON.parse(body).configured.DASHSCOPE_API_KEY, true);
+  const file = await readFile(settingsFile, 'utf8');
+  assert.ok(file.startsWith('# fixture\nUNMANAGED=keep\n'));
+  assert.equal(parseEnv(file).PGPASSWORD, pgSecret);
+  assert.equal((await stat(settingsFile)).mode & 0o777, 0o600);
+  assert.equal((await patch(initial.revision, { AUDIT_MODEL_CONCURRENCY: '8' })).status, 409);
+  const status = await (await client.fetch('/api/status')).json();
+  assert.equal(status.concurrency, 7);
+  assert.equal(status.modelReady, true);
+});
+
+
+test('first-use sign-in protects the personal profile and logout revokes the token', async (t) => {
+  const { cfg } = await workspace(t);
+  const app = await startWorkbench(cfg, { port: 0 });
+  t.after(async () => { app.close(); await app.closed; });
+  const status = async () => (await (await fetch(app.url + '/api/auth/status')).json());
+  assert.deepEqual(await status(), { initialized: false, user: null });
+  const client = await workbenchClient(app.url);
+  assert.deepEqual(await status(), { initialized: true, user: null });
+  const post = (path: string, credentials: Record<string, string>) => fetch(app.url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(credentials) });
+  assert.equal((await post('/api/auth/setup', client.credentials)).status, 409);
+  assert.equal((await post('/api/auth/login', { ...client.credentials, password: 'incorrect-test-password' })).status, 401);
+  const login = await post('/api/auth/login', client.credentials);
+  assert.equal(login.status, 200);
+  const profile = await client.fetch('/api/auth/profile', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ display_name: '审核员' }) });
+  assert.deepEqual(await profile.json(), { username: client.credentials.username, display_name: '审核员' });
+  const file = join(cfg.data, 'workbench-account.json');
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.ok(!(await readFile(file, 'utf8')).includes(client.credentials.password));
+  assert.equal((await client.fetch('/api/auth/logout', { method: 'POST' })).status, 200);
+  assert.equal((await client.fetch('/api/settings')).status, 401);
+});

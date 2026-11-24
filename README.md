@@ -1,0 +1,74 @@
+# O2 商品审核官
+
+O2 商品审核官是一个多模态商品审核 Agent。它根据指定版本的规则核对商品申报、包装照片、附签及证明文件，给出通过、驳回或不确定，并将证据定位到原始材料、页码和区域。
+
+<img src="web/audit-glass.jpg" alt="O2 商品审核工作台主视觉" width="820">
+
+## 主要功能
+
+- **图文审核**支持 PNG、JPEG 和 PDF 源页。视觉模型处理版面和材料关系，OCR 辅读字段和坐标。型号、日期、计量单位等可精确比较的字段由程序核验。
+- **规则版本**从规则原文构建可执行产物，按规则编号和版本选择。支持教师反馈、候选比较、激活和回滚。
+- **审核工作台**提供批量构建、规则草稿、材料预览、运行历史、指标、日志和 Trace。Web、Electron 和命令行共用审核核心。
+- **规则助手**通过 Pi 会话分析规则和证据要求，支持继续已有会话。
+
+## 快速开始
+
+准备 Node.js 24、Python 3 和百炼 API Key。处理 PDF 时安装 Poppler，运行工作台时准备 PostgreSQL。审核命令可独立于工作台执行。
+
+```bash
+git clone https://github.com/6Asmile/shein-o2-audit.git
+cd shein-o2-audit
+npm ci
+cp .env.example .env
+```
+
+在 `.env` 填写 `DASHSCOPE_API_KEY`、`AUDIT_PACKAGE_DIR` 和 PostgreSQL 连接项。将 `AUDIT_PACKAGE_DIR` 指向解压后的 O2 资料包。百炼兼容接口与原生 OCR 接口使用同一地域。
+
+### 构建规则并启动工作台
+
+```bash
+KIT='/absolute/path/to/O2_AI商品审核官_资料包'
+export AUDIT_PACKAGE_DIR="$KIT"
+INPUT="$KIT/03_公开开发集/inputs/audit_inputs.jsonl"
+
+mkdir -p var
+cat "$KIT/01_规则包/基础规则版本.jsonl" \
+    "$KIT/01_规则包/进阶规则60条.jsonl" > var/rules.jsonl
+
+./run.sh build --rules var/rules.jsonl \
+  --config "$KIT/04_最小对接样例/config.json" --out var/artifacts
+npm run web -- --input "$INPUT" --artifacts var/artifacts
+```
+
+打开 [本机工作台](http://127.0.0.1:8787)，首次使用时创建账号。Intel Mac 可通过 `npm run db:install` 和 `npm run db:start` 初始化项目数据库。也可在 `.env` 配置已运行的 PostgreSQL。
+
+如需桌面入口，停止 Web 进程后运行 `npm run desktop -- --input "$INPUT" --artifacts var/artifacts`。
+
+### 命令行
+
+```bash
+./run.sh infer --input "$INPUT" --artifacts var/artifacts --out var/predictions.jsonl
+./run.sh analyze --prompt '整理型号、材料编号和有效期的取证要求'
+./run.sh --help
+```
+
+| 命令 | 用途 |
+| --- | --- |
+| `build` | 从规则原文生成版本化产物 |
+| `infer` | 批量审核并输出预测和 Trace |
+| `annotate` | 提取指定材料页的值、状态和证据区域 |
+| `iterate` | 根据反馈生成候选规则版本 |
+| `evaluate` | 运行结论质量或证据依据插件 |
+| `analyze` / `tui` | 通过 Pi 分析规则并继续会话 |
+
+## 项目结构
+
+| 目录 | 内容 |
+| --- | --- |
+| `src/` | TypeScript 审核核心、Pi 适配、百炼 OCR、PostgreSQL 与工作台服务 |
+| `web/` | 浏览器工作台与视觉素材 |
+| `desktop/` | Electron 桌面入口 |
+| `skills/` | Pi 规则分析能力 |
+| `scripts/` | 协议与 PostgreSQL 工具 |
+
+项目使用 [Pi SDK](https://github.com/earendil-works/pi) 和 [阿里云百炼](https://www.aliyun.com/product/bailian)。
