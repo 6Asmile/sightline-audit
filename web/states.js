@@ -65,7 +65,7 @@ export function errorView(target, error, { retry, trace, compact = false, missin
   const missing = error.status === 404;
   const actions = [];
   if (error.traceId && trace) actions.push({ label: '查看 Trace', run: () => trace(error.traceId) });
-  if (['postgres_unavailable', 'model_key_missing', 'model_not_configured', 'model_not_found', 'model_access_denied'].includes(error.code)) {
+  if (document.body.dataset.role === 'operator' && ['postgres_unavailable', 'model_key_missing', 'model_not_configured', 'model_not_found', 'model_access_denied'].includes(error.code)) {
     actions.push({ label: '打开运行配置', href: '#profile?tab=settings' });
   }
   if (!missing && retry) actions.push({ label: '重新加载', run: retry });

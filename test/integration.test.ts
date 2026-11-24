@@ -14,6 +14,7 @@ import { annotate, infer, iterate, evaluatePlugin } from '../src/operations.ts';
 import { packagePath, official, type Task } from '../src/protocol.ts';
 import { startWorkbench } from '../src/workbench.ts';
 import { runAgent } from '../src/runtime.ts';
+import { authPayload, testCaptcha } from './auth-fixture.ts';
 
 async function workspace(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'o2-integration-'));
@@ -149,7 +150,7 @@ test('analysis resumes a Pi transcript and runtime can cancel an in-flight reque
 
 async function workbenchClient(url: string) {
   const credentials = { username: 'o2-test', password: 'test-fixture-password' };
-  const setup = await fetch(url + '/api/auth/setup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(credentials) });
+  const setup = await fetch(url + '/api/auth/setup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(await authPayload(url, '/api/auth/setup', credentials)) });
   assert.equal(setup.status, 201);
   const cookieHeader = setup.headers.get('set-cookie')!;
   assert.match(cookieHeader, /HttpOnly; SameSite=Strict/);
@@ -166,7 +167,7 @@ test('local workbench serves status and denies a foreign Origin', async (t) => {
   const artifacts = join(root, 'workbench-artifacts');
   await build(cfg, packagePath(cfg, '01_规则包', '基础规则版本.jsonl'), packagePath(cfg, '04_最小对接样例', 'config.json'), artifacts);
   const input = packagePath(cfg, '03_公开开发集', 'inputs', 'audit_inputs.jsonl');
-  const app = await startWorkbench(cfg, { port: 0, artifacts, input });
+  const app = await startWorkbench(cfg, { port: 0, artifacts, input, captchaCode: testCaptcha });
   t.after(async () => { app.close(); await app.closed; });
   assert.match(await (await fetch(app.url)).text(), /<title>O2 审核 Agent<\/title>/);
   assert.equal((await fetch(app.url + '/api/settings')).status, 401);
@@ -207,7 +208,7 @@ test('workbench settings keep secrets out of responses and save validated change
   const settingsFile = join(root, '.env');
   await writeFile(settingsFile, '# fixture\nUNMANAGED=keep\nAUDIT_MODEL_CONCURRENCY=4\nPGPASSWORD=default-fixture\n', { mode: 0o600 });
   cfg.model.key = undefined;
-  const app = await startWorkbench(cfg, { settingsFile, port: 0 });
+  const app = await startWorkbench(cfg, { settingsFile, port: 0, captchaCode: testCaptcha });
   t.after(async () => { app.close(); await app.closed; });
   const client = await workbenchClient(app.url);
   const initial = await (await client.fetch('/api/settings')).json();
@@ -237,21 +238,51 @@ test('workbench settings keep secrets out of responses and save validated change
 });
 
 
-test('first-use sign-in protects the personal profile and logout revokes the token', async (t) => {
+test('login uses credentials, registration verifies its code and password policy, and roles stay isolated', async (t) => {
   const { cfg } = await workspace(t);
-  const app = await startWorkbench(cfg, { port: 0 });
+  const app = await startWorkbench(cfg, { port: 0, captchaCode: testCaptcha });
   t.after(async () => { app.close(); await app.closed; });
   const status = async () => (await (await fetch(app.url + '/api/auth/status')).json());
-  assert.deepEqual(await status(), { initialized: false, user: null });
+  const registration_password = { min: 8, max: 64 };
+  assert.deepEqual(await status(), { initialized: false, user: null, registration_password });
   const client = await workbenchClient(app.url);
-  assert.deepEqual(await status(), { initialized: true, user: null });
-  const post = (path: string, credentials: Record<string, string>) => fetch(app.url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(credentials) });
-  assert.equal((await post('/api/auth/setup', client.credentials)).status, 409);
-  assert.equal((await post('/api/auth/login', { ...client.credentials, password: 'incorrect-test-password' })).status, 401);
+  assert.deepEqual(await status(), { initialized: true, user: null, registration_password });
+  const post = (path: string, fields: Record<string, unknown>) => fetch(app.url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(fields) });
+  const submit = async (path: string, fields: Record<string, unknown>) => post(path, await authPayload(app.url, path, fields));
+  assert.equal((await submit('/api/auth/setup', client.credentials)).status, 409);
+  assert.equal((await submit('/api/auth/login', { ...client.credentials, password: 'incorrect-test-password' })).status, 401);
+  assert.equal((await fetch(app.url + '/api/auth/challenge?mode=login')).status, 400);
+  const challenge = await (await fetch(app.url + '/api/auth/challenge?mode=register')).json();
+  assert.deepEqual(Object.keys(challenge).sort(), ['id', 'image']);
+  const img = await fetch(app.url + challenge.image);
+  assert.equal(img.headers.get('content-type'), 'image/png');
+  assert.equal(Buffer.from(await img.arrayBuffer()).subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  const wrong = await post('/api/auth/register', { ...client.credentials, challenge_id: challenge.id, captcha: '00000' });
+  assert.equal((await wrong.json()).code, 'captcha_incorrect');
+  const replay = await post('/api/auth/register', { ...client.credentials, challenge_id: challenge.id, captcha: testCaptcha() });
+  assert.equal((await replay.json()).code, 'captcha_expired');
+  const wrongForm = await post('/api/auth/register', { ...client.credentials, password_confirm: client.credentials.password });
+  assert.equal((await wrongForm.json()).code, 'captcha_expired');
   const login = await post('/api/auth/login', client.credentials);
   assert.equal(login.status, 200);
+  assert.equal((await login.json()).role, 'operator');
+  const staffIdentity = { username: 'reviewer', password: '商品审核本机账号', display_name: '审核运营员工', role: 'operator' };
+  for (const password of ['a'.repeat(7), 'a'.repeat(65)]) {
+    const rejected = await submit('/api/auth/register', { ...staffIdentity, password });
+    assert.equal(rejected.status, 400);
+    assert.match((await rejected.json()).message, /8 至 64/);
+  }
+  const register = await submit('/api/auth/register', staffIdentity);
+  assert.equal(register.status, 201);
+  assert.deepEqual(await register.json(), { username: 'reviewer', display_name: '审核运营员工', role: 'employee' });
+  const staff = { cookie: register.headers.get('set-cookie')!.split(';')[0] };
+  for (const path of ['/api/status', '/api/settings', '/api/traces', '/api/logs', '/api/metrics', '/api/releases', '/api/workflow']) {
+    assert.equal((await fetch(app.url + path, { headers: staff })).status, 403, path);
+  }
+  assert.equal((await fetch(app.url + '/api/tasks', { headers: staff })).status, 200);
+  assert.equal((await post('/api/auth/login', staffIdentity)).status, 200);
   const profile = await client.fetch('/api/auth/profile', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ display_name: '审核员' }) });
-  assert.deepEqual(await profile.json(), { username: client.credentials.username, display_name: '审核员' });
+  assert.deepEqual(await profile.json(), { username: client.credentials.username, display_name: '审核员', role: 'operator' });
   const file = join(cfg.data, 'workbench-account.json');
   assert.equal((await stat(file)).mode & 0o777, 0o600);
   assert.ok(!(await readFile(file, 'utf8')).includes(client.credentials.password));

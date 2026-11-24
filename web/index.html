@@ -9,24 +9,64 @@
 </head>
 <body class="locked">
   <section class="auth-screen" id="auth-screen" aria-labelledby="auth-title">
-    <div class="auth-layout">
-      <div class="auth-art" aria-hidden="true"></div>
+    <div class="auth-art" aria-hidden="true"></div>
+    <header class="auth-header">
+      <div class="auth-brand" role="img" aria-label="O2 审核 Agent"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span><span aria-hidden="true">审核 Agent</span></div>
+      <button class="theme-toggle auth-theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button>
+    </header>
+    <div class="auth-stage">
       <div class="auth-panel">
-      <span class="brand-mark" aria-hidden="true">O<span>2</span></span>
-      <h1 id="auth-title">O2 审核 Agent</h1>
-      <form id="auth-form" class="form-stack" hidden>
-        <label for="auth-user">账号</label><input id="auth-user" autocomplete="username" maxlength="32" required>
-        <label for="auth-password">密码</label><input id="auth-password" type="password" autocomplete="current-password" maxlength="256" required>
-        <button id="auth-submit" type="submit" class="button primary">登录</button>
-      </form>
-      <div id="auth-feedback" role="status"></div>
+        <h1 id="auth-title">登录</h1>
+        <form id="login-form" class="auth-form" method="post" action="/api/auth/login" aria-labelledby="auth-title" hidden>
+          <div class="auth-field">
+            <label for="login-user">账号</label>
+            <input id="login-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+          </div>
+          <div class="auth-field">
+            <label for="login-password">密码</label>
+            <div class="auth-input">
+              <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
+              <button type="button" data-password="login-password" aria-label="显示密码" aria-pressed="false">显示</button>
+            </div>
+          </div>
+          <button type="submit" class="auth-submit">登录</button>
+        </form>
+        <form id="register-form" class="auth-form" method="post" action="/api/auth/register" aria-labelledby="auth-title" hidden>
+          <div class="auth-field">
+            <label for="register-user">账号</label>
+            <input id="register-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+          </div>
+          <div class="auth-field">
+            <div class="auth-label-row"><label for="register-password">密码</label><span id="password-range"></span></div>
+            <div class="auth-input">
+              <input id="register-password" name="password" type="password" autocomplete="new-password" aria-describedby="password-range" required>
+              <button type="button" data-password="register-password" aria-label="显示密码" aria-pressed="false">显示</button>
+            </div>
+          </div>
+          <div class="auth-field">
+            <label for="register-confirm">确认密码</label>
+            <input id="register-confirm" type="password" autocomplete="new-password" required>
+          </div>
+          <div class="auth-field">
+            <label for="auth-code">验证码</label>
+            <div class="auth-captcha">
+              <input id="auth-code" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required autocomplete="off" placeholder="5 位数字">
+              <button id="auth-reload" type="button" aria-label="刷新验证码" title="刷新验证码">
+                <img id="auth-image" width="111" height="34" alt="五位数字验证码"><span aria-hidden="true">↻</span>
+              </button>
+            </div>
+          </div>
+          <button type="submit" class="auth-submit">注册</button>
+        </form>
+        <div id="auth-feedback"></div>
+        <p class="auth-switch" id="auth-switch" hidden><span></span> <a href="/register">注册账号</a></p>
       </div>
     </div>
   </section>
   <header class="topbar">
     <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><span></span><span></span></button>
-    <a href="#overview" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a>
-    <div class="top-right"><span id="overall-status" class="signal" data-tone="quiet">连接中</span><button id="theme-toggle" class="theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button><button id="refresh" class="button small" type="button">刷新</button><a id="profile-link" class="profile-link" href="#profile" aria-label="个人中心" title="个人中心"><span id="avatar-initial" aria-hidden="true"></span></a></div>
+    <a href="#audit" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a>
+    <div class="top-right"><div id="area-switch" class="area-switch" role="group" aria-label="切换界面" hidden><a href="#audit" data-switch="agent">Agent</a><a href="#overview" data-switch="operations">运营</a></div><span id="overall-status" class="signal" data-tone="quiet">连接中</span><button id="theme-toggle" class="theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button><button id="refresh" class="button small" type="button">刷新</button><a id="profile-link" class="profile-link" href="#profile" aria-label="个人中心" title="个人中心"><span id="avatar-initial" aria-hidden="true"></span></a></div>
   </header>
   <div id="theme-picker" class="theme-picker" popover="auto">
     <fieldset><legend>界面配色</legend>
@@ -38,26 +78,33 @@
   <button type="button" id="nav-scrim" aria-label="关闭导航" hidden></button>
   <aside id="navigation" class="sidebar">
     <nav aria-label="Agent 导航">
-      <details data-nav-group="review" open>
-        <summary title="审核运营"><b data-icon="review-group" aria-hidden="true"></b><span>审核运营</span><i aria-hidden="true"></i></summary>
+      <details data-nav-group="agent" data-view-area="agent" open>
+        <summary title="审核助手"><b data-icon="review-group" aria-hidden="true"></b><span>审核助手</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
-          <a href="#overview"><b aria-hidden="true" data-icon="overview"></b><span>运行概览</span></a>
-          <a href="#audit"><b aria-hidden="true" data-icon="audit"></b><span>审核单元</span></a>
-          <a href="#rules"><b aria-hidden="true" data-icon="rules"></b><span>规则管理</span></a>
-          <a href="#analysis"><b aria-hidden="true" data-icon="analysis"></b><span>规则分析</span></a>
+          <a href="#audit"><b aria-hidden="true" data-icon="audit"></b><span>商品审核</span></a>
+          <a href="#analysis"><b aria-hidden="true" data-icon="analysis"></b><span>规则问答</span></a>
+          <a href="#history"><b aria-hidden="true" data-icon="history"></b><span>我的记录</span></a>
         </div>
       </details>
-      <details data-nav-group="competition" open>
-        <summary title="赛题验收"><b data-icon="competition-group" aria-hidden="true"></b><span>赛题验收</span><i aria-hidden="true"></i></summary>
+      <details data-nav-group="review" data-view-area="operations" open>
+        <summary title="运营管理"><b data-icon="review-group" aria-hidden="true"></b><span>运营管理</span><i aria-hidden="true"></i></summary>
+        <div class="nav-items">
+          <a href="#overview"><b aria-hidden="true" data-icon="overview"></b><span>运行概览</span></a>
+          <a href="#audit?area=operations"><b aria-hidden="true" data-icon="audit"></b><span>审核与预检</span></a>
+          <a href="#rules"><b aria-hidden="true" data-icon="rules"></b><span>规则管理</span></a>
+        </div>
+      </details>
+      <details data-nav-group="competition" data-view-area="operations" open>
+        <summary title="构建与发布"><b data-icon="competition-group" aria-hidden="true"></b><span>构建与发布</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
           <a href="#workflow"><b aria-hidden="true" data-icon="workflow"></b><span>构建任务</span></a>
           <a href="#releases"><b aria-hidden="true" data-icon="versions"></b><span>版本与评估</span></a>
         </div>
       </details>
-      <details data-nav-group="observability" open>
+      <details data-nav-group="observability" data-view-area="operations" open>
         <summary title="运行观测"><b data-icon="observability-group" aria-hidden="true"></b><span>运行观测</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
-          <a href="#history"><b aria-hidden="true" data-icon="history"></b><span>运行历史</span></a>
+          <a href="#history?area=operations"><b aria-hidden="true" data-icon="history"></b><span>运行历史</span></a>
           <a href="#traces"><b aria-hidden="true" data-icon="trace"></b><span>运行链路</span></a>
           <a href="#logs"><b aria-hidden="true" data-icon="logs"></b><span>后台日志</span></a>
         </div>
@@ -68,7 +115,7 @@
   <main id="main">
     <section id="view-overview" class="view" aria-label="运行概览">
       <div class="hero" data-reactive>
-        <div class="hero-copy"><h1>商品审核 Agent</h1><div class="hero-actions"><a class="button primary" href="#audit">进入审核</a><a class="button glass" href="#traces">运行链路</a></div></div>
+        <div class="hero-copy"><h1>运营概览</h1><div class="hero-actions"><a class="button primary" href="#audit?area=operations">审核与预检</a><a class="button glass" href="#traces">运行链路</a></div></div>
       </div>
       <div class="section-heading"><h2>运行指标</h2><label class="sr-only" for="range">时间范围</label><select id="range"><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option></select></div>
       <div class="metric-strip" id="metrics" aria-live="polite" data-reveal>
@@ -149,13 +196,13 @@
     </section>
 
     <section id="view-audit" class="view" hidden>
-      <div class="page-heading"><div><h1>审核单元</h1></div></div>
+      <div class="agent-banner" data-reactive><h1>商品审核 Agent</h1><a class="button glass" href="#analysis">规则问答</a></div>
       <div class="audit-grid">
         <section class="surface">
           <div class="surface-heading"><h2>单元与材料</h2></div>
           <div class="section-body">
-            <form id="audit" class="form-stack"><label for="task">审核单元</label><input id="task-filter" type="search" placeholder="筛选规则或单元 ID" aria-label="筛选审核单元"><select id="task" size="6" required></select>
-              <div class="actions"><button id="run" class="button primary" type="submit" disabled>执行审核</button><button class="button" id="preflight" type="button" disabled>材料与依赖预检</button></div>
+            <form id="audit" class="form-stack"><label for="task">待审核商品</label><input id="task-filter" type="search" placeholder="搜索规则或商品编号" aria-label="筛选审核单元"><select id="task" required></select>
+              <div class="actions"><button id="run" class="button primary" type="submit" disabled>开始审核</button><button class="button" id="preflight" type="button" disabled data-operator>材料预检</button></div>
             </form>
             <div id="audit-status" class="response" role="status"></div>
             <details id="task-detail" hidden><summary>规则原文与源材料</summary><pre id="rule-text"></pre><ul id="materials" class="materials"></ul></details>
@@ -171,7 +218,7 @@
     </section>
 
     <section id="view-history" class="view" hidden>
-      <div class="page-heading"><div><h1>运行历史</h1></div></div>
+      <div class="page-heading"><div><h1 id="history-title">我的记录</h1></div></div>
       <section class="surface"><div class="surface-heading filters"><input id="history-filter" type="search" placeholder="搜索单元、规则或运行 ID" aria-label="搜索运行历史"><select id="history-state" aria-label="执行状态"><option value="">全部状态</option><option value="running">运行中</option><option value="completed">已完成</option><option value="error">执行错误</option></select></div><div id="history-data"></div></section>
     </section>
 
@@ -211,7 +258,7 @@
     </section>
 
     <section id="view-analysis" class="view" hidden>
-      <div class="page-heading"><div><h1>规则分析</h1></div></div>
+      <div class="page-heading"><div><h1>规则问答</h1></div></div>
       <section class="surface analysis-surface"><div class="surface-heading"><h2>分析会话</h2><button id="new-session" class="button small" type="button">新会话</button></div>
         <div class="section-body"><p id="session" class="mono muted"></p><form id="analysis" class="form-stack"><label for="question">分析问题</label><textarea id="question" rows="5" required maxlength="32768" placeholder="输入规则条款或待分析的问题"></textarea><div class="actions"><button type="submit" id="send" class="button primary">发送分析</button></div></form><div id="answer" class="response" role="status"></div></div>
       </section>
@@ -222,7 +269,7 @@
         <div class="profile-identity"><span id="profile-avatar" class="profile-avatar" aria-hidden="true"></span><div><h1>个人中心</h1><span id="profile-display"></span></div></div>
         <button id="sign-out" class="button glass" type="button">退出登录</button>
       </div>
-      <nav class="profile-tabs segmented" aria-label="个人中心分类"><a href="#profile" id="profile-info-tab">账号资料</a><a href="#profile?tab=settings" id="profile-settings-tab">运行配置</a></nav>
+      <nav class="profile-tabs segmented" aria-label="个人中心分类"><a href="#profile" id="profile-info-tab">账号资料</a><a href="#profile?tab=settings" id="profile-settings-tab" data-operator>运行配置</a></nav>
       <section class="surface profile-surface" id="profile-info">
         <div class="surface-heading"><h2>账号资料</h2></div>
         <div class="section-body"><form id="profile-form" class="form-stack">

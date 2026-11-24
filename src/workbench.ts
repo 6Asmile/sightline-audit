@@ -12,12 +12,12 @@ import { PgRuns, type RuleDraft } from './store.ts';
 import { Telemetry } from './telemetry.ts';
 import type { RunEvent } from './runtime.ts';
 import { WorkbenchSettings } from './settings.ts';
-import { WorkbenchAuth } from './auth.ts';
+import { WorkbenchAuth, registrationPassword } from './auth.ts';
 import { CompetitionWorkflow } from './workflow.ts';
 import { Releases } from './releases.ts';
 import { jsonl } from './protocol.ts';
 
-type WebOptions = { input?: string; artifacts?: string; signal?: AbortSignal; port?: number; settingsFile?: string };
+type WebOptions = { input?: string; artifacts?: string; signal?: AbortSignal; port?: number; settingsFile?: string; captchaCode?: () => string };
 async function requestBody(request: IncomingMessage, maxBytes = 128 * 1024) {
   if (request.headers['content-type']?.split(';')[0] !== 'application/json') throw new AuditError('bad_request', '请求必须使用 JSON');
   const chunks: Buffer[] = [];
@@ -42,6 +42,7 @@ function json(response: ServerResponse, status: number, data: unknown) {
 }
 
 const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const operatorSections = new Set(['status', 'settings', 'releases', 'workflow', 'predictions', 'drafts', 'metrics', 'logs', 'traces', 'rules', 'preflight']);
 
 function draftInput(payload: Record<string, unknown>): RuleDraft {
   const title = typeof payload.title === 'string' ? payload.title.trim() : '';
@@ -74,8 +75,11 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ? new Releases(cfg, options.input, options.artifacts, artifacts, [...tasks.values()], store, telemetry) : undefined;
   const activeArtifacts = (artifactVersion?: string) => releases?.current(artifactVersion) ?? Promise.resolve(artifacts);
   const settings = new WorkbenchSettings(options.settingsFile ?? join(projectDir, '.env'));
+  const entry = ['index.html', 'text/html; charset=utf-8'];
   const files = new Map([
-    ['/', ['index.html', 'text/html; charset=utf-8']],
+    ['/', entry],
+    ['/login', entry],
+    ['/register', entry],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/app.css', ['app.css', 'text/css; charset=utf-8']],
     ['/motion.js', ['motion.js', 'text/javascript; charset=utf-8']],
@@ -85,6 +89,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/releases.js', ['releases.js', 'text/javascript; charset=utf-8']],
     ['/audit-glass.jpg', ['audit-glass.jpg', 'image/jpeg']],
     ['/account-glass.jpg', ['account-glass.jpg', 'image/jpeg']],
+    ['/auth-hero.jpg', ['auth-hero.jpg', 'image/jpeg']],
   ]);
   let active = 0;
   let host = '';
@@ -98,6 +103,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     let traceId: string | undefined;
     let unitId: string | undefined;
     let started: number | undefined;
+    let operator = false;
     const record = (event: RunEvent) => {
       if (event.type === 'model_end' || event.type === 'tool_start' || event.type === 'tool_end' || event.type === 'failure') {
         const action = event.type === 'model_end' ? 'model.end' : event.type === 'tool_start' ? 'ocr.start' : event.type === 'tool_end' ? 'ocr.end' : 'agent.failure';
@@ -123,16 +129,31 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
       }
       const cookie = request.headers.cookie;
-      if (path === '/api/auth/status' && request.method === 'GET') return json(response, 200, await auth.status(cookie));
-      if (request.method === 'POST' && (path === '/api/auth/setup' || path === '/api/auth/login')) {
-        const credentials = await requestBody(request);
-        const result = path.endsWith('/setup') ? await auth.setup(credentials) : await auth.login(credentials);
-        response.setHeader('set-cookie', result.cookie);
-        return json(response, path.endsWith('/setup') ? 201 : 200, result.user);
+      if (path === '/api/auth/status' && request.method === 'GET') {
+        return json(response, 200, { ...await auth.status(cookie), registration_password: registrationPassword });
       }
-      if (path.startsWith('/api/')) {
-        const session = await auth.status(cookie);
-        if (!session.user) return json(response, 401, { code: 'auth_required', message: '请登录 O2 审核 Agent。' });
+      if (path === '/api/auth/challenge' && request.method === 'GET') {
+        return json(response, 200, auth.issue(address.searchParams.get('mode')));
+      }
+      if (path === '/api/auth/challenge/image' && request.method === 'GET') {
+        const image = auth.image(address.searchParams.get('id') ?? '');
+        if (!image) return json(response, 404, { code: 'captcha_expired', message: '验证码已失效。' });
+        response.writeHead(200, { 'content-type': 'image/png', 'content-length': image.length });
+        return response.end(image);
+      }
+      if (request.method === 'POST' && ['/api/auth/setup', '/api/auth/register', '/api/auth/login'].includes(path)) {
+        const credentials = await requestBody(request);
+        const login = path.endsWith('/login');
+        const result = login ? await auth.login(credentials) : await auth.register(credentials, path.endsWith('/setup'));
+        response.setHeader('set-cookie', result.cookie);
+        return json(response, login ? 200 : 201, result.user);
+      }
+      if (!path.startsWith('/api/')) return json(response, 404, { code: 'not_found', message: '找不到该入口' });
+      const { user } = await auth.status(cookie);
+      if (!user) return json(response, 401, { code: 'auth_required', message: '请登录 O2 审核 Agent。' });
+      operator = user.role === 'operator';
+      if (!operator && operatorSections.has(path.split('/')[2])) {
+        return json(response, 403, { code: 'operator_required', message: '该入口需要运营权限。' });
       }
       if (request.method === 'PATCH' && path === '/api/auth/profile') {
         return json(response, 200, await auth.update(cookie, await requestBody(request)));
@@ -240,11 +261,15 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const materials = task.materials.map(({ relative_path: _, ...material }) => material);
           return json(response, 200, { materials, title: policy.rule.title, rule: policy.rule.rule_text, version: entry.artifact_version });
         }
-        if (path === '/api/runs') return json(response, 200, await store.history(address.searchParams.get('state') || undefined, query));
+        if (path === '/api/runs') {
+          const actor = !operator || address.searchParams.get('mine') === '1' ? user.username : undefined;
+          return json(response, 200, await store.history(address.searchParams.get('state') || undefined, query, actor));
+        }
         const runId = path.slice('/api/runs/'.length);
         if (path.startsWith('/api/runs/') && uuid.test(runId)) {
-          const run = await store.get(runId);
-          return json(response, run ? 200 : 404, run ?? { code: 'run_missing', message: '执行记录不存在。' });
+          const run = await store.get(runId, operator ? undefined : user.username);
+          if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
+          return json(response, 200, operator ? run : { ...run, trace: undefined, actor: undefined });
         }
         if (path === '/api/material') {
           const unit = tasks.get(address.searchParams.get('unit') ?? '');
@@ -338,16 +363,21 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             operation = 'analysis';
             started = performance.now();
             telemetry.record({ level: 'info', action: 'analysis.start', message: '开始规则分析', trace_id: traceId });
-            const result = await analyze(runtime, payload.prompt, payload.session, signal, record);
+            const sessionRuntime = operator ? runtime : { ...runtime, data: join(runtime.data, 'agent-accounts', user.username) };
+            const result = await analyze(sessionRuntime, payload.prompt, payload.session, signal, record);
             telemetry.record({ level: 'info', action: 'analysis.finish', message: '规则分析完成', trace_id: traceId,
               duration_ms: performance.now() - started, state: 'completed' });
-            return json(response, 200, { ...result, trace_id: traceId });
+            return json(response, 200, operator ? { ...result, trace_id: traceId } : { text: result.text, sessionId: result.sessionId });
           }
           const unit = tasks.get(String(payload.audit_unit_id));
           const id = typeof payload.run_id === 'string' && uuid.test(payload.run_id) ? payload.run_id : undefined;
           if (!unit || !artifacts || !inputRoot || !id) throw new AuditError('bad_request', '审核单元或运行 ID 无效');
           const snapshot = await activeArtifacts() ?? artifacts;
-          if (!(await store.start(id, unit[0]))) return json(response, 200, await store.get(id));
+          if (!(await store.start(id, unit[0], user.username))) {
+            const run = await store.get(id, operator ? undefined : user.username);
+            if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
+            return json(response, 200, operator ? run : { ...run, trace: undefined, actor: undefined });
+          }
           traceId = id;
           unitId = unit[0].audit_unit_id;
           operation = 'audit';
@@ -358,7 +388,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           telemetry.record({ level: result.prediction.execution_status === 'error' ? 'error' : 'info', action: 'audit.finish',
             message: result.prediction.execution_status === 'error' ? '审核执行失败' : '审核完成', trace_id: traceId, unit_id: unitId,
             duration_ms: result.prediction.latency_ms, state: result.prediction.execution_status, code: result.prediction.error_code });
-          return json(response, 200, { run_id: id, ...result });
+          return json(response, 200, operator ? { run_id: id, ...result } : { run_id: id, prediction: result.prediction });
         } finally {
           active -= 1;
         }
@@ -374,10 +404,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (response.destroyed) return;
       if (response.headersSent) return response.destroy();
       const codes: Record<string, number> = { bad_request: 400, settings_conflict: 409, postgres_unavailable: 503, account_exists: 409,
-        invalid_credentials: 401, auth_required: 401, auth_rate_limited: 429, release_conflict: 409, check_busy: 409,
+        invalid_credentials: 401, captcha_expired: 400, captcha_incorrect: 400, auth_required: 401, auth_rate_limited: 429, release_conflict: 409, check_busy: 409,
         artifact_version_missing: 404, candidate_missing: 404, report_missing: 404 };
       json(response, codes[failure.code] ?? 422,
-        { code: failure.code, message: failure.message, trace_id: traceId });
+        { code: failure.code, message: failure.message, trace_id: operator ? traceId : undefined });
     }
   });
   server.listen(options.port ?? cfg.webPort, cfg.webHost);
@@ -385,7 +415,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Agent 监听失败');
   host = `${cfg.webHost}:${address.port}`;
-  auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`);
+  auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`, options.captchaCode);
   telemetry.record({ level: 'info', action: 'workbench.start', message: 'Agent 服务已启动' });
   workflow.kick();
   const closed = once(server, 'close').then(async () => { await Promise.all([workflow.close(), releases?.close()]); await store.close(); });

@@ -3,27 +3,29 @@ const pointer = matchMedia('(hover: hover) and (pointer: fine)');
 const presses = new WeakMap();
 
 export function installMotion() {
-  const hero = document.querySelector('[data-reactive]');
-  let pointerFrame = 0;
-  hero?.addEventListener('pointermove', (event) => {
-    if (reduced.matches || !pointer.matches || pointerFrame) return;
-    pointerFrame = requestAnimationFrame(() => {
-      pointerFrame = 0;
-      const bounds = hero.getBoundingClientRect();
-      hero.style.setProperty('--light-x', `${event.clientX - bounds.left}px`);
-      hero.style.setProperty('--light-y', `${event.clientY - bounds.top}px`);
-      hero.style.setProperty('--art-x', `${((event.clientX - bounds.left) / bounds.width - .5) * 20}px`);
-      hero.style.setProperty('--art-y', `${((event.clientY - bounds.top) / bounds.height - .5) * 12}px`);
-      hero.dataset.pointer = 'inside';
+  for (const hero of document.querySelectorAll('[data-reactive]')) {
+    let pointerFrame = 0;
+    hero.addEventListener('pointermove', (event) => {
+      if (reduced.matches || !pointer.matches || pointerFrame) return;
+      pointerFrame = requestAnimationFrame(() => {
+        pointerFrame = 0;
+        const bounds = hero.getBoundingClientRect();
+        if (!bounds.width || !bounds.height) return;
+        hero.style.setProperty('--light-x', `${event.clientX - bounds.left}px`);
+        hero.style.setProperty('--light-y', `${event.clientY - bounds.top}px`);
+        hero.style.setProperty('--art-x', `${((event.clientX - bounds.left) / bounds.width - .5) * 20}px`);
+        hero.style.setProperty('--art-y', `${((event.clientY - bounds.top) / bounds.height - .5) * 12}px`);
+        hero.dataset.pointer = 'inside';
+      });
     });
-  });
-  hero?.addEventListener('pointerleave', () => {
-    cancelAnimationFrame(pointerFrame);
-    pointerFrame = 0;
-    delete hero.dataset.pointer;
-    hero.style.removeProperty('--art-x');
-    hero.style.removeProperty('--art-y');
-  });
+    hero.addEventListener('pointerleave', () => {
+      cancelAnimationFrame(pointerFrame);
+      pointerFrame = 0;
+      delete hero.dataset.pointer;
+      hero.style.removeProperty('--art-x');
+      hero.style.removeProperty('--art-y');
+    });
+  }
 
   document.addEventListener('click', (event) => {
     if (reduced.matches || !(event.target instanceof Element)) return;

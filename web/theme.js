@@ -3,7 +3,7 @@ const storageKey = 'o2-workbench-palette';
 
 export function installThemes(afterChange) {
   const picker = document.querySelector('#theme-picker');
-  const toggle = document.querySelector('#theme-toggle');
+  const toggles = [...document.querySelectorAll('[popovertarget="theme-picker"]')];
   const choices = [...picker.querySelectorAll('input[type=radio]')];
   const root = document.documentElement;
   let remembered;
@@ -12,11 +12,14 @@ export function installThemes(afterChange) {
   const apply = (value) => {
     root.dataset.theme = value;
     for (const choice of choices) choice.checked = choice.value === value;
-    toggle.setAttribute('title', `当前主题：${paletteNames[value]}`);
+    for (const toggle of toggles) toggle.title = `当前主题：${paletteNames[value]}`;
     afterChange();
   };
   apply(Object.hasOwn(paletteNames, remembered) ? remembered : 'cobalt');
-  picker.addEventListener('toggle', () => toggle.setAttribute('aria-expanded', String(picker.matches(':popover-open'))));
+  picker.addEventListener('toggle', () => {
+    const expanded = String(picker.matches(':popover-open'));
+    for (const toggle of toggles) toggle.setAttribute('aria-expanded', expanded);
+  });
   picker.addEventListener('change', (event) => {
     const value = event.target.value;
     if (!Object.hasOwn(paletteNames, value)) return;

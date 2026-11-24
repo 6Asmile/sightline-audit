@@ -43,7 +43,9 @@ export class PgRuns {
       created_at timestamptz NOT NULL DEFAULT now(),
       finished_at timestamptz
     );
+    ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS actor text;
     CREATE INDEX IF NOT EXISTS audit_runs_created_idx ON audit_runs (created_at DESC);
+    CREATE INDEX IF NOT EXISTS audit_runs_actor_created_idx ON audit_runs (actor, created_at DESC);
     CREATE TABLE IF NOT EXISTS rule_drafts (
       id uuid PRIMARY KEY,
       rule_code text NOT NULL,
@@ -84,11 +86,11 @@ export class PgRuns {
     await this.ready;
   }
 
-  async start(id: string, task: Task) {
+  async start(id: string, task: Task, actor?: string) {
     await this.ensureTable();
-    const result = await this.pool.query(`INSERT INTO audit_runs (run_id, audit_unit_id, rule_id, rule_version, state)
-      VALUES ($1, $2, $3, $4, 'running') ON CONFLICT (run_id) DO NOTHING`,
-    [id, task.audit_unit_id, task.rule_id, task.rule_version]);
+    const result = await this.pool.query(`INSERT INTO audit_runs (run_id, audit_unit_id, rule_id, rule_version, state, actor)
+      VALUES ($1, $2, $3, $4, 'running', $5) ON CONFLICT (run_id) DO NOTHING`,
+    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null]);
     return result.rowCount === 1;
   }
 
@@ -98,18 +100,19 @@ export class PgRuns {
       WHERE run_id=$1 AND state='running'`, [id, prediction.execution_status, JSON.stringify(prediction), JSON.stringify(trace)]);
   }
 
-  async history(state?: string, query = '') {
+  async history(state?: string, query = '', actor?: string) {
     await this.ensureTable();
     const { rows } = await this.pool.query(`SELECT run_id, audit_unit_id, rule_id, rule_version, state, created_at, finished_at,
       prediction->>'label' AS label, prediction->>'latency_ms' AS latency_ms FROM audit_runs
       WHERE ($1::text IS NULL OR state=$1) AND ($2='' OR strpos(lower(concat_ws(' ', run_id, audit_unit_id, rule_id, rule_version)), lower($2))>0)
-      ORDER BY created_at DESC, run_id LIMIT 100`, [state ?? null, query]);
+        AND ($3::text IS NULL OR actor=$3)
+      ORDER BY created_at DESC, run_id LIMIT 100`, [state ?? null, query, actor ?? null]);
     return rows;
   }
 
-  async get(id: string) {
+  async get(id: string, actor?: string) {
     await this.ensureTable();
-    const { rows } = await this.pool.query(`SELECT * FROM audit_runs WHERE run_id=$1`, [id]);
+    const { rows } = await this.pool.query(`SELECT * FROM audit_runs WHERE run_id=$1 AND ($2::text IS NULL OR actor=$2)`, [id, actor ?? null]);
     return rows[0] ?? null;
   }
 

@@ -11,14 +11,20 @@ const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结�
 const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
 const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
-let sessionId = localStorage.getItem('analysis-session');
-let page = 'overview';
+let sessionId;
+let sessionKey;
+let operator = false;
+let area = 'agent';
+let page = 'audit';
+const operationsPages = new Set(['overview', 'workflow', 'releases', 'rules', 'traces', 'logs']);
+const inOperations = () => operator && area === 'operations';
 let tasks = [];
 let status;
 let metrics;
 let metricsRequest = 0;
 let ruleTab = 'published';
 let auditBusy = false;
+let lastAuditRun;
 let drawerRequest = 0;
 let toastTimer;
 const renderRequests = new Map();
@@ -55,7 +61,7 @@ function busy(control, active) {
 }
 
 function showFailure(target, error) {
-  errorView(target, error, { trace: traceDetail, compact: true });
+  errorView(target, error, { trace: inOperations() ? traceDetail : undefined, compact: true });
 }
 async function panel(id, load, render) {
   const ticket = (renderRequests.get(id) ?? 0) + 1;
@@ -202,7 +208,7 @@ function setRunControls(busy = auditBusy) {
   const selected = Boolean($('task').value);
   $('task-filter').disabled = busy;
   $('task').disabled = busy;
-  $('run').disabled = busy || !selected || !status?.postgres.reachable;
+  $('run').disabled = busy || !selected || (inOperations() && status?.postgres?.reachable === false);
   $('preflight').disabled = busy || !selected;
 }
 function resetFilters(ids, render) {
@@ -270,6 +276,10 @@ viewer.addEventListener('click', (event) => { if (event.target === viewer) viewe
 viewer.addEventListener('close', () => $('viewer-body').replaceChildren());
 async function selectedTask() {
   const unit = $('task').value;
+  if (lastAuditRun && lastAuditRun.prediction?.audit_unit_id !== unit) {
+    lastAuditRun = undefined;
+    stateView($('audit-result'), 'empty', { title: '尚未执行审核', compact: true });
+  }
   $('task-detail').hidden = true;
   setRunControls();
   if (!unit) return;
@@ -299,24 +309,29 @@ function renderRun(target, row) {
   }
   const { label, reason, evidence, audit_unit_id: unit, rule_id, rule_version, artifact_version } = prediction;
   if (prediction.execution_status === 'error') {
-    errorView(target, Object.assign(new Error(reason), { code: prediction.error_code, traceId: row.trace?.trace_id }), { trace: traceDetail, compact: true });
+    errorView(target, Object.assign(new Error(reason), { code: prediction.error_code, traceId: row.trace?.trace_id }), { trace: inOperations() ? traceDetail : undefined, compact: true });
     return;
   }
   target.setAttribute('aria-busy', 'false');
   const links = element('div', '', 'actions');
-  links.append(button(`${rule_id} · ${rule_version} 原文`, () => ruleDetail(prediction)));
-  if (row.trace?.trace_id) links.append(button('查看运行 Trace', () => traceDetail(row.trace.trace_id)));
-  target.replaceChildren(pill(label || 'error'), element('p', reason, 'response'),
-    element('div', `产物版本 ${artifact_version}`, 'mono'), links);
-  if (row.trace?.artifact_sha256) target.append(element('div', `SHA-256 ${row.trace.artifact_sha256}`, 'mono'));
+  links.append(button('查看应用规则', () => ruleDetail(prediction)));
+  const inspect = inOperations();
+  if (inspect && row.trace?.trace_id) links.append(button('查看运行链路', () => traceDetail(row.trace.trace_id)));
+  target.replaceChildren(pill(label || 'error'), element('p', reason, 'response'), links);
+  if (inspect) {
+    target.append(element('div', `产物版本 ${artifact_version}`, 'mono'));
+    if (row.trace?.artifact_sha256) target.append(element('div', `SHA-256 ${row.trace.artifact_sha256}`, 'mono'));
+  }
   if (evidence.length) {
     const gallery = element('div', '', 'evidence-gallery');
     gallery.append(...evidence.map((item) => sourceImage(unit, item.material_id, `第 ${item.page_index} 页 · ${item.fact}`, item.bbox)));
     target.append(gallery);
   }
-  const raw = element('details');
-  raw.append(element('summary', '查看结构化输出'), element('pre', JSON.stringify(prediction, null, 2), 'mono'));
-  target.append(raw);
+  if (inspect) {
+    const raw = element('details');
+    raw.append(element('summary', '查看结构化输出'), element('pre', JSON.stringify(prediction, null, 2), 'mono'));
+    target.append(raw);
+  }
 }
 async function auditPage() {
   if (auditBusy) return;
@@ -340,8 +355,10 @@ $('audit').addEventListener('submit', async (event) => {
   event.preventDefault();
   setRunControls(true); busy($('run'), true); set('audit-status', '正在审核…');
   stateView($('audit-result'), 'loading', { title: '正在执行审核' });
+  lastAuditRun = undefined;
   try {
     const row = await api('/api/runs', { run_id: crypto.randomUUID(), audit_unit_id: $('task').value });
+    lastAuditRun = row;
     renderRun($('audit-result'), row); set('audit-status', '');
   } catch (error) { set('audit-status', ''); showFailure($('audit-result'), error); }
   finally { busy($('run'), false); setRunControls(false); }
@@ -594,12 +611,14 @@ async function runDetail(id) {
   catch (error) { show((target) => errorView(target, error, { retry: () => runDetail(id), missingTitle: '审核记录不存在' })); }
 }
 async function history() {
+  const inspect = inOperations();
+  set('history-title', inspect ? '运行历史' : '我的记录');
   const filtered = Boolean($('history-filter').value || $('history-state').value);
-  const query = qs({ q: $('history-filter').value, state: $('history-state').value });
+  const query = qs({ q: $('history-filter').value, state: $('history-state').value, mine: inspect ? '0' : '1' });
   await panel('history-data', () => api(`/api/runs?${query}`), (rows) => table($('history-data'),
-    ['创建时间', '规则版本', '单元', '状态', '审核结果', '耗时', '详情'], rows.map((row) => [
+    ['创建时间', '规则版本', '单元', '状态', '审核结果', ...(inspect ? ['耗时'] : []), '详情'], rows.map((row) => [
       time(row.created_at), `${row.rule_id}@${row.rule_version}`, element('span', short(row.audit_unit_id), 'mono'),
-      pill(row.state), row.label ? labels[row.label] : '—', duration(row.latency_ms),
+      pill(row.state), row.label ? labels[row.label] : '—', ...(inspect ? [duration(row.latency_ms)] : []),
       button('查看', () => runDetail(row.run_id)),
     ]), filtered ? { title: '没有匹配的运行记录', actions: [{ label: '清除筛选', run: () => resetFilters(['history-filter', 'history-state'], history) }] }
       : { title: '暂无运行记录', actions: [{ label: '进入审核单元', href: '#audit' }] }));
@@ -863,18 +882,19 @@ $('export-predictions').addEventListener('click', (event) => void workflowAction
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }));
 
-function showSession() { $('session').hidden = !sessionId; set('session', sessionId ? `会话 ${sessionId}` : ''); }
+function showSession() { $('session').hidden = !sessionId || !inOperations(); set('session', sessionId ? `会话 ${sessionId}` : ''); }
 $('new-session').addEventListener('click', () => {
-  sessionId = null; localStorage.removeItem('analysis-session'); $('answer').replaceChildren(); showSession();
+  sessionId = null; localStorage.removeItem(sessionKey); $('answer').replaceChildren(); showSession();
 });
 $('analysis').addEventListener('submit', async (event) => {
   event.preventDefault(); busy($('send'), true); $('new-session').disabled = true;
   stateView($('answer'), 'loading', { title: '正在分析规则', compact: true });
   try {
     const result = await api('/api/analyze', { prompt: $('question').value, session: sessionId || undefined });
-    sessionId = result.sessionId; localStorage.setItem('analysis-session', sessionId); showSession();
+    sessionId = result.sessionId; localStorage.setItem(sessionKey, sessionId); showSession();
     $('answer').setAttribute('aria-busy', 'false');
-    set('answer', result.text); $('answer').append(' ', button('查看分析链路', () => traceDetail(result.trace_id)));
+    set('answer', result.text);
+    if (inOperations() && result.trace_id) $('answer').append(' ', button('查看分析链路', () => traceDetail(result.trace_id)));
   } catch (error) { showFailure($('answer'), error); }
   finally { busy($('send'), false); $('new-session').disabled = false; }
 });
@@ -1030,7 +1050,7 @@ settingsForm.addEventListener('submit', async (event) => {
 
 const releasePage = installReleases({ table, button, drawer, notify, busy, isVisible: () => page === 'releases' });
 function profilePage() {
-  const selected = location.hash === '#settings' || new URLSearchParams(location.hash.split('?')[1]).get('tab') === 'settings';
+  const selected = operator && (location.hash === '#settings' || new URLSearchParams(location.hash.split('?')[1]).get('tab') === 'settings');
   $('profile-info').hidden = selected;
   $('env-settings').hidden = !selected;
   $('profile-info-tab').toggleAttribute('aria-current', !selected);
@@ -1039,7 +1059,7 @@ function profilePage() {
   if (selected) return settingsPage();
 }
 const handlers = { overview, workflow: workflowPage, releases: releasePage, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, profile: profilePage,
-  'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '回到运行概览', href: '#overview' }] }) };
+  'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
 const mobile = matchMedia('(max-width: 760px)');
 function menuState(open) {
   if (mobile.matches) {
@@ -1079,7 +1099,7 @@ for (const [id, callback] of [['log-filter', logs], ['trace-filter', filterTrace
 for (const control of traceStateButtons) control.addEventListener('click', () => setTraceState(control.dataset.traceState));
 for (const [id, callback] of [['log-level', logs], ['trace-kind', filterTraces], ['trace-order', () => renderTraceList()], ['history-state', history], ['range', overview]]) $(id).addEventListener('change', callback);
 async function refresh() {
-  const connected = await services();
+  const connected = !inOperations() || await services();
   if (page === 'traces') await traces(true);
   else await handlers[page]();
   return connected;
@@ -1092,10 +1112,29 @@ $('refresh').addEventListener('click', async () => {
 });
 function navigate(event) {
   if (document.body.classList.contains('locked')) return;
-  const [requested] = location.hash.slice(1).split('?');
+  const [requested, query] = location.hash.slice(1).split('?');
+  const params = new URLSearchParams(query);
   const previousPage = page;
+  const previousArea = area;
   const focus = document.activeElement;
-  page = requested === 'settings' ? 'profile' : !requested ? 'overview' : views.has(requested) ? requested : 'not-found';
+  const wantsSettings = requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings';
+  const wantsOperations = operationsPages.has(requested) || wantsSettings || params.get('area') === 'operations';
+  page = requested === 'settings' ? 'profile' : !requested ? 'audit' : views.has(requested) ? requested : 'not-found';
+  if (!operator && wantsOperations) {
+    page = wantsSettings ? 'profile' : 'audit';
+    window.history.replaceState(window.history.state, '', '#' + page);
+  }
+  if (page !== 'profile' || wantsSettings) area = operator && wantsOperations ? 'operations' : 'agent';
+  document.body.dataset.area = area;
+  for (const group of document.querySelectorAll('[data-view-area]')) group.hidden = group.dataset.viewArea !== area;
+  for (const link of $('area-switch').querySelectorAll('[data-switch]')) {
+    if (link.dataset.switch === area) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  $('preflight').hidden = !inOperations();
+  $('overall-status').hidden = !inOperations();
+  $('refresh').hidden = !inOperations();
+  if (previousArea !== area && page === 'audit' && lastAuditRun) renderRun($('audit-result'), lastAuditRun);
   closeDrawer();
   if (viewer.open) viewer.close();
   if (page !== 'releases' && $('release-confirm').open) $('release-confirm').close('cancel');
@@ -1105,9 +1144,10 @@ function navigate(event) {
   }
   for (const view of views) $('view-' + view).hidden = view !== page;
   for (const link of document.querySelectorAll('.sidebar nav a')) {
-    if (link.getAttribute('href') === '#' + page) {
+    const group = link.closest('details');
+    if (link.hash.split('?')[0] === '#' + page && !group.hidden) {
       link.setAttribute('aria-current', 'page');
-      if (event && previousPage !== page) link.closest('details').open = true;
+      if (event && (previousPage !== page || previousArea !== area)) group.open = true;
     }
     else link.removeAttribute('aria-current');
   }
@@ -1115,13 +1155,14 @@ function navigate(event) {
   else $('profile-link').removeAttribute('aria-current');
   if (mobile.matches) menuState(false);
   if (previousPage !== 'traces' || page !== 'traces' || mobile.matches) window.scrollTo(0, 0);
-  if (event && previousPage !== page && !drawerPanel.open && (mobile.matches || !focus?.matches('[aria-current=page]'))) {
+  if (event && (previousPage !== page || previousArea !== area) && !drawerPanel.open && (mobile.matches || !focus?.matches('[aria-current=page]'))) {
     const heading = $('view-' + page).querySelector('h1');
     if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
   }
   void Promise.resolve(page === 'traces' ? traces(previousPage !== 'traces') : handlers[page]()).catch((error) => {
     if (page === 'audit') set('audit-status', error.message);
   });
+  if (inOperations() && (previousArea !== area || !event)) void services();
 }
 window.addEventListener('hashchange', navigate);
 installMotion();
@@ -1129,8 +1170,15 @@ installThemes(drawTrend);
 stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
 updateSettingsControls();
 menuState(!mobile.matches);
-installAccount(() => {
+installAccount((user) => {
+  operator = user.role === 'operator';
+  document.body.dataset.role = user.role;
+  $('area-switch').hidden = !operator;
+  for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
+  sessionKey = `analysis-session:${user.username}`;
+  sessionId = localStorage.getItem(sessionKey) ?? (operator ? localStorage.getItem('analysis-session') : null);
+  if (operator) localStorage.removeItem('analysis-session');
+  if (sessionId) localStorage.setItem(sessionKey, sessionId);
   navigate();
-  void services();
-  setInterval(() => { if (!document.hidden && page === 'overview') void refresh(); }, 18000);
+  setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
 });

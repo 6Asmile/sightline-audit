@@ -40,7 +40,7 @@ cat "$KIT/01_规则包/基础规则版本.jsonl" \
 npm run web -- --input "$INPUT" --artifacts var/artifacts
 ```
 
-打开 [O2 审核 Agent](http://127.0.0.1:8787)，首次使用时创建账号。Intel Mac 可通过 `npm run db:install` 和 `npm run db:start` 初始化项目数据库。也可在 `.env` 配置已运行的 PostgreSQL。
+打开 [O2 审核 Agent](http://127.0.0.1:8787)，使用账号和密码登录，或从登录页下方进入注册。注册使用图形验证码。首个账号具有运营权限，之后注册的账号使用员工界面。运营账号可在顶部切换「Agent」与「运营」。Intel Mac 可通过 `npm run db:install` 和 `npm run db:start` 初始化项目数据库。也可在 `.env` 配置已运行的 PostgreSQL。
 
 如需桌面入口，停止 Web 进程后运行 `npm run desktop -- --input "$INPUT" --artifacts var/artifacts`。
 
