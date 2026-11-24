@@ -35,7 +35,7 @@ try {
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
   app.once('before-quit', () => stop.abort());
 } catch (error) {
-  dialog.showErrorBox('商品审核工作台', error instanceof Error ? error.message : '启动失败');
+  dialog.showErrorBox('O2 审核 Agent', error instanceof Error ? error.message : '启动失败');
   stop.abort();
   app.exit(1);
 }

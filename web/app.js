@@ -1,4 +1,4 @@
-import { dismissDrawer, installMotion } from './motion.js';
+import { dismissDrawer, installFileDrop, installMotion } from './motion.js';
 import { api, element, errorView, stateView } from './states.js';
 import { installThemes } from './theme.js';
 import { installAccount } from './account.js';
@@ -8,6 +8,7 @@ const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'profile', 'not-found']);
 const labels = { running: '运行中', completed: '已完成', error: '执行错误', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '材料预检', 'preflight.finish': '预检结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.end': '模型调用', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
+const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
 const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 let sessionId = localStorage.getItem('analysis-session');
@@ -39,12 +40,13 @@ function duration(value) {
 function qs(values) { return new URLSearchParams(values).toString(); }
 function short(value) { return value?.slice(0, 12) || '—'; }
 
-function notify(text, tone = 'info') {
+function notify(text, tone = 'info', undo) {
   clearTimeout(toastTimer);
   const toast = element('div', text, 'toast');
   toast.dataset.tone = tone;
+  if (undo) toast.append(button('撤销', () => { toast.remove(); undo(); }, 'toast-action'));
   $('toasts').replaceChildren(toast);
-  toastTimer = setTimeout(() => toast.remove(), 3800);
+  toastTimer = setTimeout(() => toast.remove(), undo ? 7000 : 3800);
 }
 function busy(control, active) {
   if (active) control.setAttribute('aria-busy', 'true');
@@ -218,7 +220,7 @@ function populateTasks() {
   else stateView($('audit-status'), 'empty', { title: '没有匹配的审核单元', compact: true,
     actions: query ? [{ label: '清除筛选', run: () => resetFilters(['task-filter'], () => { populateTasks(); return selectedTask(); }) }] : [] });
 }
-function sourceImage(unit, materialId, caption, box) {
+function sourceImage(unit, materialId, caption, box, canExpand = true) {
   const figure = element('figure', '', 'figure');
   const frame = element('div', '', 'image-frame');
   const image = element('img', '', 'evidence-img');
@@ -234,7 +236,7 @@ function sourceImage(unit, materialId, caption, box) {
     let httpStatus;
     try { httpStatus = (await fetch(imageUrl, { method: 'HEAD' })).status; } catch { /* fallback */ }
     errorView(frame, Object.assign(new Error(httpStatus === 404 ? '所选材料或源页不存在。' : '未能读取源图。'), { status: httpStatus }), {
-      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box)),
+      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand)),
     });
   });
   stateView(frame, 'loading', { title: '正在读取源图', compact: true });
@@ -246,9 +248,26 @@ function sourceImage(unit, materialId, caption, box) {
     Object.assign(marker.style, { left: `${x1 * 100}%`, top: `${y1 * 100}%`, width: `${(x2 - x1) * 100}%`, height: `${(y2 - y1) * 100}%` });
     frame.append(marker);
   }
-  figure.append(element('figcaption', caption), frame);
+  const heading = element('figcaption', caption);
+  const reference = element('code', short(materialId), 'image-ref');
+  reference.title = materialId;
+  heading.append(reference);
+  if (canExpand) {
+    const expand = button('放大', () => {
+      const viewer = $('evidence-viewer');
+      $('viewer-body').replaceChildren(sourceImage(unit, materialId, caption, box, false));
+      viewer.showModal();
+    }, 'button small image-expand');
+    expand.setAttribute('aria-label', `放大图片 ${caption}`);
+    heading.append(expand);
+  }
+  figure.append(heading, frame);
   return figure;
 }
+const viewer = $('evidence-viewer');
+$('viewer-close').addEventListener('click', () => viewer.close());
+viewer.addEventListener('click', (event) => { if (event.target === viewer) viewer.close(); });
+viewer.addEventListener('close', () => $('viewer-body').replaceChildren());
 async function selectedTask() {
   const unit = $('task').value;
   $('task-detail').hidden = true;
@@ -260,12 +279,13 @@ async function selectedTask() {
     set('rule-text', `${detail.title} · ${detail.version}\n\n${detail.rule}`);
     $('materials').replaceChildren(...detail.materials.map((material) => {
       const item = element('li');
-      const caption = `${material.role} · 第 ${material.page_index} 页`;
-      item.append(button(caption, () => {
-        const open = item.querySelector('figure');
-        if (open) open.remove();
-        else item.append(sourceImage(unit, material.material_id, caption));
-      }));
+      const caption = `${materialNames[material.role] || material.role} · 第 ${material.page_index} 页`;
+      const card = element('details', '', 'material-card');
+      card.append(element('summary', caption));
+      card.addEventListener('toggle', () => {
+        if (card.open && !card.querySelector('figure')) card.append(sourceImage(unit, material.material_id, caption));
+      });
+      item.append(card);
       return item;
     }));
     $('task-detail').hidden = false;
@@ -289,7 +309,11 @@ function renderRun(target, row) {
   target.replaceChildren(pill(label || 'error'), element('p', reason, 'response'),
     element('div', `产物版本 ${artifact_version}`, 'mono'), links);
   if (row.trace?.artifact_sha256) target.append(element('div', `SHA-256 ${row.trace.artifact_sha256}`, 'mono'));
-  for (const item of evidence) target.append(sourceImage(unit, item.material_id, `${item.material_id} · 第 ${item.page_index} 页 · ${item.fact}`, item.bbox));
+  if (evidence.length) {
+    const gallery = element('div', '', 'evidence-gallery');
+    gallery.append(...evidence.map((item) => sourceImage(unit, item.material_id, `第 ${item.page_index} 页 · ${item.fact}`, item.bbox)));
+    target.append(gallery);
+  }
   const raw = element('details');
   raw.append(element('summary', '查看结构化输出'), element('pre', JSON.stringify(prediction, null, 2), 'mono'));
   target.append(raw);
@@ -345,34 +369,224 @@ const closeDrawer = () => dismissDrawer(drawerPanel);
 $('close-drawer').addEventListener('click', closeDrawer);
 drawerPanel.addEventListener('cancel', (event) => { event.preventDefault(); closeDrawer(); });
 drawerPanel.addEventListener('click', (event) => { if (event.target === drawerPanel) closeDrawer(); });
-async function traceDetail(id) {
-  const show = drawer('执行链路');
-  try {
-    const events = await api(`/api/traces/${id}`);
-    const timeline = element('ol', '', 'timeline');
-    const began = Date.parse(events[0].time);
-    for (const event of events) {
-      const item = element('li');
-      item.dataset.level = event.level;
-      item.append(element('strong', actionNames[event.action] || event.action),
-        element('span', `+${duration(Date.parse(event.time) - began)} · ${labels[event.level] || event.level}${event.duration_ms == null ? '' : ` · 耗时 ${duration(event.duration_ms)}`}`, 'mono'),
-        element('p', [event.message, event.code, event.input_tokens == null && event.output_tokens == null ? '' : `Token ${event.input_tokens ?? '—'} / ${event.output_tokens ?? '—'}`].filter(Boolean).join(' · ')));
-      timeline.append(item);
-    }
-    show((target) => target.replaceChildren(element('p', id, 'mono muted'), timeline));
-  } catch (error) { show((target) => errorView(target, error, { retry: () => traceDetail(id), missingTitle: 'Trace 不存在' })); }
-}
-function renderTraces(target, rows, filtered = false) {
+const traceStateButtons = [...document.querySelectorAll('[data-trace-state]')];
+const traceHref = (id) => `#traces?${qs({ trace: id })}`;
+const traceName = (action) => actionNames[action] || ({
+  'agent.failure': 'Agent 执行失败', 'build.start': '规则构建', 'build.finish': '构建结果',
+  'release.check': '回归校验', 'release.activate': '激活版本',
+})[action] || action;
+let traceRows;
+let matchingTraces = [];
+let traceState = '';
+let traceSelected;
+let traceRead = 0;
+let traceListRead = 0;
+let tracePoll;
+let traceGroupState = new Map();
+
+function traceDetail(id) { location.hash = traceHref(id); }
+function renderTraces(target, rows) {
   table(target, ['开始时间', '操作', '状态', '耗时', 'Trace'], rows.map((row) => [
-    time(row.time), actionNames[row.action] || row.action, pill(row.state), duration(row.duration_ms), button(short(row.trace_id), () => traceDetail(row.trace_id)),
-  ]), filtered ? { title: '没有匹配的链路', actions: [{ label: '清除筛选', run: () => resetFilters(['trace-state', 'trace-filter'], traces) }] }
-    : { title: '暂无链路', detail: '发起材料预检后可查看首条链路。', actions: [{ label: '进入审核单元', href: '#audit' }] });
+    time(row.time), traceName(row.action), pill(row.state), duration(row.duration_ms), button(short(row.trace_id), () => traceDetail(row.trace_id)),
+  ]), { title: '暂无链路', actions: [{ label: '进入审核单元', href: '#audit' }] });
 }
-async function traces() {
-  const state = $('trace-state').value;
+
+function traceEvent(row, began) {
+  const entry = element('li', '', 'trace-event');
+  entry.dataset.level = row.level;
+  const head = element('div', '', 'trace-event-head');
+  head.append(element('strong', traceName(row.action)), element('time', `+${duration(Date.parse(row.time) - began)}`));
+  entry.append(head);
+  if (row.message) entry.append(element('p', row.message));
+  const meta = element('div', '', 'trace-event-meta');
+  if (row.code) meta.append(element('code', row.code));
+  if (row.duration_ms != null) meta.append(element('span', duration(row.duration_ms)));
+  if (row.input_tokens != null || row.output_tokens != null) meta.append(element('span', `Token ${row.input_tokens ?? '—'} / ${row.output_tokens ?? '—'}`));
+  if (meta.childElementCount) entry.append(meta);
+  return entry;
+}
+
+function renderTraceThread(events, id) {
+  const target = $('trace-detail');
+  const start = events[0];
+  const finish = events.findLast((row) => row.state && row.state !== 'running');
+  const status = finish?.state ?? 'running';
+  const began = Date.parse(start.time);
+  const steps = events.filter((row) => row !== start && row !== finish);
+  const usage = events.filter((row) => row.input_tokens != null || row.output_tokens != null);
+  const group = (row) => ({ model: '模型调用', ocr: 'OCR 取证', artifact: '规则与材料', material: '规则与材料', agent: 'Agent 运行' })[row.action.split('.')[0]] ?? '执行事件';
+  const bands = [];
+  for (const row of steps) {
+    const label = group(row);
+    if (bands.at(-1)?.label !== label) bands.push({ label, rows: [] });
+    bands.at(-1).rows.push(row);
+  }
+  set('trace-title', traceName(start.action));
+  $('trace-tools').hidden = false;
+  $('trace-expand').hidden = !bands.length;
+  const header = element('div', '', 'trace-request');
+  header.append(element('time', time(start.time)), element('strong', start.message || traceName(start.action)),
+    element('code', start.unit_id || id, 'mono'));
+  const summary = element('dl', '', 'trace-metrics');
+  const tokens = (field) => usage.some((row) => row[field] != null) ? number.format(usage.reduce((sum, row) => sum + (row[field] ?? 0), 0)) : '—';
+  for (const [label, value] of [['状态', pill(status)], ['耗时', duration(finish?.duration_ms)], ['事件', number.format(events.length)], ['Token', `${tokens('input_tokens')} / ${tokens('output_tokens')}`]]) {
+    const stat = element('div');
+    const detail = element('dd');
+    detail.append(value);
+    stat.append(element('dt', label), detail);
+    summary.append(stat);
+  }
+  const flow = element('div', '', 'trace-flow');
+  bands.forEach(({ label, rows }, index) => {
+    const key = `${label}:${index}`;
+    const hasError = rows.some((row) => row.level === 'error');
+    const card = element('details', '', 'trace-step');
+    card.open = traceGroupState.get(key) ?? hasError;
+    card.addEventListener('toggle', () => {
+      if (target.contains(card)) { traceGroupState.set(key, card.open); updateTraceExpand(); }
+    });
+    const head = element('summary');
+    head.append(element('strong', label), element('span', `${rows.length} 个事件`));
+    if (hasError) head.append(pill('error'));
+    const timeline = element('ol', '', 'trace-events');
+    timeline.append(...rows.map((row) => traceEvent(row, began)));
+    card.append(head, timeline);
+    flow.append(card);
+  });
+  const result = element('div', '', 'trace-result');
+  result.dataset.state = status;
+  result.append(pill(status), element('strong', finish?.message || '执行中'));
+  if (finish?.code) result.append(element('code', finish.code));
+  target.setAttribute('aria-busy', 'false');
+  target.replaceChildren(header, summary, flow, result);
+  updateTraceExpand();
+  if (!finish) tracePoll = setTimeout(() => {
+    if (page === 'traces' && traceSelected === id && !document.hidden) void showTrace(id, false);
+  }, 2500);
+  else {
+    const row = traceRows?.find((item) => item.trace_id === id);
+    if (row && row.state !== status) {
+      Object.assign(row, { state: status, count: events.length, duration_ms: finish.duration_ms });
+      renderTraceList();
+    }
+  }
+}
+
+function updateTraceExpand() {
+  const groups = [...$('trace-detail').querySelectorAll('.trace-step')];
+  set('trace-expand', groups.every((item) => item.open) ? '收起步骤' : '展开步骤');
+}
+$('trace-expand').addEventListener('click', () => {
+  const groups = [...$('trace-detail').querySelectorAll('.trace-step')];
+  const expanded = !groups.every((item) => item.open);
+  groups.forEach((item) => { item.open = expanded; });
+  updateTraceExpand();
+});
+$('trace-copy').addEventListener('click', async () => {
+  if (!traceSelected) return;
+  try { await navigator.clipboard.writeText(new URL(traceHref(traceSelected), location.href).href); notify('链路链接已复制'); }
+  catch { notify('未能复制链接', 'error'); }
+});
+
+async function showTrace(id, loading = true) {
+  const ticket = ++traceRead;
+  clearTimeout(tracePoll);
+  const target = $('trace-detail');
+  if (loading) {
+    set('trace-title', '执行详情');
+    $('trace-tools').hidden = true;
+    if (id) stateView(target, 'loading', { title: '正在读取链路' });
+  }
+  if (!id) { stateView(target, 'empty', { title: '选择一条运行记录' }); return; }
+  try {
+    const events = await api(`/api/traces/${encodeURIComponent(id)}`);
+    if (ticket === traceRead && page === 'traces') renderTraceThread(events, id);
+  } catch (error) {
+    if (ticket === traceRead && page === 'traces') errorView(target, error, { retry: () => showTrace(id), missingTitle: '链路不存在' });
+  }
+}
+
+function requestedTrace() { return new URLSearchParams(location.hash.split('?')[1]).get('trace'); }
+function selectTrace(force = false) {
+  const requested = requestedTrace();
+  const id = requested || matchingTraces[0]?.trace_id;
+  $('trace-layout').toggleAttribute('data-detail', Boolean(requested));
+  for (const card of $('traces-data').querySelectorAll('[data-trace]')) {
+    if (card.dataset.trace === id) card.setAttribute('aria-current', 'true');
+    else card.removeAttribute('aria-current');
+  }
+  if (id !== traceSelected || force) {
+    if (id !== traceSelected) traceGroupState = new Map();
+    traceSelected = id;
+    void showTrace(id);
+  }
+}
+function renderTraceList(force = false, followFilter = false) {
   const query = $('trace-filter').value.trim().toLowerCase();
-  await panel('traces-data', () => api('/api/traces'), (rows) => renderTraces($('traces-data'), rows.filter((row) => (!state || row.state === state) &&
-    (!query || `${row.trace_id} ${row.unit_id || ''} ${row.action}`.toLowerCase().includes(query))), Boolean(state || query)));
+  const kind = $('trace-kind').value;
+  const order = $('trace-order').value;
+  matchingTraces = (traceRows ?? []).filter((row) => (!traceState || row.state === traceState) &&
+    (!kind || row.action.startsWith(kind + '.')) &&
+    (!query || `${row.trace_id} ${row.unit_id ?? ''} ${row.action} ${traceName(row.action)}`.toLowerCase().includes(query)));
+  if (order === 'oldest') matchingTraces.sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+  if (order === 'duration') matchingTraces.sort((a, b) => (b.duration_ms ?? -1) - (a.duration_ms ?? -1));
+  const requested = requestedTrace();
+  if (followFilter && requested && !matchingTraces.some((row) => row.trace_id === requested)) {
+    window.history.replaceState(window.history.state, '', '#traces');
+  }
+  set('trace-count', number.format(matchingTraces.length));
+  const list = $('traces-data');
+  if (!matchingTraces.length) {
+    const filtered = Boolean(traceState || kind || query);
+    stateView(list, 'empty', { title: filtered ? '没有匹配的链路' : '暂无链路', compact: true,
+      actions: filtered ? [{ label: '清除筛选', run: resetTraceFilters }] : [{ label: '进入审核单元', href: '#audit' }] });
+  } else {
+    const cards = matchingTraces.map((row) => {
+      const card = element('a', '', 'trace-card');
+      card.href = traceHref(row.trace_id);
+      card.dataset.trace = row.trace_id;
+      card.dataset.state = row.state;
+      const marker = element('span', '⌁', 'trace-card-icon');
+      marker.setAttribute('aria-hidden', 'true');
+      const main = element('div', '', 'trace-card-main');
+      main.append(element('strong', traceName(row.action)), element('code', short(row.trace_id), 'mono'));
+      const side = element('div', '', 'trace-card-meta');
+      side.append(pill(row.state), element('time', time(row.time)));
+      card.append(marker, main, side);
+      return card;
+    });
+    const scroll = list.scrollTop;
+    list.replaceChildren(...cards);
+    list.scrollTop = scroll;
+    list.removeAttribute('aria-busy');
+  }
+  selectTrace(force);
+}
+function resetTraceFilters() {
+  $('trace-filter').value = '';
+  $('trace-kind').value = '';
+  setTraceState('');
+}
+function setTraceState(state) {
+  traceState = state;
+  for (const control of traceStateButtons) control.setAttribute('aria-pressed', String(control.dataset.traceState === state));
+  traceStateButtons[0].parentElement.style.setProperty('--trace-preset', traceStateButtons.findIndex((control) => control.dataset.traceState === state));
+  filterTraces();
+}
+function filterTraces() { renderTraceList(false, true); }
+async function traces(force = false) {
+  if (traceRows && !force) { selectTrace(); return; }
+  const ticket = ++traceListRead;
+  const list = $('traces-data');
+  if (!traceRows) stateView(list, 'loading');
+  try {
+    const rows = await api('/api/traces');
+    if (ticket !== traceListRead || page !== 'traces') return;
+    traceRows = rows;
+    renderTraceList(force || !traceSelected);
+  } catch (error) {
+    if (ticket === traceListRead && page === 'traces') errorView(list, error, { retry: () => traces(true), compact: true });
+  }
 }
 async function runDetail(id) {
   const show = drawer('审核执行详情');
@@ -579,28 +793,66 @@ async function workflowPage(force = false) {
     errorView(target, error, { retry: workflowPage });
   } finally { clearTimeout(loading); }
 }
-function importRules(control, file) {
+let importActive = false;
+function importRules(control, files, directory = false) {
+  if (importActive) return;
+  importActive = true;
   return workflowAction(control, async (target) => {
-    if (file?.size > 64 * 1024) throw new Error('JSONL 文件不能超过 64 KB。');
-    const result = await api('/api/workflow/import', file ? { rules: await file.text() } : {});
+    const ranges = [];
+    let payload = {};
+    if (files) {
+      const candidates = files.filter((file) => /\.(?:jsonl|ndjson)$/i.test(file.name));
+      if (candidates.length > 60) throw new Error('一次可导入最多 60 个规则文件。');
+      candidates.sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name));
+      const limit = 64 * 1024;
+      for (const file of candidates) if (file.size > limit && !directory) throw new Error('单个规则文件不能超过 64 KB。');
+      const documents = [];
+      let start = 1;
+      for (const file of candidates) {
+        if (file.size > limit) continue;
+        const source = (await file.text()).replace(/^\uFEFF/, '').trimEnd();
+        const lines = source.split(/\r?\n/);
+        if (directory && !lines.some((line) => {
+          try { const row = JSON.parse(line); return row?.rule_id && row?.version && row?.rule_text; }
+          catch { return false; }
+        })) continue;
+        documents.push(source);
+        ranges.push({ name: file.name, start, end: start + lines.length - 1 });
+        start += lines.length;
+      }
+      if (!documents.length) throw new Error('未找到可导入的规则文件。');
+      const rules = documents.join('\n');
+      if (new TextEncoder().encode(rules).length > limit) throw new Error('本次规则文件合计不能超过 64 KB。');
+      payload = { rules };
+    }
+    const result = await api('/api/workflow/import', payload);
     const report = element('div', '', 'surface');
     report.append(element('strong', `新增 ${result.imported} · 已有 ${result.reused} · 错误 ${result.errors.length}`));
     if (result.errors.length) {
       const issues = element('ul');
-      issues.append(...result.errors.map((issue) => element('li', `第 ${issue.line} 行 · ${issue.rule_id ? issue.rule_id + ' · ' : ''}${issue.message} · ${issue.code}`)));
+      issues.append(...result.errors.map((issue) => {
+        const source = ranges.find((item) => item.start <= issue.line && issue.line <= item.end);
+        const position = source ? `${source.name} · 第 ${issue.line - source.start + 1} 行` : `第 ${issue.line} 行`;
+        return element('li', `${position} · ${issue.rule_id ? issue.rule_id + ' · ' : ''}${issue.message} · ${issue.code}`);
+      }));
       report.append(issues);
     }
     target.replaceChildren(report);
     await workflowPage(true);
-  });
+  }).finally(() => { importActive = false; });
 }
 $('import-public').addEventListener('click', (event) => void importRules(event.currentTarget));
 $('import-file').addEventListener('click', () => $('rule-import-file').click());
-$('rule-import-file').addEventListener('change', (event) => {
-  const file = event.currentTarget.files[0];
-  if (file) void importRules($('import-file'), file);
-  event.currentTarget.value = '';
-});
+$('import-folder').addEventListener('click', () => $('rule-import-folder').click());
+for (const [input, control, directory] of [['rule-import-file', 'import-file', false], ['rule-import-folder', 'import-folder', true]]) {
+  $(input).addEventListener('change', (event) => {
+    const files = [...event.currentTarget.files];
+    event.currentTarget.value = '';
+    if (files.length) void importRules($(control), files, directory);
+  });
+}
+installFileDrop($('rule-drop'), (files, directory) => importRules($('import-folder'), files, directory),
+  (error) => errorView($('workflow-feedback'), error, { compact: true }), { folders: true });
 $('build-all').addEventListener('click', (event) => void queueRules(event.currentTarget));
 $('build-state').addEventListener('change', () => void workflowPage(true));
 $('export-predictions').addEventListener('click', (event) => void workflowAction(event.currentTarget, async () => {
@@ -821,29 +1073,36 @@ function debounce(callback) {
   let queued;
   return () => { clearTimeout(queued); queued = setTimeout(callback, 170); };
 }
-for (const [id, callback] of [['log-filter', logs], ['trace-filter', traces], ['history-filter', history], ['rule-filter', rulesPage]]) {
+for (const [id, callback] of [['log-filter', logs], ['trace-filter', filterTraces], ['history-filter', history], ['rule-filter', rulesPage]]) {
   $(id).addEventListener('input', debounce(callback));
 }
-for (const [id, callback] of [['log-level', logs], ['trace-state', traces], ['history-state', history], ['range', overview]]) $(id).addEventListener('change', callback);
+for (const control of traceStateButtons) control.addEventListener('click', () => setTraceState(control.dataset.traceState));
+for (const [id, callback] of [['log-level', logs], ['trace-kind', filterTraces], ['trace-order', () => renderTraceList()], ['history-state', history], ['range', overview]]) $(id).addEventListener('change', callback);
 async function refresh() {
   const connected = await services();
-  await handlers[page]();
+  if (page === 'traces') await traces(true);
+  else await handlers[page]();
   return connected;
 }
 $('refresh').addEventListener('click', async () => {
   busy($('refresh'), true);
-  try { if (await refresh()) notify('工作台状态已刷新'); else notify('工作台连接中断', 'error'); }
+  try { if (await refresh()) notify('Agent 状态已刷新'); else notify('Agent 连接中断', 'error'); }
   catch (error) { notify(error.message, 'error'); }
   finally { busy($('refresh'), false); }
 });
 function navigate(event) {
   if (document.body.classList.contains('locked')) return;
-  const [requested, search = ''] = location.hash.slice(1).split('?');
+  const [requested] = location.hash.slice(1).split('?');
   const previousPage = page;
   const focus = document.activeElement;
   page = requested === 'settings' ? 'profile' : !requested ? 'overview' : views.has(requested) ? requested : 'not-found';
-  const trace = new URLSearchParams(search).get('trace');
-  if (!(page === 'traces' && trace)) closeDrawer();
+  closeDrawer();
+  if (viewer.open) viewer.close();
+  if (page !== 'releases' && $('release-confirm').open) $('release-confirm').close('cancel');
+  if (previousPage === 'traces' && page !== 'traces') {
+    clearTimeout(tracePoll);
+    traceRead++;
+  }
   for (const view of views) $('view-' + view).hidden = view !== page;
   for (const link of document.querySelectorAll('.sidebar nav a')) {
     if (link.getAttribute('href') === '#' + page) {
@@ -855,15 +1114,14 @@ function navigate(event) {
   if (page === 'profile') $('profile-link').setAttribute('aria-current', 'page');
   else $('profile-link').removeAttribute('aria-current');
   if (mobile.matches) menuState(false);
-  window.scrollTo(0, 0);
+  if (previousPage !== 'traces' || page !== 'traces' || mobile.matches) window.scrollTo(0, 0);
   if (event && previousPage !== page && !drawerPanel.open && (mobile.matches || !focus?.matches('[aria-current=page]'))) {
     const heading = $('view-' + page).querySelector('h1');
     if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
   }
-  void Promise.resolve(handlers[page]()).catch((error) => {
+  void Promise.resolve(page === 'traces' ? traces(previousPage !== 'traces') : handlers[page]()).catch((error) => {
     if (page === 'audit') set('audit-status', error.message);
   });
-  if (page === 'traces' && trace) void traceDetail(encodeURIComponent(trace));
 }
 window.addEventListener('hashchange', navigate);
 installMotion();

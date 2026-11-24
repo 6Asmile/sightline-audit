@@ -75,3 +75,74 @@ export function dismissDrawer(dialog) {
   dialog.addEventListener('animationend', animationEnd);
   dialog.classList.add('closing');
 }
+
+export function installFileDrop(target, accept, onError, { folders = false } = {}) {
+  const hasFiles = (event) => event.dataTransfer.types.includes('Files');
+  target.addEventListener('dragover', (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    target.dataset.dragover = '';
+  });
+  target.addEventListener('dragleave', (event) => {
+    if (!target.contains(event.relatedTarget)) delete target.dataset.dragover;
+  });
+  target.addEventListener('drop', async (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    delete target.dataset.dragover;
+    const immediate = [...event.dataTransfer.files];
+    const entries = folders ? [...event.dataTransfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean) : [];
+    const directory = entries.some((entry) => entry.isDirectory);
+    try { await accept(directory ? await readDroppedTree(entries) : immediate, directory); }
+    catch (error) { onError(error); }
+  });
+}
+
+async function readDroppedTree(entries) {
+  const files = [];
+  let visited = 0;
+  async function walk(entry, depth) {
+    if (++visited > 1000 || depth > 12) throw new Error('文件夹包含过多文件或目录。');
+    if (entry.name.startsWith('.') || entry.name === 'node_modules') return;
+    if (entry.isFile && /\.(?:jsonl|ndjson)$/i.test(entry.name)) {
+      files.push(await new Promise((resolve, reject) => entry.file(resolve, reject)));
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const children = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!children.length) break;
+        for (const child of children) await walk(child, depth + 1);
+      }
+    }
+  }
+  for (const entry of entries) await walk(entry, 0);
+  return files;
+}
+
+export function installSwipeDismiss(card, dismiss) {
+  let start;
+  const release = (event) => {
+    if (start?.id !== event.pointerId) return;
+    const delta = Math.min(0, event.clientX - start.x);
+    const confirmed = event.type === 'pointerup' && start.swiping && delta < -Math.min(98, card.offsetWidth * .28);
+    start = undefined;
+    delete card.dataset.swiping;
+    card.style.removeProperty('--swipe-x');
+    if (confirmed) dismiss();
+  };
+  card.addEventListener('pointerdown', (event) => {
+    if (start || event.button !== 0 || event.target.closest('button, a, input')) return;
+    start = { id: event.pointerId, x: event.clientX, y: event.clientY, swiping: false };
+    card.setPointerCapture(event.pointerId);
+  });
+  card.addEventListener('pointermove', (event) => {
+    if (start?.id !== event.pointerId) return;
+    const delta = event.clientX - start.x;
+    if (!start.swiping && (delta > -9 || Math.abs(event.clientY - start.y) > -delta)) return;
+    start.swiping = true;
+    card.dataset.swiping = '';
+    card.style.setProperty('--swipe-x', `${Math.max(-145, Math.min(0, delta))}px`);
+  });
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) card.addEventListener(name, release);
+}

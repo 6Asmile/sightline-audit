@@ -108,7 +108,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     };
     try {
       if (request.headers.host !== host || (request.headers.origin && request.headers.origin !== `http://${host}`)) {
-        return json(response, 403, { code: 'origin_denied', message: '仅允许本机工作台访问' });
+        return json(response, 403, { code: 'origin_denied', message: '仅允许本机 Agent 访问' });
       }
       const address = new URL(request.url ?? '/', `http://${host}`);
       const path = address.pathname;
@@ -132,7 +132,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       if (path.startsWith('/api/')) {
         const session = await auth.status(cookie);
-        if (!session.user) return json(response, 401, { code: 'auth_required', message: '请登录工作台。' });
+        if (!session.user) return json(response, 401, { code: 'auth_required', message: '请登录 O2 审核 Agent。' });
       }
       if (request.method === 'PATCH' && path === '/api/auth/profile') {
         return json(response, 200, await auth.update(cookie, await requestBody(request)));
@@ -265,7 +265,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (request.method === 'PATCH' && path === '/api/settings') {
         const updated = settings.save(liveConfig, await requestBody(request));
         liveConfig = updated.live;
-        telemetry.record({ level: 'info', action: 'settings.save', message: '已保存工作台配置' });
+        telemetry.record({ level: 'info', action: 'settings.save', message: '已保存 Agent 配置' });
         return json(response, 200, updated.response);
       }
       const draftId = path.slice('/api/drafts/'.length);
@@ -367,7 +367,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     } catch (error) {
       const unavailable = ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', '57P01'].includes((error as NodeJS.ErrnoException)?.code ?? '');
       const failure = error instanceof AuditError ? error : unavailable ? new AuditError('postgres_unavailable', 'PostgreSQL 暂时无法连接。')
-        : new AuditError('workbench_error', '工作台操作失败');
+        : new AuditError('workbench_error', 'Agent 操作失败');
       if (request.method !== 'GET' || failure.code !== 'postgres_unavailable') telemetry.record({ level: 'error',
         action: traceId ? `${operation}.finish` : operation, message: '操作执行失败', code: failure.code, trace_id: traceId, unit_id: unitId,
         duration_ms: started === undefined ? undefined : performance.now() - started, state: traceId ? 'error' : undefined });
@@ -383,10 +383,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   server.listen(options.port ?? cfg.webPort, cfg.webHost);
   await once(server, 'listening');
   const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('工作台监听失败');
+  if (!address || typeof address === 'string') throw new Error('Agent 监听失败');
   host = `${cfg.webHost}:${address.port}`;
   auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`);
-  telemetry.record({ level: 'info', action: 'workbench.start', message: '工作台服务已启动' });
+  telemetry.record({ level: 'info', action: 'workbench.start', message: 'Agent 服务已启动' });
   workflow.kick();
   const closed = once(server, 'close').then(async () => { await Promise.all([workflow.close(), releases?.close()]); await store.close(); });
   const close = () => server.close();

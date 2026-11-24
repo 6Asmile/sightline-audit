@@ -12,14 +12,14 @@ export async function api(path, body, method = body ? 'POST' : 'GET', format = '
     response = await fetch(path, { method, signal, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
   } catch {
     if (signal?.aborted) throw Object.assign(new Error('读取超时，请重新加载。'), { code: 'request_timeout' });
-    throw Object.assign(new Error('无法连接工作台，请检查本地服务。'), { code: 'network_unavailable' });
+    throw Object.assign(new Error('无法连接 Agent，请检查本地服务。'), { code: 'network_unavailable' });
   }
   if (response.ok && format === 'blob') return response.blob();
   const data = await response.json().catch(() => undefined);
   if (data?.code === 'auth_required') window.dispatchEvent(new Event('workbench:sign-in-required'));
   if (data === undefined && signal?.aborted) throw Object.assign(new Error('读取超时，请重新加载。'), { code: 'request_timeout' });
   if (!response.ok || data === undefined) {
-    throw Object.assign(new Error(data?.message || (response.status === 404 ? '这条记录可能已移除，或从未创建。' : '工作台返回了无法读取的响应。')), {
+    throw Object.assign(new Error(data?.message || (response.status === 404 ? '这条记录可能已移除，或从未创建。' : 'Agent 返回了无法读取的响应。')), {
       status: response.status, code: data?.code ?? (response.ok ? 'invalid_response' : `HTTP ${response.status}`), traceId: data?.trace_id,
     });
   }

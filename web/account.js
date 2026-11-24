@@ -36,7 +36,7 @@ export function installAccount(onReady) {
           document.body.classList.remove('locked');
           onReady();
         } else {
-          $('auth-title').textContent = initialized ? '登录工作台' : '创建工作台账号';
+          $('auth-title').textContent = initialized ? '登录 O2 审核 Agent' : '创建 O2 审核 Agent 账号';
           submit.textContent = initialized ? '登录' : '创建并登录';
           password.minLength = initialized ? 0 : 12;
           password.autocomplete = initialized ? 'current-password' : 'new-password';

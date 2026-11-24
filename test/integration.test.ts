@@ -168,7 +168,7 @@ test('local workbench serves status and denies a foreign Origin', async (t) => {
   const input = packagePath(cfg, '03_公开开发集', 'inputs', 'audit_inputs.jsonl');
   const app = await startWorkbench(cfg, { port: 0, artifacts, input });
   t.after(async () => { app.close(); await app.closed; });
-  assert.match(await (await fetch(app.url)).text(), /商品审核工作台/);
+  assert.match(await (await fetch(app.url)).text(), /<title>O2 审核 Agent<\/title>/);
   assert.equal((await fetch(app.url + '/api/settings')).status, 401);
   assert.equal((await fetch(app.url + '/api/drafts')).status, 401);
   const client = await workbenchClient(app.url);

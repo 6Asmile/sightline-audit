@@ -1,4 +1,5 @@
 import { api, element, errorView, stateView } from './states.js';
+import { installFileDrop, installSwipeDismiss } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
 const pluginLabels = { quality: '结论质量', evidence: '证据依据' };
@@ -24,6 +25,30 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
   let lastPluginReport;
   let loading;
   let actionActive = false;
+  let pendingFeedback;
+  let feedbackRead = 0;
+
+  const confirm = $('release-confirm');
+  const slider = $('confirm-range');
+  function sliderFill() { slider.style.setProperty('--confirm-progress', slider.value + '%'); }
+  slider.addEventListener('input', sliderFill);
+  slider.addEventListener('change', () => { if (Number(slider.value) === 100) confirm.close('confirmed'); });
+  slider.addEventListener('pointercancel', () => { slider.value = '0'; sliderFill(); });
+  confirm.addEventListener('click', (event) => { if (event.target === confirm) confirm.close('cancel'); });
+  function confirmRelease(title, version) {
+    if (confirm.open) return Promise.resolve(false);
+    $('confirm-title').textContent = title;
+    const current = cachedState?.candidates.find((item) => item.id === cachedState.active);
+    const previous = current ? `候选 ${short(current.id)}` : '基线';
+    $('confirm-versions').replaceChildren(element('span', previous), element('span', '→'), element('strong', version));
+    confirm.returnValue = 'cancel';
+    slider.value = '0';
+    sliderFill();
+    return new Promise((resolve) => {
+      confirm.addEventListener('close', () => resolve(confirm.returnValue === 'confirmed'), { once: true });
+      confirm.showModal();
+    });
+  }
 
   async function act(control, task) {
     if (actionActive) return;
@@ -66,11 +91,21 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     if (checking) stateView(job, 'loading', { title: '正在运行公开回归', compact: true });
     else if (state.job?.state === 'error') stateView(job, 'error', { title: '回归未完成', detail: state.job.message, code: state.job.code, compact: true });
     else if (state.job?.state === 'done') job.append(link('最近回归结果', reportLink(state.job.id), 'text-link'));
-    table($('candidate-data'), ['候选与反馈', '产物摘要', '变更', '回归', '操作'], state.candidates.slice().reverse().map((version) => {
-      const versionCell = element('div', version.feedback_id);
-      versionCell.append(element('div', short(version.id), 'mono'));
-      const sha = element('code', short(version.digest), 'mono'); sha.title = version.digest;
-      const actions = element('div', '', 'actions');
+    const candidates = $('candidate-data');
+    if (!state.candidates.length) { stateView(candidates, 'empty', { title: '暂无候选版本', compact: true }); return; }
+    const cards = element('div', '', 'release-cards');
+    for (const version of state.candidates.slice().reverse()) {
+      const card = element('article', '', 'release-card');
+      const active = version.id === state.active;
+      card.toggleAttribute('data-active', active);
+      const head = element('div', '', 'release-card-head');
+      head.append(element('h3', version.feedback_id));
+      if (active) head.append(element('span', '活动', 'pill completed'));
+      const sha = element('code', short(version.digest), 'mono');
+      sha.title = version.digest;
+      const identity = element('div', '', 'release-card-identity');
+      identity.append(element('span', short(version.id), 'mono'), sha);
+      const actions = element('footer', '', 'actions');
       actions.append(button('反馈记录', () => detail(version)));
       const status = version.check ? `${version.check.eligible ? '通过' : '未通过'} · ${scopeLabel(version.check.scope)}` : '待校验';
       if (version.action === 'changed') {
@@ -82,17 +117,25 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
         actions.append(start);
       }
       if (version.check?.eligible && version.id !== state.active) {
-        const activate = button('激活候选', (event) => act(event.currentTarget, async () => {
-          await api('/api/releases/active', { id: version.id }, 'PATCH');
-          notify('候选已激活');
-          await load();
-        }), 'button small');
+        const activate = button('激活候选', async (event) => {
+          const control = event.currentTarget;
+          if (await confirmRelease('激活候选', `候选 ${short(version.id)}`)) await act(control, async () => {
+            await api('/api/releases/active', { id: version.id }, 'PATCH');
+            notify('候选已激活');
+            await load();
+          });
+        }, 'button small');
         activate.disabled = checking;
         actions.append(activate);
       }
-      return [versionCell, sha, version.changes.length ? `${version.changes.length} 条规则` : '无变更',
-        version.check ? link(status, reportLink(version.check.id), 'text-link') : status, actions];
-    }), { title: '暂无候选版本' });
+      const summary = element('div', '', 'release-card-status');
+      summary.append(version.check ? link(status, reportLink(version.check.id), 'text-link') : element('span', status),
+        element('span', version.changes.length ? `${version.changes.length} 条规则` : '无变更'));
+      card.append(head, identity, summary, actions);
+      cards.append(card);
+    }
+    candidates.setAttribute('aria-busy', 'false');
+    candidates.replaceChildren(cards);
   }
 
   function renderComparison(report) {
@@ -184,18 +227,103 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
   }
 
   for (const item of document.querySelectorAll('[data-release-tab]')) item.addEventListener('click', () => { feedback.replaceChildren(); location.hash = `releases?tab=${item.dataset.releaseTab}`; });
-  $('upload-feedback').addEventListener('click', () => $('feedback-file').click());
-  $('feedback-file').addEventListener('change', (event) => {
-    const file = event.currentTarget.files[0];
-    event.currentTarget.value = '';
-    if (file) void act($('upload-feedback'), async () => {
+  const draft = $('feedback-draft');
+  function showDraft(next) {
+    pendingFeedback = next;
+    draft.hidden = !next;
+    draft.replaceChildren();
+    if (!next) return;
+    const card = element('div', '', 'feedback-card');
+    const info = element('div', '', 'feedback-card-title');
+    info.append(element('strong', next.name), element('span', `${next.payload.items.length} 条反馈`));
+    const remove = () => {
+      if (actionActive || pendingFeedback !== next) return;
+      showDraft(undefined);
+      notify('已移除反馈草稿', 'info', () => { if (!pendingFeedback) showDraft(next); });
+      $('upload-feedback').focus();
+    };
+    const controls = element('div', '', 'actions');
+    controls.append(button('移除', remove, 'button small'), button('完成反馈', (event) => void finishFeedback(event.currentTarget, next), 'button small primary'));
+    card.append(info, controls);
+    const preview = element('details', '', 'feedback-preview');
+    preview.append(element('summary', '查看内容'));
+    const list = element('ul');
+    list.append(...next.payload.items.map((item) => element('li', item?.teacher_proposal || '未填写反馈内容')));
+    preview.append(list);
+    draft.append(card, preview);
+    installSwipeDismiss(card, remove);
+  }
+  async function finishFeedback(control, next) {
+    await act(control, async () => {
+      const created = await api('/api/releases/candidate', { feedback: next.payload });
+      if (pendingFeedback === next) showDraft(undefined);
+      notify(created.action === 'changed' ? '反馈已发布，候选已生成' : '反馈已发布，规则产物无变更');
+      await load();
+    });
+  }
+  const showFileError = (error) => errorView(feedback, error, { compact: true });
+  async function stageFile(files) {
+    if (actionActive) return;
+    const ticket = ++feedbackRead;
+    try {
+      if (files.length !== 1) throw new Error('请选择一份反馈 JSON。');
+      const file = files[0];
       if (file.size > 96 * 1024) throw new Error('反馈文件超过 96 KB');
       let payload;
       try { payload = JSON.parse(await file.text()); } catch { throw new Error('反馈 JSON 格式错误'); }
-      const created = await api('/api/releases/candidate', { feedback: payload });
-      notify(created.action === 'changed' ? '候选已生成' : '反馈已记录，产物无变更');
-      await load();
-    });
+      if (!Array.isArray(payload?.items) || !payload.items.length) throw new Error('反馈文件没有可用条目。');
+      if (ticket !== feedbackRead || actionActive) return;
+      feedback.replaceChildren();
+      showDraft({ name: file.name, payload });
+    } catch (error) { if (ticket === feedbackRead) showFileError(error); }
+  }
+  $('upload-feedback').addEventListener('click', () => $('feedback-file').click());
+  $('feedback-file').addEventListener('change', (event) => {
+    const files = [...event.currentTarget.files];
+    event.currentTarget.value = '';
+    if (files.length) void stageFile(files);
+  });
+  installFileDrop($('feedback-drop'), stageFile, showFileError);
+  const feedbackForm = $('feedback-form');
+  const compose = $('compose-feedback');
+  const unit = $('feedback-unit');
+  const closeForm = () => { feedbackForm.hidden = true; compose.setAttribute('aria-expanded', 'false'); };
+  $('close-feedback').addEventListener('click', () => { closeForm(); compose.focus(); });
+  compose.addEventListener('click', async () => {
+    if (!feedbackForm.hidden) { closeForm(); return; }
+    busy(compose, true);
+    try {
+      const units = await api('/api/tasks');
+      if (!units.length) throw new Error('没有可选的审核单元。');
+      if (!isVisible()) return;
+      const current = unit.value;
+      unit.replaceChildren(...units.map((item) => new Option(`${item.rule_id}@${item.rule_version} · ${short(item.audit_unit_id)}`, item.audit_unit_id)));
+      if (units.some((item) => item.audit_unit_id === current)) unit.value = current;
+      feedbackForm.hidden = false;
+      compose.setAttribute('aria-expanded', 'true');
+      unit.focus();
+    } catch (error) { showFileError(error); }
+    finally { busy(compose, false); }
+  });
+  feedbackForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (actionActive) return;
+    const teacher_proposal = $('feedback-proposal').value.trim();
+    const teacher_source = $('feedback-source').value.trim();
+    if (!cachedState?.baseline || !teacher_proposal || !teacher_source || !unit.value) {
+      showFileError(new Error('请填写反馈来源和内容，并选择审核单元。'));
+      return;
+    }
+    feedbackRead++;
+    const id = crypto.randomUUID();
+    showDraft({ name: teacher_source, payload: {
+      schema_version: '1.3.1', feedback_id: `${teacher_source} · ${id.slice(0, 8)}`, base_artifact_sha256: cachedState.baseline,
+      items: [{ packet_id: id, audit_unit_id: unit.value, teacher_proposal, teacher_source }],
+    } });
+    feedback.replaceChildren();
+    feedbackForm.reset();
+    closeForm();
+    draft.querySelector('summary')?.focus();
   });
   $('compare-form').addEventListener('submit', (event) => {
     event.preventDefault();
@@ -207,11 +335,14 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       location.hash = reportLink(result.id);
     });
   });
-  $('rollback-release').addEventListener('click', (event) => void act(event.currentTarget, async () => {
-    await api('/api/releases/active', { id: 'baseline' }, 'PATCH');
-    notify('已回滚至基线');
-    await load();
-  }));
+  $('rollback-release').addEventListener('click', async (event) => {
+    const control = event.currentTarget;
+    if (await confirmRelease('回滚至基线', '基线')) await act(control, async () => {
+      await api('/api/releases/active', { id: 'baseline' }, 'PATCH');
+      notify('已回滚至基线');
+      await load();
+    });
+  });
   for (const control of controls) control.addEventListener('change', async () => {
     if (actionActive) { if (cachedState) control.checked = cachedState.plugins[control.dataset.plugin]; return; }
     for (const toggle of controls) toggle.disabled = true;
