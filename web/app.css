@@ -878,3 +878,26 @@ body.locked .theme-picker { top: 63px; right: clamp(16px,2vw,32px); }
   :root:not([data-motion=reduced]) .photo-heading .button { transition: translate var(--motion-detail,220ms) cubic-bezier(.25,1.5,.46,1),background-color var(--motion-feedback,170ms); }
   :root:not([data-motion=reduced]) .photo-heading .button:hover { translate: 0 -2px; }
 }
+
+/* One photograph sits behind the navigation glass and the lighter work surface. */
+body[data-role]:not(.locked) {
+  background: #8a8072 url('/linen-folds.jpg') 50% 52% / cover fixed;
+  --rail-glass: linear-gradient(158deg,color-mix(in srgb,var(--sidebar-top) 79%,transparent),color-mix(in srgb,var(--sidebar-mid) 75%,transparent) 58%,color-mix(in srgb,var(--sidebar-foot) 78%,transparent));
+}
+body[data-role]:not([data-page=chat]) > main {
+  background: linear-gradient(125deg,color-mix(in srgb,var(--stage-top) 83%,transparent),color-mix(in srgb,var(--stage-mid) 54%,transparent) 55%,color-mix(in srgb,var(--stage-foot) 71%,transparent));
+}
+body[data-role] .topbar { background-color: color-mix(in srgb,var(--chrome) 90%,transparent); }
+@supports (backdrop-filter:blur(1px)) {
+  body[data-role] .sidebar,body[data-role] .chat-layout .chat-rail {
+    background: var(--rail-glass); backdrop-filter: blur(9px) saturate(.88);
+    border-right: 1px solid #ffffff38;
+  }
+  body[data-role] .profile-sidebar { background: #ffffffe0; backdrop-filter: blur(6px); }
+  .profile-side-summary { background: color-mix(in srgb,var(--stage-top) 63%,transparent); }
+}
+:is(.sidebar .nav-items a,.profile-sidebar a,.chat-rail .chat-thread,.chat-rail-foot a):active { filter: brightness(.9); }
+@media (prefers-reduced-transparency:reduce), (forced-colors:active) {
+  body[data-role] .sidebar,body[data-role] .chat-layout .chat-rail { background: var(--rail-paint); backdrop-filter: none; }
+  body[data-role] .profile-sidebar,body[data-role]:not([data-page=chat]) > main { background: var(--stage-mid); backdrop-filter: none; }
+}

@@ -12,37 +12,109 @@
 <body class="product-page">
   <header class="product-header" id="top">
     <a class="product-brand" href="#top" aria-label="O2 商品审核 Agent，回到顶部"><span class="brand-mark" aria-hidden="true">O<span>2</span></span>商品审核 Agent</a>
-    <nav aria-label="产品导航"><a href="#workflow">审核流程</a><a class="product-login" href="./login">进入工作台 <span aria-hidden="true">↗</span></a></nav>
+    <nav aria-label="产品导航"><a href="#materials">材料阅览</a><a class="product-login" href="./login">进入工作台 <span aria-hidden="true">↗</span></a></nav>
   </header>
   <main class="product-main">
     <section class="product-hero" aria-labelledby="product-title">
       <div class="product-copy">
-        <h1 id="product-title">商品审核，<br><em>有据可查。</em></h1>
+        <h1 id="product-title">从一件商品，<br><em>读到证据。</em></h1>
         <p>按指定版本核对商品图片、包装和证明文件。打开一条审核结论，就能回到它引用的原始页面和证据区域。</p>
         <div class="product-actions"><a class="product-primary" href="./login#audit">打开商品审核 <span aria-hidden="true">↗</span></a><a class="product-text-link" href="#workflow">了解审核流程 <span aria-hidden="true">↓</span></a></div>
       </div>
       <div class="specimen-zone" data-tilt>
-        <figure class="specimen" id="specimen" data-detail="false">
+        <figure class="specimen" id="specimen" data-detail="false" aria-describedby="specimen-instructions">
           <div class="specimen-image">
-            <img src="/packaging-photo.jpg" width="1600" height="2399" alt="包装纸中的针织衫，衣襟上有两颗纽扣" fetchpriority="high">
+            <img src="/packaging-photo.jpg" width="1600" height="2399" alt="包装纸中的针织衫，衣襟上有两颗纽扣" fetchpriority="high" draggable="false">
             <span class="specimen-target" aria-hidden="true"></span>
           </div>
           <figcaption><strong>针织衫 · 包装原图</strong><span>材料定位示意</span></figcaption>
         </figure>
+        <label class="specimen-angle" id="specimen-instructions">拖动样张旋转 <input type="range" id="specimen-angle" min="-24" max="24" value="0" aria-label="样张旋转角度"></label>
         <button class="specimen-control" id="specimen-control" type="button" aria-controls="specimen" aria-pressed="false" aria-label="放大纽扣区域" hidden><span aria-hidden="true">⌖</span><span id="specimen-action">放大纽扣区域</span></button>
       </div>
     </section>
-    <section class="product-workflow" id="workflow" aria-labelledby="workflow-title">
+    <nav class="chapter-index" aria-label="介绍页目录">
+      <a href="#workflow">审核流程</a><a href="#materials">材料阅览</a><a href="#permissions">工具授权</a><a href="#sessions">会话复核</a><a href="#questions">使用答疑</a>
+    </nav>
+    <section class="product-workflow chapter" id="workflow" aria-labelledby="workflow-title">
       <div class="workflow-body">
         <div class="workflow-lead">
           <h2 id="workflow-title">一件商品，<br>怎样完成审核？</h2>
-          <figure class="workflow-image"><img src="/order-packing.jpg" width="1500" height="1000" alt="服装工作室里，工作人员正在为一件订单贴上包装标签" loading="lazy"></figure>
+          <figure class="workflow-image" aria-label="审核流程场景">
+            <img src="/order-packing.jpg" width="1500" height="1000" alt="为服装订单核对包装" loading="lazy">
+            <img src="/merchant-desk.jpg" width="1440" height="960" alt="" loading="lazy" hidden>
+            <img src="/inventory-log.jpg" width="1440" height="960" alt="" loading="lazy" hidden>
+            <figcaption><span id="flow-counter">01 / 03</span><strong id="flow-caption">选择审核单元</strong></figcaption>
+          </figure>
         </div>
         <ol class="workflow-steps">
-          <li data-reveal><h3>选定商品与规则版本</h3><p>在商品审核里搜索规则或商品编号，展开「规则原文与源材料」，确认这次要核对的对象。</p><a href="./login#audit">查看审核单元 <span aria-hidden="true">↗</span></a></li>
-          <li data-reveal><h3>让 Agent 核对材料</h3><p>在员工会话中提出取证问题，或添加自己的图片和证明文件。需要你确认的工具操作，会在会话里等待授权。</p><a href="/login#chat">打开员工会话 <span aria-hidden="true">↗</span></a></li>
-          <li data-reveal><h3>沿着记录回看依据</h3><p>在记录里按单元、规则或运行编号查找审核。查看结论及引用的材料，再打开原图复核对应区域。</p><a href="./login#history">查找审核记录 <span aria-hidden="true">↗</span></a></li>
+          <li data-reveal data-scene="选择审核单元"><h3>先确定审的是哪一件</h3><p>在商品审核里搜索商品或规则编号。展开「规则原文与源材料」，确认本次审核绑定的规则版本，以及单元里有哪些图片或证明文件。</p><p class="step-note">核对对象<span>商品编号 · 规则版本 · 源材料</span></p><a href="./login#audit">查看审核单元 ↗</a></li>
+          <li data-reveal data-scene="按规则核对材料"><h3>让问题回到具体材料</h3><p>可以直接执行商品审核，也可以先在员工会话里问“这条规则需要什么证据”。需要结合自己的商品图片时，将附件加入会话，再确认工具请求。</p><p class="step-note">可用入口<span>商品审核 · 员工会话</span></p><a href="/login#chat">打开员工会话 ↗</a></li>
+          <li data-reveal data-scene="追溯结论依据"><h3>复查时，沿引用找回原图</h3><p>在记录里通过单元、规则或运行编号找到这次审核。打开结论所引用的材料，对照原始页面和标出的区域，判断证据是否足以支持结论。</p><p class="step-note">复核线索<span>运行记录 · 证据引用 · 原始页面</span></p><a href="./login#history">查找审核记录 ↗</a></li>
         </ol>
+      </div>
+    </section>
+    <section id="materials" class="chapter material-chapter" aria-labelledby="material-heading">
+      <div class="chapter-inner material-grid">
+        <div class="chapter-copy" data-reveal><h2 id="material-heading">换一份材料，<br>换一个观察尺度。</h2>
+          <p>拖动刻度或点选样张，看同一条取证思路怎样落在商品细节、外包装和纸面记录上。</p>
+          <div class="material-picker" aria-label="选择材料样张">
+            <button type="button" data-sample="0" aria-pressed="true">织物近景</button><button type="button" data-sample="1" aria-pressed="false">包装现场</button><button type="button" data-sample="2" aria-pressed="false">清点单据</button>
+          </div>
+          <label class="scale-label" for="sample-scale">材料刻度 <output id="sample-count" for="sample-scale">01 / 03</output></label>
+          <div class="sample-ruler"><input type="range" min="0" max="2" step="1" value="0" id="sample-scale" aria-valuetext="织物近景"></div>
+        </div>
+        <figure class="sample-plate">
+          <div class="sample-window">
+            <img src="/linen-folds.jpg" alt="米色织物上的褶皱与纹理" loading="lazy">
+            <img src="/order-packing.jpg" alt="服装工作室中的外包装" loading="lazy" hidden>
+            <img src="/inventory-log.jpg" alt="仓库工作人员手中的清点单" loading="lazy" hidden>
+          </div>
+          <figcaption aria-live="polite"><strong id="sample-title">织物近景</strong><span id="sample-note">可以看清纹理和褶皱。纤维成分需要标签或证明文件佐证。</span></figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="permissions" class="chapter permissions-chapter" aria-labelledby="permissions-heading">
+      <div class="chapter-inner permissions-grid">
+        <div class="chapter-copy" data-reveal><h2 id="permissions-heading">这一步，<br>由你授权。</h2><p>员工会话提供三种工具权限。切换权限，试试 Agent 读取附件时，哪一步会停下来等你。</p><a href="/login#chat">在员工会话中使用 ↗</a></div>
+        <div class="permission-console">
+          <h3>附件读取演示</h3>
+          <label for="permission-mode">工具权限</label><select id="permission-mode"><option value="llm">关键操作确认</option><option value="manual">逐次确认</option><option value="full">自动使用工具</option></select>
+          <p id="mode-description">模型选择工具，读取材料或执行审核前请你确认。</p>
+          <div class="permission-request"><span>示例请求</span><strong>读取商品包装图片</strong><p id="permission-state" role="status">等待你的决定。</p></div>
+          <div class="decision-actions" id="decision-actions"><button type="button" data-decision="allow">允许读取</button><button type="button" data-decision="skip">跳过</button></div>
+          <button type="button" id="decision-reset" hidden>重新体验</button>
+        </div>
+      </div>
+    </section>
+    <section id="sessions" class="chapter session-chapter" aria-labelledby="sessions-heading">
+      <div class="chapter-inner">
+        <div class="chapter-copy" data-reveal><h2 id="sessions-heading">给复核留一条支线。</h2><p>同一份材料有新的疑问时，可以从已有轮次创建分支，保留原会话里的讨论。下面是一份会话整理示例。</p></div>
+        <div class="session-spread">
+          <div class="session-preview">
+            <figure class="session-photo"><img src="/merchant-desk.jpg" width="1440" height="960" alt="在电商工作台核对商品照片" loading="lazy"></figure>
+            <div class="session-note">
+              <div class="branch-picker" role="group" aria-label="切换示例会话"><button type="button" data-branch="main" aria-pressed="true">原会话</button><button type="button" data-branch="fork" aria-pressed="false">复核分支</button></div>
+              <p id="branch-question" aria-live="polite">先看这件商品的外包装，哪张照片能定位到标识？</p>
+            </div>
+          </div>
+          <div class="branch-example"><h3>针织衫外包装复核</h3>
+            <ol><li><strong>保留原始提问</strong><p>先在主会话中核对包装照片，保留附件和本轮工具记录。</p></li>
+            <li><strong>从这一轮创建分支</strong><p>在分支里追问“还有哪些标签看不清？”，继续补充照片或说明。</p></li>
+            <li><strong>整理复核结果</strong><p>给分支起一个能搜索到的标题。常用会话可以置顶，结束后可归档或导出 Markdown。</p></li></ol>
+            <a href="/login#chat">整理我的会话 ↗</a>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="questions" class="chapter questions-chapter" aria-labelledby="questions-heading">
+      <div class="chapter-inner questions-grid"><div class="chapter-copy"><h2 id="questions-heading">开始之前。</h2><a class="product-primary" href="./login">进入工作台 ↗</a></div>
+        <div class="product-faq">
+          <details open><summary>材料看不清，还能直接给出结论吗？</summary><p>先查看被引用的原始页面和区域。看不清的标签与明确缺失的标签需要区别对待。可以在员工会话补充清晰图片，再核对相应规则。</p></details>
+          <details><summary>员工和管理员可以使用相同的账号名吗？</summary><p>可以分别注册。两端各自管理密码、会话和恢复邮箱。登录和找回密码时，请选择注册该账号的入口。</p></details>
+          <details><summary>归档后的会话在哪里？</summary><p>打开员工端会话列表的「已归档」，可按标题搜索并恢复到当前列表。运行编号、规则或单元的检索则在「我的记录」里。</p></details>
+          <details><summary>怎样关闭页面上的动态效果？</summary><p>在工作台右上角的配色菜单勾选「减少动态效果」。页面也会遵循系统的减少动态效果偏好，材料选择和工具授权仍可以通过键盘完成。</p></details>
+        </div>
       </div>
     </section>
   </main>

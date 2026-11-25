@@ -119,6 +119,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/product.css', ['product.css', 'text/css; charset=utf-8']],
     ['/product.js', ['product.js', 'text/javascript; charset=utf-8']],
     ['/order-packing.jpg', ['order-packing.jpg', 'image/jpeg']],
+    ['/linen-folds.jpg', ['linen-folds.jpg', 'image/jpeg']],
     ['/inventory-log.jpg', ['inventory-log.jpg', 'image/jpeg']],
     ['/merchant-desk.jpg', ['merchant-desk.jpg', 'image/jpeg']],
     ['/login', entry],

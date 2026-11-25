@@ -16,7 +16,7 @@ body[data-page=chat] {
   --chat-size-heading: 18px;
   min-width: 0; overflow: hidden;
 }
-body[data-page=chat] > main { padding: 0; margin: 0; border: 0; border-radius: 0; box-shadow: none; transition: none; }
+body[data-page=chat] > main { background: transparent; padding: 0; margin: 0; border: 0; border-radius: 0; box-shadow: none; transition: none; }
 body[data-page=chat] :is(.sidebar,#menu,#nav-scrim), body:not([data-page=chat]) #chat-rail-toggle { display: none; }
 body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
 .chat-layout {
@@ -29,7 +29,7 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
   width: 100%; max-width: none;
   height: calc(100dvh - var(--header)); margin: 0;
   color: var(--chat-text); color-scheme: light;
-  background: var(--chat-ink);
+  background: transparent;
   font-size: var(--chat-size-body); line-height: 1.55;
   transition: grid-template-columns .22s var(--chat-ease);
 }

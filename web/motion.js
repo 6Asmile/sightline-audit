@@ -101,11 +101,18 @@ export function installMotion() {
 
   document.addEventListener('click', (event) => {
     if (motionReduced() || !(event.target instanceof Element)) return;
-    const control = event.target.closest('.button, .icon-button, .profile-link, .theme-toggle, .settings-tabs button, .auth-submit, .chat-action, .chat-library-tabs button');
+    const navigation = event.target.closest('.sidebar summary,.sidebar .nav-items a,.profile-sidebar a,.chat-thread,.chat-rail-foot a');
+    const control = navigation || event.target.closest('.button, .icon-button, .profile-link, .theme-toggle, .settings-tabs button, .auth-submit, .chat-action, .chat-library-tabs button');
     if (!control || control.matches(':disabled') || typeof control.animate !== 'function') return;
-    presses.get(control)?.cancel();
-    presses.set(control, control.animate([{ translate: '0 1px', filter: 'brightness(.9)' }, { translate: '0 0', filter: 'brightness(1)' }],
-      { duration: motionTiming.feedback, easing: 'cubic-bezier(.17,.82,.26,1)' }));
+    const surface = navigation?.closest('.chat-thread-line') || control;
+    const frames = navigation ? [
+      { scale: '.975', boxShadow: 'inset 0 0 0 1.5px var(--cyan)' },
+      { scale: '1.008', offset: .68 },
+      { scale: '1', boxShadow: getComputedStyle(surface).boxShadow },
+    ] : [{ translate: '0 1px', filter: 'brightness(.9)' }, { translate: '0 0', filter: 'brightness(1)' }];
+    presses.get(surface)?.cancel();
+    presses.set(surface, surface.animate(frames,
+      { duration: navigation ? motionTiming.detail : motionTiming.feedback, easing: 'cubic-bezier(.17,.82,.26,1)' }));
   }, { capture: true });
 
   const progress = document.querySelector('.topbar');
