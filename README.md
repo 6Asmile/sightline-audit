@@ -13,7 +13,7 @@ O2 审核 Agent 根据指定版本的规则核对商品申报、包装照片、�
 
 ## 快速开始
 
-登录及员工会话空状态的包装实拍由 [Ron Lach](https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/) 拍摄，按 [Pexels 许可](https://www.pexels.com/license/) 使用。
+登录及员工会话空状态的包装实拍由 [Ron Lach](https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/) 拍摄。商品审核、运行记录和个人中心的实拍分别来自 [Kampus Production](https://www.pexels.com/photo/woman-putting-the-sticker-on-the-box-7289727/)、[Daniel Andraski](https://www.pexels.com/photo/close-up-shot-of-a-person-doing-a-checklist-12234106/) 和 [MART PRODUCTION](https://www.pexels.com/photo/online-business-selling-clothes-7679452/)，按 [Pexels 许可](https://www.pexels.com/license/) 使用。
 
 准备 Node.js 24、Python 3 和百炼 API Key。处理 PDF 时安装 Poppler，运行浏览器端或桌面端时准备 PostgreSQL。
 

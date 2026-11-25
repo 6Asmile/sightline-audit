@@ -18,6 +18,7 @@
       <aside class="auth-story" aria-labelledby="story-title">
         <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span>商品审核 Agent</div>
         <div class="auth-story-copy"><h2 id="story-title">让每份材料<br>都有据可查。</h2><p>按指定版本核对商品材料，将审核结论定位到源文件和证据区域。</p></div>
+        <a class="auth-product-link" href="/product" data-product-link>了解产品 <span aria-hidden="true">↗</span></a>
         <a class="photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">服装包装实拍 · Ron Lach / Pexels</a>
       </aside>
       <div class="auth-panel">
@@ -90,7 +91,7 @@
     <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><span></span><span></span></button>
     <button type="button" class="icon-button chat-rail-toggle" id="chat-rail-toggle" aria-label="切换会话列表" title="切换会话列表" aria-controls="chat-rail" aria-expanded="false"><i class="chat-icon" data-glyph="sidebar" aria-hidden="true"></i></button>
     <a href="#audit" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a>
-    <div class="top-right"><div id="area-switch" class="area-switch" role="group" aria-label="切换界面" hidden><a href="#audit" data-switch="agent">Agent</a><a href="#overview" data-switch="operations">运营管理</a></div><span id="overall-status" class="signal" data-tone="quiet">连接中</span><button id="theme-toggle" class="theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button><button id="refresh" class="button small" type="button">刷新</button><a id="profile-link" class="profile-link" href="#profile" aria-label="个人中心" title="个人中心"><span id="avatar-initial" aria-hidden="true"></span></a></div>
+    <div class="top-right"><a class="workbench-product-link" href="/product" data-product-link>产品介绍</a><div id="area-switch" class="area-switch" role="group" aria-label="切换界面" hidden><a href="#audit" data-switch="agent">Agent</a><a href="#overview" data-switch="operations">运营管理</a></div><span id="overall-status" class="signal" data-tone="quiet">连接中</span><button id="theme-toggle" class="theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button><button id="refresh" class="button small" type="button">刷新</button><a id="profile-link" class="profile-link" href="#profile" aria-label="个人中心" title="个人中心"><span id="avatar-initial" aria-hidden="true"></span></a></div>
   </header>
   <div id="theme-picker" class="theme-picker" popover="auto">
     <fieldset><legend>界面配色</legend>
@@ -306,17 +307,18 @@
     </section>
 
     <section id="view-audit" class="view" hidden>
-      <div class="agent-banner" data-reactive>
+      <div class="agent-banner photo-heading" data-reactive>
+        <img class="work-photo packing-scene" src="/order-packing.jpg" width="1500" height="1000" alt="" loading="lazy">
         <div><h1>商品审核 Agent</h1><p class="agent-description">核对每一份材料，追溯每一个结论。</p></div>
         <a class="button glass" href="#analysis">规则问答</a>
       </div>
       <ol class="audit-path" aria-label="审核操作流程">
-        <li><span aria-hidden="true">01</span><div><strong>选择商品</strong><small>查看规则与源材料</small></div></li>
-        <li><span aria-hidden="true">02</span><div><strong>执行审核</strong><small>核对指定版本的规则</small></div></li>
-        <li><span aria-hidden="true">03</span><div><strong>查阅证据</strong><small>定位原始页面与区域</small></div></li>
+        <li data-reveal><span aria-hidden="true">01</span><div><strong>选择商品</strong><small>查看规则与源材料</small></div></li>
+        <li data-reveal><span aria-hidden="true">02</span><div><strong>执行审核</strong><small>核对指定版本的规则</small></div></li>
+        <li data-reveal><span aria-hidden="true">03</span><div><strong>查阅证据</strong><small>定位原始页面与区域</small></div></li>
       </ol>
       <div class="audit-grid">
-        <section class="surface">
+        <section class="surface" data-reveal>
           <div class="surface-heading"><h2>单元与材料</h2></div>
           <div class="section-body">
             <form id="audit" class="form-stack"><label for="task">待审核商品</label><input id="task-filter" type="search" placeholder="搜索规则或商品编号" aria-label="筛选审核单元"><select id="task" required></select>
@@ -326,7 +328,7 @@
             <details id="task-detail" hidden><summary>规则原文与源材料</summary><pre id="rule-text"></pre><ul id="materials" class="materials"></ul></details>
           </div>
         </section>
-        <section class="surface"><div class="surface-heading"><h2>审核结果</h2></div><div class="section-body" id="audit-result"></div></section>
+        <section class="surface" data-reveal><div class="surface-heading"><h2>审核结果</h2></div><div class="section-body" id="audit-result"></div></section>
       </div>
     </section>
 
@@ -336,8 +338,11 @@
     </section>
 
     <section id="view-history" class="view" hidden>
-      <div class="page-heading"><div><h1 id="history-title">我的记录</h1></div></div>
-      <section class="surface"><div class="surface-heading filters"><input id="history-filter" type="search" placeholder="搜索单元、规则或运行 ID" aria-label="搜索运行历史"><select id="history-state" aria-label="执行状态"><option value="">全部状态</option><option value="running">运行中</option><option value="completed">已完成</option><option value="error">执行错误</option></select></div><div id="history-data"></div></section>
+      <header class="agent-banner photo-heading" data-reactive>
+        <img class="work-photo inventory-scene" src="/inventory-log.jpg" width="1440" height="960" alt="" loading="lazy">
+        <div><h1 id="history-title">我的记录</h1><p class="agent-description">按单元、规则或运行编号查找审核记录。</p></div>
+      </header>
+      <section class="surface" data-reveal><div class="surface-heading filters"><input id="history-filter" type="search" placeholder="搜索单元、规则或运行 ID" aria-label="搜索运行历史"><select id="history-state" aria-label="执行状态"><option value="">全部状态</option><option value="running">运行中</option><option value="completed">已完成</option><option value="error">执行错误</option></select></div><div id="history-data"></div></section>
     </section>
 
     <section id="view-traces" class="view" hidden>
@@ -393,7 +398,8 @@
     </section>
 
     <section id="view-profile" class="view" hidden>
-      <header class="profile-heading">
+      <header class="profile-heading photo-heading" data-reactive>
+        <img class="work-photo merchant-scene" src="/merchant-desk.jpg" width="1440" height="960" alt="" loading="lazy">
         <div><h1>个人中心</h1><p>管理当前入口的资料、偏好和安全设置。</p></div>
         <div class="actions">
           <a href="#overview" id="profile-operations" class="button" data-operator hidden>运营管理</a>
@@ -401,7 +407,7 @@
         </div>
       </header>
       <div class="profile-layout">
-        <aside class="profile-sidebar" aria-label="账号与设置导航">
+        <aside class="profile-sidebar" data-reveal aria-label="账号与设置导航">
           <div class="profile-identity">
             <span id="profile-avatar" class="profile-avatar" aria-hidden="true"></span>
             <div><strong id="profile-display"></strong><span id="profile-role" class="profile-role"></span></div>
@@ -412,11 +418,12 @@
           </nav>
           <div class="profile-side-summary">
             <a href="#profile?tab=security&amp;focus=email" class="profile-recovery-link"><span class="profile-recovery-dot" aria-hidden="true"></span><span><strong>恢复邮箱</strong><small id="profile-side-mail">未绑定</small></span><span aria-hidden="true">›</span></a>
+            <a class="profile-return-link" href="/product" data-product-link>产品介绍 <span aria-hidden="true">↗</span></a>
             <a href="#chat" id="profile-back-chat" class="profile-return-link">返回 Agent 会话 <span aria-hidden="true">↗</span></a>
             <a href="#overview" class="profile-return-link" data-operator hidden>返回运营概览 <span aria-hidden="true">↗</span></a>
           </div>
         </aside>
-        <div class="profile-content">
+        <div class="profile-content" data-reveal>
           <section class="surface profile-surface" id="profile-info">
             <div class="surface-heading"><h2>账号资料</h2></div>
             <div class="section-body"><form id="profile-form" class="form-stack">

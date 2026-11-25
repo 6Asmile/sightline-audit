@@ -160,7 +160,6 @@ main {
 }
 .view { max-width: 1440px; margin: 0 auto; animation: view-in .23s ease-out both; }
 .agent-banner { position: relative; isolation: isolate; display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; min-height: 174px; margin-bottom: 20px; padding: clamp(19px, 4vw, 38px); overflow: hidden; border: 1px solid #6c9ec571; border-radius: 20px; color: #f5faff; background: var(--midnight); }
-.agent-banner::before { content: ""; position: absolute; z-index: -1; inset: -10px; translate: var(--art-x, 0px) var(--art-y, 0px); background: linear-gradient(90deg,var(--sidebar-mid) 0%,color-mix(in srgb,var(--sidebar-top) 82%,transparent) 46%,color-mix(in srgb,var(--blue) 38%,transparent)), url("/audit-glass.jpg") 72% 50% / cover; transition: translate var(--motion-slide, 240ms) var(--ease-out); }
 .agent-banner h1 { font-size: clamp(29px, 4.5vw, 51px); }
 @keyframes view-in { from { opacity: .45; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 .hero {
@@ -843,4 +842,39 @@ body.locked .theme-picker { top: 63px; right: clamp(16px,2vw,32px); }
   .agent-banner > div { min-width: 0; }
   .agent-banner h1 { font-size: clamp(25px, 7vw, 38px); }
   .agent-banner > a { justify-self: start; }
+}
+
+.auth-product-link { align-self: start; padding: 6px 0; color: #fff; text-decoration: underline; text-underline-offset: 5px; font-weight: 650; }
+.auth-product-link span { display: inline-block; margin-left: 4px; }
+.photo-heading { position: relative; isolation: isolate; overflow: hidden; min-height: clamp(152px,15vw,218px); background: var(--sidebar-mid); color: #fff; }
+.profile-heading.photo-heading { padding: clamp(20px,3.4vw,38px); border-radius: 20px; }
+.profile-heading.photo-heading p { color: #e8edf4; }
+.photo-heading .work-photo { position: absolute; inset: -16px 0 auto auto; z-index: -3; height: calc(100% + 32px); width: 70%; object-fit: cover; translate: var(--art-x,0) var(--art-y,0); scale: 1.04; }
+.packing-scene { object-position: 50% 30%; }
+.inventory-scene { object-position: 50% 52%; }
+.merchant-scene { object-position: 50% 43%; }
+.photo-heading::before { content: ''; position: absolute; inset: 0; z-index: -2; pointer-events: none; background: linear-gradient(90deg,var(--sidebar-mid) 30%,color-mix(in srgb,var(--sidebar-mid) 88%,transparent) 40%,color-mix(in srgb,var(--sidebar-mid) 20%,transparent) 68%,transparent); }
+.photo-heading .button.glass { color: var(--ink); background: #fff; border-color: transparent; }
+.profile-identity { background: var(--rail-paint); }
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion=reduced]) .photo-heading { view-timeline-name: --heading-travel; }
+    :root:not([data-motion=reduced]) .work-photo { animation: scene-travel linear both; animation-timeline: --heading-travel; }
+  }
+}
+@keyframes scene-travel { from { transform: translateY(-12px); } to { transform: translateY(12px); } }
+.audit-path li:nth-child(2).is-visible { animation-delay: 45ms; }
+.audit-path li:nth-child(3).is-visible,.audit-grid > :nth-child(2).is-visible { animation-delay: 90ms; }
+@media (max-width: 600px) {
+  .photo-heading .work-photo { width: 86%; }
+  .photo-heading::before { background: linear-gradient(90deg,var(--sidebar-mid),color-mix(in srgb,var(--sidebar-mid) 77%,transparent) 56%,color-mix(in srgb,var(--sidebar-mid) 21%,transparent)); }
+}
+
+.workbench-product-link { color: var(--rail-muted); font-size: 13px; white-space: nowrap; }
+.workbench-product-link:hover { color: #fff; text-decoration: underline; text-underline-offset: 4px; }
+.profile-content.is-visible { animation-delay: 55ms; }
+@media (max-width: 760px) { .workbench-product-link { display: none; } }
+@media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
+  :root:not([data-motion=reduced]) .photo-heading .button { transition: translate var(--motion-detail,220ms) cubic-bezier(.25,1.5,.46,1),background-color var(--motion-feedback,170ms); }
+  :root:not([data-motion=reduced]) .photo-heading .button:hover { translate: 0 -2px; }
 }

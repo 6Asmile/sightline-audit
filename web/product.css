@@ -1,0 +1,97 @@
+.product-page {
+  --paper: #f6f4ec;
+  --type: #1e2526;
+  --gutter: clamp(20px,5vw,84px);
+  --content: 1320px;
+  background: var(--paper); color: var(--type);
+}
+.product-page a { color: inherit; }
+.product-header,.product-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 18px max(var(--gutter),calc((100% - var(--content))/2));
+}
+.product-header { border-bottom: 1px solid #28323129; }
+.product-brand,.product-page nav,.product-actions,.product-login,.product-primary {
+  display: flex; align-items: center; gap: 12px;
+}
+.product-brand { font-weight: 720; }
+.product-page nav { gap: clamp(14px,3vw,38px); font-size: 14px; }
+.product-login { padding: 9px 16px; border: 1px solid #1e252644; border-radius: 30px; }
+.product-main { min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.product-hero,.workflow-body { width: min(calc(100% - 2 * var(--gutter)),var(--content)); margin-inline: auto; }
+.product-hero {
+  display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: clamp(28px,6vw,110px);
+  min-height: min(780px,82svh); padding-block: clamp(48px,7vw,112px);
+}
+.product-copy h1 { font-size: clamp(48px,6.7vw,108px); font-weight: 730; line-height: 1.11; letter-spacing: -.04em; }
+.product-copy h1 em { color: var(--blue); font-style: normal; }
+.product-copy p { max-width: 28em; margin: 26px 0 32px; font-size: clamp(16px,1.4vw,20px); color: #505852; line-height: 1.85; }
+.product-actions { flex-wrap: wrap; gap: 18px 25px; }
+.product-page .product-primary { padding: 13px 20px; background: var(--blue); color: #fff; border-radius: 8px; font-weight: 630; }
+.product-text-link { text-decoration: underline; text-underline-offset: 5px; }
+.product-primary span,.product-text-link span,.workflow-steps a span { display: inline-block; transition: transform 220ms cubic-bezier(.25,1.5,.46,1); }
+.specimen-zone { position: relative; perspective: 1050px; padding: 11px 28px 22px 10px; }
+.specimen {
+  position: relative; width: 100%; max-width: 510px; margin: auto; padding: clamp(9px,1vw,16px);
+  background: #fffdf6; box-shadow: 3px 16px 35px #31251e26;
+  transform: rotateX(calc(2deg + var(--tilt-x,0deg))) rotateY(calc(-6deg + var(--tilt-y,0deg))) rotateZ(2deg);
+  transition: transform 220ms var(--ease-out); transform-style: preserve-3d;
+}
+.specimen::before { content: ''; position: absolute; inset: 0; background: var(--stage-top); border: 1px solid #18263526; transform: translateZ(-18px) rotate(-5deg); }
+.specimen-image { position: relative; overflow: hidden; aspect-ratio: 1.16; background: #bbab92; }
+.specimen-image img { width: 100%; height: 100%; display: block; object-fit: cover; object-position: 50% 49%; transform-origin: 54.5% 44%; transition: transform 550ms cubic-bezier(.2,.7,.17,1); }
+.specimen-target { position: absolute; left: 54.5%; top: 44%; width: 18%; aspect-ratio: 1; translate: -50% -50%; border: 1.5px solid #fff; box-shadow: 0 1px 4px #17151544; transition: scale 550ms var(--ease-out); }
+.specimen[data-detail=true] img { transform: scale(2.45); }
+.specimen[data-detail=true] .specimen-target { scale: 1.48; }
+.specimen figcaption { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 16px 3px 4px; }
+.specimen figcaption strong { font-family: 'Songti SC','SimSun',serif; font-size: clamp(15px,1.55vw,24px); }
+.specimen figcaption span { color: #505852; font-size: 12px; }
+.specimen-control {
+  position: absolute; right: 0; bottom: 19%; display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px; border: 1px solid #ffffff5c; border-radius: 30px; color: #fff; background: var(--sidebar-mid);
+  cursor: pointer; box-shadow: 0 5px 14px #17203329; transition: transform 220ms cubic-bezier(.25,1.5,.46,1);
+}
+.specimen-control span:first-child { font-size: 20px; line-height: 1; }
+.product-workflow { padding-block: clamp(48px,7vw,105px); background: var(--sidebar-mid); color: #fff; }
+.workflow-body { display: grid; grid-template-columns: .95fr 1fr; gap: clamp(40px,8vw,150px); align-items: start; }
+.workflow-lead { position: sticky; top: 32px; }
+.workflow-lead h2 { font-size: clamp(34px,3.8vw,62px); letter-spacing: -.03em; line-height: 1.15; }
+.workflow-image { overflow: hidden; margin: 30px 0 0; aspect-ratio: 1.85; }
+.workflow-image img { display: block; width: 100%; height: 100%; object-fit: cover; scale: 1.1; object-position: 50% 45%; }
+.workflow-steps { margin: 0; padding: 0; list-style: none; counter-reset: stage; }
+.workflow-steps li { position: relative; counter-increment: stage; border-top: 1px solid #ffffff4d; padding: 22px 0 35px 45px; }
+.workflow-steps li::before { position: absolute; left: 0; top: 27px; content: counter(stage,decimal-leading-zero); font: 13px/1.4 Consolas,monospace; color: #ccdbeb; }
+.workflow-steps h3 { margin: 0; font-size: clamp(22px,2vw,32px); line-height: 1.35; }
+.workflow-steps p { margin: 12px 0 16px; line-height: 1.8; color: #d3dae1; }
+.workflow-steps a { text-decoration: underline; text-underline-offset: 5px; font-size: 14px; }
+.product-footer { padding-block: 26px; }
+@media (hover:hover) and (pointer:fine) {
+  .product-primary:hover span,.workflow-steps a:hover span { transform: translate(2px,-2px); }
+  .product-text-link:hover span { transform: translateY(3px); }
+  .specimen-control:hover { transform: translateY(-3px) scale(1.025); }
+}
+@media (prefers-reduced-motion:no-preference) {
+  :root:not([data-motion=reduced]):has(.product-page) { scroll-behavior: smooth; }
+  @supports (animation-timeline: view()) {
+    :root:not([data-motion=reduced]) .workflow-image { view-timeline-name: --product-photo; }
+    :root:not([data-motion=reduced]) .workflow-image img { animation: scene-travel linear both; animation-timeline: --product-photo; }
+  }
+}
+@media (prefers-reduced-motion:reduce) { .specimen { transform: none; } }
+:root[data-motion=reduced] .specimen { transform: none; }
+@media (max-width:740px) {
+  .product-hero,.workflow-body { grid-template-columns: minmax(0,1fr); }
+  .product-hero { min-height: 0; gap: 32px; padding-block: 44px; }
+  .specimen-zone { width: min(100%,490px); justify-self: center; }
+  .workflow-lead { position: static; }
+  .workflow-image { max-height: 300px; }
+  .product-copy p { margin: 17px 0 22px; }
+}
+@media (max-width:450px) {
+  .product-header { padding-block: 12px; }
+  .product-header nav > a:first-child { display: none; }
+  .product-footer { flex-wrap: wrap; }
+  .product-copy h1 { font-size: clamp(44px,12vw,57px); }
+  .specimen-zone { padding-right: 16px; }
+  .workflow-steps li { padding-left: 31px; }
+}

@@ -283,19 +283,26 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
   animation: chat-quick-in .17s var(--chat-ease) backwards;
 }
 .chat-jump:active { transform: translateX(-50%) scale(.94); }
+@property --composer-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 22deg;
+}
+@keyframes composer-orbit { to { --composer-angle: 382deg; } }
 .chat-composer {
   position: relative;
   display: grid;
   gap: 8px;
   padding: 12px 13px 9px;
-  border: 1px solid transparent;
+  border: 2px solid transparent;
   border-radius: 17px;
   background: linear-gradient(var(--chat-surface),var(--chat-surface)) padding-box,
-    linear-gradient(108deg,color-mix(in srgb,var(--chat-cool) 23%,var(--chat-line)),var(--chat-line) 55%,color-mix(in srgb,var(--chat-warm) 18%,var(--chat-line))) border-box;
+    conic-gradient(from var(--composer-angle),var(--chat-line) 0 68%,color-mix(in srgb,var(--chat-cool) 55%,var(--chat-line)) 77%,var(--chat-warm) 84%,var(--chat-line) 94% 100%) border-box;
+  animation: composer-orbit 10s linear infinite;
   box-shadow: 0 9px 30px var(--chat-shadow);
   transition: border-color .18s, box-shadow .22s var(--chat-ease);
 }
-.chat-composer:focus-within { border-color: color-mix(in srgb,var(--chat-cool) 52%,var(--chat-line)); box-shadow: 0 0 0 3px color-mix(in srgb,var(--chat-cool) 12%,transparent), 0 7px 22px var(--chat-shadow); }
+.chat-composer:focus-within { box-shadow: 0 0 0 3px color-mix(in srgb,var(--chat-cool) 12%,transparent), 0 7px 22px var(--chat-shadow); }
 .chat-composer textarea { resize: vertical; display: block; min-height: 51px; max-height: 28dvh; width: 100%; border: 0; background: transparent; padding: 5px 3px; line-height: 1.55; }
 .chat-composer textarea:focus-visible { outline: 0; }
 .chat-composer textarea::placeholder { color: var(--chat-muted); opacity: 1; }
@@ -442,6 +449,10 @@ a.chat-document:hover { background: var(--chat-surface); }
 @media (max-height: 680px) {
   .chat-rail-foot nav a { min-height: 33px; }
   .chat-rail-foot nav a small { display: none; }
+}
+@media (forced-colors: active) {
+  .chat-composer { animation: none; border-color: CanvasText; }
+  .chat-composer:focus-within { outline: 2px solid Highlight; }
 }
 @media (prefers-reduced-motion: reduce) {
   .chat-layout,.chat-layout * { animation: none !important; transition: none !important; }

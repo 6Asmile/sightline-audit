@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="了解 O2 商品审核 Agent 如何按版本核对材料、定位证据、复查记录。">
+  <title>产品介绍 · O2 商品审核 Agent</title>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/product.css">
+  <script type="module" src="/product.js"></script>
+</head>
+<body class="product-page">
+  <header class="product-header" id="top">
+    <a class="product-brand" href="#top" aria-label="O2 商品审核 Agent，回到顶部"><span class="brand-mark" aria-hidden="true">O<span>2</span></span>商品审核 Agent</a>
+    <nav aria-label="产品导航"><a href="#workflow">审核流程</a><a class="product-login" href="./login">进入工作台 <span aria-hidden="true">↗</span></a></nav>
+  </header>
+  <main class="product-main">
+    <section class="product-hero" aria-labelledby="product-title">
+      <div class="product-copy">
+        <h1 id="product-title">商品审核，<br><em>有据可查。</em></h1>
+        <p>按指定版本核对商品图片、包装和证明文件。打开一条审核结论，就能回到它引用的原始页面和证据区域。</p>
+        <div class="product-actions"><a class="product-primary" href="./login#audit">打开商品审核 <span aria-hidden="true">↗</span></a><a class="product-text-link" href="#workflow">了解审核流程 <span aria-hidden="true">↓</span></a></div>
+      </div>
+      <div class="specimen-zone" data-tilt>
+        <figure class="specimen" id="specimen" data-detail="false">
+          <div class="specimen-image">
+            <img src="/packaging-photo.jpg" width="1600" height="2399" alt="包装纸中的针织衫，衣襟上有两颗纽扣" fetchpriority="high">
+            <span class="specimen-target" aria-hidden="true"></span>
+          </div>
+          <figcaption><strong>针织衫 · 包装原图</strong><span>材料定位示意</span></figcaption>
+        </figure>
+        <button class="specimen-control" id="specimen-control" type="button" aria-controls="specimen" aria-pressed="false" aria-label="放大纽扣区域" hidden><span aria-hidden="true">⌖</span><span id="specimen-action">放大纽扣区域</span></button>
+      </div>
+    </section>
+    <section class="product-workflow" id="workflow" aria-labelledby="workflow-title">
+      <div class="workflow-body">
+        <div class="workflow-lead">
+          <h2 id="workflow-title">一件商品，<br>怎样完成审核？</h2>
+          <figure class="workflow-image"><img src="/order-packing.jpg" width="1500" height="1000" alt="服装工作室里，工作人员正在为一件订单贴上包装标签" loading="lazy"></figure>
+        </div>
+        <ol class="workflow-steps">
+          <li data-reveal><h3>选定商品与规则版本</h3><p>在商品审核里搜索规则或商品编号，展开「规则原文与源材料」，确认这次要核对的对象。</p><a href="./login#audit">查看审核单元 <span aria-hidden="true">↗</span></a></li>
+          <li data-reveal><h3>让 Agent 核对材料</h3><p>在员工会话中提出取证问题，或添加自己的图片和证明文件。需要你确认的工具操作，会在会话里等待授权。</p><a href="/login#chat">打开员工会话 <span aria-hidden="true">↗</span></a></li>
+          <li data-reveal><h3>沿着记录回看依据</h3><p>在记录里按单元、规则或运行编号查找审核。查看结论及引用的材料，再打开原图复核对应区域。</p><a href="./login#history">查找审核记录 <span aria-hidden="true">↗</span></a></li>
+        </ol>
+      </div>
+    </section>
+  </main>
+  <footer class="product-footer"><a class="product-brand" href="#top">O2 商品审核 Agent</a><nav aria-label="账号入口"><a href="/login">员工登录</a><a href="/admin/login">管理员登录</a></nav></footer>
+</body>
+</html>

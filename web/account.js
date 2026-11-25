@@ -21,6 +21,7 @@ export function installAccount(onReady) {
   const otherPortal = $('auth-portal');
   const invite = $('admin-invite');
   const entry = adminPortal ? '/admin' : '';
+  for (const link of document.querySelectorAll('[data-product-link]')) link.href = entry + '/product';
   const recoveryUsername = adminPortal ? 'o2-admin-recovery-username' : 'o2-employee-recovery-username';
   const profileFeedback = $('profile-feedback');
   const reload = $('auth-reload');

@@ -114,6 +114,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const entry = ['index.html', 'text/html; charset=utf-8'];
   const files = new Map([
     ['/', entry],
+    ['/product', ['product.html', 'text/html; charset=utf-8']],
+    ['/admin/product', ['product.html', 'text/html; charset=utf-8']],
+    ['/product.css', ['product.css', 'text/css; charset=utf-8']],
+    ['/product.js', ['product.js', 'text/javascript; charset=utf-8']],
+    ['/order-packing.jpg', ['order-packing.jpg', 'image/jpeg']],
+    ['/inventory-log.jpg', ['inventory-log.jpg', 'image/jpeg']],
+    ['/merchant-desk.jpg', ['merchant-desk.jpg', 'image/jpeg']],
     ['/login', entry],
     ['/register', entry],
     ['/forgot-password', entry],
