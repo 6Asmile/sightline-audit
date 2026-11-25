@@ -16,6 +16,13 @@ body[data-page=chat] {
   --chat-size-heading: 18px;
   min-width: 0; overflow: hidden;
 }
+/* A single viewport photograph stays registered as the rail opens and closes. */
+body[data-role][data-page=chat]:not(.locked) {
+  background: linear-gradient(0deg,#121822c7,transparent 47%),
+    linear-gradient(98deg,#1c1a2169,#171b25a6 44%,#18212b68),
+    #50473c url('/packaging-photo.jpg') 50% 61% / cover fixed no-repeat;
+}
+body[data-role][data-page=chat] .topbar { background-color: color-mix(in srgb,var(--chrome) 68%,transparent); }
 body[data-page=chat] > main { background: transparent; padding: 0; margin: 0; border: 0; border-radius: 0; box-shadow: none; transition: none; }
 body[data-page=chat] :is(.sidebar,#menu,#nav-scrim), body:not([data-page=chat]) #chat-rail-toggle { display: none; }
 body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
@@ -32,6 +39,7 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
   background: transparent;
   font-size: var(--chat-size-body); line-height: 1.55;
   transition: grid-template-columns .22s var(--chat-ease);
+  animation-fill-mode: backwards;
 }
 .chat-layout[data-rail=compact] { --rail-width: 69px; }
 .chat-layout h1,.chat-layout h2,.chat-layout p { margin: 0; }
@@ -92,6 +100,14 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
   color: var(--rail-text); color-scheme: dark;
   background: var(--rail-paint);
   border-right: 1px solid var(--chat-line);
+}
+@supports (backdrop-filter:blur(1px)) {
+  body[data-page=chat] .chat-layout .chat-rail {
+    background: linear-gradient(157deg,color-mix(in srgb,var(--sidebar-top) 48%,transparent),color-mix(in srgb,var(--sidebar-mid) 42%,transparent) 63%,color-mix(in srgb,var(--sidebar-foot) 48%,transparent));
+    backdrop-filter: blur(8px) saturate(.92);
+    --rail-muted: #e1e7ee;
+    --rail-selected: color-mix(in srgb,var(--sidebar-mid) 48%,#ffffff26);
+  }
 }
 .chat-rail-heading { display: grid; gap: 16px; padding: 17px 13px 0; }
 .chat-library { display: grid; gap: 8px; min-width: 0; }
@@ -193,9 +209,7 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
 
 .chat-conversation {
   min-width: 0; min-height: 0; display: grid; grid-template-rows: 56px minmax(0,1fr) auto;
-  background:
-    radial-gradient(ellipse at 77% -18%,color-mix(in srgb,var(--chat-warm) 10%,transparent),transparent 48%),
-    radial-gradient(ellipse at 45% 12%,color-mix(in srgb,var(--chat-cool) 12%,transparent),transparent 56%),var(--chat-ink);
+  background: color-mix(in srgb,var(--chat-ink) 84%,transparent);
 }
 .chat-bar {
   display: flex; align-items: center; gap: 9px; min-width: 0; padding: 0 20px;
@@ -207,8 +221,7 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
 .chat-load-status { padding: 28px; color: var(--chat-muted); font-size: 14px; }
 .chat-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .chat-conversation:has(.chat-empty:not([hidden])) {
-  background: linear-gradient(0deg,#10151ef5,transparent 53%),linear-gradient(90deg,#111723e6,#17202a78 72%),
-    #433426 url('/packaging-photo.jpg') 50% 48% / cover no-repeat;
+  background: transparent;
 }
 .chat-conversation:has(.chat-empty:not([hidden])) .chat-bar { background: transparent; color: #fff; border-color: #ffffff26; }
 .chat-conversation:has(.chat-empty:not([hidden])) :is(.chat-runtime,.chat-bar .chat-action,.chat-feedback) { color: #fff; }
@@ -218,12 +231,12 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
   min-height: 100%; padding: 32px max(clamp(18px,3.5vw,37px), calc((100% - 786px) / 2));
   color: #fff;
 }
-.chat-empty::before {
+.chat-layout::before {
   content: ""; position: absolute; z-index: -1; inset: 0; pointer-events: none;
-  background: radial-gradient(220px circle at var(--light-x,50%) var(--light-y,40%),#fff0ce45,transparent 90%);
+  background: radial-gradient(clamp(175px,18vw,300px) circle at var(--light-x,50%) var(--light-y,40%),#fff1d652,#fff0d623 42%,transparent 100%);
   opacity: 0; transition: opacity .22s var(--chat-ease);
 }
-.chat-empty[data-pointer=inside]::before { opacity: 1; }
+.chat-layout[data-pointer=inside]::before { opacity: 1; }
 .chat-layout .chat-empty h2 {
   font-size: clamp(33px,4.2vw,59px); line-height: 1.06; font-weight: 735; letter-spacing: -.035em;
   animation: chat-in .22s var(--chat-ease) both;
@@ -289,6 +302,25 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
   initial-value: 22deg;
 }
 @keyframes composer-orbit { to { --composer-angle: 382deg; } }
+.chat-input-shell {
+  --orbit-cool: color-mix(in srgb,var(--cyan) 63%,#83beff);
+  --orbit-light: color-mix(in srgb,var(--palette-secondary) 50%,var(--chat-warm));
+  position: relative; isolation: isolate; border-radius: 17px;
+}
+.chat-input-shell::before,.chat-composer {
+  --orbit-rim: conic-gradient(from var(--composer-angle),var(--orbit-cool),var(--orbit-light) 17%,var(--chat-warm) 30%,var(--chat-line) 47%,var(--orbit-cool) 63%,var(--chat-warm) 81%,var(--orbit-cool));
+}
+.chat-input-shell::before {
+  content: ''; position: absolute; z-index: -1; pointer-events: none;
+  inset: -3px; border-radius: inherit; background: var(--orbit-rim);
+  filter: blur(9px); opacity: .66;
+  animation: composer-orbit 9s linear infinite;
+  transition: opacity 170ms var(--chat-ease),filter 170ms var(--chat-ease);
+}
+@media (hover:hover) {
+  .chat-input-shell:hover::before { opacity: .94; filter: blur(13px); }
+}
+.chat-input-shell:focus-within::before { opacity: 1; filter: blur(13px); }
 .chat-composer {
   position: relative;
   display: grid;
@@ -297,8 +329,8 @@ body[data-role=employee]:not(.nav-collapsed) { --nav: 252px; }
   border: 2px solid transparent;
   border-radius: 17px;
   background: linear-gradient(var(--chat-surface),var(--chat-surface)) padding-box,
-    conic-gradient(from var(--composer-angle),var(--chat-line) 0 68%,color-mix(in srgb,var(--chat-cool) 55%,var(--chat-line)) 77%,var(--chat-warm) 84%,var(--chat-line) 94% 100%) border-box;
-  animation: composer-orbit 10s linear infinite;
+    var(--orbit-rim) border-box;
+  animation: composer-orbit 9s linear infinite;
   box-shadow: 0 9px 30px var(--chat-shadow);
   transition: border-color .18s, box-shadow .22s var(--chat-ease);
 }
@@ -421,16 +453,21 @@ a.chat-document:hover { background: var(--chat-surface); }
 .chat-stage-pulse { animation: chat-stage-pulse var(--motion-pulse,550ms) var(--ease-out) 1; }
 @keyframes chat-stage-pulse { 48% { box-shadow: 0 0 0 1px var(--chat-cool), 0 4px 18px -10px var(--chat-accent); } }
 @media (max-width: 780px) {
-  .chat-layout { display: block; }
-  .chat-conversation { height: 100%; }
+  .chat-layout { display: block; --drawer-width: min(83vw,320px); }
+  .chat-conversation { height: 100%; clip-path: inset(0); transition: clip-path .23s var(--chat-ease); }
+  /* Uncover the photograph as the drawer slides over the conversation. */
+  .chat-layout[data-rail=open] .chat-conversation {
+    clip-path: inset(0 0 0 var(--drawer-width));
+  }
   .chat-layout .chat-rail {
-    position: absolute; inset: 0 auto 0 0; z-index: 5; width: min(83vw,320px);
+    position: absolute; inset: 0 auto 0 0; z-index: 5; width: var(--drawer-width);
     box-shadow: 12px 0 38px var(--chat-shadow);
     transform: translateX(0); transition: transform .23s var(--chat-ease),visibility .23s;
   }
   .chat-layout[data-rail=compact] .chat-rail { transform: translateX(-102%); visibility: hidden; }
   .chat-rail-scrim {
     display: block; position: absolute; inset: 0; width: 100%; height: 100%; z-index: 4;
+    clip-path: inset(0 0 0 var(--drawer-width));
     border: 0; padding: 0; background: #02020a72; animation: chat-scrim-in .19s var(--chat-ease);
   }
 }
@@ -450,11 +487,15 @@ a.chat-document:hover { background: var(--chat-surface); }
   .chat-rail-foot nav a { min-height: 33px; }
   .chat-rail-foot nav a small { display: none; }
 }
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  body[data-page=chat] .chat-layout .chat-rail { background: var(--rail-paint); backdrop-filter: none; }
+}
 @media (forced-colors: active) {
+  .chat-input-shell::before,.chat-layout::before { display: none; }
   .chat-composer { animation: none; border-color: CanvasText; }
   .chat-composer:focus-within { outline: 2px solid Highlight; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .chat-layout,.chat-layout * { animation: none !important; transition: none !important; }
-  .chat-empty::before { display: none; }
+  .chat-layout,.chat-layout *,.chat-input-shell::before { animation: none !important; transition: none !important; }
+  .chat-layout::before { display: none; }
 }

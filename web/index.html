@@ -144,7 +144,7 @@
   </aside>
 
   <main id="main">
-    <section id="view-chat" class="view chat-layout" aria-label="Agent 会话" hidden>
+    <section id="view-chat" class="view chat-layout" data-reactive aria-label="Agent 会话" hidden>
       <button class="chat-rail-scrim" id="chat-rail-scrim" type="button" aria-label="关闭会话列表" hidden></button>
       <aside class="chat-rail" id="chat-rail" aria-label="会话列表">
         <div class="chat-rail-heading">
@@ -176,7 +176,7 @@
         </header>
         <div class="chat-scroll" id="chat-scroll">
           <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
-          <div class="chat-empty" id="chat-empty" data-reactive hidden>
+          <div class="chat-empty" id="chat-empty" hidden>
             <h2>想从哪一步开始？</h2>
             <p class="chat-empty-help">有审核单元就先找材料。有自己的文件，可以直接添加。</p>
             <div class="chat-starters" aria-label="开始对话">
@@ -191,24 +191,26 @@
         <div class="chat-compose-area">
           <button class="chat-action chat-jump" id="chat-jump" type="button" aria-label="回到最新消息" title="回到最新消息" hidden>↓</button>
           <div id="chat-feedback" class="chat-feedback" role="status" hidden></div>
-          <form id="chat-compose" class="chat-composer">
-            <input id="chat-file" type="file" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.md,.csv,.json" hidden>
-            <div id="chat-files" class="chat-files" hidden></div>
-            <label for="chat-prompt" class="sr-only">输入消息</label>
-            <textarea id="chat-prompt" rows="2" maxlength="12000" placeholder="输入问题，或将材料拖到这里"></textarea>
-            <div class="chat-compose-bar">
-              <button type="button" id="chat-attach" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
-              <label class="sr-only" for="chat-model">模型</label>
-              <select id="chat-model"><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
-              <label class="sr-only" for="chat-mode">工具授权</label>
-              <select id="chat-mode">
-                <option value="full">自动使用工具</option><option value="llm" selected>关键操作确认</option><option value="manual">逐次确认</option>
-              </select>
-              <button type="button" id="chat-cancel" class="chat-action chat-stop" hidden>停止</button>
-              <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
-            </div>
-            <div id="chat-drop" class="chat-drop" aria-hidden="true">松开即可添加附件</div>
-          </form>
+          <div class="chat-input-shell">
+            <form id="chat-compose" class="chat-composer">
+              <input id="chat-file" type="file" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.md,.csv,.json" hidden>
+              <div id="chat-files" class="chat-files" hidden></div>
+              <label for="chat-prompt" class="sr-only">输入消息</label>
+              <textarea id="chat-prompt" rows="2" maxlength="12000" placeholder="输入问题，或将材料拖到这里"></textarea>
+              <div class="chat-compose-bar">
+                <button type="button" id="chat-attach" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
+                <label class="sr-only" for="chat-model">模型</label>
+                <select id="chat-model"><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
+                <label class="sr-only" for="chat-mode">工具授权</label>
+                <select id="chat-mode">
+                  <option value="full">自动使用工具</option><option value="llm" selected>关键操作确认</option><option value="manual">逐次确认</option>
+                </select>
+                <button type="button" id="chat-cancel" class="chat-action chat-stop" hidden>停止</button>
+                <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
+              </div>
+              <div id="chat-drop" class="chat-drop" aria-hidden="true">松开即可添加附件</div>
+            </form>
+          </div>
         </div>
       </div>
       <div id="chat-thread-menu" class="chat-thread-menu" popover role="dialog" aria-label="会话操作"></div>

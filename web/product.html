@@ -9,10 +9,14 @@
   <link rel="stylesheet" href="/product.css">
   <script type="module" src="/product.js"></script>
 </head>
-<body class="product-page">
-  <header class="product-header" id="top">
-    <a class="product-brand" href="#top" aria-label="O2 商品审核 Agent，回到顶部"><span class="brand-mark" aria-hidden="true">O<span>2</span></span>商品审核 Agent</a>
-    <nav aria-label="产品导航"><a href="#materials">材料阅览</a><a class="product-login" href="./login">进入工作台 <span aria-hidden="true">↗</span></a></nav>
+<body class="product-page" id="top">
+  <header class="product-header">
+    <a class="product-brand" href="#top" aria-label="O2 商品审核 Agent，回到顶部"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>商品审核 Agent</span></a>
+    <button class="chapter-toggle" type="button" aria-label="产品目录" aria-controls="chapter-nav" aria-expanded="false" hidden><span>目录</span><span aria-hidden="true">⌄</span></button>
+    <nav class="chapter-index" id="chapter-nav" aria-label="介绍页目录">
+      <a href="#workflow">审核流程</a><a href="#materials">材料阅览</a><a href="#evidence">证据判读</a><a href="#permissions">工具授权</a><a href="#replay">运行回放</a><a href="#sessions">会话复核</a><a href="#questions">答疑</a>
+    </nav>
+    <a class="product-login" href="./login">进入工作台 <span aria-hidden="true">↗</span></a>
   </header>
   <main class="product-main">
     <section class="product-hero" aria-labelledby="product-title">
@@ -22,20 +26,17 @@
         <div class="product-actions"><a class="product-primary" href="./login#audit">打开商品审核 <span aria-hidden="true">↗</span></a><a class="product-text-link" href="#workflow">了解审核流程 <span aria-hidden="true">↓</span></a></div>
       </div>
       <div class="specimen-zone" data-tilt>
-        <figure class="specimen" id="specimen" data-detail="false" aria-describedby="specimen-instructions">
+        <figure class="specimen" id="specimen" data-detail="false" tabindex="0" aria-keyshortcuts="ArrowLeft ArrowRight Home" aria-describedby="specimen-instructions">
           <div class="specimen-image">
             <img src="/packaging-photo.jpg" width="1600" height="2399" alt="包装纸中的针织衫，衣襟上有两颗纽扣" fetchpriority="high" draggable="false">
             <span class="specimen-target" aria-hidden="true"></span>
           </div>
           <figcaption><strong>针织衫 · 包装原图</strong><span>材料定位示意</span></figcaption>
         </figure>
-        <label class="specimen-angle" id="specimen-instructions">拖动样张旋转 <input type="range" id="specimen-angle" min="-24" max="24" value="0" aria-label="样张旋转角度"></label>
+        <span class="sr-only" id="specimen-instructions">左右拖动样张，或使用左右方向键旋转。按 Home 复位。</span>
         <button class="specimen-control" id="specimen-control" type="button" aria-controls="specimen" aria-pressed="false" aria-label="放大纽扣区域" hidden><span aria-hidden="true">⌖</span><span id="specimen-action">放大纽扣区域</span></button>
       </div>
     </section>
-    <nav class="chapter-index" aria-label="介绍页目录">
-      <a href="#workflow">审核流程</a><a href="#materials">材料阅览</a><a href="#permissions">工具授权</a><a href="#sessions">会话复核</a><a href="#questions">使用答疑</a>
-    </nav>
     <section class="product-workflow chapter" id="workflow" aria-labelledby="workflow-title">
       <div class="workflow-body">
         <div class="workflow-lead">
@@ -74,6 +75,38 @@
         </figure>
       </div>
     </section>
+    <section id="evidence" class="chapter evidence-chapter" aria-labelledby="evidence-heading">
+      <div class="chapter-inner">
+        <div class="editorial-intro" data-reveal>
+          <h2 id="evidence-heading">这一行，<br>足以作证吗？</h2>
+          <p>申报清单列了两组配对：组件 A 对应 X-1，组件 B 对应 X-2。请对照证明页逐行判读。三份教学样张只改变证明中的一处，审核依据也随之改变。</p>
+        </div>
+        <div class="proof-desk">
+          <div class="proof-file">
+            <div class="proof-sheet">
+              <div class="sheet-folio"><span>配套组件证明</span><span>第 1 / 1 页</span></div>
+              <table><caption>组件明细</caption><thead><tr><th scope="col">组件编号</th><th scope="col">证明所列型号</th></tr></thead>
+                <tbody><tr><th scope="row">A</th><td>X-1</td></tr><tr class="proof-line"><th scope="row">B</th><td><span id="proof-reading">X-2</span></td></tr></tbody>
+              </table>
+              <p class="proof-caption" id="proof-caption">材料完整，两行型号均可辨认。</p>
+            </div>
+          </div>
+          <div class="proof-review">
+            <fieldset class="specimen-choices"><legend>选择教学样张</legend>
+              <button type="button" data-proof="match" aria-pressed="true">原件</button>
+              <button type="button" data-proof="obscured" aria-pressed="false">墨迹遮挡</button>
+              <button type="button" data-proof="changed" aria-pressed="false">型号变更</button>
+            </fieldset>
+            <fieldset class="verdict-choices"><legend>你会给哪种结论？</legend>
+              <button type="button" data-verdict="pass" aria-pressed="false">通过</button>
+              <button type="button" data-verdict="reject" aria-pressed="false">驳回</button>
+              <button type="button" data-verdict="ambiguous" aria-pressed="false">不确定</button>
+            </fieldset>
+            <div class="proof-answer" role="status"><strong id="proof-result">等待判读</strong><p id="proof-reason">选一个结论，查看它与这份证明的对应关系。</p></div>
+          </div>
+        </div>
+      </div>
+    </section>
     <section id="permissions" class="chapter permissions-chapter" aria-labelledby="permissions-heading">
       <div class="chapter-inner permissions-grid">
         <div class="chapter-copy" data-reveal><h2 id="permissions-heading">这一步，<br>由你授权。</h2><p>员工会话提供三种工具权限。切换权限，试试 Agent 读取附件时，哪一步会停下来等你。</p><a href="/login#chat">在员工会话中使用 ↗</a></div>
@@ -84,6 +117,25 @@
           <div class="permission-request"><span>示例请求</span><strong>读取商品包装图片</strong><p id="permission-state" role="status">等待你的决定。</p></div>
           <div class="decision-actions" id="decision-actions"><button type="button" data-decision="allow">允许读取</button><button type="button" data-decision="skip">跳过</button></div>
           <button type="button" id="decision-reset" hidden>重新体验</button>
+        </div>
+      </div>
+    </section>
+    <section id="replay" class="chapter replay-chapter" aria-labelledby="replay-heading">
+      <div class="chapter-inner">
+        <div class="editorial-intro" data-reveal><h2 id="replay-heading">沿着一次读取，<br>看清每一步。</h2>
+          <p>以员工在会话里提交一页包装证明为例。选择时间线上的节点，可以查看谁在处理、读取了什么，以及复核时该看哪里。这是可以来回翻阅的运行示例。</p></div>
+        <div class="replay-bench">
+          <div class="replay-stops" role="group" aria-label="选择附件读取阶段">
+            <button type="button" data-event="request" aria-pressed="true"><span>01</span>模型请求读取</button>
+            <button type="button" data-event="approval" aria-pressed="false"><span>02</span>员工确认权限</button>
+            <button type="button" data-event="ocr" aria-pressed="false"><span>03</span>识别材料页</button>
+            <button type="button" data-event="reply" aria-pressed="false"><span>04</span>查看本轮回复</button>
+          </div>
+          <div class="event-stage" aria-live="polite">
+            <div class="event-meta"><span id="event-who">模型 · 工具请求</span><code id="event-code">tool_start</code></div>
+            <h3 id="event-title">请求读取包装证明</h3><p id="event-body">员工询问包装上的型号。模型选择读取这一轮的附件，工具请求指向证明文件的第 1 页。</p>
+            <dl class="event-fields"><div><dt>查看位置</dt><dd id="event-where">员工会话 → 展开本轮工具记录</dd></div><div><dt>复核要点</dt><dd id="event-check">核对附件名称和目标页码。请求发出后，还要查看授权和工具是否成功返回。</dd></div></dl>
+          </div>
         </div>
       </div>
     </section>
@@ -113,6 +165,8 @@
           <details open><summary>材料看不清，还能直接给出结论吗？</summary><p>先查看被引用的原始页面和区域。看不清的标签与明确缺失的标签需要区别对待。可以在员工会话补充清晰图片，再核对相应规则。</p></details>
           <details><summary>员工和管理员可以使用相同的账号名吗？</summary><p>可以分别注册。两端各自管理密码、会话和恢复邮箱。登录和找回密码时，请选择注册该账号的入口。</p></details>
           <details><summary>归档后的会话在哪里？</summary><p>打开员工端会话列表的「已归档」，可按标题搜索并恢复到当前列表。运行编号、规则或单元的检索则在「我的记录」里。</p></details>
+          <details><summary>OCR 成功，就代表商品审核通过了吗？</summary><p>OCR 返回的是指定材料页的识别结果。判定商品是否通过，还要结合审核单元绑定的规则版本，核对字段和证据。员工会话里可分别展开工具记录和审核结论。</p></details>
+          <details><summary>同一条规则改版后，怎样复查上次的结论？</summary><p>在「我的记录」里找到原运行，核对规则编号和版本，再沿证据引用查看材料与页码。比较两次结果时，同时保留各自的运行编号。</p></details>
           <details><summary>怎样关闭页面上的动态效果？</summary><p>在工作台右上角的配色菜单勾选「减少动态效果」。页面也会遵循系统的减少动态效果偏好，材料选择和工具授权仍可以通过键盘完成。</p></details>
         </div>
       </div>

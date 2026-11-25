@@ -831,7 +831,7 @@ body.locked .theme-picker { top: 63px; right: clamp(16px,2vw,32px); }
 .material-card { transition: translate var(--motion-detail, 220ms) var(--ease-out); }
 :root[data-motion=reduced] *, :root[data-motion=reduced] *::before, :root[data-motion=reduced] *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 :root[data-motion=reduced] .hero::after, :root[data-motion=reduced] .agent-banner::before { translate: 0 0; }
-:root[data-motion=reduced] .topbar::after, :root[data-motion=reduced] .chat-empty::before { display: none; }
+:root[data-motion=reduced] .topbar::after, :root[data-motion=reduced] .chat-layout::before { display: none; }
 @media (max-width: 780px) {
   .audit-path { gap: 10px; padding-bottom: 20px; }
   .audit-path li { align-items: flex-start; gap: 7px; }

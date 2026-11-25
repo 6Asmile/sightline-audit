@@ -11,20 +11,26 @@ control.addEventListener('click', () => {
   const detail = specimen.dataset.detail !== 'true';
   specimen.dataset.detail = String(detail);
   control.setAttribute('aria-pressed', String(detail));
-  document.getElementById('specimen-action').textContent = detail ? '返回包装原图' : '放大纽扣区域';
+  const action = detail ? '返回包装原图' : '放大纽扣区域';
+  control.setAttribute('aria-label', action);
+  document.getElementById('specimen-action').textContent = action;
 });
 
-const angleInput = document.getElementById('specimen-angle');
+let rotation = 0;
 let drag;
 function rotate(value) {
-  angleInput.value = String(Math.round(Math.max(-24, Math.min(24, value))));
-  specimen.toggleAttribute('data-turned', angleInput.valueAsNumber !== 0);
-  specimen.style.setProperty('--hand-angle', angleInput.value + 'deg');
+  rotation = Math.round(Math.max(-24, Math.min(24, value)));
+  specimen.toggleAttribute('data-turned', rotation !== 0);
+  specimen.style.setProperty('--hand-angle', rotation + 'deg');
 }
-angleInput.addEventListener('input', () => rotate(angleInput.valueAsNumber));
+specimen.addEventListener('keydown', event => {
+  if (!['ArrowRight', 'ArrowLeft', 'Home'].includes(event.key)) return;
+  event.preventDefault();
+  rotate(event.key === 'Home' ? 0 : rotation + (event.key === 'ArrowRight' ? 4 : -4));
+});
 specimen.addEventListener('pointerdown', (event) => {
   if (event.button !== 0 || !event.isPrimary) return;
-  drag = { id: event.pointerId, start: event.clientX, angle: angleInput.valueAsNumber };
+  drag = { id: event.pointerId, start: event.clientX, angle: rotation };
   specimen.setPointerCapture(event.pointerId);
 });
 specimen.addEventListener('pointermove', (event) => {
@@ -86,6 +92,66 @@ reset.addEventListener('click', () => {
   decision.querySelector('button').focus({ preventScroll: true });
 });
 
+const proofCases = {
+  match: { reading: 'X-2', caption: '材料完整，两行型号均可辨认。', verdict: 'pass',
+    reason: '证明第 1 页列出 A / X-1 和 B / X-2，与申报逐项一致。这份完整证明支持通过。' },
+  obscured: { reading: '不可辨认', caption: 'B 的型号栏被墨迹遮挡，组件编号仍然可读。', verdict: 'ambiguous',
+    reason: '可以确认有组件 B，但型号被遮挡。证据不足以证实一致或错配，需要一份能读清 B 型号的证明。' },
+  changed: { reading: 'X-7', caption: 'B 的型号栏完整可读，末位数字为 7。', verdict: 'reject',
+    reason: '申报的 B 型号为 X-2，证明第 1 页第 2 行明确写作 X-7。已确认的错配可以作为驳回依据。' },
+};
+const verdictLabels = { pass: '通过', reject: '驳回', ambiguous: '不确定' };
+const proof = document.querySelector('.proof-desk');
+let proofKey = 'match';
+function selectButton(group, selected) {
+  for (const button of group.querySelectorAll('button')) button.setAttribute('aria-pressed', String(button === selected));
+}
+proof.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.dataset.proof) {
+    proofKey = button.dataset.proof;
+    const sample = proofCases[proofKey];
+    selectButton(button.closest('fieldset'), button);
+    selectButton(proof.querySelector('.verdict-choices'), null);
+    proof.dataset.sample = proofKey;
+    document.getElementById('proof-reading').textContent = sample.reading;
+    document.getElementById('proof-caption').textContent = sample.caption;
+    document.getElementById('proof-result').textContent = '等待判读';
+    document.getElementById('proof-reason').textContent = '选一个结论，查看它与这份证明的对应关系。';
+  } else if (button.dataset.verdict) {
+    selectButton(button.closest('fieldset'), button);
+    const sample = proofCases[proofKey];
+    const chosen = button.dataset.verdict;
+    document.getElementById('proof-result').textContent = (chosen === sample.verdict ? '判断一致 · ' : '再看第 2 行 · 参考结论为') + verdictLabels[sample.verdict];
+    document.getElementById('proof-reason').textContent = sample.reason;
+  }
+});
+
+const replayEvents = {
+  request: { who: '模型 · 工具请求', code: 'tool_start', title: '请求读取包装证明',
+    body: '员工询问包装上的型号。模型选择读取这一轮的附件，工具请求指向证明文件的第 1 页。',
+    where: '员工会话 → 展开本轮工具记录', check: '核对附件名称和目标页码。请求发出后，还要查看授权和工具是否成功返回。' },
+  approval: { who: '员工 · 授权决定', code: 'approval_decision', title: '确认这次读取的范围',
+    body: '在「关键操作确认」下，这次附件读取会等待员工决定。允许后才开始读取；选择跳过则结束这次工具请求。',
+    where: '员工会话 → 待授权工具', check: '确认请求读取的是本次讨论的包装证明。可以在上一节试试允许和跳过两种结果。' },
+  ocr: { who: 'OCR 工具 · 取证', code: 'tool_end', title: '返回指定页的识别结果',
+    body: '图片或 PDF 的目标页送入 OCR。工具记录分别显示调用和返回状态，可展开查看本次处理的附件。',
+    where: '员工会话 → 工具记录 → OCR', check: '读取成功说明工具有结果。遇到模糊文字，回到附件预览比对原图，再决定是否补拍。' },
+  reply: { who: 'Agent · 本轮完成', code: 'finish', title: '带着原图复查回复',
+    body: 'Agent 用本轮取得的信息回答问题。可以回到附件查看原页，也可以从这一轮创建分支，继续追问无法确认的细节。',
+    where: '员工会话 → 本轮回复与附件预览', check: '这一轮演示只读取了证明。需要正式审核结论时，在商品审核中选择单元并执行审核。' },
+};
+const stops = document.querySelector('.replay-stops');
+stops.addEventListener('click', event => {
+  const button = event.target.closest('[data-event]');
+  if (!button) return;
+  selectButton(stops, button);
+  for (const [field, value] of Object.entries(replayEvents[button.dataset.event])) {
+    document.getElementById('event-' + field).textContent = value;
+  }
+});
+
 const branchPicker = document.querySelector('.branch-picker');
 branchPicker.addEventListener('click', event => {
   const choice = event.target.closest('[data-branch]');
@@ -97,6 +163,38 @@ branchPicker.addEventListener('click', event => {
 });
 
 const chapterLinks = [...document.querySelectorAll('.chapter-index a')];
+const productHeader = document.querySelector('.product-header');
+const chapterToggle = document.querySelector('.chapter-toggle');
+const chapterNav = document.getElementById('chapter-nav');
+const compactHeader = matchMedia('(max-width: 980px)');
+function setMenu(open) {
+  chapterToggle.hidden = !compactHeader.matches;
+  chapterToggle.setAttribute('aria-expanded', String(open));
+  chapterNav.hidden = compactHeader.matches && !open;
+}
+chapterToggle.addEventListener('click', () => setMenu(chapterNav.hidden));
+chapterNav.addEventListener('click', event => {
+  const link = event.target.closest('a');
+  if (!link || !compactHeader.matches) return;
+  setMenu(false);
+  const target = document.querySelector(link.hash);
+  target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && compactHeader.matches && !chapterNav.hidden) {
+    setMenu(false);
+    chapterToggle.focus();
+  }
+});
+document.addEventListener('pointerdown', event => {
+  if (!productHeader.contains(event.target) && compactHeader.matches && !chapterNav.hidden) setMenu(false);
+});
+productHeader.addEventListener('focusout', event => {
+  if (!productHeader.contains(event.relatedTarget) && compactHeader.matches) setMenu(false);
+});
+compactHeader.addEventListener('change', () => setMenu(false));
+setMenu(false);
 const chapters = chapterLinks.map(link => document.querySelector(link.hash));
 const steps = [...document.querySelectorAll('[data-scene]')];
 const scenes = [...document.querySelectorAll('.workflow-image img')];
@@ -112,6 +210,9 @@ function trackScroll() {
   const chapter = atEnd ? chapters.length - 1 : activeAt(chapters, Math.min(innerHeight * .36, 250));
   if (chapter !== chapterIndex) {
     chapterIndex = chapter;
+    const currentLabel = chapterLinks[chapter]?.textContent;
+    chapterToggle.firstElementChild.textContent = currentLabel ?? '目录';
+    chapterToggle.setAttribute('aria-label', currentLabel ? '产品目录，当前章节：' + currentLabel : '产品目录');
     chapterLinks.forEach((link, i) => {
       if (i === chapter) link.setAttribute('aria-current', 'location');
       else link.removeAttribute('aria-current');
