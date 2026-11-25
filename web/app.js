@@ -1,11 +1,11 @@
 import { dismissDrawer, installFileDrop, installMotion } from './motion.js';
-import { api, element, errorView, stateView } from './states.js';
+import { api, apiPath, element, errorView, refreshSession, stateView } from './states.js';
 import { installThemes } from './theme.js';
 import { installAccount } from './account.js';
 import { installReleases } from './releases.js';
 
 const $ = (id) => document.getElementById(id);
-const views = new Set(['overview', 'workflow', 'releases', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'profile', 'not-found']);
+const views = new Set(['overview', 'workflow', 'releases', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'employees', 'profile', 'not-found']);
 const labels = { running: '运行中', completed: '已完成', error: '执行错误', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '材料预检', 'preflight.finish': '预检结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.end': '模型调用', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
 const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
@@ -16,7 +16,7 @@ let sessionKey;
 let operator = false;
 let area = 'agent';
 let page = 'audit';
-const operationsPages = new Set(['overview', 'workflow', 'releases', 'rules', 'traces', 'logs']);
+const operationsPages = new Set(['overview', 'workflow', 'releases', 'rules', 'traces', 'logs', 'employees']);
 const inOperations = () => operator && area === 'operations';
 let tasks = [];
 let status;
@@ -230,7 +230,8 @@ function sourceImage(unit, materialId, caption, box, canExpand = true) {
   const figure = element('figure', '', 'figure');
   const frame = element('div', '', 'image-frame');
   const image = element('img', '', 'evidence-img');
-  const imageUrl = `/api/material?${qs({ unit, id: materialId })}`;
+  const imageUrl = apiPath(`/api/material?${qs({ unit, id: materialId })}`);
+  let retryAccess = true;
   image.alt = caption;
   image.loading = 'lazy';
   image.addEventListener('load', () => {
@@ -241,6 +242,14 @@ function sourceImage(unit, materialId, caption, box, canExpand = true) {
   image.addEventListener('error', async () => {
     let httpStatus;
     try { httpStatus = (await fetch(imageUrl, { method: 'HEAD' })).status; } catch { /* fallback */ }
+    if (httpStatus === 401 && retryAccess) {
+      retryAccess = false;
+      if (await refreshSession().catch(() => null)) {
+        image.removeAttribute('src');
+        image.src = imageUrl;
+        return;
+      }
+    }
     errorView(frame, Object.assign(new Error(httpStatus === 404 ? '所选材料或源页不存在。' : '未能读取源图。'), { status: httpStatus }), {
       compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand)),
     });
@@ -631,6 +640,26 @@ async function logs() {
       row.trace_id ? button(short(row.trace_id), () => traceDetail(row.trace_id)) : '—']), filtered
     ? { title: '没有符合筛选条件的日志', actions: [{ label: '清除筛选', run: () => resetFilters(['log-filter', 'log-level'], logs) }] }
     : { title: '暂无后台日志' }));
+}
+
+async function setEmployeeEnabled(control, row) {
+  busy(control, true);
+  try {
+    const updated = await api('/api/employees', { username: row.username, enabled: !row.enabled }, 'PATCH');
+    notify(updated.enabled ? '员工账号已恢复' : '员工账号已停用');
+    if (page === 'employees') await employees();
+  } catch (error) { notify(error.message, 'error'); }
+  finally { busy(control, false); }
+}
+async function employees() {
+  const query = $('employee-filter').value.trim();
+  await panel('employees-data', () => api(`/api/employees?${qs({ q: query })}`), (rows) => table($('employees-data'),
+    ['账号', '显示名称', '状态', '操作'], rows.map((row) => [
+      row.username, row.display_name,
+      element('span', row.enabled ? '正常' : '已停用', `pill ${row.enabled ? 'completed' : 'warn'}`),
+      button(row.enabled ? '停用' : '恢复', (event) => void setEmployeeEnabled(event.currentTarget, row), 'button small'),
+    ]), query ? { title: '没有匹配的员工', actions: [{ label: '清除搜索', run: () => resetFilters(['employee-filter'], employees) }] }
+      : { title: '暂无员工账号' }));
 }
 
 function field(form, label, name, type, value, max) {
@@ -1058,7 +1087,7 @@ function profilePage() {
   $(selected ? 'profile-settings-tab' : 'profile-info-tab').setAttribute('aria-current', 'page');
   if (selected) return settingsPage();
 }
-const handlers = { overview, workflow: workflowPage, releases: releasePage, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, profile: profilePage,
+const handlers = { overview, workflow: workflowPage, releases: releasePage, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage,
   'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
 const mobile = matchMedia('(max-width: 760px)');
 function menuState(open) {
@@ -1093,7 +1122,7 @@ function debounce(callback) {
   let queued;
   return () => { clearTimeout(queued); queued = setTimeout(callback, 170); };
 }
-for (const [id, callback] of [['log-filter', logs], ['trace-filter', filterTraces], ['history-filter', history], ['rule-filter', rulesPage]]) {
+for (const [id, callback] of [['log-filter', logs], ['trace-filter', filterTraces], ['history-filter', history], ['rule-filter', rulesPage], ['employee-filter', employees]]) {
   $(id).addEventListener('input', debounce(callback));
 }
 for (const control of traceStateButtons) control.addEventListener('click', () => setTraceState(control.dataset.traceState));

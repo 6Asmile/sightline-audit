@@ -1,4 +1,4 @@
-import { api, errorView, stateView } from './states.js';
+import { adminPortal, api, apiPath, errorView, refreshSession, stateView } from './states.js';
 
 export function installAccount(onReady) {
   const $ = (id) => document.getElementById(id);
@@ -13,6 +13,9 @@ export function installAccount(onReady) {
   const feedback = $('auth-feedback');
   const switcher = $('auth-switch');
   const switchLink = switcher.querySelector('a');
+  const otherPortal = $('auth-portal');
+  const invite = $('admin-invite');
+  const entry = adminPortal ? '/admin' : '';
   const profileFeedback = $('profile-feedback');
   const reload = $('auth-reload');
   const code = $('auth-code');
@@ -22,6 +25,12 @@ export function installAccount(onReady) {
   let submitting = false;
   let loadingCode = false;
   let checking;
+  loginForm.action = apiPath('/api/auth/login');
+  registerForm.action = apiPath('/api/auth/register');
+  invite.required = adminPortal;
+  invite.closest('.auth-field').hidden = !adminPortal;
+  otherPortal.href = adminPortal ? '/login' : '/admin/login';
+  otherPortal.textContent = adminPortal ? '员工登录' : '管理员登录';
 
   function showProfile(user) {
     $('profile-username').value = user.username;
@@ -30,6 +39,7 @@ export function installAccount(onReady) {
     $('avatar-initial').textContent = initial;
     $('profile-avatar').textContent = initial;
     $('profile-display').textContent = user.display_name;
+    $('profile-role').textContent = user.role === 'operator' ? '运营账号' : '员工账号';
   }
 
   function syncControls() {
@@ -87,12 +97,12 @@ export function installAccount(onReady) {
   }
 
   function showForm(register) {
-    title.textContent = register ? '注册账号' : '登录';
+    title.textContent = `${adminPortal ? '管理员' : '员工'}${register ? '注册' : '登录'}`;
     loginForm.hidden = register;
     registerForm.hidden = !register;
     switcher.querySelector('span').textContent = register ? '已有账号？' : '没有账号？';
-    switchLink.textContent = register ? '返回登录' : '注册账号';
-    switchLink.href = (register ? '/login' : '/register') + location.hash;
+    switchLink.textContent = register ? '返回登录' : adminPortal ? '邀请码注册' : '注册账号';
+    switchLink.href = entry + (register ? '/login' : '/register') + location.hash;
     switcher.hidden = false;
     if (register) {
       $('password-range').textContent = `${policy.min}–${policy.max} 个字符`;
@@ -108,17 +118,21 @@ export function installAccount(onReady) {
       stateView(feedback, 'loading', { compact: true, title: '正在连接 Agent' });
       try {
         const status = await api('/api/auth/status');
+        const user = status.user ?? await refreshSession();
         feedback.replaceChildren();
         feedback.removeAttribute('aria-busy');
-        if (status.user) {
-          if (location.pathname !== '/') history.replaceState(history.state, '', '/' + location.hash);
-          showProfile(status.user);
+        const home = entry || '/';
+        if (user) {
+          if (location.pathname !== home || (adminPortal && !location.hash)) {
+            history.replaceState(history.state, '', home + (location.hash || (adminPortal ? '#overview' : '')));
+          }
+          showProfile(user);
           screen.hidden = true;
           document.body.classList.remove('locked');
-          onReady(status.user);
+          onReady(user);
         } else {
           policy = status.registration_password;
-          showForm(location.pathname === '/register' || (location.pathname === '/' && !status.initialized));
+          showForm(location.pathname.endsWith('/register'));
         }
       } catch (error) { authError(error, check); }
       finally { checking = undefined; }
@@ -138,7 +152,8 @@ export function installAccount(onReady) {
       confirmation.reportValidity();
       return;
     }
-    return { password_confirm: confirmation.value, challenge_id: challenge, captcha: code.value };
+    return { password_confirm: confirmation.value, challenge_id: challenge, captcha: code.value,
+      ...(adminPortal ? { invite: invite.value.trim() } : {}) };
   }
 
   registerPassword.addEventListener('input', () => {
@@ -201,7 +216,7 @@ export function installAccount(onReady) {
   $('sign-out').addEventListener('click', async () => {
     const button = $('sign-out');
     button.disabled = true;
-    try { await api('/api/auth/logout', {}); location.reload(); }
+    try { await api('/api/auth/logout', {}); location.replace(entry + '/login'); }
     catch (error) { errorView(profileFeedback, error, { compact: true }); }
     finally { button.disabled = false; }
   });
@@ -210,6 +225,6 @@ export function installAccount(onReady) {
     document.body.classList.add('locked');
     location.reload();
   });
-  if (location.pathname === '/register') title.textContent = '注册账号';
+  title.textContent = `${adminPortal ? '管理员' : '员工'}${location.pathname.endsWith('/register') ? '注册' : '登录'}`;
   void check();
 }

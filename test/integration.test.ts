@@ -13,8 +13,10 @@ import { analyze } from '../src/sessions.ts';
 import { annotate, infer, iterate, evaluatePlugin } from '../src/operations.ts';
 import { packagePath, official, type Task } from '../src/protocol.ts';
 import { startWorkbench } from '../src/workbench.ts';
+import { WorkbenchAuth } from '../src/auth.ts';
+import { AuthSessions } from '../src/auth-sessions.ts';
 import { runAgent } from '../src/runtime.ts';
-import { authPayload, testCaptcha } from './auth-fixture.ts';
+import { adminPath, authPayload, testCaptcha } from './auth-fixture.ts';
 
 async function workspace(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'o2-integration-'));
@@ -154,17 +156,22 @@ test('analysis resumes a Pi transcript and runtime can cancel an in-flight reque
   await assert.rejects(runAgent(cfg, { role: 'rule', system: 'testing', prompt: '检查不存在的模型', modelId: 'missing-fixture-model' }), { code: 'model_not_found' });
 });
 
-async function workbenchClient(url: string) {
+async function workbenchClient(url: string, data: string) {
   const credentials = { username: 'o2-test', password: 'test-fixture-password' };
-  const setup = await fetch(url + '/api/auth/setup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(await authPayload(url, '/api/auth/setup', credentials)) });
+  const registration = '/api/admin/auth/register';
+  const { invite } = await new WorkbenchAuth(data, '').issueOperatorInvite(credentials.username);
+  const setup = await fetch(url + registration, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(await authPayload(url, registration, { ...credentials, invite })) });
   assert.equal(setup.status, 201);
-  const cookieHeader = setup.headers.get('set-cookie')!;
-  assert.match(cookieHeader, /HttpOnly; SameSite=Strict/);
-  const cookie = cookieHeader.split(';')[0];
-  return { credentials, fetch(path: string, opts: RequestInit = {}) {
+  const cookieHeaders = setup.headers.getSetCookie();
+  assert.equal(cookieHeaders.length, 2);
+  const cookie = cookieHeaders[0].split(';')[0];
+  assert.match(cookieHeaders[0], /_operator_access=.*Path=\/api\/admin; Max-Age=900; HttpOnly; SameSite=Strict/);
+  assert.match(cookieHeaders[1], /_operator_refresh=.*Path=\/api\/admin\/auth; Max-Age=43200; HttpOnly; SameSite=Strict/);
+  return { credentials, cookie, fetch(path: string, opts: RequestInit = {}) {
     const headers = new Headers(opts.headers);
     headers.set('cookie', cookie);
-    return fetch(url + path, { ...opts, headers });
+    return fetch(url + adminPath(path), { ...opts, headers });
   } };
 }
 
@@ -178,7 +185,7 @@ test('local workbench serves status and denies a foreign Origin', async (t) => {
   assert.match(await (await fetch(app.url)).text(), /<title>O2 审核 Agent<\/title>/);
   assert.equal((await fetch(app.url + '/api/settings')).status, 401);
   assert.equal((await fetch(app.url + '/api/drafts')).status, 401);
-  const client = await workbenchClient(app.url);
+  const client = await workbenchClient(app.url, cfg.data);
   const status = await (await client.fetch('/api/status')).json();
   assert.equal(status.modelReady, true);
   assert.equal(status.taskCount, 64);
@@ -216,7 +223,7 @@ test('workbench settings keep secrets out of responses and save validated change
   cfg.model.key = undefined;
   const app = await startWorkbench(cfg, { settingsFile, port: 0, captchaCode: testCaptcha });
   t.after(async () => { app.close(); await app.closed; });
-  const client = await workbenchClient(app.url);
+  const client = await workbenchClient(app.url, cfg.data);
   const initial = await (await client.fetch('/api/settings')).json();
   assert.equal(initial.configured.PGPASSWORD, true);
   assert.equal(initial.values.PGPASSWORD, undefined);
@@ -250,13 +257,17 @@ test('login uses credentials, registration verifies its code and password policy
   t.after(async () => { app.close(); await app.closed; });
   const status = async () => (await (await fetch(app.url + '/api/auth/status')).json());
   const registration_password = { min: 8, max: 64 };
-  assert.deepEqual(await status(), { initialized: false, user: null, registration_password });
-  const client = await workbenchClient(app.url);
-  assert.deepEqual(await status(), { initialized: true, user: null, registration_password });
+  assert.deepEqual(await status(), { user: null, registration_password });
   const post = (path: string, fields: Record<string, unknown>) => fetch(app.url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(fields) });
   const submit = async (path: string, fields: Record<string, unknown>) => post(path, await authPayload(app.url, path, fields));
-  assert.equal((await submit('/api/auth/setup', client.credentials)).status, 409);
-  assert.equal((await submit('/api/auth/login', { ...client.credentials, password: 'incorrect-test-password' })).status, 401);
+  const initialEmployee = { username: 'initial-employee', password: 'temporary-employee-password', role: 'operator' };
+  const first = await submit('/api/auth/register', initialEmployee);
+  assert.equal(first.status, 201);
+  assert.equal((await first.json()).role, 'employee');
+  assert.equal((await submit('/api/admin/auth/register', { username: 'other-admin', password: 'test-password' })).status, 403);
+  const client = await workbenchClient(app.url, cfg.data);
+  assert.equal((await post('/api/auth/setup', client.credentials)).status, 404);
+  assert.equal((await post('/api/admin/auth/login', { ...client.credentials, password: 'incorrect-test-password' })).status, 401);
   assert.equal((await fetch(app.url + '/api/auth/challenge?mode=login')).status, 400);
   const challenge = await (await fetch(app.url + '/api/auth/challenge?mode=register')).json();
   assert.deepEqual(Object.keys(challenge).sort(), ['id', 'image']);
@@ -269,7 +280,10 @@ test('login uses credentials, registration verifies its code and password policy
   assert.equal((await replay.json()).code, 'captcha_expired');
   const wrongForm = await post('/api/auth/register', { ...client.credentials, password_confirm: client.credentials.password });
   assert.equal((await wrongForm.json()).code, 'captcha_expired');
-  const login = await post('/api/auth/login', client.credentials);
+  assert.equal((await post('/api/auth/login', client.credentials)).status, 401);
+  assert.equal((await post('/api/admin/auth/login', initialEmployee)).status, 401);
+  assert.equal((await fetch(app.url + '/api/status', { headers: { cookie: client.cookie } })).status, 401);
+  const login = await post('/api/admin/auth/login', client.credentials);
   assert.equal(login.status, 200);
   assert.equal((await login.json()).role, 'operator');
   const staffIdentity = { username: 'reviewer', password: '商品审核本机账号', display_name: '审核运营员工', role: 'operator' };
@@ -282,16 +296,98 @@ test('login uses credentials, registration verifies its code and password policy
   assert.equal(register.status, 201);
   assert.deepEqual(await register.json(), { username: 'reviewer', display_name: '审核运营员工', role: 'employee' });
   const staff = { cookie: register.headers.get('set-cookie')!.split(';')[0] };
-  for (const path of ['/api/status', '/api/settings', '/api/traces', '/api/logs', '/api/metrics', '/api/releases', '/api/workflow']) {
+  assert.equal((await fetch(app.url + '/api/admin/employees', { headers: staff })).status, 401);
+  const both = { cookie: `${staff.cookie}; ${client.cookie}` };
+  assert.equal((await (await fetch(app.url + '/api/auth/status', { headers: both })).json()).user.username, staffIdentity.username);
+  assert.equal((await (await fetch(app.url + '/api/admin/auth/status', { headers: both })).json()).user.username, client.credentials.username);
+  for (const path of ['/api/status', '/api/settings', '/api/traces', '/api/logs', '/api/metrics', '/api/releases', '/api/workflow', '/api/employees']) {
     assert.equal((await fetch(app.url + path, { headers: staff })).status, 403, path);
   }
   assert.equal((await fetch(app.url + '/api/tasks', { headers: staff })).status, 200);
-  assert.equal((await post('/api/auth/login', staffIdentity)).status, 200);
+  const secondLogin = await post('/api/auth/login', staffIdentity);
+  assert.equal(secondLogin.status, 200);
+  const secondStaff = { cookie: secondLogin.headers.get('set-cookie')!.split(';')[0] };
+  const employees = async (query = '') => (await client.fetch('/api/employees?q=' + encodeURIComponent(query))).json();
+  assert.deepEqual(await employees('运营员工'), [{ username: staffIdentity.username, display_name: staffIdentity.display_name, enabled: true }]);
+  assert.deepEqual(await employees('missing'), []);
+  const patch = (username: string, enabled: boolean, send = client.fetch) =>
+    send('/api/employees', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, enabled }) });
+  assert.equal((await patch(staffIdentity.username, false, (path, init) => fetch(app.url + path, { ...init, headers: { ...init?.headers, ...staff } }))).status, 403);
+  assert.equal((await patch(client.credentials.username, false)).status, 403);
+  assert.equal((await patch(staffIdentity.username, false)).status, 200);
+  assert.equal((await employees(staffIdentity.username))[0].enabled, false);
+  assert.equal((await fetch(app.url + '/api/tasks', { headers: staff })).status, 401);
+  const blocked = await post('/api/auth/login', staffIdentity);
+  assert.equal(blocked.status, 403);
+  assert.equal((await blocked.json()).code, 'account_disabled');
+  assert.equal((await patch(staffIdentity.username, true)).status, 200);
+  assert.equal((await fetch(app.url + '/api/tasks', { headers: secondStaff })).status, 401);
+  const restored = await post('/api/auth/login', staffIdentity);
+  assert.equal(restored.status, 200);
+  const restoredStaff = { cookie: restored.headers.get('set-cookie')!.split(';')[0] };
+  assert.equal((await new WorkbenchAuth(cfg.data, '').recoverOperator(staffIdentity.username)).role, 'operator');
+  assert.equal((await fetch(app.url + '/api/employees', { headers: restoredStaff })).status, 401);
+  assert.equal((await post('/api/auth/login', staffIdentity)).status, 401);
+  const recovered = await post('/api/admin/auth/login', staffIdentity);
+  assert.equal((await recovered.json()).role, 'operator');
+  assert.deepEqual(await employees(), [{ username: initialEmployee.username, display_name: initialEmployee.username, enabled: true }]);
   const profile = await client.fetch('/api/auth/profile', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ display_name: '审核员' }) });
   assert.deepEqual(await profile.json(), { username: client.credentials.username, display_name: '审核员', role: 'operator' });
-  const file = join(cfg.data, 'workbench-account.json');
+  const file = join(cfg.data, 'accounts', client.credentials.username + '.json');
   assert.equal((await stat(file)).mode & 0o777, 0o600);
   assert.ok(!(await readFile(file, 'utf8')).includes(client.credentials.password));
   assert.equal((await client.fetch('/api/auth/logout', { method: 'POST' })).status, 200);
   assert.equal((await client.fetch('/api/settings')).status, 401);
+});
+
+test('operator invites bind the account and refresh cookies rotate within their portal', async (t) => {
+  const { cfg } = await workspace(t);
+  const app = await startWorkbench(cfg, { port: 0, captchaCode: testCaptcha });
+  t.after(async () => { app.close(); await app.closed; });
+  const path = '/api/admin/auth/register';
+  const identity = { username: 'ops-account', password: 'temporary-operator-password' };
+  const { invite } = await new WorkbenchAuth(cfg.data, '').issueOperatorInvite(identity.username);
+  const submit = async (registration: typeof identity) => fetch(app.url + path, { method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(await authPayload(app.url, path, { ...registration, invite })) });
+  assert.equal((await submit({ ...identity, username: 'incorrect-account' })).status, 403);
+  const registered = await submit(identity);
+  assert.equal(registered.status, 201);
+  assert.equal((await submit(identity)).status, 409);
+  const values = (response: Response) => response.headers.getSetCookie().map((header) => header.split(';', 1)[0]);
+  const [access, refresh] = values(registered);
+  const post = (path: string, cookie: string) => fetch(app.url + path, { method: 'POST', headers: { cookie } });
+  const badge = (cookie: string) => fetch(app.url + '/api/admin/auth/status', { headers: { cookie } }).then((response) => response.json());
+  assert.equal((await post('/api/auth/refresh', refresh)).status, 401);
+  const rotated = await post('/api/admin/auth/refresh', refresh);
+  assert.equal(rotated.status, 200);
+  const [newAccess, newRefresh] = values(rotated);
+  assert.notEqual(newRefresh, refresh);
+  assert.equal((await badge(access)).user, null);
+  assert.equal((await badge(newAccess)).user.username, identity.username);
+  const replay = await post('/api/admin/auth/refresh', refresh);
+  assert.equal(replay.status, 401);
+  assert.equal((await replay.json()).code, 'refresh_reused');
+  assert.equal((await badge(newAccess)).user, null);
+  assert.equal((await post('/api/admin/auth/refresh', newRefresh)).status, 401);
+});
+
+test('access expires before refresh and logout revokes a session with only its refresh cookie', async () => {
+  let now = 0;
+  const sessions = new AuthSessions('test', () => now);
+  const identity = { username: 'employee', role: 'employee' as const, revision: '' };
+  const resolve = async () => identity;
+  const pair = (headers: string[]) => headers.map((header) => header.split(';', 1)[0]);
+  const [access, refresh] = pair(sessions.start(identity));
+  now = 15 * 60 * 1000;
+  assert.equal(await sessions.user(access, 'employee', resolve), undefined);
+  const next = await sessions.renew(refresh, 'employee', resolve);
+  const [newAccess, newRefresh] = pair(next.cookies);
+  assert.equal(await sessions.user(newAccess, 'employee', resolve), identity);
+  sessions.logout(newRefresh, 'employee');
+  assert.equal(await sessions.user(newAccess, 'employee', resolve), undefined);
+  await assert.rejects(sessions.renew(newRefresh, 'employee', resolve), { code: 'auth_required' });
+  const [, end] = pair(sessions.start(identity));
+  now += 12 * 60 * 60 * 1000;
+  await assert.rejects(sessions.renew(end, 'employee', resolve), { code: 'auth_required' });
 });

@@ -8,7 +8,7 @@ const definitions = {
   build: ['rules', 'config', 'out'], infer: ['input', 'artifacts', 'out'],
   annotate: ['input', 'targets', 'artifacts', 'out'], iterate: ['base', 'feedback', 'input', 'out'],
   evaluate: ['plugin', 'inputs', 'outputs', 'references', 'out'],
-  analyze: ['prompt'], tui: [], serve: [], doctor: [],
+  analyze: ['prompt'], tui: [], serve: [], doctor: [], 'recover-operator': ['username'], 'invite-operator': ['username'],
 } as const;
 
 async function main() {
@@ -73,6 +73,14 @@ async function main() {
         return { protocol: '1.3.1', provider: 'dashscope', api_key_configured: Boolean(cfg.model.key),
           package_configured: Boolean(cfg.pack), vision: cfg.model.vision, ocr: cfg.model.ocr, rule: cfg.model.rule,
           postgres: await databaseStatus() };
+      }
+      case 'recover-operator': {
+        const { WorkbenchAuth } = await import('./auth.ts');
+        return new WorkbenchAuth(cfg.data, '').recoverOperator(arg('username'));
+      }
+      case 'invite-operator': {
+        const { WorkbenchAuth } = await import('./auth.ts');
+        return new WorkbenchAuth(cfg.data, '').issueOperatorInvite(arg('username'));
       }
     }
   } finally {

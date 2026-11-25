@@ -40,9 +40,11 @@ cat "$KIT/01_规则包/基础规则版本.jsonl" \
 npm run web -- --input "$INPUT" --artifacts var/artifacts
 ```
 
-打开 [O2 审核 Agent](http://127.0.0.1:8787)，使用账号和密码登录，或从登录页下方进入注册。注册使用图形验证码。首个账号具有运营权限，之后注册的账号使用员工界面。运营账号可在顶部切换「Agent」与「运营」。Intel Mac 可通过 `npm run db:install` 和 `npm run db:start` 初始化项目数据库。也可在 `.env` 配置已运行的 PostgreSQL。
+打开 [员工登录](http://127.0.0.1:8787/login) 或 [管理员登录](http://127.0.0.1:8787/admin/login)。员工可在登录页下方注册，管理员在独立入口使用与账号绑定的一次性邀请码注册。两种注册均使用图形验证码。Intel Mac 可通过 `npm run db:install` 和 `npm run db:start` 初始化项目数据库。也可在 `.env` 配置已运行的 PostgreSQL。
 
 如需桌面入口，停止 Web 进程后运行 `npm run desktop -- --input "$INPUT" --artifacts var/artifacts`。
+
+在本机项目目录运行 `./run.sh invite-operator --username 管理员账号` 生成 15 分钟有效的一次性邀请码。运营账号可以在「运营管理 → 员工管理」搜索员工、停用和恢复账号。恢复后员工需重新登录。可以使用 `./run.sh recover-operator --username 员工账号` 为现有账号开通运营权限，之后使用原密码从管理员入口登录。
 
 ### 命令行
 

@@ -1,4 +1,4 @@
-import { api, element, errorView, stateView } from './states.js';
+import { api, apiPath, element, errorView, stateView } from './states.js';
 import { installFileDrop, installSwipeDismiss } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
@@ -9,7 +9,7 @@ const ratio = (metric) => Number.isFinite(metric) ? `${(metric * 100).toFixed(1)
 const short = (id) => id.slice(0, 12);
 const link = (label, href, className = 'button') => {
   const item = element('a', label, className);
-  item.href = href;
+  item.href = apiPath(href);
   return item;
 };
 
@@ -172,7 +172,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     data.setAttribute('aria-busy', 'false');
     data.replaceChildren(strip, meta, counts, changes);
     const download = $('download-comparison');
-    download.href = `/api/releases/report/${report.id}?download=1`;
+    download.href = apiPath(`/api/releases/report/${report.id}?download=1`);
     download.hidden = false;
   }
 

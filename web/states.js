@@ -5,18 +5,41 @@ export function element(tag, content = '', className = '') {
   return node;
 }
 
-export async function api(path, body, method = body ? 'POST' : 'GET', format = 'json') {
+export const adminPortal = /^\/admin(?:\/|$)/.test(location.pathname);
+export const apiPath = (path) => adminPortal && path.startsWith('/api/') ? '/api/admin/' + path.slice(5) : path;
+const sessionEndpoint = /^\/api\/auth\/(?:status|login|register|logout|refresh|challenge)(?:[/?]|$)/;
+let pendingRefresh;
+
+export function refreshSession() {
+  if (!pendingRefresh) {
+    const renew = async () => {
+      const current = await api('/api/auth/status');
+      if (current.user) return current.user;
+      try { return await api('/api/auth/refresh', undefined, 'POST'); }
+      catch (error) { if (error.status === 401) return null; throw error; }
+    };
+    const key = `o2-refresh:${adminPortal ? 'admin' : 'employee'}`;
+    pendingRefresh = (navigator.locks ? navigator.locks.request(key, renew) : renew())
+      .finally(() => { pendingRefresh = undefined; });
+  }
+  return pendingRefresh;
+}
+
+export async function api(path, body, method = body ? 'POST' : 'GET', format = 'json', retry = true) {
   let response;
   const signal = method === 'GET' ? AbortSignal.timeout(12000) : undefined;
   try {
-    response = await fetch(path, { method, signal, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+    response = await fetch(apiPath(path), { method, signal, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
   } catch {
     if (signal?.aborted) throw Object.assign(new Error('读取超时，请重新加载。'), { code: 'request_timeout' });
     throw Object.assign(new Error('无法连接 Agent，请检查本地服务。'), { code: 'network_unavailable' });
   }
   if (response.ok && format === 'blob') return response.blob();
   const data = await response.json().catch(() => undefined);
-  if (data?.code === 'auth_required') window.dispatchEvent(new Event('workbench:sign-in-required'));
+  if (data?.code === 'auth_required' && !sessionEndpoint.test(path)) {
+    if (retry && await refreshSession()) return api(path, body, method, format, false);
+    window.dispatchEvent(new Event('workbench:sign-in-required'));
+  }
   if (data === undefined && signal?.aborted) throw Object.assign(new Error('读取超时，请重新加载。'), { code: 'request_timeout' });
   if (!response.ok || data === undefined) {
     throw Object.assign(new Error(data?.message || (response.status === 404 ? '这条记录可能已移除，或从未创建。' : 'Agent 返回了无法读取的响应。')), {

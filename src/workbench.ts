@@ -18,6 +18,7 @@ import { Releases } from './releases.ts';
 import { jsonl } from './protocol.ts';
 
 type WebOptions = { input?: string; artifacts?: string; signal?: AbortSignal; port?: number; settingsFile?: string; captchaCode?: () => string };
+
 async function requestBody(request: IncomingMessage, maxBytes = 128 * 1024) {
   if (request.headers['content-type']?.split(';')[0] !== 'application/json') throw new AuditError('bad_request', '请求必须使用 JSON');
   const chunks: Buffer[] = [];
@@ -42,7 +43,7 @@ function json(response: ServerResponse, status: number, data: unknown) {
 }
 
 const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const operatorSections = new Set(['status', 'settings', 'releases', 'workflow', 'predictions', 'drafts', 'metrics', 'logs', 'traces', 'rules', 'preflight']);
+const operatorSections = new Set(['status', 'settings', 'releases', 'workflow', 'predictions', 'drafts', 'metrics', 'logs', 'traces', 'rules', 'preflight', 'employees']);
 
 function draftInput(payload: Record<string, unknown>): RuleDraft {
   const title = typeof payload.title === 'string' ? payload.title.trim() : '';
@@ -80,6 +81,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/', entry],
     ['/login', entry],
     ['/register', entry],
+    ['/admin', entry],
+    ['/admin/login', entry],
+    ['/admin/register', entry],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/app.css', ['app.css', 'text/css; charset=utf-8']],
     ['/motion.js', ['motion.js', 'text/javascript; charset=utf-8']],
@@ -117,11 +121,12 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return json(response, 403, { code: 'origin_denied', message: '仅允许本机 Agent 访问' });
       }
       const address = new URL(request.url ?? '/', `http://${host}`);
-      const path = address.pathname;
+      const portal = address.pathname.startsWith('/api/admin/') ? 'operator' : 'employee';
+      const path = portal === 'operator' ? '/api/' + address.pathname.slice('/api/admin/'.length) : address.pathname;
       const query = (address.searchParams.get('q') ?? '').trim().slice(0, 128);
       operation = path.startsWith('/api/') ? path.split('/').slice(1, 3).join('.') : operation;
       if (request.method === 'GET' || request.method === 'HEAD') {
-        const asset = files.get(path);
+        const asset = files.get(address.pathname);
         if (asset) {
           const data = await readFile(join(projectDir, 'web', asset[0]));
           response.writeHead(200, { 'content-type': asset[1], 'content-length': data.length });
@@ -130,37 +135,50 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       const cookie = request.headers.cookie;
       if (path === '/api/auth/status' && request.method === 'GET') {
-        return json(response, 200, { ...await auth.status(cookie), registration_password: registrationPassword });
+        return json(response, 200, { ...await auth.status(cookie, portal), registration_password: registrationPassword });
       }
       if (path === '/api/auth/challenge' && request.method === 'GET') {
-        return json(response, 200, auth.issue(address.searchParams.get('mode')));
+        return json(response, 200, auth.issue(address.searchParams.get('mode'), portal));
       }
       if (path === '/api/auth/challenge/image' && request.method === 'GET') {
-        const image = auth.image(address.searchParams.get('id') ?? '');
+        const image = auth.image(address.searchParams.get('id') ?? '', portal);
         if (!image) return json(response, 404, { code: 'captcha_expired', message: '验证码已失效。' });
         response.writeHead(200, { 'content-type': 'image/png', 'content-length': image.length });
         return response.end(image);
       }
-      if (request.method === 'POST' && ['/api/auth/setup', '/api/auth/register', '/api/auth/login'].includes(path)) {
+      if (request.method === 'POST' && ['/api/auth/register', '/api/auth/login'].includes(path)) {
         const credentials = await requestBody(request);
         const login = path.endsWith('/login');
-        const result = login ? await auth.login(credentials) : await auth.register(credentials, path.endsWith('/setup'));
-        response.setHeader('set-cookie', result.cookie);
+        const result = login ? await auth.login(credentials, portal, cookie) : await auth.register(credentials, portal, cookie);
+        response.setHeader('set-cookie', result.cookies);
         return json(response, login ? 200 : 201, result.user);
       }
+      if (path === '/api/auth/refresh' && request.method === 'POST') {
+        const result = await auth.refresh(cookie, portal);
+        response.setHeader('set-cookie', result.cookies);
+        return json(response, 200, result.user);
+      }
+      if (path === '/api/auth/logout' && request.method === 'POST') {
+        response.setHeader('set-cookie', auth.logout(cookie, portal));
+        return json(response, 200, { signed_out: true });
+      }
+      if (path === '/api/auth/setup') return json(response, 404, { code: 'not_found', message: '请选择对应角色的注册入口。' });
       if (!path.startsWith('/api/')) return json(response, 404, { code: 'not_found', message: '找不到该入口' });
-      const { user } = await auth.status(cookie);
+      const { user } = await auth.status(cookie, portal);
       if (!user) return json(response, 401, { code: 'auth_required', message: '请登录 O2 审核 Agent。' });
       operator = user.role === 'operator';
       if (!operator && operatorSections.has(path.split('/')[2])) {
         return json(response, 403, { code: 'operator_required', message: '该入口需要运营权限。' });
       }
       if (request.method === 'PATCH' && path === '/api/auth/profile') {
-        return json(response, 200, await auth.update(cookie, await requestBody(request)));
+        return json(response, 200, await auth.update(cookie, portal, await requestBody(request)));
       }
-      if (request.method === 'POST' && path === '/api/auth/logout') {
-        response.setHeader('set-cookie', auth.logout(cookie));
-        return json(response, 200, { signed_out: true });
+      if (path === '/api/employees') {
+        if (request.method === 'GET') return json(response, 200, await auth.staff(query));
+        if (request.method === 'PATCH') {
+          const { username, enabled } = await requestBody(request);
+          return json(response, 200, await auth.updateStaff(username, enabled));
+        }
       }
       if (path === '/api/releases' || path.startsWith('/api/releases/')) {
         if (!releases) throw new AuditError('input_not_configured', '版本工作流需要审核输入和基线产物');
@@ -405,6 +423,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (response.headersSent) return response.destroy();
       const codes: Record<string, number> = { bad_request: 400, settings_conflict: 409, postgres_unavailable: 503, account_exists: 409,
         invalid_credentials: 401, captcha_expired: 400, captcha_incorrect: 400, auth_required: 401, auth_rate_limited: 429, release_conflict: 409, check_busy: 409,
+        account_disabled: 403, account_missing: 404, operator_protected: 403, invite_invalid: 403, refresh_reused: 401,
         artifact_version_missing: 404, candidate_missing: 404, report_missing: 404 };
       json(response, codes[failure.code] ?? 422,
         { code: failure.code, message: failure.message, trace_id: operator ? traceId : undefined });
