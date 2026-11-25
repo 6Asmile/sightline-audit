@@ -10,6 +10,17 @@ export function motionReduced() {
   return reduced.matches || document.documentElement.dataset.motion === 'reduced';
 }
 
+export function transitionView(update) {
+  if (motionReduced() || !document.startViewTransition) {
+    update();
+    return;
+  }
+  const transition = document.startViewTransition(update);
+  // A newer navigation or palette choice can skip the snapshot while the update still completes.
+  transition.ready.catch(() => {});
+  return transition;
+}
+
 export function installMotion() {
   const root = document.documentElement;
   for (const [name, duration] of Object.entries(motionTiming)) root.style.setProperty(`--motion-${name}`, `${duration}ms`);
@@ -38,36 +49,54 @@ export function installMotion() {
 
   for (const hero of reactive) {
     const tilts = hero.hasAttribute('data-tilt');
-    let pointerFrame = 0;
-    hero.addEventListener('pointermove', (event) => {
-      if (motionReduced() || !pointer.matches || pointerFrame) return;
-      pointerFrame = requestAnimationFrame(() => {
-        pointerFrame = 0;
-        if (motionReduced()) return;
-        const bounds = hero.getBoundingClientRect();
-        if (!bounds.width || !bounds.height) return;
-        const x = event.clientX - bounds.left;
-        const y = event.clientY - bounds.top;
-        const horizontal = x / bounds.width - .5;
-        const vertical = y / bounds.height - .5;
-        hero.style.setProperty('--light-x', `${x}px`);
-        hero.style.setProperty('--light-y', `${y}px`);
-        if (tilts) {
-          hero.style.setProperty('--tilt-x', `${vertical * -5}deg`);
-          hero.style.setProperty('--tilt-y', `${horizontal * 5}deg`);
-        } else {
-          hero.style.setProperty('--art-x', `${horizontal * 20}px`);
-          hero.style.setProperty('--art-y', `${vertical * 12}px`);
-        }
-        hero.dataset.pointer = 'inside';
-      });
-    });
-    hero.addEventListener('pointerleave', () => {
-      cancelAnimationFrame(pointerFrame);
-      pointerFrame = 0;
+    let frame = 0;
+    let last = 0;
+    let x, y, targetX, targetY, width, height;
+    function reset() {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      last = 0;
+      x = undefined;
       delete hero.dataset.pointer;
       for (const property of ['--art-x', '--art-y', '--tilt-x', '--tilt-y']) hero.style.removeProperty(property);
-    });
+    }
+    function follow(now) {
+      frame = 0;
+      if (motionReduced() || !pointer.matches || !hero.getClientRects().length) { reset(); return; }
+      // Follow the latest pointer position with the same response at different refresh rates.
+      const blend = 1 - Math.exp(-Math.max(1, now - last) / 95);
+      last = now;
+      x += (targetX - x) * blend;
+      y += (targetY - y) * blend;
+      const settled = Math.hypot(targetX - x, targetY - y) < .5;
+      if (settled) { x = targetX; y = targetY; }
+      const horizontal = x / width - .5;
+      const vertical = y / height - .5;
+      hero.style.setProperty('--light-x', x + 'px');
+      hero.style.setProperty('--light-y', y + 'px');
+      if (tilts) {
+        hero.style.setProperty('--tilt-x', (vertical * -5) + 'deg');
+        hero.style.setProperty('--tilt-y', (horizontal * 5) + 'deg');
+      } else {
+        hero.style.setProperty('--art-x', (horizontal * 20) + 'px');
+        hero.style.setProperty('--art-y', (vertical * 12) + 'px');
+      }
+      hero.dataset.pointer = 'inside';
+      if (!settled) frame = requestAnimationFrame(follow);
+    }
+    hero.addEventListener('pointermove', (event) => {
+      if (event.pointerType === 'touch' || motionReduced() || !pointer.matches) return;
+      const bounds = hero.getBoundingClientRect();
+      width = bounds.width;
+      height = bounds.height;
+      if (!width || !height) return;
+      targetX = event.clientX - bounds.left;
+      targetY = event.clientY - bounds.top;
+      if (x === undefined || !hero.dataset.pointer && !frame) { x = targetX; y = targetY; }
+      if (!frame) { last = performance.now(); frame = requestAnimationFrame(follow); }
+    }, { passive: true });
+    hero.addEventListener('pointerleave', reset);
+    hero.addEventListener('pointercancel', reset);
   }
 
   document.addEventListener('click', (event) => {

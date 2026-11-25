@@ -1,4 +1,4 @@
-import { motionReduced } from './motion.js';
+import { transitionView } from './motion.js';
 import { adminPortal } from './states.js';
 
 const paletteNames = { sky: '天蓝 · 白 · 热粉', midnight: '午夜黑 · 电蓝 · 橙', cobalt: '深蓝 · 白 · 粉',
@@ -32,7 +32,6 @@ export function installThemes(afterChange) {
     if (!Object.hasOwn(paletteNames, value)) return;
     const request = ++selection;
     try { localStorage.setItem(storageKey, value); } catch { /* preference applies for this page */ }
-    if (!motionReduced() && document.startViewTransition) document.startViewTransition(() => { if (request === selection) apply(value); });
-    else apply(value);
+    transitionView(() => { if (request === selection) apply(value); });
   });
 }

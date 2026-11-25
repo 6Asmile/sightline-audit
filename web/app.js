@@ -1,4 +1,4 @@
-import { dismissDialog, installFileDrop, installMotion, updateMetricValue } from './motion.js';
+import { dismissDialog, installFileDrop, installMotion, transitionView, updateMetricValue } from './motion.js';
 import { api, apiPath, element, errorView, refreshSession, stateView } from './states.js';
 import { installThemes } from './theme.js';
 import { installAccount } from './account.js';
@@ -1235,7 +1235,19 @@ function navigate(event) {
   });
   if (inOperations() && (previousArea !== area || !event)) void services();
 }
-window.addEventListener('hashchange', navigate);
+let routeTransition;
+window.addEventListener('hashchange', (event) => {
+  routeTransition?.skipTransition();
+  const target = location.hash.slice(1).split('?')[0];
+  if (!operator && page !== target && (page === 'chat' || target === 'chat') && !document.body.classList.contains('locked')) {
+    const destination = location.href;
+    const transition = transitionView(() => {
+      if (location.href === destination) navigate(event);
+    });
+    routeTransition = transition;
+    transition?.finished.finally(() => { if (routeTransition === transition) routeTransition = undefined; });
+  } else navigate(event);
+});
 installMotion();
 installThemes(drawTrend);
 stateView($('audit-result'), 'empty', { title: '尚未执行审核' });

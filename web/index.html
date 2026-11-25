@@ -11,10 +11,12 @@
 <body class="locked">
   <section class="auth-screen" id="auth-screen" aria-labelledby="auth-title">
     <button class="theme-toggle auth-theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button>
-    <div class="auth-stage">
-      <aside class="auth-story" data-tilt aria-labelledby="story-title">
-        <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span>商品审核 Agent</div>
+    <div class="auth-stage" data-tilt>
+      <div class="auth-photo-marker" aria-hidden="true">
         <div class="auth-evidence" aria-hidden="true"><i class="auth-evidence-box"></i><span>材料定位示意</span></div>
+      </div>
+      <aside class="auth-story" aria-labelledby="story-title">
+        <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span>商品审核 Agent</div>
         <div class="auth-story-copy"><h2 id="story-title">让每份材料<br>都有据可查。</h2><p>按指定版本核对商品材料，将审核结论定位到源文件和证据区域。</p></div>
         <a class="photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">服装包装实拍 · Ron Lach / Pexels</a>
       </aside>
@@ -86,6 +88,7 @@
   </section>
   <header class="topbar">
     <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><span></span><span></span></button>
+    <button type="button" class="icon-button chat-rail-toggle" id="chat-rail-toggle" aria-label="切换会话列表" title="切换会话列表" aria-controls="chat-rail" aria-expanded="false"><i class="chat-icon" data-glyph="sidebar" aria-hidden="true"></i></button>
     <a href="#audit" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a>
     <div class="top-right"><div id="area-switch" class="area-switch" role="group" aria-label="切换界面" hidden><a href="#audit" data-switch="agent">Agent</a><a href="#overview" data-switch="operations">运营管理</a></div><span id="overall-status" class="signal" data-tone="quiet">连接中</span><button id="theme-toggle" class="theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button><button id="refresh" class="button small" type="button">刷新</button><a id="profile-link" class="profile-link" href="#profile" aria-label="个人中心" title="个人中心"><span id="avatar-initial" aria-hidden="true"></span></a></div>
   </header>
@@ -165,15 +168,14 @@
       </aside>
       <div class="chat-conversation">
         <header class="chat-bar">
-          <button type="button" class="chat-action chat-rail-toggle" id="chat-rail-toggle" aria-label="切换会话列表" title="切换会话列表" aria-controls="chat-rail" aria-expanded="false"><i class="chat-icon" data-glyph="sidebar" aria-hidden="true"></i></button>
           <h1 id="chat-title">新会话</h1>
           <button type="button" class="chat-action chat-parent-action" id="chat-parent" title="返回原会话" aria-label="返回原会话" hidden>↰</button>
           <button type="button" class="chat-action chat-restore" id="chat-restore" title="恢复到当前会话" hidden>恢复归档</button>
           <span id="chat-runtime" class="chat-runtime" hidden></span>
-          <button id="chat-palette-toggle" class="chat-action chat-palette-toggle" type="button" popovertarget="theme-picker" aria-expanded="false" aria-controls="theme-picker" aria-label="Agent 配色"><i class="chat-swatch" aria-hidden="true"></i><span>配色</span></button>
         </header>
         <div class="chat-scroll" id="chat-scroll">
-          <div class="chat-empty" id="chat-empty" data-reactive>
+          <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
+          <div class="chat-empty" id="chat-empty" data-reactive hidden>
             <h2>想从哪一步开始？</h2>
             <p class="chat-empty-help">有审核单元就先找材料。有自己的文件，可以直接添加。</p>
             <div class="chat-starters" aria-label="开始对话">

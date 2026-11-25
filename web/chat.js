@@ -47,6 +47,7 @@ export function installChat() {
   const mode = $('chat-mode');
   const model = $('chat-model');
   const scroll = $('chat-scroll');
+  const loadStatus = $('chat-load-status');
   const conversation = layout.querySelector('.chat-conversation');
   const menu = $('chat-thread-menu');
   const railToggle = $('chat-rail-toggle');
@@ -106,7 +107,7 @@ export function installChat() {
   function controls() {
     const active = running();
     const files = draft().files;
-    $('chat-send').disabled = sending || files.some((file) => !file.id) || active || !(prompt.value.trim() || files.length);
+    $('chat-send').disabled = !loadStatus.hidden || sending || files.some((file) => !file.id) || active || !(prompt.value.trim() || files.length);
     $('chat-send').hidden = active;
     $('chat-cancel').hidden = !active;
     $('chat-parent').hidden = !selected?.fork_id;
@@ -185,6 +186,7 @@ export function installChat() {
 
   function renderRail(opening) {
     const list = $('chat-threads');
+    const today = new Date().toDateString();
     const term = search.value.trim().toLocaleLowerCase();
     const inGroup = sessions.filter((session) => Boolean(session.archived_at) === archiveView);
     const matching = term ? inGroup.filter(({ title }) => title.toLocaleLowerCase().includes(term)) : inGroup;
@@ -205,6 +207,7 @@ export function installChat() {
     function thread(session, depth = 0) {
       const item = element('li', '', 'chat-thread-item');
       const line = element('div', '', 'chat-thread-line');
+      line.id = 'chat-row-' + session.id;
       const children = groups.get(session.id) ?? [];
       line.style.setProperty('--depth', Math.min(depth, 4));
       line.dataset.active = String(session.id === selected?.id);
@@ -224,12 +227,16 @@ export function installChat() {
         line.append(toggle);
       } else {
         const stem = element('span', session.pinned_at && !archiveView ? '◆' : session.fork_id ? '↳' : '', 'chat-thread-stem');
+        if (!stem.textContent) stem.classList.add('chat-thread-icon');
         stem.setAttribute('aria-hidden', 'true');
         line.append(stem);
       }
       const row = button('', () => void select(session.id), 'chat-thread');
       row.title = session.title + ' · ' + stamp(session.updated_at, day);
-      row.append(element('strong', session.title));
+      const updated = new Date(session.updated_at);
+      const when = element('time', (updated.toDateString() === today ? '今天' : day.format(updated)) + ' ' + time.format(updated));
+      when.dateTime = session.updated_at;
+      row.append(element('strong', session.title), when);
       if (line.dataset.active === 'true') row.setAttribute('aria-current', 'true');
       const actions = button('⋯', () => openThreadMenu(session, actions), 'chat-action chat-thread-more');
       actions.setAttribute('aria-haspopup', 'dialog');
@@ -526,7 +533,7 @@ export function installChat() {
 
   function render() {
     if (!shown) return;
-    $('chat-empty').hidden = turns.length > 0;
+    $('chat-empty').hidden = !loadStatus.hidden || turns.length > 0;
     const target = $('chat-messages');
     const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 120;
     const first = !target.childElementCount;
@@ -589,11 +596,12 @@ export function installChat() {
     const request = ++detailRequest;
     const detail = await api(endpoint(id));
     if (expected !== ticket || request !== detailRequest || selected?.id !== id || !shown) return;
-    const rename = selected.title !== detail.session.title;
+    const changed = selected.title !== detail.session.title || selected.updated_at !== detail.session.updated_at;
+    loadStatus.hidden = true;
     selected = detail.session;
     turns = detail.turns;
     approvals = detail.approvals;
-    if (rename) void loadList().catch(() => {});
+    if (changed) void loadList().catch(() => {});
     render();
   }
 
@@ -603,7 +611,13 @@ export function installChat() {
     const same = ticket;
     clearTimeout(refresh);
     try { await fetchDetail(id, same); }
-    catch (error) { if (same === ticket) message(error.message, 'error'); }
+    catch (error) {
+      if (shown && same === ticket) {
+        loadStatus.hidden = true;
+        controls();
+        message(error.message, 'error');
+      }
+    }
     finally {
       if (shown && same === ticket && running()) {
         clearTimeout(refresh);
@@ -615,7 +629,9 @@ export function installChat() {
   async function select(id) {
     const next = sessions.find((item) => item.id === id);
     if (!next) return;
-    ticket += 1;
+    const focusedRow = document.activeElement?.matches('.chat-thread');
+    const expected = ++ticket;
+    loadStatus.hidden = false;
     clearTimeout(refresh);
     selected = next;
     sessionStorage.setItem(sessionKey, id);
@@ -630,10 +646,23 @@ export function installChat() {
     message();
     if (mobile.matches) setRail(false);
     composerFiles();
-    renderRail();
+    const nextRow = document.getElementById('chat-row-' + id);
+    if (nextRow) {
+      const previous = layout.querySelector('.chat-thread-line[data-active=true]');
+      if (previous) {
+        previous.dataset.active = 'false';
+        previous.querySelector('.chat-thread').removeAttribute('aria-current');
+      }
+      nextRow.dataset.active = 'true';
+      nextRow.querySelector('.chat-thread').setAttribute('aria-current', 'true');
+    } else renderRail();
     render();
+    if (focusedRow) {
+      const focusTarget = mobile.matches ? railToggle : layout.querySelector('.chat-thread[aria-current]');
+      focusTarget?.focus({ preventScroll: true });
+    }
     await poll();
-    scroll.scrollTop = scroll.scrollHeight;
+    if (expected === ticket) scroll.scrollTop = scroll.scrollHeight;
   }
 
   async function ensure() {
