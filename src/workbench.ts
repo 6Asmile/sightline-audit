@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { dirname, join } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { AuditError, projectDir, type Config } from './config.ts';
 import { loadArtifacts } from './artifacts.ts';
 import { auditInputs } from './operations.ts';
@@ -183,9 +183,21 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (request.method === 'GET' || request.method === 'HEAD') {
         const asset = files.get(address.pathname);
         if (asset) {
-          const data = await readFile(join(projectDir, 'web', asset[0]));
-          response.writeHead(200, { 'content-type': asset[1], 'content-length': data.length });
-          return response.end(request.method === 'HEAD' ? undefined : data);
+          const file = await open(join(projectDir, 'web', asset[0]), 'r');
+          try {
+            const stat = await file.stat({ bigint: true });
+            const etag = '"' + stat.mtimeNs + '-' + stat.size + '"';
+            response.setHeader('etag', etag);
+            if (request.headers['if-none-match'] === etag) {
+              response.writeHead(304);
+              return response.end();
+            }
+            const body = request.method === 'HEAD' ? undefined : await file.readFile();
+            response.writeHead(200, { 'content-type': asset[1], 'content-length': body?.length ?? Number(stat.size) });
+            return response.end(body);
+          } finally {
+            await file.close();
+          }
         }
       }
       const cookie = request.headers.cookie;

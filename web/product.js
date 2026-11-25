@@ -1,42 +1,396 @@
 import { installMotion, motionReduced } from './motion.js';
-import { storedPalette } from './theme.js';
+import { storedPalette, installThemes } from './theme.js';
+
+// A machined annulus and a swept numeral share a small indexed mesh.
+function makeEmblem() {
+  const points = [],
+    indices = [];
+  function grid(rows, columns, sample) {
+    const start = points.length / 7;
+    for (let row = 0; row <= rows; row++) {
+      for (let col = 0; col <= columns; col++) {
+        points.push(...sample(row, col));
+        if (row < rows && col < columns) {
+          const i = start + row * (columns + 1) + col;
+          indices.push(i, i + 1, i + columns + 1, i + 1, i + columns + 2, i + columns + 1);
+        }
+      }
+    }
+  }
+  const profile = [
+    [0.77, -0.13],
+    [0.8, -0.1],
+    [0.81, -0.065],
+    [0.81, 0.085],
+    [0.803, 0.12],
+    [0.779, 0.15],
+    [0.752, 0.161],
+    [0.475, 0.161],
+    [0.453, 0.153],
+    [0.434, 0.13],
+    [0.425, 0.098],
+    [0.425, -0.074],
+    [0.437, -0.112],
+    [0.464, -0.14],
+    [0.747, -0.14],
+    [0.77, -0.13],
+  ];
+  grid(profile.length - 1, 120, (i, j) => {
+    const a = (j / 120) * Math.PI * 2,
+      c = Math.cos(a),
+      s = Math.sin(a);
+    const before = profile[(i + profile.length - 2) % (profile.length - 1)],
+      after = profile[(i + 1) % (profile.length - 1)];
+    const dr = after[0] - before[0],
+      dz = after[1] - before[1],
+      len = Math.hypot(dr, dz);
+    const [r, z] = profile[i];
+    return [r * c - 0.1, r * s * 1.09 + 0.04, z, (c * dz) / len, (s * dz) / len, -dr / len, 0];
+  });
+  const path = [];
+  function curve(a, b, c, d) {
+    for (let i = path.length ? 1 : 0; i <= 18; i++) {
+      const t = i / 18,
+        u = 1 - t;
+      path.push(a.map((v, k) => u * u * u * v + 3 * u * u * t * b[k] + 3 * u * t * t * c[k] + t * t * t * d[k]));
+    }
+  }
+  curve([0.43, -0.34], [0.46, -0.1], [0.84, -0.13], [0.84, -0.35]);
+  curve([0.84, -0.35], [0.84, -0.48], [0.53, -0.63], [0.46, -0.73]);
+  curve([0.46, -0.73], [0.6, -0.73], [0.78, -0.73], [0.91, -0.73]);
+  grid(path.length - 1, 16, (i, j) => {
+    const before = path[Math.max(0, i - 1)],
+      after = path[Math.min(path.length - 1, i + 1)];
+    const dx = after[0] - before[0],
+      dy = after[1] - before[1],
+      len = Math.hypot(dx, dy),
+      a = (j / 16) * Math.PI * 2;
+    const nx = (-dy / len) * Math.cos(a),
+      ny = (dx / len) * Math.cos(a),
+      nz = Math.sin(a);
+    return [path[i][0] + nx * 0.065, path[i][1] + ny * 0.065, 0.245 + nz * 0.075, nx, ny, nz, 1];
+  });
+  return { points: new Float32Array(points), indices: new Uint16Array(indices) };
+}
+
+const vertex = `
+attribute vec3 position, normal;
+attribute float part;
+uniform vec2 angle, size;
+varying vec3 n, p;
+varying float piece;
+void main() {
+  float cy=cos(angle.x), sy=sin(angle.x), cx=cos(angle.y), sx=sin(angle.y);
+  mat3 ry=mat3(cy,0.,-sy,0.,1.,0.,sy,0.,cy);
+  mat3 rx=mat3(1.,0.,0.,0.,cx,sx,0.,-sx,cx);
+  float roll=-.16;
+  mat3 rz=mat3(cos(roll),sin(roll),0.,-sin(roll),cos(roll),0.,0.,0.,1.);
+  mat3 rotation=rz*rx*ry;
+  n=rotation*normal; p=rotation*position; piece=part;
+  float perspective=3.4-p.z;
+  gl_Position=vec4(p.x*3.13*size.y/size.x,p.y*3.13,-p.z,perspective);
+}`;
+const fragment = `
+precision mediump float;
+varying vec3 n,p;
+varying float piece;
+uniform vec3 tint, accent;
+uniform float finish;
+void main() {
+  vec3 N=normalize(n), V=normalize(vec3(0.,0.,3.4)-p);
+  vec3 r=reflect(-V,N);
+  float sweep=dot(r,normalize(vec3(-.55,.82,.20)))+.065*p.x;
+  float softbox=smoothstep(-.23,-.13,sweep)*(1.-smoothstep(.14,.24,sweep));
+  float strip=pow(max(0.,1.-abs(sweep-.42)*12.),2.);
+  float floorLight=smoothstep(.30,.94,-r.y);
+  float rim=pow(1.-max(0.,dot(V,N)),2.5);
+  vec3 metal=mix(vec3(.72,.77,.88),accent,.27+piece*.46);
+  if(finish>.5 && finish<1.5) metal=mix(vec3(.94,.90,.85),accent,piece*.45);
+  if(finish>1.5) metal=mix(vec3(.28,.33,.42),accent,.20+piece*.56);
+  float brush=.009*sin(670.*p.y+13.*sin(p.x*30.));
+  vec3 color=metal*(.21+.58*floorLight+.42*rim)+softbox*mix(metal,vec3(1.),.75)*.78+
+    strip*.83+(.2+.65*rim)*tint*(1.-softbox)*.38+brush;
+  color+=.18*pow(max(0.,dot(N,normalize(vec3(-.4,.7,1.)))),10.);
+  gl_FragColor=vec4(color,1.);
+}`;
+
+function metalRenderer(canvas) {
+  const gl = canvas.getContext('webgl', { alpha: true, antialias: true, powerPreference: 'low-power' });
+  if (!gl) return null;
+  function shader(kind, text) {
+    const sh = gl.createShader(kind);
+    gl.shaderSource(sh, text);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error('Emblem shader could not compile');
+    return sh;
+  }
+  const program = gl.createProgram();
+  for (const [kind, source] of [
+    [gl.VERTEX_SHADER, vertex],
+    [gl.FRAGMENT_SHADER, fragment],
+  ]) {
+    const sh = shader(kind, source);
+    gl.attachShader(program, sh);
+    gl.deleteShader(sh);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+  gl.useProgram(program);
+  const mesh = makeEmblem();
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, mesh.points, gl.STATIC_DRAW);
+  for (const [name, length, offset] of [
+    ['position', 3, 0],
+    ['normal', 3, 12],
+    ['part', 1, 24],
+  ]) {
+    const index = gl.getAttribLocation(program, name);
+    gl.enableVertexAttribArray(index);
+    gl.vertexAttribPointer(index, length, gl.FLOAT, false, 28, offset);
+  }
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+  gl.enable(gl.DEPTH_TEST);
+  const u = Object.fromEntries(
+    ['angle', 'size', 'tint', 'accent', 'finish'].map((name) => [name, gl.getUniformLocation(program, name)]),
+  );
+  return (x, y, material, colors) => {
+    const dpr = Math.min(devicePixelRatio, 1.65),
+      w = Math.max(1, Math.round(canvas.clientWidth * dpr)),
+      h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    gl.viewport(0, 0, w, h);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.uniform2f(u.angle, x, y);
+    gl.uniform2f(u.size, w, h);
+    gl.uniform1f(u.finish, material);
+    gl.uniform3fv(u.tint, colors[0]);
+    gl.uniform3fv(u.accent, colors[1]);
+    gl.drawElements(gl.TRIANGLES, mesh.indices.length, gl.UNSIGNED_SHORT, 0);
+  };
+}
+
+const studio = document.getElementById('studio');
+const choices = [...studio.querySelectorAll('[data-panel]')];
+function revealPanel(id) {
+  const current = choices.find((button) => button.dataset.panel === id);
+  if (!current) return false;
+  for (const choice of choices) {
+    const selected = choice === current;
+    choice.setAttribute('aria-pressed', String(selected));
+    document.getElementById(choice.dataset.panel).hidden = !selected;
+  }
+  return true;
+}
+function installPanels() {
+  const select = (button) => {
+    revealPanel(button.dataset.panel);
+    history.replaceState(history.state, '', '#' + button.dataset.panel);
+  };
+  for (const [i, button] of choices.entries()) {
+    button.addEventListener('click', () => select(button));
+    button.addEventListener('keydown', (event) => {
+      const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+      if (!step) return;
+      event.preventDefault();
+      const next = choices[(i + step + choices.length) % choices.length];
+      select(next);
+      next.focus();
+    });
+  }
+  if (!revealPanel(location.hash.slice(1))) revealPanel(choices[0].dataset.panel);
+  window.addEventListener('hashchange', () => {
+    if (revealPanel(location.hash.slice(1))) studio.scrollIntoView({ behavior: 'instant' });
+  });
+}
+function installLight() {
+  const root = document.documentElement;
+  const fine = matchMedia('(hover:hover) and (pointer:fine)');
+  let frame = 0,
+    x = 0.53,
+    y = 0.44,
+    tx = x,
+    ty = y,
+    last = 0;
+  function draw(now) {
+    frame = 0;
+    if (motionReduced()) return;
+    const blend = 1 - Math.exp(-Math.min(150, now - last) / 95);
+    last = now;
+    x += (tx - x) * blend;
+    y += (ty - y) * blend;
+    root.style.setProperty('--beam-x', (x * 100).toFixed(2) + '%');
+    root.style.setProperty('--beam-y', (y * 100).toFixed(2) + '%');
+    if (Math.abs(tx - x) + Math.abs(ty - y) > 0.001) frame = requestAnimationFrame(draw);
+  }
+  document.addEventListener(
+    'pointermove',
+    (event) => {
+      if (event.pointerType === 'touch' || !fine.matches || motionReduced()) return;
+      tx = event.clientX / innerWidth;
+      ty = event.clientY / innerHeight;
+      if (!frame) {
+        last = performance.now();
+        frame = requestAnimationFrame(draw);
+      }
+    },
+    { passive: true },
+  );
+  let scrollFrame = 0;
+  function update() {
+    scrollFrame = 0;
+    root.style.setProperty(
+      '--page-phase',
+      motionReduced() ? '0' : (scrollY / Math.max(innerHeight, 1)).toFixed(3),
+    );
+  }
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (!scrollFrame) scrollFrame = requestAnimationFrame(update);
+    },
+    { passive: true },
+  );
+  update();
+}
+function installEmblem() {
+  const control = document.getElementById('emblem'),
+    canvas = control.querySelector('canvas');
+  let render;
+  function setup() {
+    try {
+      render = metalRenderer(canvas);
+    } catch {
+      render = null;
+    }
+    control.classList.toggle('has-metal', Boolean(render));
+  }
+  setup();
+  let x = -0.39,
+    y = 0.17,
+    tx = x,
+    ty = y,
+    travel = 0,
+    finish = 0,
+    frame = 0,
+    last = 0,
+    tracking,
+    dragged = false,
+    visible = true,
+    colors = [];
+  function palette() {
+    const style = getComputedStyle(document.documentElement);
+    colors = ['--palette-primary', '--palette-accent'].map((key) => {
+      const hex = style.getPropertyValue(key).trim().slice(1);
+      return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+    });
+    schedule();
+  }
+  function draw(now) {
+    frame = 0;
+    if (!visible || document.hidden) return;
+    const blend = motionReduced() ? 1 : 1 - Math.exp(-Math.min(150, Math.max(1, now - last)) / 65);
+    last = now;
+    const goal = tx + (motionReduced() ? 0 : travel * 0.94);
+    x += (goal - x) * blend;
+    y += (ty - y) * blend;
+    if (render) render(x, y, finish, colors);
+    else {
+      control.style.setProperty('--rotate-x', y + 'rad');
+      control.style.setProperty('--rotate-y', x + 'rad');
+      control.dataset.finish = String(finish);
+    }
+    if (Math.abs(x - goal) + Math.abs(y - ty) > 0.0008) schedule();
+  }
+  function schedule() {
+    if (!frame && visible && !document.hidden) {
+      last ||= performance.now();
+      frame = requestAnimationFrame(draw);
+    }
+  }
+  new MutationObserver(palette).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme', 'data-motion'],
+  });
+  new ResizeObserver(schedule).observe(canvas);
+  new IntersectionObserver(([item]) => {
+    visible = item.isIntersecting;
+    if (visible) schedule();
+  }).observe(control);
+  canvas.addEventListener('webglcontextlost', (event) => {
+    event.preventDefault();
+    render = null;
+    control.classList.remove('has-metal');
+    schedule();
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    setup();
+    schedule();
+  });
+  document.addEventListener('visibilitychange', schedule);
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (visible) {
+        travel = Math.min(1, Math.max(0, scrollY / innerHeight));
+        schedule();
+      }
+    },
+    { passive: true },
+  );
+  control.addEventListener('pointerdown', (e) => {
+    if (!e.isPrimary || e.button !== 0) return;
+    dragged = false;
+    tracking = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x: tx, y: ty };
+    control.setPointerCapture(e.pointerId);
+  });
+  control.addEventListener('pointermove', (e) => {
+    if (tracking?.id !== e.pointerId) return;
+    const dx = e.clientX - tracking.sx,
+      dy = e.clientY - tracking.sy;
+    if (!dragged && Math.abs(dx) < 5 && Math.abs(dy) < 5) return;
+    dragged = true;
+    tx = tracking.x + dx * 0.011;
+    ty = Math.max(-0.92, Math.min(0.92, tracking.y + dy * 0.007));
+    schedule();
+  });
+  control.addEventListener('lostpointercapture', () => {
+    tracking = undefined;
+  });
+  control.addEventListener('click', (e) => {
+    if (!dragged || e.detail === 0) {
+      finish = (finish + 1) % 3;
+      schedule();
+    }
+    dragged = false;
+  });
+  control.addEventListener('keydown', (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(e.key)) return;
+    e.preventDefault();
+    tx = e.key === 'Home' ? -0.39 : tx + (e.key === 'ArrowRight' ? 0.22 : -0.22);
+    ty = 0.17;
+    schedule();
+  });
+  palette();
+}
+function installHome() {
+  installPanels();
+  installLight();
+  installEmblem();
+  const slider = document.getElementById('inspection-range');
+  slider.addEventListener('input', () => {
+    slider.parentElement.style.setProperty('--divide', slider.value + '%');
+    slider.setAttribute('aria-valuetext', '全景占 ' + slider.value + '%');
+  });
+}
 
 document.documentElement.dataset.theme = storedPalette();
 installMotion();
-
-const specimen = document.getElementById('specimen');
-const control = document.getElementById('specimen-control');
-control.hidden = false;
-control.addEventListener('click', () => {
-  const detail = specimen.dataset.detail !== 'true';
-  specimen.dataset.detail = String(detail);
-  control.setAttribute('aria-pressed', String(detail));
-  const action = detail ? '返回包装原图' : '放大纽扣区域';
-  control.setAttribute('aria-label', action);
-  document.getElementById('specimen-action').textContent = action;
-});
-
-let rotation = 0;
-let drag;
-function rotate(value) {
-  rotation = Math.round(Math.max(-42, Math.min(42, value)));
-  specimen.toggleAttribute('data-turned', rotation !== 0);
-  specimen.style.setProperty('--hand-angle', rotation + 'deg');
-}
-specimen.addEventListener('keydown', event => {
-  if (!['ArrowRight', 'ArrowLeft', 'Home'].includes(event.key)) return;
-  event.preventDefault();
-  rotate(event.key === 'Home' ? 0 : rotation + (event.key === 'ArrowRight' ? 4 : -4));
-});
-specimen.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || !event.isPrimary) return;
-  drag = { id: event.pointerId, start: event.clientX, angle: rotation };
-  specimen.setPointerCapture(event.pointerId);
-});
-specimen.addEventListener('pointermove', (event) => {
-  if (drag?.id === event.pointerId) rotate(drag.angle + (event.clientX - drag.start) / 3.2);
-});
-specimen.addEventListener('lostpointercapture', () => { drag = undefined; });
+installHome();
+installThemes(() => {});
 
 const picker = document.querySelector('.material-picker');
 const scale = document.getElementById('sample-scale');
@@ -185,41 +539,6 @@ faqIndex.addEventListener('click',event=>{
   for(const question of document.querySelectorAll('[data-topic]'))question.hidden=choice.dataset.faq!=='all' && question.dataset.topic!==choice.dataset.faq;
 });
 
-const runway=document.querySelector('.specimen-runway');
-const hero=runway.querySelector('.product-hero');
-const planes=hero.querySelector('.hero-frames');
-const wideScene=matchMedia('(min-width: 840px) and (min-height: 660px)');
-const frameText=[
-  '把包装原图摊开，先确认审的是哪件商品，再沿着引用找到支撑结论的那一处细节。',
-  '靠近纽扣与衣襟的连接处。保留原图位置，复核的人可以从同一区域重新观察。',
-  '照片能说明纽扣的位置。型号、材质与申报是否一致，还应核对标签和对应证明。',
-];
-let plane=-1;
-function setPlane(index){
-  if(plane===index)return;
-  plane=index;
-  hero.dataset.plane=String(index);
-  selectButton(planes,planes.children[index]);
-  document.getElementById('hero-reading').textContent=frameText[index];
-  document.getElementById('hero-line').textContent=['从一件商品，','找到纽扣，','位置可见，'][index];
-  document.getElementById('hero-emphasis').textContent=['读到证据。','看清连接处。','材质待核。'][index];
-}
-function positionScene(progress) {
-  hero.style.setProperty('--travel',progress.toFixed(3));
-  setPlane(Math.round(progress*2));
-}
-planes.addEventListener('click',e=>{
-  const btn=e.target.closest('[data-plane]');
-  if(!btn)return;
-  const progress=Number(btn.dataset.plane)/2;
-  if(wideScene.matches && !motionReduced()){
-    scrollTo({top:scrollY+runway.getBoundingClientRect().top-document.querySelector('.product-header').offsetHeight+
-      progress*(runway.offsetHeight-hero.offsetHeight),behavior:'instant'});
-  }
-  positionScene(progress);
-});
-positionScene(0);
-
 const chapterLinks = [...document.querySelectorAll('.chapter-index a')];
 const productHeader = document.querySelector('.product-header');
 const chapterToggle = document.querySelector('.chapter-toggle');
@@ -264,10 +583,6 @@ function activeAt(items, offset) {
 }
 function trackScroll() {
   frame = 0;
-  if(wideScene.matches && !motionReduced()){
-    const travel=runway.offsetHeight-hero.offsetHeight;
-    if(travel>0)positionScene(Math.max(0,Math.min(1,(productHeader.offsetHeight-runway.getBoundingClientRect().top)/travel)));
-  }
   const atEnd = Math.ceil(scrollY + innerHeight) >= document.documentElement.scrollHeight - 1;
   const chapter = atEnd ? chapters.length - 1 : activeAt(chapters, Math.min(innerHeight * .36, 250));
   if (chapter !== chapterIndex) {
@@ -460,6 +775,7 @@ caseStory.addEventListener('click', event => {
   event.preventDefault();
   history.pushState(null, '', action.hash);
   syncCase();
+  revealPanel(action.hash.slice(1));
   const chapter = document.querySelector(action.hash);
   chapter.tabIndex = -1;
   chapter.focus({ preventScroll: true });
@@ -601,3 +917,124 @@ caseList.addEventListener('pointermove', event => {
 for (const type of ['pointerleave','pointercancel','click','keydown']) caseList.addEventListener(type, resetPointer);
 window.addEventListener('blur', resetPointer);
 window.addEventListener('scroll', resetPointer, { passive:true });
+
+
+// Advect two light dyes through a coarse velocity field. The real material
+// texture remains underneath. At rest the field dissipates and rendering stops.
+function installLiquidLight() {
+  const canvas = document.querySelector('.studio-light canvas');
+  const context = canvas.getContext('2d', { alpha: true });
+  if (!context) return;
+  const grid = 96,
+    height = 64,
+    cells = grid * height;
+  canvas.width = grid;
+  canvas.height = height;
+  const image = context.createImageData(grid, height);
+  const field = () => Array.from({ length: 4 }, () => new Float32Array(cells));
+  let a = field(),
+    b = field(),
+    frame = 0,
+    previousTime = 0,
+    lastInput = 0,
+    lastPoint,
+    colors,
+    surface;
+  function updatePalette() {
+    const style = getComputedStyle(document.documentElement);
+    colors = ['--palette-secondary', '--palette-accent'].map((name) => {
+      const hex = style.getPropertyValue(name).trim().slice(1);
+      return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    });
+  }
+  updatePalette();
+  new MutationObserver(updatePalette).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme'],
+  });
+  function draw(now) {
+    if (document.hidden || motionReduced() || now - lastInput > 2400) {
+      context.clearRect(0, 0, grid, height);
+      a.forEach((channel) => channel.fill(0));
+      frame = 0;
+      lastPoint = undefined;
+      return;
+    }
+    frame = requestAnimationFrame(draw);
+    if (now - previousTime < 32) return;
+    previousTime = now;
+    for (let y = 1; y < height - 1; y++)
+      for (let x = 1; x < grid - 1; x++) {
+        const i = y * grid + x;
+        const px = Math.max(0.01, Math.min(grid - 1.01, x - a[0][i])),
+          py = Math.max(0.01, Math.min(height - 1.01, y - a[1][i]));
+        const left = Math.floor(px),
+          top = Math.floor(py),
+          fx = px - left,
+          fy = py - top,
+          n = top * grid + left;
+        for (let c = 0; c < 4; c++) {
+          const f = a[c],
+            upper = f[n] + (f[n + 1] - f[n]) * fx,
+            lower = f[n + grid] + (f[n + grid + 1] - f[n + grid]) * fx;
+          b[c][i] = (upper + (lower - upper) * fy) * (c < 2 ? 0.92 : 0.951);
+        }
+        const warm = b[2][i],
+          cold = b[3][i],
+          density = warm + cold,
+          weight = warm / Math.max(0.0001, density);
+        for (let c = 0; c < 3; c++) image.data[i * 4 + c] = colors[0][c] + (colors[1][c] - colors[0][c]) * weight;
+        image.data[i * 4 + 3] = Math.min(115, density * 86);
+      }
+    [a, b] = [b, a];
+    context.putImageData(image, 0, 0);
+  }
+  window.addEventListener(
+    'pointermove',
+    (event) => {
+      if (event.pointerType !== 'mouse' || motionReduced() || document.hidden) return;
+      const x = (event.clientX / innerWidth) * grid,
+        y = (event.clientY / innerHeight) * height,
+        now = performance.now();
+      const current = event.target.closest?.(
+        '.workflow-steps li,.demo-studio>.chapter,.product-faq details,.folio-row,.studio-finish',
+      );
+      if (surface !== current) {
+        surface?.style.removeProperty('--edge-x');
+        surface?.style.removeProperty('--edge-y');
+        surface = current;
+      }
+      if (surface) {
+        const box = surface.getBoundingClientRect();
+        surface.style.setProperty('--edge-x', ((event.clientX - box.left) / box.width) * 100 + '%');
+        surface.style.setProperty('--edge-y', ((event.clientY - box.top) / box.height) * 100 + '%');
+      }
+      if (!lastPoint || now - lastInput > 280) {
+        lastPoint = [x, y];
+        lastInput = now;
+        return;
+      }
+      const dx = x - lastPoint[0],
+        dy = y - lastPoint[1],
+        distance = Math.hypot(dx, dy);
+      if (distance < 0.3) return;
+      lastPoint = [x, y];
+      lastInput = now;
+      const strength = Math.min(distance, 4) * 0.28;
+      for (let iy = Math.max(1, Math.floor(y - 8)); iy < Math.min(height - 1, y + 8); iy++)
+        for (let ix = Math.max(1, Math.floor(x - 8)); ix < Math.min(grid - 1, x + 8); ix++) {
+          const rx = ix - x,
+            ry = iy - y,
+            impulse = Math.exp(-(rx * rx + ry * ry) / 17) * strength,
+            i = iy * grid + ix;
+          a[0][i] += impulse * (dx / distance - ry * 0.23);
+          a[1][i] += impulse * (dy / distance + rx * 0.23);
+          a[2][i] = Math.min(2, a[2][i] + impulse * (0.52 + 0.38 * Math.sin(now * 0.002)));
+          a[3][i] = Math.min(2, a[3][i] + impulse * (0.55 + 0.33 * Math.cos(now * 0.002)));
+        }
+      if (!frame) frame = requestAnimationFrame(draw);
+    },
+    { passive: true },
+  );
+}
+installLiquidLight();

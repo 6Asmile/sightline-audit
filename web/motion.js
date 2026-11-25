@@ -21,7 +21,75 @@ export function transitionView(update) {
   return transition;
 }
 
+// During loopback previews, update CSS in place and reload changed page modules.
+// Older running workbenches also work: their static responses have no ETag.
+function watchLocalFrontend() {
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)) return;
+  const product = document.body.classList.contains('product-page');
+  const html = (adminPortal ? '/admin' : '') + (product ? '/product' : '/login');
+  const known = new Map();
+  let checking = false;
+  async function check() {
+    if (document.hidden || checking) return;
+    checking = true;
+    try {
+      const links = [...document.querySelectorAll('link[rel=stylesheet]')];
+      const scripts = performance
+        .getEntriesByType('resource')
+        .map((entry) => new URL(entry.name))
+        .filter((url) => url.origin === location.origin && /^\/[a-z-]+\.js$/.test(url.pathname));
+      const paths = new Set([
+        html,
+        ...links.map((link) => new URL(link.href).pathname),
+        ...scripts.map((url) => url.pathname),
+      ]);
+      const changes = await Promise.all(
+        [...paths].map(async (path) => {
+          const previous = known.get(path);
+          const response = await fetch(path, {
+            cache: 'no-store',
+            headers: previous?.etag ? { 'If-None-Match': previous.etag } : {},
+          });
+          if (!response.ok || response.status === 304) return;
+          const etag = response.headers.get('etag');
+          const version = etag ?? (await response.text());
+          known.set(path, { etag, version });
+          return previous && previous.version !== version ? path : undefined;
+        }),
+      );
+      if (changes.some((path) => path && !path.endsWith('.css'))) {
+        location.reload();
+        return;
+      }
+      for (const link of links) {
+        const url = new URL(link.href);
+        if (!changes.includes(url.pathname)) continue;
+        url.searchParams.set('rev', String(Date.now()));
+        const fresh = link.cloneNode();
+        fresh.href = url.href;
+        fresh.onload = () => link.remove();
+        fresh.onerror = () => fresh.remove();
+        link.after(fresh);
+      }
+    } catch {
+      /* A saved file or a restarting local service is retried on the next pass. */
+    } finally {
+      checking = false;
+    }
+  }
+  void check();
+  const interval = setInterval(check, 2200);
+  document.addEventListener('visibilitychange', check);
+  window.addEventListener('pagehide', (event) => {
+    if (!event.persisted) {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', check);
+    }
+  });
+}
+
 export function installMotion() {
+  watchLocalFrontend();
   const root = document.documentElement;
   for (const [name, duration] of Object.entries(motionTiming)) root.style.setProperty(`--motion-${name}`, `${duration}ms`);
   const controls = [...document.querySelectorAll('[data-motion-toggle]')];

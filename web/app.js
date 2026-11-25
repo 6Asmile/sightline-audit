@@ -1258,25 +1258,29 @@ window.addEventListener('hashchange', (event) => {
     transition?.finished.finally(() => { if (routeTransition === transition) routeTransition = undefined; });
   } else navigate(event);
 });
-installMotion();
-installThemes(drawTrend);
-stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
-updateSettingsControls();
-menuState(!mobile.matches);
-installAccount((user, scope) => {
-  operator = user.role === 'operator';
-  document.body.dataset.role = user.role;
-  $('employee-chat-nav').hidden = operator;
-  $('employee-supplier-nav').hidden = operator;
-  if (!operator) $('employee-chat-nav').closest('.nav-items').querySelector('a[href="#analysis"]').hidden = true;
-  if (!operator) document.querySelector('.topbar .brand').href = '#chat';
-  $('area-switch').hidden = !operator;
-  for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
-  sessionKey = `analysis-session:${scope ?? `${user.role}:${user.username}`}`;
-  const legacyAdmin = operator && scope === user.username;
-  sessionId = localStorage.getItem(sessionKey) ?? (legacyAdmin ? localStorage.getItem('analysis-session') : null);
-  if (legacyAdmin) localStorage.removeItem('analysis-session');
-  if (sessionId) localStorage.setItem(sessionKey, sessionId);
-  navigate();
-  setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
-});
+if (location.pathname === '/' && !location.hash) {
+  location.replace('/product' + location.search);
+} else {
+  installMotion();
+  installThemes(drawTrend);
+  stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
+  updateSettingsControls();
+  menuState(!mobile.matches);
+  installAccount((user, scope) => {
+    operator = user.role === 'operator';
+    document.body.dataset.role = user.role;
+    $('employee-chat-nav').hidden = operator;
+    $('employee-supplier-nav').hidden = operator;
+    if (!operator) $('employee-chat-nav').closest('.nav-items').querySelector('a[href="#analysis"]').hidden = true;
+    if (!operator) document.querySelector('.topbar .brand').href = '#chat';
+    $('area-switch').hidden = !operator;
+    for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
+    sessionKey = `analysis-session:${scope ?? `${user.role}:${user.username}`}`;
+    const legacyAdmin = operator && scope === user.username;
+    sessionId = localStorage.getItem(sessionKey) ?? (legacyAdmin ? localStorage.getItem('analysis-session') : null);
+    if (legacyAdmin) localStorage.removeItem('analysis-session');
+    if (sessionId) localStorage.setItem(sessionKey, sessionId);
+    navigate();
+    setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
+  });
+}

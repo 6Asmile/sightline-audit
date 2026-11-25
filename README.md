@@ -43,7 +43,9 @@ cat "$KIT/01_规则包/基础规则版本.jsonl" \
 npm run web -- --input "$INPUT" --artifacts var/artifacts
 ```
 
-打开 [员工登录](http://127.0.0.1:8787/login) 或 [管理员登录](http://127.0.0.1:8787/admin/login)。员工可在登录页下方注册，管理员在独立入口使用与账号绑定的一次性邀请码注册。两种注册均使用图形验证码。Intel Mac 可通过 `npm run db:install` 和 `npm run db:start` 初始化项目数据库。也可在 `.env` 配置已运行的 PostgreSQL。
+本地预览统一使用 [8792 产品首页](http://127.0.0.1:8792/)。浏览器打开本机页面时会自动替换修改过的 CSS，HTML 或已加载的 JavaScript 变动时会刷新当前地址。
+
+打开 [员工登录](http://127.0.0.1:8792/login) 或 [管理员登录](http://127.0.0.1:8792/admin/login)。员工可在登录页下方注册，管理员在独立入口使用与账号绑定的一次性邀请码注册。两种注册均使用图形验证码。Intel Mac 可通过 `npm run db:install` 和 `npm run db:start` 初始化项目数据库。也可在 `.env` 配置已运行的 PostgreSQL。
 
 在 `.env` 填写 `AUDIT_SMTP_*` 发件配置并重启服务后，可在个人中心验证恢复邮箱，再从登录页通过邮箱验证码找回密码。
 
