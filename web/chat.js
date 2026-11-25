@@ -1,5 +1,5 @@
 import { api, element, refreshSession } from './states.js';
-import { dismissDialog, updateMetricValue } from './motion.js';
+import { dismissDialog, motionReduced, updateMetricValue } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
@@ -54,6 +54,8 @@ export function installChat() {
   const palette = $('chat-palette');
   const paletteToggle = $('chat-palette-toggle');
   const jump = $('chat-jump');
+  const search = $('chat-search');
+  const railStatus = $('chat-rail-feedback');
   let selected;
   let renameId;
   let forkInFlight = false;
@@ -69,6 +71,10 @@ export function installChat() {
   let detailRequest = 0;
   let creating;
   let sendAttempt;
+  let archiveView = false;
+  let railNoticeTimer;
+  let menuAnchor;
+  const organizing = new Set();
   const drafts = new Map();
   const turnNodes = new Map();
   const tracePositions = new Map();
@@ -80,7 +86,6 @@ export function installChat() {
   const endpoint = (id = selected?.id) => '/api/chat/' + id;
   const running = () => turns.at(-1)?.state === 'running';
   const mobile = matchMedia('(max-width: 780px)');
-  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const sessionKey = 'o2-active-chat';
   let desktopRailOpen = localStorage.getItem('o2-chat-rail') !== 'compact';
 
@@ -91,6 +96,14 @@ export function installChat() {
     target.dataset.tone = tone;
   }
 
+  function railNotice(text, tone = 'ok') {
+    clearTimeout(railNoticeTimer);
+    railStatus.hidden = !text;
+    railStatus.textContent = text;
+    railStatus.dataset.tone = tone;
+    if (text) railNoticeTimer = setTimeout(() => { railStatus.hidden = true; }, 4300);
+  }
+
   function controls() {
     const active = running();
     const files = draft().files;
@@ -98,6 +111,8 @@ export function installChat() {
     $('chat-send').hidden = active;
     $('chat-cancel').hidden = !active;
     $('chat-parent').hidden = !selected?.fork_id;
+    $('chat-restore').hidden = !selected?.archived_at;
+    $('chat-restore').disabled = organizing.has(selected?.id);
     $('chat-title').textContent = selected?.title ?? '新会话';
     mode.title = modes[mode.value];
   }
@@ -171,19 +186,30 @@ export function installChat() {
 
   function renderRail(opening) {
     const list = $('chat-threads');
-    const ids = new Set(sessions.map(({ id }) => id));
+    const term = search.value.trim().toLocaleLowerCase();
+    const inGroup = sessions.filter((session) => Boolean(session.archived_at) === archiveView);
+    const matching = term ? inGroup.filter(({ title }) => title.toLocaleLowerCase().includes(term)) : inGroup;
+    const pinned = !archiveView && !term ? matching.filter((session) => session.pinned_at)
+      .sort((a, b) => b.pinned_at.localeCompare(a.pinned_at)) : [];
+    const pinnedIds = new Set(pinned.map(({ id }) => id));
+    const ordered = matching.filter(({ id }) => !pinnedIds.has(id));
+    const ids = new Set(matching.map(({ id }) => id));
     const groups = new Map([[null, []]]);
-    for (const session of sessions) {
-      const parent = ids.has(session.fork_id) ? session.fork_id : null;
+    for (const session of ordered) {
+      const parent = !term && ids.has(session.fork_id) ? session.fork_id : null;
       if (!groups.has(parent)) groups.set(parent, []);
       groups.get(parent).push(session);
     }
+    $('chat-thread-count').textContent = term ? `${matching.length} / ${inGroup.length}` : String(inGroup.length);
+    $('chat-recent').setAttribute('aria-pressed', String(!archiveView));
+    $('chat-archived').setAttribute('aria-pressed', String(archiveView));
     function thread(session, depth = 0) {
       const item = element('li', '', 'chat-thread-item');
       const line = element('div', '', 'chat-thread-line');
       const children = groups.get(session.id) ?? [];
       line.style.setProperty('--depth', Math.min(depth, 4));
       line.dataset.active = String(session.id === selected?.id);
+      line.dataset.pinned = String(Boolean(session.pinned_at));
       const open = !folded.has(session.id);
       if (children.length) {
         const toggle = button(open ? '⌄' : '›', () => {
@@ -197,7 +223,11 @@ export function installChat() {
         toggle.setAttribute('aria-expanded', String(open));
         toggle.setAttribute('aria-controls', 'chat-children-' + session.id);
         line.append(toggle);
-      } else line.append(element('span', depth ? '↳' : '', 'chat-thread-stem'));
+      } else {
+        const stem = element('span', session.pinned_at && !archiveView ? '◆' : session.fork_id ? '↳' : '', 'chat-thread-stem');
+        stem.setAttribute('aria-hidden', 'true');
+        line.append(stem);
+      }
       const row = button('', () => void select(session.id), 'chat-thread');
       row.title = session.title + ' · ' + stamp(session.updated_at, day);
       row.append(element('strong', session.title));
@@ -220,12 +250,23 @@ export function installChat() {
       return item;
     }
     if (menu.matches(':popover-open')) menu.hidePopover();
-    if (!sessions.length) list.replaceChildren(element('p', '暂无会话', 'chat-muted'));
-    else {
-      const roots = element('ul', '', 'chat-thread-tree');
-      roots.append(...groups.get(null).map((session) => thread(session)));
-      list.replaceChildren(roots);
+    if (!matching.length) {
+      const state = element('div', '', 'chat-thread-empty');
+      state.append(element('strong', term ? '没有匹配的会话' : archiveView ? '暂无归档' : '还没有会话'),
+        element('p', term ? '换个关键词或清除筛选。' : archiveView ? '归档的会话可以随时恢复。' : '新建会话，或者从下方打开审核工具。'));
+      if (term) state.append(button('清除搜索', () => { search.value = ''; renderRail(); search.focus(); }));
+      list.replaceChildren(state);
+      return;
     }
+    const roots = element('ul', '', 'chat-thread-tree');
+    roots.append(...groups.get(null).map((session) => thread(session)));
+    if (pinned.length) {
+      const pinList = element('ul', '', 'chat-thread-tree');
+      pinList.append(...pinned.map((session) => thread(session)));
+      const contents = [element('h3', '已置顶', 'chat-thread-group'), pinList];
+      if (roots.childElementCount) contents.push(element('h3', '最近会话', 'chat-thread-group'), roots);
+      list.replaceChildren(...contents);
+    } else list.replaceChildren(roots);
   }
 
   async function loadList() {
@@ -244,12 +285,69 @@ export function installChat() {
     if (session.fork_id && sessions.some(({ id }) => id === session.fork_id)) {
       items.push(item('打开父会话', () => void select(session.fork_id)));
     }
+    if (!session.archived_at) items.push(item(session.pinned_at ? '取消置顶' : '置顶会话', () => void organize(session, { pinned: !session.pinned_at })));
+    items.push(item(session.archived_at ? '恢复归档' : '归档会话', () => void organize(session, { archived: !session.archived_at })),
+      item('导出 Markdown', () => void exportThread(session)));
     menu.replaceChildren(...items);
     const area = anchor.getBoundingClientRect();
+    menuAnchor = anchor;
     menu.style.left = Math.max(8, Math.min(area.right + 6, innerWidth - 184)) + 'px';
-    menu.style.top = Math.max(8, Math.min(area.top, innerHeight - 136)) + 'px';
     menu.showPopover();
+    menu.style.top = Math.max(8, Math.min(area.top, innerHeight - menu.offsetHeight - 8)) + 'px';
     items[0].focus({ preventScroll: true });
+  }
+
+  menu.addEventListener('toggle', (event) => {
+    if (event.newState === 'closed' && (document.activeElement === document.body || menu.contains(document.activeElement))) {
+      menuAnchor?.focus({ preventScroll: true });
+    }
+  });
+
+  async function organize(session, patch) {
+    if (!session || organizing.has(session.id)) return;
+    organizing.add(session.id);
+    controls();
+    try {
+      const updated = await api(endpoint(session.id) + '/organize', patch, 'PATCH');
+      sessions = sessions.map((item) => item.id === updated.id ? updated : item);
+      if (selected?.id === updated.id) selected = updated;
+      if (selected?.id === updated.id && patch.archived === false) archiveView = false;
+      renderRail();
+      if (document.activeElement === document.body && layout.dataset.rail === 'open') search.focus({ preventScroll: true });
+      const notice = patch.archived === true ? '已归档，可在「已归档」中找到。' : patch.archived === false ? '已恢复到当前会话。'
+        : patch.pinned ? '已置顶。' : '已取消置顶。';
+      railNotice(notice);
+      if (layout.dataset.rail === 'compact') message(notice);
+    } catch (error) {
+      railNotice(error.message, 'error');
+      if (layout.dataset.rail === 'compact') message(error.message, 'error');
+    } finally {
+      organizing.delete(session.id);
+      controls();
+    }
+  }
+
+  async function exportThread(session) {
+    try {
+      const detail = await api(endpoint(session.id));
+      const lines = [`# ${detail.session.title.replace(/[\r\n]+/g, ' ')}`, ''];
+      for (const turn of detail.turns) {
+        lines.push('## 提问', '', turn.prompt, '');
+        if (turn.files.length) lines.push('附件：' + turn.files.map(({ name }) => name.replace(/[\r\n]+/g, ' ')).join('、'), '');
+        lines.push('## Agent', '', turn.answer || turn.error || '此轮暂无回复。', '');
+      }
+      if (!detail.turns.length) lines.push('（此会话暂无消息。）');
+      const filename = detail.session.title.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 72) || '会话';
+      const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' }));
+      const link = element('a');
+      link.href = url;
+      link.download = `${filename}.md`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      railNotice('已导出会话文字（附件为文件名）。');
+    } catch (error) { railNotice(error.message, 'error'); }
   }
 
   function setRail(open) {
@@ -396,7 +494,7 @@ export function installChat() {
         syncTrace(nodes);
         if (!trace.hidden) {
           const room = scroll.getBoundingClientRect().bottom - trace.getBoundingClientRect().top;
-          if (room < 156) scroll.scrollBy({ top: 156 - room, behavior: reduced.matches ? 'instant' : 'smooth' });
+          if (room < 156) scroll.scrollBy({ top: 156 - room, behavior: motionReduced() ? 'instant' : 'smooth' });
         }
         updateJump();
       }, 'chat-action chat-trace-toggle');
@@ -549,13 +647,21 @@ export function installChat() {
   }
 
   async function newChat() {
+    const control = $('chat-new');
+    if (control.disabled) return;
+    control.disabled = true;
     message();
     try {
       const next = await api('/api/chat', { mode: mode.value, model: model.value });
       sessions = [next, ...sessions];
+      archiveView = false;
+      search.value = '';
       await select(next.id);
       prompt.focus();
-    } catch (error) { message(error.message, 'error'); }
+    } catch (error) {
+      message(error.message, 'error');
+      railNotice(error.message, 'error');
+    } finally { control.disabled = false; }
   }
 
   async function branch(from, turn, edit = false) {
@@ -565,6 +671,8 @@ export function installChat() {
     try {
       const next = await api(endpoint(from.id) + '/branch', { through: turn?.id, before: edit });
       sessions = [next, ...sessions];
+      archiveView = false;
+      search.value = '';
       if (edit) drafts.set(next.id, { text: turn.prompt, files: [...turn.files] });
       await select(next.id);
       prompt.focus();
@@ -649,6 +757,10 @@ export function installChat() {
   }
 
   $('chat-new').addEventListener('click', () => void newChat());
+  $('chat-recent').addEventListener('click', () => { archiveView = false; renderRail(); });
+  $('chat-archived').addEventListener('click', () => { archiveView = true; renderRail(); });
+  search.addEventListener('input', () => renderRail());
+  $('chat-restore').addEventListener('click', () => void organize(selected, { archived: false }));
   $('chat-parent').addEventListener('click', () => { if (selected?.fork_id) void select(selected.fork_id); });
   $('chat-proof-close').addEventListener('click', () => dismissDialog($('chat-proof-dialog'), 'chat-dialog-out'));
   railToggle.addEventListener('click', () => {
@@ -673,10 +785,11 @@ export function installChat() {
   mobile.addEventListener('change', () => setRail(!mobile.matches && desktopRailOpen));
   scroll.addEventListener('scroll', updateJump, { passive: true });
   jump.addEventListener('click', () => {
-    scroll.scrollTo({ top: scroll.scrollHeight, behavior: reduced.matches ? 'instant' : 'smooth' });
+    scroll.scrollTo({ top: scroll.scrollHeight, behavior: motionReduced() ? 'instant' : 'smooth' });
     prompt.focus({ preventScroll: true });
   });
   $('chat-attach').addEventListener('click', () => $('chat-file').click());
+  $('chat-start-upload').addEventListener('click', () => $('chat-file').click());
   $('chat-file').addEventListener('change', (event) => {
     const items = [...event.currentTarget.files];
     event.currentTarget.value = '';
@@ -739,6 +852,7 @@ export function installChat() {
       dialog.close();
       await loadList();
       controls();
+      railNotice('会话名称已更新。');
     } catch (error) { dialog.close(); message(error.message, 'error'); }
     finally { save.disabled = false; }
   });
@@ -757,7 +871,7 @@ export function installChat() {
     const choice = event.target;
     localStorage.setItem(paletteKey, choice.value);
     const apply = () => { if (localStorage.getItem(paletteKey) === choice.value) setPalette(choice); };
-    if (document.startViewTransition && !reduced.matches) document.startViewTransition(apply);
+    if (document.startViewTransition && !motionReduced()) document.startViewTransition(apply);
     else apply();
   });
   setRail(!mobile.matches && desktopRailOpen);
@@ -773,13 +887,18 @@ export function installChat() {
         const current = model.value;
         model.replaceChildren(...models.map((entry) => new Option(entry.label, entry.id)));
         model.value = current;
+        const modelStatus = $('chat-model-status');
+        modelStatus.hidden = false;
+        modelStatus.dataset.ready = String(configured);
+        modelStatus.textContent = configured ? '模型已配置' : '模型待配置';
         await loadList();
         if (!shown) return;
-        const last = sessions.find(({ id }) => id === sessionStorage.getItem(sessionKey)) ?? sessions[0];
+        const currentSessions = sessions.filter((session) => !session.archived_at);
+        const last = currentSessions.find(({ id }) => id === sessionStorage.getItem(sessionKey)) ?? currentSessions[0];
         if (selected) await poll();
         else if (last && !draft().text && !uploads && !sending) await select(last.id);
         else render();
-        if (!configured) message('模型尚未配置，请联系管理员。');
+        if (!configured) message('模型尚未配置。可先在「商品审核」查看单元和源材料。');
       } catch (error) { if (shown) message(error.message, 'error'); }
     },
     leave() {

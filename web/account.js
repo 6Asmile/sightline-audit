@@ -4,6 +4,7 @@ export function installAccount(onReady) {
   const $ = (id) => document.getElementById(id);
   const screen = $('auth-screen');
   const title = $('auth-title');
+  const intro = $('auth-intro');
   const loginForm = $('login-form');
   const registerForm = $('register-form');
   const resetRequest = $('reset-request');
@@ -57,6 +58,10 @@ export function installAccount(onReady) {
     $('profile-display').textContent = user.display_name;
     $('profile-role').textContent = user.role === 'operator' ? '运营账号' : '员工账号';
     $('profile-mail-state').textContent = user.recovery_email || '未绑定';
+    $('profile-recovery-state').textContent = user.recovery_email ? '已绑定，可用于找回密码。' : '未绑定。';
+    $('profile-side-mail').textContent = user.recovery_email ? '已绑定' : '未绑定';
+    $('profile-side-mail').closest('a').dataset.bound = String(Boolean(user.recovery_email));
+    $('profile-back-chat').hidden = user.role === 'operator';
     $('profile-mail').value ||= user.recovery_email ?? '';
     $('profile-mail-send').disabled = !recoveryConfigured;
     if (!recoveryConfigured) notice($('profile-mail-feedback'), '邮箱验证码服务尚未配置。');
@@ -121,12 +126,15 @@ export function installAccount(onReady) {
       const show = password.type === 'password';
       password.type = show ? 'text' : 'password';
       button.textContent = show ? '隐藏' : '显示';
+      button.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
       button.setAttribute('aria-pressed', String(show));
     });
   }
 
   function showForm(register) {
     title.textContent = `${adminPortal ? '管理员' : '员工'}${register ? '注册' : '登录'}`;
+    intro.textContent = register ? '两个入口可分别注册同名账号，密码和恢复邮箱独立设置。'
+      : adminPortal ? '使用管理员账号进入运营工作台。' : '使用员工账号进入 Agent 会话和商品审核。';
     loginForm.hidden = register;
     registerForm.hidden = !register;
     switcher.querySelector('span').textContent = register ? '已有账号？' : '没有账号？';
@@ -142,6 +150,7 @@ export function installAccount(onReady) {
 
   function showForgot() {
     title.textContent = '找回密码';
+    intro.textContent = `通过已绑定的邮箱重置${adminPortal ? '管理员' : '员工'}账号密码。`;
     resetConfirm.hidden = true;
     resetRequest.hidden = false;
     $('reset-user').value ||= sessionStorage.getItem(recoveryUsername) || '';
@@ -166,6 +175,7 @@ export function installAccount(onReady) {
           $(field).maxLength = policy.max * 2;
         }
         const user = status.user ?? await refreshSession();
+        const scope = status.session_scope ?? (user && (await api('/api/auth/status')).session_scope);
         feedback.replaceChildren();
         feedback.removeAttribute('aria-busy');
         const home = entry || '/';
@@ -176,7 +186,7 @@ export function installAccount(onReady) {
           showProfile(user);
           screen.hidden = true;
           document.body.classList.remove('locked');
-          onReady(user);
+          onReady(user, scope);
         } else {
           if (location.pathname.endsWith('/forgot-password')) showForgot();
           else {
@@ -240,13 +250,24 @@ export function installAccount(onReady) {
       form.reset();
       await check();
     } catch (error) {
-      authError(error);
-      if (register) {
-        if (error.code === 'captcha_expired' || error.code === 'captcha_incorrect') code.focus();
-        await refreshChallenge();
-      } else if (error.code === 'invalid_credentials') {
+      if (!register && error.code === 'invalid_credentials') {
         password.value = '';
+        stateView(feedback, 'error', { title: error.message, compact: true,
+          detail: `请核对输入，并确认正在使用${adminPortal ? '管理员' : '员工'}账号。`,
+          actions: recoveryConfigured ? [{ label: '找回密码', href: entry + '/forgot-password' }] : [] });
         password.focus();
+      } else {
+        if (register && error.code === 'account_exists') {
+          stateView(feedback, 'error', { title: `${adminPortal ? '管理员' : '员工'}账号已存在`, compact: true,
+            detail: '请在当前入口登录或找回密码。',
+            actions: [{ label: '返回当前入口登录', href: entry + '/login' }] });
+        } else {
+          authError(error);
+        }
+        if (register) {
+          if (error.code === 'captcha_expired' || error.code === 'captcha_incorrect') code.focus();
+          await refreshChallenge();
+        }
       }
     } finally {
       submitting = false;

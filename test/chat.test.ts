@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, scryptSync } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Pool } from 'pg';
 import { config } from '../src/config.ts';
+import { ChatStore } from '../src/chat-store.ts';
+import { PgRuns } from '../src/store.ts';
 import { startWorkbench } from '../src/workbench.ts';
 import { authPayload, testCaptcha } from './auth-fixture.ts';
 
@@ -44,6 +46,8 @@ test('employee conversations preserve history, branches, private uploads, and en
   });
   let app: Awaited<ReturnType<typeof startWorkbench>> | undefined;
   const identity = { username: 'chat-reviewer', password: 'temporary-local-chat-password' };
+  const legacyEmployee = { username: 'another-reviewer', password: identity.password };
+  const legacyAdminPassword = 'temporary-legacy-admin-password';
   try {
     await db.query(`CREATE SCHEMA ${schema}`);
     process.env.PGOPTIONS = `-c search_path=${schema}`;
@@ -55,6 +59,24 @@ test('employee conversations preserve history, branches, private uploads, and en
     cfg.model.key = 'chat-test-key';
     cfg.chatModels.rule = 'chat-rule-fixture';
     cfg.model.compatibleUrl = `http://127.0.0.1:${address.port}/v1`;
+    const legacyRecord = (username: string, password: string) => {
+      const salt = randomUUID();
+      return JSON.stringify({ username, display_name: username, salt, verifier: scryptSync(password, salt, 64).toString('hex') });
+    };
+    const ownerPath = join(root, 'workbench-account.json');
+    const ownerRecord = legacyRecord(identity.username, legacyAdminPassword);
+    await writeFile(ownerPath, ownerRecord);
+    await mkdir(join(root, 'accounts'));
+    await writeFile(join(root, 'accounts', legacyEmployee.username + '.json'), legacyRecord(legacyEmployee.username, legacyEmployee.password));
+    const legacyChat = new ChatStore();
+    const legacyRuns = new PgRuns();
+    const legacyAdminRun = randomUUID();
+    let legacyChatId: string;
+    try {
+      legacyChatId = (await legacyChat.create(legacyEmployee.username, '旧员工会话', 'llm', 'rule')).id;
+      await legacyRuns.start(legacyAdminRun, { audit_unit_id: 'legacy-unit', sample_id: 'legacy-sample', rule_id: 'B001',
+        rule_version: '3.0', review_date: '2026-06-15', metadata: {}, materials: [] }, identity.username);
+    } finally { await Promise.all([legacyChat.close(), legacyRuns.close()]); }
     const boot = () => startWorkbench(cfg, { port: 0, captchaCode: testCaptcha });
     app = await boot();
     async function signIn(account: typeof identity, register = false) {
@@ -65,7 +87,11 @@ test('employee conversations preserve history, branches, private uploads, and en
       return response.headers.getSetCookie()[0].split(';', 1)[0];
     }
     let cookie = await signIn(identity, true);
-    const other = await signIn({ ...identity, username: 'another-reviewer' }, true);
+    const other = await signIn(legacyEmployee);
+    const legacyLogin = await fetch(app.url + '/api/admin/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: identity.username, password: legacyAdminPassword }) });
+    assert.equal(legacyLogin.status, 200);
+    const admin = legacyLogin.headers.getSetCookie()[0].split(';', 1)[0];
     function call(route: string, data?: unknown, headers: Record<string, string> = {}, method = data === undefined ? 'GET' : 'POST') {
       return fetch(app!.url + route, { method, headers: { cookie, 'content-type': 'application/json', ...headers },
         body: data === undefined ? undefined : JSON.stringify(data) });
@@ -83,6 +109,13 @@ test('employee conversations preserve history, branches, private uploads, and en
       }
       throw new Error('No terminal chat state');
     }
+    assert.equal((await call('/api/chat/' + legacyChatId, undefined, { cookie: other })).status, 200);
+    assert.equal((await call('/api/chat/' + legacyChatId)).status, 404);
+    assert.equal((await call('/api/runs/' + legacyAdminRun)).status, 404);
+    const adminHistory = await call('/api/admin/runs?mine=1', undefined, { cookie: admin });
+    assert.equal(adminHistory.status, 200);
+    assert.equal((await adminHistory.json())[0].run_id, legacyAdminRun);
+    assert.equal(await readFile(ownerPath, 'utf8'), ownerRecord);
     const conversation = await value('/api/chat', {});
     const route = '/api/chat/' + conversation.id;
     assert.equal((await call(route, undefined, { cookie: other })).status, 404);
@@ -137,6 +170,15 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal((await value(branchRoute)).turns.length, 1);
     assert.equal((await value(route)).turns.length, 4);
     assert.equal((await value(branchRoute, { title: '保留第一轮' }, 'PATCH')).title, '保留第一轮');
+    const organize = branchRoute + '/organize';
+    assert.equal((await call(organize, { pinned: true }, { cookie: other }, 'PATCH')).status, 404);
+    assert.equal((await call(organize, { archived: 'yes' }, {}, 'PATCH')).status, 400);
+    const pinned = await value(organize, { pinned: true }, 'PATCH');
+    assert.ok(pinned.pinned_at);
+    assert.equal(pinned.archived_at, null);
+    const archived = await value(organize, { archived: true }, 'PATCH');
+    assert.ok(archived.archived_at);
+    assert.equal(archived.pinned_at, pinned.pinned_at);
     app.close();
     await app.closed;
     app = await boot();
@@ -144,6 +186,12 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal((await value(branchRoute)).session.title, '保留第一轮');
     assert.equal((await value(branchRoute)).turns[0].answer, '已读取夹具材料');
     assert.ok((await value(branchRoute)).turns[0].files.some(({ id }: { id: string }) => id === imageFile.id));
+    const list = await value('/api/chat');
+    assert.equal(list.find(({ id }: { id: string }) => id === branch.id).archived_at, archived.archived_at);
+    const restored = await value(organize, { archived: false }, 'PATCH');
+    assert.equal(restored.archived_at, null);
+    assert.equal(restored.pinned_at, pinned.pinned_at);
+    assert.equal((await value(organize, { pinned: false }, 'PATCH')).pinned_at, null);
   } finally {
     if (app) { app.close(); await app.closed; }
     fixture.closeAllConnections();

@@ -1113,13 +1113,17 @@ settingsForm.addEventListener('submit', async (event) => {
 
 const releasePage = installReleases({ table, button, drawer, notify, busy, isVisible: () => page === 'releases' });
 function profilePage() {
-  const selected = operator && (location.hash === '#settings' || new URLSearchParams(location.hash.split('?')[1]).get('tab') === 'settings');
-  $('profile-info').hidden = selected;
-  $('env-settings').hidden = !selected;
-  $('profile-info-tab').toggleAttribute('aria-current', !selected);
-  $('profile-settings-tab').toggleAttribute('aria-current', selected);
-  $(selected ? 'profile-settings-tab' : 'profile-info-tab').setAttribute('aria-current', 'page');
-  if (selected) return settingsPage();
+  const query = new URLSearchParams(location.hash.split('?')[1]);
+  const requested = location.hash === '#settings' ? 'settings' : query.get('tab');
+  const selected = requested === 'settings' && operator ? 'settings' : requested === 'security' ? 'security' : 'info';
+  for (const [tab, content] of [['info', 'profile-info'], ['security', 'profile-security'], ['settings', 'env-settings']]) {
+    $(content).hidden = tab !== selected;
+    const link = $(`profile-${tab}-tab`);
+    if (tab === selected) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  if (selected === 'security' && query.get('focus') === 'email') $('profile-recovery-detail').open = true;
+  if (selected === 'settings') return settingsPage();
 }
 const handlers = { overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage,
   'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
@@ -1237,7 +1241,7 @@ installThemes(drawTrend);
 stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
 updateSettingsControls();
 menuState(!mobile.matches);
-installAccount((user) => {
+installAccount((user, scope) => {
   operator = user.role === 'operator';
   document.body.dataset.role = user.role;
   $('employee-chat-nav').hidden = operator;
@@ -1245,9 +1249,10 @@ installAccount((user) => {
   if (!operator) document.querySelector('.topbar .brand').href = '#chat';
   $('area-switch').hidden = !operator;
   for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
-  sessionKey = `analysis-session:${user.username}`;
-  sessionId = localStorage.getItem(sessionKey) ?? (operator ? localStorage.getItem('analysis-session') : null);
-  if (operator) localStorage.removeItem('analysis-session');
+  sessionKey = `analysis-session:${scope ?? `${user.role}:${user.username}`}`;
+  const legacyAdmin = operator && scope === user.username;
+  sessionId = localStorage.getItem(sessionKey) ?? (legacyAdmin ? localStorage.getItem('analysis-session') : null);
+  if (legacyAdmin) localStorage.removeItem('analysis-session');
   if (sessionId) localStorage.setItem(sessionKey, sessionId);
   navigate();
   setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);

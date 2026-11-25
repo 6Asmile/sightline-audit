@@ -211,7 +211,7 @@ export class EmployeeChat {
         'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
       return response.end(file.bytes);
     }
-    const route = /^\/api\/chat\/([0-9a-f-]+)(?:\/(branch|send|cancel|approval|upload))?$/.exec(path);
+    const route = /^\/api\/chat\/([0-9a-f-]+)(?:\/(branch|send|cancel|approval|upload|organize))?$/.exec(path);
     if (!route || !uuid.test(route[1])) throw new AuditError('chat_missing', '找不到该会话入口。');
     const [, id, operation] = route;
     const active = this.active.get(id);
@@ -227,6 +227,12 @@ export class EmployeeChat {
       const { title } = await body();
       if (typeof title !== 'string' || !title.trim() || title.length > 80) throw new AuditError('bad_request', '请输入 1 至 80 字的会话标题。');
       return send(200, await this.store.rename(owner, id, title.trim()));
+    }
+    if (operation === 'organize' && method === 'PATCH') {
+      const { pinned, archived } = await body();
+      if ((pinned === undefined && archived === undefined) || (pinned !== undefined && typeof pinned !== 'boolean')
+          || (archived !== undefined && typeof archived !== 'boolean')) throw new AuditError('bad_request', '请选择有效的会话整理操作。');
+      return send(200, await this.store.organize(owner, id, { pinned, archived }));
     }
     if (operation === 'upload' && method === 'POST') {
       const file = await attachment(request, address.searchParams.get('name'));

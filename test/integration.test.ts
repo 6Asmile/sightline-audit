@@ -56,6 +56,18 @@ test('verified email recovery preserves portal boundaries and invalidates previo
     assert.equal((await response.json()).retry_after, 60);
   }
   assert.equal(outbox.length, 1);
+  const admin = { ...account, password: 'separate-admin-password' };
+  const adminEmail = 'operations@example.test';
+  const { invite } = await new WorkbenchAuth(cfg.data, '').issueOperatorInvite(admin.username);
+  const adminRegister = '/api/admin/auth/register';
+  const adminSignup = await post(adminRegister, await authPayload(app.url, adminRegister, { ...admin, invite }));
+  assert.equal(adminSignup.status, 201);
+  const adminCookie = cookies(adminSignup);
+  const adminBinding = await post(adminPath(getCode), { email: adminEmail, password: admin.password }, adminCookie);
+  assert.equal(adminBinding.status, 202);
+  assert.equal((await post(adminPath(bind), { id: (await adminBinding.json()).id, code: outbox.at(-1)!.code }, adminCookie)).status, 200);
+  assert.equal((await post('/api/auth/login', admin)).status, 401);
+  assert.equal((await post('/api/admin/auth/login', account)).status, 401);
   const reset = await post(request, { username: account.username, email });
   assert.equal(reset.status, 202);
   const ticket = await reset.json();
@@ -70,6 +82,11 @@ test('verified email recovery preserves portal boundaries and invalidates previo
   const attempts = await Promise.all([post(confirm, fields), post(confirm, fields)]);
   assert.deepEqual(attempts.map(({ status }) => status).sort(), [200, 400]);
   assert.equal((await post('/api/auth/refresh', {}, cookie)).status, 401);
+  const adminStatus = await fetch(app.url + '/api/admin/auth/status', { headers: { cookie: adminCookie } });
+  assert.equal((await adminStatus.json()).user.recovery_email, adminEmail);
+  const administratorLogin = await post('/api/admin/auth/login', admin);
+  assert.equal(administratorLogin.status, 200);
+  assert.equal((await administratorLogin.json()).recovery_email, adminEmail);
   assert.equal((await post('/api/auth/login', account)).status, 401);
   const login = await post('/api/auth/login', { ...account, password: replacement });
   assert.equal(login.status, 200);
@@ -306,7 +323,7 @@ test('workbench settings keep secrets out of responses and save validated change
   const file = await readFile(settingsFile, 'utf8');
   assert.ok(file.startsWith('# fixture\nUNMANAGED=keep\n'));
   assert.equal(parseEnv(file).PGPASSWORD, pgSecret);
-  assert.equal((await stat(settingsFile)).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal((await stat(settingsFile)).mode & 0o777, 0o600);
   assert.equal((await patch(initial.revision, { AUDIT_MODEL_CONCURRENCY: '8' })).status, 409);
   const status = await (await client.fetch('/api/status')).json();
   assert.equal(status.concurrency, 7);
@@ -332,7 +349,9 @@ test('login uses credentials, registration verifies its code and password policy
   assert.equal((await submit('/api/admin/auth/register', { username: 'other-admin', password: 'test-password' })).status, 403);
   const client = await workbenchClient(app.url, cfg.data);
   assert.equal((await post('/api/auth/setup', client.credentials)).status, 404);
-  assert.equal((await post('/api/admin/auth/login', { ...client.credentials, password: 'incorrect-test-password' })).status, 401);
+  const badPassword = await post('/api/auth/login', { ...client.credentials, password: 'incorrect-test-password' });
+  assert.equal(badPassword.status, 401);
+  assert.equal((await badPassword.json()).code, 'invalid_credentials');
   assert.equal((await fetch(app.url + '/api/auth/challenge?mode=login')).status, 400);
   const challenge = await (await fetch(app.url + '/api/auth/challenge?mode=register')).json();
   assert.deepEqual(Object.keys(challenge).sort(), ['id', 'image']);
@@ -345,8 +364,12 @@ test('login uses credentials, registration verifies its code and password policy
   assert.equal((await replay.json()).code, 'captcha_expired');
   const wrongForm = await post('/api/auth/register', { ...client.credentials, password_confirm: client.credentials.password });
   assert.equal((await wrongForm.json()).code, 'captcha_expired');
-  assert.equal((await post('/api/auth/login', client.credentials)).status, 401);
-  assert.equal((await post('/api/admin/auth/login', initialEmployee)).status, 401);
+  for (const [portal, identity] of [['/api/auth/login', client.credentials], ['/api/admin/auth/login', initialEmployee]] as const) {
+    const mismatch = await post(portal, identity);
+    assert.equal(mismatch.status, 401);
+    assert.equal(mismatch.headers.has('set-cookie'), false);
+    assert.equal((await mismatch.json()).code, 'invalid_credentials');
+  }
   assert.equal((await fetch(app.url + '/api/status', { headers: { cookie: client.cookie } })).status, 401);
   const login = await post('/api/admin/auth/login', client.credentials);
   assert.equal(login.status, 200);
@@ -390,16 +413,18 @@ test('login uses credentials, registration verifies its code and password policy
   const restored = await post('/api/auth/login', staffIdentity);
   assert.equal(restored.status, 200);
   const restoredStaff = { cookie: restored.headers.get('set-cookie')!.split(';')[0] };
-  assert.equal((await new WorkbenchAuth(cfg.data, '').recoverOperator(staffIdentity.username)).role, 'operator');
-  assert.equal((await fetch(app.url + '/api/employees', { headers: restoredStaff })).status, 401);
-  assert.equal((await post('/api/auth/login', staffIdentity)).status, 401);
-  const recovered = await post('/api/admin/auth/login', staffIdentity);
-  assert.equal((await recovered.json()).role, 'operator');
-  assert.deepEqual(await employees(), [{ username: initialEmployee.username, display_name: initialEmployee.username, enabled: true }]);
+  const { invite } = await new WorkbenchAuth(cfg.data, '').issueOperatorInvite(staffIdentity.username);
+  const promoted = { username: staffIdentity.username, password: 'separate-operator-password', invite };
+  assert.equal((await submit('/api/admin/auth/register', promoted)).status, 201);
+  assert.equal((await fetch(app.url + '/api/tasks', { headers: restoredStaff })).status, 200);
+  assert.equal((await post('/api/auth/login', staffIdentity)).status, 200);
+  assert.equal((await post('/api/admin/auth/login', staffIdentity)).status, 401);
+  assert.equal((await post('/api/admin/auth/login', promoted)).status, 200);
+  assert.equal((await employees(staffIdentity.username))[0].username, staffIdentity.username);
   const profile = await client.fetch('/api/auth/profile', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ display_name: '审核员' }) });
   assert.deepEqual(await profile.json(), { username: client.credentials.username, display_name: '审核员', role: 'operator' });
-  const file = join(cfg.data, 'accounts', client.credentials.username + '.json');
-  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const file = join(cfg.data, 'accounts-by-role', 'operator', client.credentials.username + '.json');
+  if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o777, 0o600);
   assert.ok(!(await readFile(file, 'utf8')).includes(client.credentials.password));
   assert.equal((await client.fetch('/api/auth/logout', { method: 'POST' })).status, 200);
   assert.equal((await client.fetch('/api/settings')).status, 401);
@@ -455,4 +480,31 @@ test('access expires before refresh and logout revokes a session with only its r
   const [, end] = pair(sessions.start(identity));
   now += 12 * 60 * 60 * 1000;
   await assert.rejects(sessions.renew(end, 'employee', resolve), { code: 'auth_required' });
+});
+
+test('employee login limits and session capacity do not affect the administrator portal', async (t) => {
+  const { cfg } = await workspace(t);
+  const app = await startWorkbench(cfg, { port: 0, captchaCode: testCaptcha });
+  t.after(async () => { app.close(); await app.closed; });
+  const client = await workbenchClient(app.url, cfg.data);
+  const login = (path: string, fields: typeof client.credentials) => fetch(app.url + path, { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(fields) });
+  for (let i = 0; i < 25; i++) {
+    const failed = await login('/api/auth/login', { ...client.credentials, password: 'wrong-test-password' });
+    assert.equal(failed.status, 401);
+  }
+  const limited = await login('/api/auth/login', client.credentials);
+  assert.equal(limited.status, 429);
+  assert.equal((await limited.json()).code, 'auth_rate_limited');
+  assert.equal((await login('/api/admin/auth/login', client.credentials)).status, 200);
+
+  const sessions = new AuthSessions('capacity');
+  const employee = { username: 'employee', role: 'employee' as const, revision: '' };
+  const administrator = { username: 'administrator', role: 'operator' as const, revision: '' };
+  const access = (identity: typeof employee | typeof administrator) => sessions.start(identity)[0].split(';', 1)[0];
+  const adminAccess = access(administrator);
+  const oldestEmployeeAccess = access(employee);
+  for (let i = 0; i < 64; i++) access(employee);
+  assert.equal(await sessions.user(oldestEmployeeAccess, 'employee', async (identity) => identity), undefined);
+  assert.equal(await sessions.user(adminAccess, 'operator', async (identity) => identity.username), administrator.username);
 });

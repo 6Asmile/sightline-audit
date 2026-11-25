@@ -18,6 +18,7 @@
     <div class="auth-stage">
       <div class="auth-panel">
         <h1 id="auth-title">登录</h1>
+        <p class="auth-intro" id="auth-intro">进入 O2 商品审核工作台。</p>
         <form id="login-form" class="auth-form" method="post" action="/api/auth/login" aria-labelledby="auth-title" hidden>
           <div class="auth-field">
             <label for="login-user">账号</label>
@@ -79,6 +80,22 @@
         <p class="auth-switch" id="auth-switch" hidden><span></span> <a href="/register">注册账号</a></p>
         <p class="auth-portal"><a id="auth-portal" href="/admin/login">管理员登录</a></p>
       </div>
+      <aside class="auth-story" aria-labelledby="story-title">
+        <h2 id="story-title">每一个结论，<br>都有证据可循。</h2>
+        <p class="story-description">核对商品材料与规则，将审核证据定位到原始页面。</p>
+        <div class="evidence-demo" data-tilt role="group" aria-label="审核流程示意">
+          <div class="evidence-demo-head"><span>材料与证据</span><span>流程示意</span></div>
+          <div class="evidence-sheet" aria-hidden="true">
+            <div class="sheet-label">商品材料</div>
+            <div class="sheet-line"></div><div class="sheet-line short"></div>
+            <div class="evidence-target"><span>型号 / 日期 / 计量单位</span><i class="evidence-scan"></i></div>
+            <div class="sheet-line"></div><div class="sheet-line short"></div>
+          </div>
+          <ol class="evidence-path"><li><span aria-hidden="true">01</span>读取材料</li><li><span aria-hidden="true">02</span>核对规则</li><li><span aria-hidden="true">03</span>定位证据</li></ol>
+          <p class="evidence-caption">通过 · 驳回 · 不确定<span>保留原始依据</span></p>
+        </div>
+        <p class="story-footnote">支持包装照片、附签与证明文件</p>
+      </aside>
     </div>
   </section>
   <header class="topbar">
@@ -92,6 +109,7 @@
       <label class="palette-option" data-palette="midnight"><input name="palette" type="radio" value="midnight"><span class="palette-swatch" aria-hidden="true"></span><span>午夜黑 · 电蓝 · 橙</span></label>
       <label class="palette-option" data-palette="sapphire"><input name="palette" type="radio" value="sapphire"><span class="palette-swatch" aria-hidden="true"></span><span>宝石蓝 · 海蓝 · 绿</span></label>
     </fieldset>
+    <label class="motion-option"><input id="motion-toggle" type="checkbox" data-motion-toggle>减少动态效果</label>
   </div>
   <button type="button" id="nav-scrim" aria-label="关闭导航" hidden></button>
   <aside id="navigation" class="sidebar">
@@ -138,15 +156,22 @@
       <aside class="chat-rail" id="chat-rail" aria-label="会话列表">
         <div class="chat-rail-heading">
           <button type="button" class="chat-action chat-new" id="chat-new" aria-label="新会话" title="新会话"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i><span>新会话</span></button>
-          <h2>会话</h2>
+          <div class="chat-library">
+            <div class="chat-library-heading"><h2>我的会话</h2><span id="chat-thread-count" class="chat-thread-count"></span></div>
+            <div class="chat-thread-search"><label class="sr-only" for="chat-search">搜索会话标题</label><input id="chat-search" type="search" placeholder="搜索会话标题" autocomplete="off" maxlength="80"></div>
+            <div class="chat-library-tabs" role="group" aria-label="会话分组"><button type="button" id="chat-recent" aria-pressed="true">当前会话</button><button type="button" id="chat-archived" aria-pressed="false">已归档</button></div>
+          </div>
         </div>
         <div class="chat-threads" id="chat-threads" aria-label="会话及分支"></div>
         <div class="chat-rail-foot">
+          <p id="chat-rail-feedback" class="chat-rail-feedback" role="status" hidden></p>
+          <h2>审核工具</h2>
           <nav aria-label="审核入口">
-            <a href="#audit" title="商品审核" aria-label="商品审核"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品审核</span></a>
-            <a href="#analysis" title="规则问答" aria-label="规则问答"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>规则问答</span></a>
-            <a href="#history" title="我的记录" aria-label="我的记录"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span>我的记录</span></a>
+            <a href="#audit" title="商品审核" aria-label="商品审核"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>商品审核</strong><small>选单元、查看源材料</small></span></a>
+            <a href="#analysis" title="规则问答" aria-label="规则问答"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>规则问答</strong><small>核对规则和取证要求</small></span></a>
+            <a href="#history" title="我的记录" aria-label="我的记录"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span><strong>我的记录</strong><small>追溯审核结论</small></span></a>
           </nav>
+          <p id="chat-model-status" class="chat-model-status" hidden></p>
         </div>
       </aside>
       <div class="chat-conversation">
@@ -154,17 +179,19 @@
           <button type="button" class="chat-action chat-rail-toggle" id="chat-rail-toggle" aria-label="切换会话列表" title="切换会话列表" aria-controls="chat-rail" aria-expanded="false"><i class="chat-icon" data-glyph="sidebar" aria-hidden="true"></i></button>
           <h1 id="chat-title">新会话</h1>
           <button type="button" class="chat-action chat-parent-action" id="chat-parent" title="返回原会话" aria-label="返回原会话" hidden>↰</button>
+          <button type="button" class="chat-action chat-restore" id="chat-restore" title="恢复到当前会话" hidden>恢复归档</button>
           <span id="chat-runtime" class="chat-runtime" hidden></span>
           <button id="chat-palette-toggle" class="chat-action chat-palette-toggle" type="button" popovertarget="chat-palette" aria-expanded="false" aria-controls="chat-palette" aria-label="Agent 配色"><i class="chat-swatch" aria-hidden="true"></i><span>配色</span></button>
         </header>
         <div class="chat-scroll" id="chat-scroll">
           <div class="chat-empty" id="chat-empty" data-reactive>
             <div class="chat-art" aria-hidden="true"><span></span><span></span><span></span><i></i></div>
-            <h2>要审核什么？</h2>
+            <h2>想从哪一步开始？</h2>
+            <p class="chat-empty-help">有审核单元就先找材料。有自己的文件，可以直接添加。</p>
             <div class="chat-starters" aria-label="开始对话">
-              <button type="button" data-chat-start="查找 B001 的可用审核单元，并列出两版规则要求。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i>查找审核单元 <span aria-hidden="true">↗</span></button>
-              <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i>核对取证要求 <span aria-hidden="true">↗</span></button>
-              <button type="button" data-chat-start="请阅读我上传的材料，列出可核实的字段与缺项。"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i>分析上传材料 <span aria-hidden="true">↗</span></button>
+              <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>选择审核单元</strong><small>查看源材料再开始审核</small></span><b aria-hidden="true">↗</b></a>
+              <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查取证要求</strong><small>从一条问题开始</small></span><b aria-hidden="true">↗</b></button>
+              <button type="button" id="chat-start-upload"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>添加商品材料</strong><small>从图片或证明文件开始</small></span><b aria-hidden="true">↗</b></button>
             </div>
           </div>
           <div id="chat-messages" class="chat-messages" aria-label="消息列表"></div>
@@ -181,9 +208,9 @@
               <button type="button" id="chat-attach" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
               <label class="sr-only" for="chat-model">模型</label>
               <select id="chat-model"><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
-              <label class="sr-only" for="chat-mode">工具权限</label>
+              <label class="sr-only" for="chat-mode">工具授权</label>
               <select id="chat-mode">
-                <option value="full">完全</option><option value="llm" selected>LLM 决定</option><option value="manual">自己决定</option>
+                <option value="full">自动使用工具</option><option value="llm" selected>关键操作确认</option><option value="manual">逐次确认</option>
               </select>
               <button type="button" id="chat-cancel" class="chat-action chat-stop" hidden>停止</button>
               <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
@@ -201,6 +228,7 @@
           <label data-chat-colors="ember"><input type="radio" name="chat-palette" value="ember"><i class="chat-swatch" aria-hidden="true"></i><span>橙红 · 雪白 · 荧光黄</span></label>
           <label data-chat-colors="sapphire"><input type="radio" name="chat-palette" value="sapphire"><i class="chat-swatch" aria-hidden="true"></i><span>宝石蓝 · 海蓝 · 霓虹绿</span></label>
         </fieldset>
+        <label class="motion-option"><input type="checkbox" data-motion-toggle><span>减少动态效果</span></label>
       </div>
       <div id="chat-thread-menu" class="chat-thread-menu" popover role="dialog" aria-label="会话操作"></div>
       <dialog id="chat-name-dialog" class="chat-dialog" aria-labelledby="chat-name-title">
@@ -298,7 +326,15 @@
     </section>
 
     <section id="view-audit" class="view" hidden>
-      <div class="agent-banner" data-reactive><h1>商品审核 Agent</h1><a class="button glass" href="#analysis">规则问答</a></div>
+      <div class="agent-banner" data-reactive>
+        <div><h1>商品审核 Agent</h1><p class="agent-description">核对每一份材料，追溯每一个结论。</p></div>
+        <a class="button glass" href="#analysis">规则问答</a>
+      </div>
+      <ol class="audit-path" aria-label="审核操作流程">
+        <li><span aria-hidden="true">01</span><div><strong>选择商品</strong><small>查看规则与源材料</small></div></li>
+        <li><span aria-hidden="true">02</span><div><strong>执行审核</strong><small>核对指定版本的规则</small></div></li>
+        <li><span aria-hidden="true">03</span><div><strong>查阅证据</strong><small>定位原始页面与区域</small></div></li>
+      </ol>
       <div class="audit-grid">
         <section class="surface">
           <div class="surface-heading"><h2>单元与材料</h2></div>
@@ -377,95 +413,120 @@
     </section>
 
     <section id="view-profile" class="view" hidden>
-      <div class="profile-hero">
-        <div class="profile-identity">
-          <span id="profile-avatar" class="profile-avatar" aria-hidden="true"></span>
-          <div>
-            <h1>个人中心</h1>
-            <div class="profile-meta"><span id="profile-display"></span><span id="profile-role" class="profile-role"></span></div>
-          </div>
-        </div>
+      <header class="profile-heading">
+        <div><h1>个人中心</h1><p>管理当前入口的资料、偏好和安全设置。</p></div>
         <div class="actions">
-          <a href="#overview" id="profile-operations" class="button profile-operations" data-operator hidden>运营管理</a>
-          <button id="sign-out" class="button glass" type="button">退出登录</button>
+          <a href="#overview" id="profile-operations" class="button" data-operator hidden>运营管理</a>
+          <button id="sign-out" class="button profile-sign-out" type="button">退出登录</button>
+        </div>
+      </header>
+      <div class="profile-layout">
+        <aside class="profile-sidebar" aria-label="账号与设置导航">
+          <div class="profile-identity">
+            <span id="profile-avatar" class="profile-avatar" aria-hidden="true"></span>
+            <div><strong id="profile-display"></strong><span id="profile-role" class="profile-role"></span></div>
+          </div>
+          <nav class="profile-tabs" aria-label="个人中心分类">
+            <div class="profile-nav-group"><span>我的账号</span><a href="#profile" id="profile-info-tab">资料与偏好</a><a href="#profile?tab=security" id="profile-security-tab">账号安全</a></div>
+            <div class="profile-nav-group" data-operator hidden><span>运营设置</span><a href="#profile?tab=settings" id="profile-settings-tab">运行配置</a></div>
+          </nav>
+          <div class="profile-side-summary">
+            <a href="#profile?tab=security&amp;focus=email" class="profile-recovery-link"><span class="profile-recovery-dot" aria-hidden="true"></span><span><strong>恢复邮箱</strong><small id="profile-side-mail">未绑定</small></span><span aria-hidden="true">›</span></a>
+            <a href="#chat" id="profile-back-chat" class="profile-return-link">返回 Agent 会话 <span aria-hidden="true">↗</span></a>
+            <a href="#overview" class="profile-return-link" data-operator hidden>返回运营概览 <span aria-hidden="true">↗</span></a>
+          </div>
+        </aside>
+        <div class="profile-content">
+          <section class="surface profile-surface" id="profile-info">
+            <div class="surface-heading"><h2>账号资料</h2></div>
+            <div class="section-body"><form id="profile-form" class="form-stack">
+              <div class="profile-fields">
+                <label>登录账号<input id="profile-username" autocomplete="username" readonly></label>
+                <label>显示名称<input id="profile-name" autocomplete="nickname" maxlength="40" required></label>
+              </div>
+              <div class="actions"><button id="save-profile" class="button primary" type="submit">保存资料</button></div>
+              <div id="profile-feedback" role="status"></div>
+            </form></div>
+            <div class="profile-preference">
+              <div><h3>界面外观</h3><p>选择此入口的配色与动态效果。</p></div>
+              <button class="button" id="profile-theme" type="button">外观设置</button>
+            </div>
+            <div class="profile-preference">
+              <div><h3>恢复邮箱</h3><p id="profile-recovery-state">未绑定</p></div>
+              <a href="#profile?tab=security" class="button">管理账号安全</a>
+            </div>
+          </section>
+          <section class="surface profile-surface" id="profile-security" hidden>
+            <div class="surface-heading"><div><h2>账号安全</h2><p>密码和恢复邮箱只用于当前入口。</p></div></div>
+            <details class="profile-security" id="profile-recovery-detail">
+              <summary>恢复邮箱 <span id="profile-mail-state">未绑定</span></summary>
+              <div class="section-body">
+                <form id="profile-mail-request" class="form-stack" method="post">
+                  <label for="profile-mail">邮箱</label><input id="profile-mail" type="email" autocomplete="email" maxlength="254" required>
+                  <label for="profile-mail-password">当前密码</label><input id="profile-mail-password" type="password" autocomplete="current-password" maxlength="256" required>
+                  <div class="actions"><button type="submit" id="profile-mail-send" class="button">发送验证码</button></div>
+                </form>
+                <form id="profile-mail-confirm" class="form-stack" method="post" hidden>
+                  <label for="profile-mail-code">邮箱验证码</label><input id="profile-mail-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+                  <div class="actions"><button type="submit" class="button primary">绑定邮箱</button><button type="button" id="profile-mail-edit" class="button">返回</button></div>
+                </form>
+                <div id="profile-mail-feedback" role="status"></div>
+              </div>
+            </details>
+            <details class="profile-security">
+              <summary>更改密码</summary>
+              <div class="section-body">
+                <form id="profile-password-form" class="form-stack" method="post">
+                  <label for="profile-current-password">当前密码</label><input id="profile-current-password" type="password" autocomplete="current-password" maxlength="256" required>
+                  <label for="profile-new-password">新密码</label><input id="profile-new-password" type="password" autocomplete="new-password" required>
+                  <label for="profile-password-repeat">确认新密码</label><input id="profile-password-repeat" type="password" autocomplete="new-password" required>
+                  <div class="actions"><button type="submit" class="button primary">更改密码</button></div>
+                  <div id="profile-password-feedback" role="status"></div>
+                </form>
+              </div>
+            </details>
+          </section>
+          <form id="env-settings" class="surface settings-shell" autocomplete="off" hidden>
+            <div class="surface-heading settings-heading"><div class="settings-tabs" role="tablist" aria-label="配置分类" data-index="0">
+              <button id="settings-tab-model" type="button" role="tab" aria-selected="true" aria-controls="settings-model">模型接入</button>
+              <button id="settings-tab-database" type="button" role="tab" aria-selected="false" aria-controls="settings-database" tabindex="-1">数据库</button>
+              <button id="settings-tab-runtime" type="button" role="tab" aria-selected="false" aria-controls="settings-runtime" tabindex="-1">执行参数</button>
+            </div><button id="reload-settings" class="button small" type="button">重读文件</button></div>
+            <section id="settings-model" class="settings-panel" aria-labelledby="settings-tab-model" role="tabpanel">
+              <div class="settings-intro"><div><h2>百炼接入</h2></div><span id="settings-model-secret" class="signal" data-tone="quiet">检查中</span></div>
+              <div class="settings-fields">
+                <label class="setting-field">百炼接入地域<select id="model-region"><option value="beijing">中国大陆 · 北京</option><option value="singapore">新加坡</option><option value="custom">自定义端点</option></select></label>
+                <label class="setting-field">百炼 API Key<input name="DASHSCOPE_API_KEY" type="password" autocomplete="new-password" maxlength="2048" placeholder="填写所选地域的密钥"></label>
+                <label class="setting-field">聊天接口地址<input name="OPENAI_BASE_URL" type="url" spellcheck="false" maxlength="2048" required></label>
+                <label class="setting-field">OCR 接口地址<input name="DASHSCOPE_BASE_URL" type="url" spellcheck="false" maxlength="2048" required></label>
+                <div class="setting-field"><label for="vision-model-preset">视觉模型</label><select id="vision-model-preset" data-model="AUDIT_VISION_MODEL"><option value="qwen3-vl-plus-2025-12-19">Qwen3-VL Plus · 固定快照</option><option value="qwen3-vl-plus">Qwen3-VL Plus</option><option value="custom">自定义模型 ID</option></select><input aria-label="视觉模型 ID" name="AUDIT_VISION_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
+                <div class="setting-field"><label for="rule-model-preset">规则分析模型</label><select id="rule-model-preset" data-model="AUDIT_RULE_MODEL"><option value="qwen-plus-2025-07-28">Qwen Plus · 固定快照</option><option value="qwen-plus">Qwen Plus</option><option value="custom">自定义模型 ID</option></select><input aria-label="规则分析模型 ID" name="AUDIT_RULE_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
+                <div class="setting-field"><label for="ocr-model-preset">OCR 模型</label><select id="ocr-model-preset" data-model="AUDIT_OCR_MODEL"><option value="qwen3.5-ocr">Qwen3.5 OCR</option><option value="qwen-vl-ocr-2025-11-20">Qwen VL OCR · 固定快照</option><option value="custom">自定义模型 ID</option></select><input aria-label="OCR 模型 ID" name="AUDIT_OCR_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
+                <label class="setting-field">OCR 任务类型<input name="AUDIT_OCR_TASK" type="text" spellcheck="false" maxlength="2048" required></label>
+              </div>
+            </section>
+            <section id="settings-database" class="settings-panel" aria-labelledby="settings-tab-database" role="tabpanel" hidden>
+              <div class="settings-intro"><div><h2>PostgreSQL</h2></div><span id="settings-db-secret" class="signal" data-tone="quiet">检查中</span></div>
+              <div class="settings-fields">
+                <label class="setting-field">主机或 Socket 目录<input name="PGHOST" type="text" spellcheck="false" maxlength="2048"></label>
+                <label class="setting-field">端口<input name="PGPORT" type="number" min="1" max="65535" step="1"></label>
+                <label class="setting-field">数据库<input name="PGDATABASE" type="text" spellcheck="false" maxlength="2048"></label>
+                <label class="setting-field">用户<input name="PGUSER" type="text" spellcheck="false" maxlength="2048"></label>
+                <label class="setting-field wide">连接密码<input name="PGPASSWORD" type="password" autocomplete="new-password" maxlength="2048" placeholder="输入新密码"></label>
+              </div>
+            </section>
+            <section id="settings-runtime" class="settings-panel" aria-labelledby="settings-tab-runtime" role="tabpanel" hidden>
+              <div class="settings-intro"><div><h2>执行参数</h2></div></div>
+              <div class="settings-fields">
+                <label class="setting-field">模型并发<input name="AUDIT_MODEL_CONCURRENCY" type="number" min="1" max="64" step="1" required></label>
+                <label class="setting-field">模型超时（秒）<input name="AUDIT_MODEL_TIMEOUT_SECONDS" type="number" min="1" max="1800" step="1" required></label>
+                <label class="setting-field">插件超时（秒）<input name="AUDIT_PLUGIN_TIMEOUT_SECONDS" type="number" min="1" max="1800" step="1" required></label>
+              </div>
+            </section>
+            <div id="settings-load"></div><div class="settings-footer"><p id="settings-state" role="status">读取配置中…</p><button id="save-settings" class="button primary" type="submit" disabled>保存配置</button></div>
+          </form>
         </div>
       </div>
-      <nav class="profile-tabs segmented" aria-label="个人中心分类"><a href="#profile" id="profile-info-tab">账号资料</a><a href="#profile?tab=settings" id="profile-settings-tab" data-operator>运行配置</a></nav>
-      <section class="surface profile-surface" id="profile-info">
-        <div class="surface-heading"><h2>账号资料</h2></div>
-        <div class="section-body"><form id="profile-form" class="form-stack">
-          <label for="profile-username">账号</label><input id="profile-username" autocomplete="username" readonly>
-          <label for="profile-name">显示名称</label><input id="profile-name" autocomplete="nickname" maxlength="40" required>
-          <div class="actions"><button id="save-profile" class="button primary" type="submit">保存资料</button><button class="button" id="profile-theme" type="button">界面配色</button></div>
-          <div id="profile-feedback" role="status"></div>
-        </form></div>
-        <details class="profile-security">
-          <summary>恢复邮箱 <span id="profile-mail-state">未绑定</span></summary>
-          <div class="section-body">
-            <form id="profile-mail-request" class="form-stack" method="post">
-              <label for="profile-mail">邮箱</label><input id="profile-mail" type="email" autocomplete="email" maxlength="254" required>
-              <label for="profile-mail-password">当前密码</label><input id="profile-mail-password" type="password" autocomplete="current-password" maxlength="256" required>
-              <div class="actions"><button type="submit" id="profile-mail-send" class="button">发送验证码</button></div>
-            </form>
-            <form id="profile-mail-confirm" class="form-stack" method="post" hidden>
-              <label for="profile-mail-code">邮箱验证码</label><input id="profile-mail-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
-              <div class="actions"><button type="submit" class="button primary">绑定邮箱</button><button type="button" id="profile-mail-edit" class="button">返回</button></div>
-            </form>
-            <div id="profile-mail-feedback" role="status"></div>
-          </div>
-        </details>
-        <details class="profile-security">
-          <summary>更改密码</summary>
-          <div class="section-body">
-            <form id="profile-password-form" class="form-stack" method="post">
-              <label for="profile-current-password">当前密码</label><input id="profile-current-password" type="password" autocomplete="current-password" maxlength="256" required>
-              <label for="profile-new-password">新密码</label><input id="profile-new-password" type="password" autocomplete="new-password" required>
-              <label for="profile-password-repeat">确认新密码</label><input id="profile-password-repeat" type="password" autocomplete="new-password" required>
-              <div class="actions"><button type="submit" class="button primary">更改密码</button></div>
-              <div id="profile-password-feedback" role="status"></div>
-            </form>
-          </div>
-        </details>
-      </section>
-      <form id="env-settings" class="surface settings-shell" autocomplete="off" hidden>
-        <div class="surface-heading settings-heading"><div class="settings-tabs" role="tablist" aria-label="配置分类" data-index="0">
-          <button id="settings-tab-model" type="button" role="tab" aria-selected="true" aria-controls="settings-model">模型接入</button>
-          <button id="settings-tab-database" type="button" role="tab" aria-selected="false" aria-controls="settings-database" tabindex="-1">数据库</button>
-          <button id="settings-tab-runtime" type="button" role="tab" aria-selected="false" aria-controls="settings-runtime" tabindex="-1">执行参数</button>
-        </div><button id="reload-settings" class="button small" type="button">重读文件</button></div>
-        <section id="settings-model" class="settings-panel" aria-labelledby="settings-tab-model" role="tabpanel">
-          <div class="settings-intro"><div><h2>百炼接入</h2></div><span id="settings-model-secret" class="signal" data-tone="quiet">检查中</span></div>
-          <div class="settings-fields">
-            <label class="setting-field">百炼接入地域<select id="model-region"><option value="beijing">中国大陆 · 北京</option><option value="singapore">新加坡</option><option value="custom">自定义端点</option></select></label>
-            <label class="setting-field">百炼 API Key<input name="DASHSCOPE_API_KEY" type="password" autocomplete="new-password" maxlength="2048" placeholder="填写所选地域的密钥"></label>
-            <label class="setting-field">聊天接口地址<input name="OPENAI_BASE_URL" type="url" spellcheck="false" maxlength="2048" required></label>
-            <label class="setting-field">OCR 接口地址<input name="DASHSCOPE_BASE_URL" type="url" spellcheck="false" maxlength="2048" required></label>
-            <div class="setting-field"><label for="vision-model-preset">视觉模型</label><select id="vision-model-preset" data-model="AUDIT_VISION_MODEL"><option value="qwen3-vl-plus-2025-12-19">Qwen3-VL Plus · 固定快照</option><option value="qwen3-vl-plus">Qwen3-VL Plus</option><option value="custom">自定义模型 ID</option></select><input aria-label="视觉模型 ID" name="AUDIT_VISION_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
-            <div class="setting-field"><label for="rule-model-preset">规则分析模型</label><select id="rule-model-preset" data-model="AUDIT_RULE_MODEL"><option value="qwen-plus-2025-07-28">Qwen Plus · 固定快照</option><option value="qwen-plus">Qwen Plus</option><option value="custom">自定义模型 ID</option></select><input aria-label="规则分析模型 ID" name="AUDIT_RULE_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
-            <div class="setting-field"><label for="ocr-model-preset">OCR 模型</label><select id="ocr-model-preset" data-model="AUDIT_OCR_MODEL"><option value="qwen3.5-ocr">Qwen3.5 OCR</option><option value="qwen-vl-ocr-2025-11-20">Qwen VL OCR · 固定快照</option><option value="custom">自定义模型 ID</option></select><input aria-label="OCR 模型 ID" name="AUDIT_OCR_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
-            <label class="setting-field">OCR 任务类型<input name="AUDIT_OCR_TASK" type="text" spellcheck="false" maxlength="2048" required></label>
-          </div>
-        </section>
-        <section id="settings-database" class="settings-panel" aria-labelledby="settings-tab-database" role="tabpanel" hidden>
-          <div class="settings-intro"><div><h2>PostgreSQL</h2></div><span id="settings-db-secret" class="signal" data-tone="quiet">检查中</span></div>
-          <div class="settings-fields">
-            <label class="setting-field">主机或 Socket 目录<input name="PGHOST" type="text" spellcheck="false" maxlength="2048"></label>
-            <label class="setting-field">端口<input name="PGPORT" type="number" min="1" max="65535" step="1"></label>
-            <label class="setting-field">数据库<input name="PGDATABASE" type="text" spellcheck="false" maxlength="2048"></label>
-            <label class="setting-field">用户<input name="PGUSER" type="text" spellcheck="false" maxlength="2048"></label>
-            <label class="setting-field wide">连接密码<input name="PGPASSWORD" type="password" autocomplete="new-password" maxlength="2048" placeholder="输入新密码"></label>
-          </div>
-        </section>
-        <section id="settings-runtime" class="settings-panel" aria-labelledby="settings-tab-runtime" role="tabpanel" hidden>
-          <div class="settings-intro"><div><h2>执行参数</h2></div></div>
-          <div class="settings-fields">
-            <label class="setting-field">模型并发<input name="AUDIT_MODEL_CONCURRENCY" type="number" min="1" max="64" step="1" required></label>
-            <label class="setting-field">模型超时（秒）<input name="AUDIT_MODEL_TIMEOUT_SECONDS" type="number" min="1" max="1800" step="1" required></label>
-            <label class="setting-field">插件超时（秒）<input name="AUDIT_PLUGIN_TIMEOUT_SECONDS" type="number" min="1" max="1800" step="1" required></label>
-          </div>
-        </section>
-        <div id="settings-load"></div><div class="settings-footer"><p id="settings-state" role="status">读取配置中…</p><button id="save-settings" class="button primary" type="submit" disabled>保存配置</button></div>
-      </form>
     </section>
     <section id="view-not-found" class="view" hidden><div id="missing-page" class="surface"></div></section>
   </main>

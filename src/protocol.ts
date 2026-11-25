@@ -34,7 +34,8 @@ export function packagePath(cfg: Config, ...parts: string[]) {
 
 export function official<T>(cfg: Config, command: string, args: string[], timeout = cfg.pluginTimeout): T {
   const validator = packagePath(cfg, '02_协议与评分', '校验工具');
-  const result = spawnSync('python3', ['-I', '-B', join(projectDir, 'scripts', 'protocol.py'), validator, command, ...args], {
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const result = spawnSync(python, ['-I', '-B', join(projectDir, 'scripts', 'protocol.py'), validator, command, ...args], {
     encoding: 'utf8', timeout, maxBuffer: 128 * 1024 * 1024,
     env: { PATH: process.env.PATH, LANG: 'en_US.UTF-8', PYTHONIOENCODING: 'utf-8' },
   });

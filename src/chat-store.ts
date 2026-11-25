@@ -9,13 +9,14 @@ export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; 
 export type ChatApproval = { id: string; tool: string; detail: string };
 export type ChatSession = {
   id: string; title: string; mode: ChatMode; model: ChatRole; fork_id: string | null; updated_at: Date;
+  pinned_at: Date | null; archived_at: Date | null;
 };
 export type ChatTurn = {
   id: string; prompt: string; answer: string; files: ChatFile[]; steps: ChatStep[]; mode: ChatMode; model: ChatRole;
   state: 'running' | 'completed' | 'error' | 'cancelled'; error: string | null; started_at: Date; finished_at: Date | null;
 };
 
-const fields = 'id,title,mode,model,fork_id,updated_at';
+const fields = 'id,title,mode,model,fork_id,updated_at,pinned_at,archived_at';
 const turnFields = 'id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at';
 const missing = () => new AuditError('chat_missing', '此会话已不存在。');
 
@@ -31,6 +32,8 @@ export class ChatStore {
         id uuid PRIMARY KEY, owner text NOT NULL, title text NOT NULL, mode text NOT NULL,
         model text NOT NULL, fork_id uuid, updated_at timestamptz NOT NULL DEFAULT now()
       );
+      ALTER TABLE o2_chat_sessions ADD COLUMN IF NOT EXISTS pinned_at timestamptz;
+      ALTER TABLE o2_chat_sessions ADD COLUMN IF NOT EXISTS archived_at timestamptz;
       CREATE INDEX IF NOT EXISTS o2_chat_sessions_owner_idx ON o2_chat_sessions(owner,updated_at DESC);
       CREATE TABLE IF NOT EXISTS o2_chat_turns (
         id uuid PRIMARY KEY, session_id uuid NOT NULL REFERENCES o2_chat_sessions(id),
@@ -80,6 +83,17 @@ export class ChatStore {
     await this.open();
     const { rows: [session] } = await this.pool.query<ChatSession>(
       `UPDATE o2_chat_sessions SET title=$3,updated_at=now() WHERE owner=$1 AND id=$2 RETURNING ${fields}`, [owner, id, title]);
+    if (!session) throw missing();
+    return session;
+  }
+
+  async organize(owner: string, id: string, { pinned, archived }: { pinned?: boolean; archived?: boolean }) {
+    await this.open();
+    const { rows: [session] } = await this.pool.query<ChatSession>(`
+      UPDATE o2_chat_sessions SET
+        pinned_at = CASE WHEN $3::boolean IS NULL THEN pinned_at WHEN $3 THEN COALESCE(pinned_at, now()) ELSE NULL END,
+        archived_at = CASE WHEN $4::boolean IS NULL THEN archived_at WHEN $4 THEN COALESCE(archived_at, now()) ELSE NULL END
+      WHERE owner=$1 AND id=$2 RETURNING ${fields}`, [owner, id, pinned ?? null, archived ?? null]);
     if (!session) throw missing();
     return session;
   }

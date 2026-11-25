@@ -1,5 +1,8 @@
+import { motionReduced } from './motion.js';
+import { adminPortal } from './states.js';
+
 const paletteNames = { cobalt: '深蓝 · 白 · 粉', midnight: '午夜黑 · 电蓝 · 橙', sapphire: '宝石蓝 · 海蓝 · 绿' };
-const storageKey = 'o2-workbench-palette';
+const storageKey = adminPortal ? 'o2-admin-palette' : 'o2-employee-palette';
 
 export function installThemes(afterChange) {
   const picker = document.querySelector('#theme-picker');
@@ -8,7 +11,7 @@ export function installThemes(afterChange) {
   const root = document.documentElement;
   let remembered;
   let selection = 0;
-  try { remembered = localStorage.getItem(storageKey); } catch { /* optional preference */ }
+  try { remembered = localStorage.getItem(storageKey) ?? localStorage.getItem('o2-workbench-palette'); } catch { /* optional preference */ }
   const apply = (value) => {
     root.dataset.theme = value;
     for (const choice of choices) choice.checked = choice.value === value;
@@ -25,8 +28,7 @@ export function installThemes(afterChange) {
     if (!Object.hasOwn(paletteNames, value)) return;
     const request = ++selection;
     try { localStorage.setItem(storageKey, value); } catch { /* preference applies for this page */ }
-    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (!reduce && document.startViewTransition) document.startViewTransition(() => { if (request === selection) apply(value); });
+    if (!motionReduced() && document.startViewTransition) document.startViewTransition(() => { if (request === selection) apply(value); });
     else apply(value);
   });
 }

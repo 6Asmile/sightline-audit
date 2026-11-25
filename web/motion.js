@@ -1,21 +1,62 @@
+import { adminPortal } from './states.js';
+
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const pointer = matchMedia('(hover: hover) and (pointer: fine)');
 const presses = new WeakMap();
 const metricTransitions = new WeakMap();
 
+export function motionReduced() {
+  return reduced.matches || document.documentElement.dataset.motion === 'reduced';
+}
+
 export function installMotion() {
-  for (const hero of document.querySelectorAll('[data-reactive]')) {
+  const root = document.documentElement;
+  const controls = [...document.querySelectorAll('[data-motion-toggle]')];
+  const reactive = [...document.querySelectorAll('[data-reactive], [data-tilt]')];
+  const preferenceKey = adminPortal ? 'o2-admin-reduce-motion' : 'o2-employee-reduce-motion';
+  let preference = false;
+  try { preference = (localStorage.getItem(preferenceKey) ?? localStorage.getItem('o2-reduce-motion')) === 'true'; } catch { /* optional preference */ }
+  const syncPreference = () => {
+    const quiet = reduced.matches || preference;
+    root.dataset.motion = quiet ? 'reduced' : 'full';
+    for (const control of controls) {
+      control.checked = quiet;
+      control.disabled = reduced.matches;
+      control.title = reduced.matches ? '已遵循系统的减少动态效果设置' : '';
+    }
+    if (quiet) for (const surface of reactive) delete surface.dataset.pointer;
+  };
+  for (const control of controls) control.addEventListener('change', () => {
+    preference = control.checked;
+    try { localStorage.setItem(preferenceKey, String(preference)); } catch { /* applies for this page */ }
+    syncPreference();
+  });
+  reduced.addEventListener('change', syncPreference);
+  syncPreference();
+
+  for (const hero of reactive) {
+    const tilts = hero.hasAttribute('data-tilt');
     let pointerFrame = 0;
     hero.addEventListener('pointermove', (event) => {
-      if (reduced.matches || !pointer.matches || pointerFrame) return;
+      if (motionReduced() || !pointer.matches || pointerFrame) return;
       pointerFrame = requestAnimationFrame(() => {
         pointerFrame = 0;
+        if (motionReduced()) return;
         const bounds = hero.getBoundingClientRect();
         if (!bounds.width || !bounds.height) return;
-        hero.style.setProperty('--light-x', `${event.clientX - bounds.left}px`);
-        hero.style.setProperty('--light-y', `${event.clientY - bounds.top}px`);
-        hero.style.setProperty('--art-x', `${((event.clientX - bounds.left) / bounds.width - .5) * 20}px`);
-        hero.style.setProperty('--art-y', `${((event.clientY - bounds.top) / bounds.height - .5) * 12}px`);
+        const x = event.clientX - bounds.left;
+        const y = event.clientY - bounds.top;
+        const horizontal = x / bounds.width - .5;
+        const vertical = y / bounds.height - .5;
+        hero.style.setProperty('--light-x', `${x}px`);
+        hero.style.setProperty('--light-y', `${y}px`);
+        if (tilts) {
+          hero.style.setProperty('--tilt-x', `${vertical * -5}deg`);
+          hero.style.setProperty('--tilt-y', `${horizontal * 5}deg`);
+        } else {
+          hero.style.setProperty('--art-x', `${horizontal * 20}px`);
+          hero.style.setProperty('--art-y', `${vertical * 12}px`);
+        }
         hero.dataset.pointer = 'inside';
       });
     });
@@ -23,13 +64,12 @@ export function installMotion() {
       cancelAnimationFrame(pointerFrame);
       pointerFrame = 0;
       delete hero.dataset.pointer;
-      hero.style.removeProperty('--art-x');
-      hero.style.removeProperty('--art-y');
+      for (const property of ['--art-x', '--art-y', '--tilt-x', '--tilt-y']) hero.style.removeProperty(property);
     });
   }
 
   document.addEventListener('click', (event) => {
-    if (reduced.matches || !(event.target instanceof Element)) return;
+    if (motionReduced() || !(event.target instanceof Element)) return;
     const control = event.target.closest('.button, .icon-button, .profile-link, .theme-toggle, .settings-tabs button');
     if (!control || control.matches(':disabled') || typeof control.animate !== 'function') return;
     presses.get(control)?.cancel();
@@ -40,9 +80,10 @@ export function installMotion() {
   const progress = document.querySelector('.topbar');
   let scrollFrame = 0;
   const draw = () => {
-    if (scrollFrame || reduced.matches) return;
+    if (scrollFrame || motionReduced()) return;
     scrollFrame = requestAnimationFrame(() => {
       scrollFrame = 0;
+      if (motionReduced()) return;
       const travel = document.documentElement.scrollHeight - innerHeight;
       progress?.style.setProperty('--scroll-progress', travel > 0 ? String(Math.min(1, Math.max(0, scrollY / travel))) : '0');
     });
@@ -56,11 +97,20 @@ export function installMotion() {
     const observer = new IntersectionObserver((entries) => {
       for (const { target, isIntersecting } of entries) {
         if (!isIntersecting) continue;
-        if (!reduced.matches) target.classList.add('is-visible');
+        if (!motionReduced()) target.classList.add('is-visible');
         observer.unobserve(target);
       }
     }, { threshold: .12 });
     for (const item of document.querySelectorAll('[data-reveal]')) observer.observe(item);
+    const story = document.querySelector('.auth-story');
+    if (story) {
+      const entrance = new IntersectionObserver((entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        if (!motionReduced()) story.classList.add('is-present');
+        entrance.disconnect();
+      }, { threshold: .4 });
+      entrance.observe(story);
+    }
   }
 }
 
@@ -69,7 +119,7 @@ export function updateMetricValue(target, value) {
   if (previous === value) return;
   target.textContent = value;
   metricTransitions.get(target)?.cancel();
-  if (previous === '—' || value === '—' || reduced.matches || document.hidden || !target.getClientRects().length || typeof target.animate !== 'function') return;
+  if (previous === '—' || value === '—' || motionReduced() || document.hidden || !target.getClientRects().length || typeof target.animate !== 'function') return;
   metricTransitions.set(target, target.animate(
     [{ translate: '0 .36em', opacity: .35 }, { translate: '0 0', opacity: 1 }],
     { duration: 240, easing: 'cubic-bezier(.22,.7,.19,1)' },
@@ -78,7 +128,7 @@ export function updateMetricValue(target, value) {
 
 export function dismissDialog(dialog, exitAnimation) {
   if (!dialog.open || dialog.classList.contains('closing')) return;
-  if (reduced.matches) { dialog.close(); return; }
+  if (motionReduced()) { dialog.close(); return; }
   const reset = () => {
     dialog.removeEventListener('animationend', animationEnd);
     dialog.removeEventListener('close', reset);

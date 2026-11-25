@@ -210,8 +210,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       if (path === '/api/auth/setup') return json(response, 404, { code: 'not_found', message: '请选择对应角色的注册入口。' });
       if (!path.startsWith('/api/')) return json(response, 404, { code: 'not_found', message: '找不到该入口' });
-      const { user } = await auth.status(cookie, portal);
-      if (!user) return json(response, 401, { code: 'auth_required', message: '请登录 O2 审核 Agent。' });
+      const identity = await auth.authenticated(cookie, portal);
+      if (!identity) return json(response, 401, { code: 'auth_required', message: '请登录 O2 审核 Agent。' });
+      const { user, dataKey } = identity;
       operator = user.role === 'operator';
       if (!operator && operatorSections.has(path.split('/')[2])) {
         return json(response, 403, { code: 'operator_required', message: '该入口需要运营权限。' });
@@ -232,7 +233,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       if (path === '/api/chat' || path.startsWith('/api/chat/')) {
         if (operator) return json(response, 403, { code: 'employee_required', message: '此会话属于员工入口。' });
-        return await chat.request(request, response, address, runtime, user.username, chatTools,
+        return await chat.request(request, response, address, runtime, dataKey, chatTools,
           () => requestBody(request), (status, value) => json(response, status, value));
       }
       if (path === '/api/employees') {
@@ -342,12 +343,12 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           return json(response, 200, { materials, title: policy.rule.title, rule: policy.rule.rule_text, version: entry.artifact_version });
         }
         if (path === '/api/runs') {
-          const actor = !operator || address.searchParams.get('mine') === '1' ? user.username : undefined;
+          const actor = !operator || address.searchParams.get('mine') === '1' ? dataKey : undefined;
           return json(response, 200, await store.history(address.searchParams.get('state') || undefined, query, actor));
         }
         const runId = path.slice('/api/runs/'.length);
         if (path.startsWith('/api/runs/') && uuid.test(runId)) {
-          const run = await store.get(runId, operator ? undefined : user.username);
+          const run = await store.get(runId, operator ? undefined : dataKey);
           if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
           return json(response, 200, operator ? run : { ...run, trace: undefined, actor: undefined });
         }
@@ -443,7 +444,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             operation = 'analysis';
             started = performance.now();
             telemetry.record({ level: 'info', action: 'analysis.start', message: '开始规则分析', trace_id: traceId });
-            const sessionRuntime = operator ? runtime : { ...runtime, data: join(runtime.data, 'agent-accounts', user.username) };
+            const sessionRuntime = operator && dataKey === user.username
+              ? runtime : { ...runtime, data: join(runtime.data, 'agent-accounts', dataKey) };
             const result = await analyze(sessionRuntime, payload.prompt, payload.session, signal, record);
             telemetry.record({ level: 'info', action: 'analysis.finish', message: '规则分析完成', trace_id: traceId,
               duration_ms: performance.now() - started, state: 'completed' });
@@ -453,8 +455,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const id = typeof payload.run_id === 'string' && uuid.test(payload.run_id) ? payload.run_id : undefined;
           if (!unit || !artifacts || !inputRoot || !id) throw new AuditError('bad_request', '审核单元或运行 ID 无效');
           const snapshot = await activeArtifacts() ?? artifacts;
-          if (!(await store.start(id, unit[0], user.username))) {
-            const run = await store.get(id, operator ? undefined : user.username);
+          if (!(await store.start(id, unit[0], dataKey))) {
+            const run = await store.get(id, operator ? undefined : dataKey);
             if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
             return json(response, 200, operator ? run : { ...run, trace: undefined, actor: undefined });
           }

@@ -74,10 +74,7 @@ async function main() {
           package_configured: Boolean(cfg.pack), vision: cfg.model.vision, ocr: cfg.model.ocr, rule: cfg.model.rule,
           postgres: await databaseStatus() };
       }
-      case 'recover-operator': {
-        const { WorkbenchAuth } = await import('./auth.ts');
-        return new WorkbenchAuth(cfg.data, '').recoverOperator(arg('username'));
-      }
+      case 'recover-operator':
       case 'invite-operator': {
         const { WorkbenchAuth } = await import('./auth.ts');
         return new WorkbenchAuth(cfg.data, '').issueOperatorInvite(arg('username'));

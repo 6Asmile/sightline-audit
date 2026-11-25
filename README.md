@@ -46,7 +46,7 @@ npm run web -- --input "$INPUT" --artifacts var/artifacts
 
 如需桌面入口，停止 Web 进程后运行 `npm run desktop -- --input "$INPUT" --artifacts var/artifacts`。
 
-在本机项目目录运行 `./run.sh invite-operator --username 管理员账号` 生成 15 分钟有效的一次性邀请码。运营账号可以在「运营管理 → 员工管理」搜索员工、停用和恢复账号。恢复后员工需重新登录。可以使用 `./run.sh recover-operator --username 员工账号` 为现有账号开通运营权限，之后使用原密码从管理员入口登录。
+在本机项目目录运行 `./run.sh invite-operator --username 管理员账号` 生成 15 分钟有效的一次性邀请码。员工和管理员可分别注册同名账号，独立设置密码和恢复邮箱。旧账号及业务记录继续使用原来的归属标识。运营账号可以在「运营管理 → 员工管理」搜索员工、停用和恢复员工账号，停用只作用于员工入口。`recover-operator` 也返回邀请码，管理员在独立入口完成注册。
 
 ### 命令行
 
