@@ -207,54 +207,74 @@ function installPanels() {
   });
 }
 function installLight() {
-  const root = document.documentElement;
+  const spot = document.querySelector('.studio-spot');
+  const horizontal = document.querySelector('.edge-horizontal');
+  const vertical = document.querySelector('.edge-vertical');
+  const [mainLight, sideLight] = document.querySelectorAll('.studio-light i');
+  const reader = document.getElementById('case-view');
   const fine = matchMedia('(hover:hover) and (pointer:fine)');
-  let frame = 0,
-    x = 0.53,
-    y = 0.44,
-    tx = x,
-    ty = y,
-    last = 0;
-  function draw(now) {
+  const rim = document.createElement('span');
+  const reflection = document.createElement('i');
+  rim.className = 'pointer-rim';
+  rim.setAttribute('aria-hidden', 'true');
+  rim.append(reflection);
+  let surface, picture;
+  let x = innerWidth * .55, y = innerHeight * .35;
+  let targetX = x, targetY = y;
+  let frame = 0, previousTime = 0;
+
+  function follow(now) {
     frame = 0;
-    if (motionReduced()) return;
-    const blend = 1 - Math.exp(-Math.min(150, now - last) / 95);
-    last = now;
-    x += (tx - x) * blend;
-    y += (ty - y) * blend;
-    root.style.setProperty('--beam-x', (x * 100).toFixed(2) + '%');
-    root.style.setProperty('--beam-y', (y * 100).toFixed(2) + '%');
-    if (Math.abs(tx - x) + Math.abs(ty - y) > 0.001) frame = requestAnimationFrame(draw);
-  }
-  document.addEventListener(
-    'pointermove',
-    (event) => {
-      if (event.pointerType === 'touch' || !fine.matches || motionReduced()) return;
-      tx = event.clientX / innerWidth;
-      ty = event.clientY / innerHeight;
-      if (!frame) {
-        last = performance.now();
-        frame = requestAnimationFrame(draw);
+    if (motionReduced() || document.hidden || reader.open) return;
+    const blend = 1 - Math.exp(-Math.min(150, now - previousTime) / 95);
+    previousTime = now;
+    x += (targetX - x) * blend;
+    y += (targetY - y) * blend;
+    if (surface) {
+      const box = surface.getBoundingClientRect();
+      const localX = x - box.left, localY = y - box.top;
+      reflection.style.translate = localX + 'px ' + localY + 'px';
+      if (picture && box.width && box.height) {
+        picture.style.translate = ((localX / box.width - .5) * 13) + 'px ' + ((localY / box.height - .5) * 6) + 'px';
       }
-    },
-    { passive: true },
-  );
-  let scrollFrame = 0;
-  function update() {
-    scrollFrame = 0;
-    root.style.setProperty(
-      '--page-phase',
-      motionReduced() ? '0' : (scrollY / Math.max(innerHeight, 1)).toFixed(3),
-    );
+    }
+    // Move cached light textures. Updating inherited properties on <html>
+    // used to invalidate the entire catalogue at every pointer position.
+    spot.style.translate = x + 'px ' + y + 'px';
+    horizontal.style.translate = x + 'px 0';
+    vertical.style.translate = '0 ' + y + 'px';
+    if (Math.abs(targetX - x) + Math.abs(targetY - y) > .5) frame = requestAnimationFrame(follow);
   }
-  window.addEventListener(
-    'scroll',
-    () => {
-      if (!scrollFrame) scrollFrame = requestAnimationFrame(update);
-    },
-    { passive: true },
-  );
-  update();
+  document.addEventListener('pointermove', event => {
+    if (!fine.matches || event.pointerType === 'touch' || motionReduced() || reader.open) return;
+    const card = event.target.closest('.workflow-steps li,.demo-studio>.chapter,.product-faq details,.case-cover,.studio-finish');
+    const next = card?.matches('details:not([open])') ? card.querySelector('summary') : card;
+    if (next !== surface) {
+      picture?.style.removeProperty('translate');
+      surface = next;
+      picture = next?.matches('.case-cover') ? next.querySelector('img') : undefined;
+      if (next) next.append(rim);
+      else rim.remove();
+    }
+    targetX = event.clientX;
+    targetY = event.clientY;
+    if (!frame) {
+      previousTime = performance.now();
+      frame = requestAnimationFrame(follow);
+    }
+  }, { passive:true });
+
+  let scrollFrame = 0;
+  function moveBackground() {
+    scrollFrame = 0;
+    const phase = scrollY / Math.max(1, innerHeight);
+    mainLight.style.translate = '0 ' + (Math.sin(phase * .7) * 6).toFixed(2) + 'vh';
+    sideLight.style.translate = (Math.sin(phase * .8) * 8).toFixed(2) + 'vw 0';
+  }
+  window.addEventListener('scroll', () => {
+    if (!scrollFrame && !motionReduced()) scrollFrame = requestAnimationFrame(moveBackground);
+  }, { passive:true });
+  if (!motionReduced()) moveBackground();
 }
 function installEmblem() {
   const control = document.getElementById('emblem'),
@@ -719,7 +739,7 @@ function showCase(row, from) {
   caseView.scrollTop = 0;
   updateReadingProgress();
 }
-function syncCase() {
+function syncCase(event) {
   const row = caseRows.find(item => location.hash === '#case-' + item.dataset.case);
   if (row) {
     returnLink ||= row.querySelector('a');
@@ -727,7 +747,14 @@ function syncCase() {
   } else if (caseView.open) {
     entrance?.cancel();
     caseView.close();
-    returnLink?.focus({ preventScroll: true });
+    const cover = returnLink;
+    cover?.focus({ preventScroll: true });
+    if (cover && event?.type === 'popstate') {
+      // Fragment navigation may reset focus after the popstate handler finishes.
+      requestAnimationFrame(() => {
+        if (!caseView.open && document.activeElement === document.body) cover.focus({ preventScroll: true });
+      });
+    }
     returnLink = undefined;
   }
 }
@@ -865,36 +892,37 @@ window.addEventListener('wheel', event => {
 }, { passive: false });
 for (const type of ['pointerdown','keydown','popstate','hashchange','pagehide']) window.addEventListener(type, stopGlide, { capture:true });
 
-// Short, transparent wakes follow the pointer over the catalogue and project reader.
-let lastWake = 0;
-let lastPoint;
+// Reuse the trail layers. Only their transform and opacity change on movement.
+const wakes = Array.from({ length: 4 }, () => {
+  const node = document.createElement('i');
+  node.className = 'case-wake';
+  node.setAttribute('aria-hidden', 'true');
+  return node;
+});
+let wakeIndex = 0, lastWake = 0, lastPoint;
 document.addEventListener('pointermove', event => {
   if (event.pointerType !== 'mouse' || !finePointer.matches || motionReduced() ||
       !event.target.closest('.case-gallery,.case-view')) { lastPoint = undefined; return; }
   const now = performance.now();
-  if (now-lastWake < 45) return;
+  if (now - lastWake < 72) return;
   const previous = lastPoint;
   lastPoint = { x:event.clientX, y:event.clientY };
   lastWake = now;
   if (!previous) return;
-  const dx = previous.x-event.clientX, dy = previous.y-event.clientY;
+  const dx = previous.x - event.clientX, dy = previous.y - event.clientY;
   if (Math.hypot(dx,dy) < 4) return;
-  const wake = document.createElement('i');
-  wake.className = 'case-wake';
-  wake.setAttribute('aria-hidden','true');
+  const wake = wakes[wakeIndex];
+  wakeIndex = (wakeIndex + 1) % wakes.length;
   const surface = caseView.open ? caseView : document.body;
-  surface.append(wake);
-  wake.style.left = event.clientX + 'px';
-  wake.style.top = event.clientY + 'px';
-  const animation = wake.animate([
+  if (wake.parentNode !== surface) surface.append(wake);
+  wake.style.translate = event.clientX + 'px ' + event.clientY + 'px';
+  wake.animate([
     { opacity:0, transform:'translate(-50%,-50%) scale(.55)' },
     { opacity:.28, offset:.22 },
     { opacity:0, transform:'translate(calc(-50% + ' + Math.max(-36,Math.min(dx,36)) + 'px),calc(-50% + ' +
       Math.max(-28,Math.min(dy,28)) + 'px)) scale(1.35)' },
-  ], { duration:360, easing:'ease-out' });
-  animation.finished.then(() => wake.remove(), () => wake.remove());
+  ], { duration:270, easing:'ease-out' });
 }, { passive:true });
-
 
 const casePointer = document.createElement('span');
 casePointer.className = 'case-pointer';
@@ -910,7 +938,7 @@ caseList.addEventListener('pointermove', event => {
     resetPointer();
     return;
   }
-  caseList.dataset.customPointer = '';
+  if (!caseList.hasAttribute('data-custom-pointer')) caseList.dataset.customPointer = '';
   casePointer.hidden = false;
   casePointer.style.translate = event.clientX + 'px ' + event.clientY + 'px';
 }, { passive:true });
@@ -938,8 +966,7 @@ function installLiquidLight() {
     previousTime = 0,
     lastInput = 0,
     lastPoint,
-    colors,
-    surface;
+    colors;
   function updatePalette() {
     const style = getComputedStyle(document.documentElement);
     colors = ['--palette-secondary', '--palette-accent'].map((name) => {
@@ -953,7 +980,7 @@ function installLiquidLight() {
     attributeFilter: ['data-theme'],
   });
   function draw(now) {
-    if (document.hidden || motionReduced() || now - lastInput > 2400) {
+    if (document.hidden || caseView.open || motionReduced() || now - lastInput > 2400) {
       context.clearRect(0, 0, grid, height);
       a.forEach((channel) => channel.fill(0));
       frame = 0;
@@ -992,23 +1019,10 @@ function installLiquidLight() {
   window.addEventListener(
     'pointermove',
     (event) => {
-      if (event.pointerType !== 'mouse' || motionReduced() || document.hidden) return;
+      if (event.pointerType !== 'mouse' || motionReduced() || caseView.open || document.hidden) return;
       const x = (event.clientX / innerWidth) * grid,
         y = (event.clientY / innerHeight) * height,
         now = performance.now();
-      const current = event.target.closest?.(
-        '.workflow-steps li,.demo-studio>.chapter,.product-faq details,.folio-row,.studio-finish',
-      );
-      if (surface !== current) {
-        surface?.style.removeProperty('--edge-x');
-        surface?.style.removeProperty('--edge-y');
-        surface = current;
-      }
-      if (surface) {
-        const box = surface.getBoundingClientRect();
-        surface.style.setProperty('--edge-x', ((event.clientX - box.left) / box.width) * 100 + '%');
-        surface.style.setProperty('--edge-y', ((event.clientY - box.top) / box.height) * 100 + '%');
-      }
       if (!lastPoint || now - lastInput > 280) {
         lastPoint = [x, y];
         lastInput = now;
