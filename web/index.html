@@ -10,12 +10,14 @@
 </head>
 <body class="locked">
   <section class="auth-screen" id="auth-screen" aria-labelledby="auth-title">
-    <div class="auth-art" aria-hidden="true"></div>
-    <header class="auth-header">
-      <div class="auth-brand" role="img" aria-label="O2 审核 Agent"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span><span aria-hidden="true">审核 Agent</span></div>
-      <button class="theme-toggle auth-theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button>
-    </header>
+    <button class="theme-toggle auth-theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button>
     <div class="auth-stage">
+      <aside class="auth-story" data-tilt aria-labelledby="story-title">
+        <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span>商品审核 Agent</div>
+        <div class="auth-evidence" aria-hidden="true"><i class="auth-evidence-box"></i><span>材料定位示意</span></div>
+        <div class="auth-story-copy"><h2 id="story-title">让每份材料<br>都有据可查。</h2><p>按指定版本核对商品材料，将审核结论定位到源文件和证据区域。</p></div>
+        <a class="photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">服装包装实拍 · Ron Lach / Pexels</a>
+      </aside>
       <div class="auth-panel">
         <h1 id="auth-title">登录</h1>
         <p class="auth-intro" id="auth-intro">进入 O2 商品审核工作台。</p>
@@ -80,22 +82,6 @@
         <p class="auth-switch" id="auth-switch" hidden><span></span> <a href="/register">注册账号</a></p>
         <p class="auth-portal"><a id="auth-portal" href="/admin/login">管理员登录</a></p>
       </div>
-      <aside class="auth-story" aria-labelledby="story-title">
-        <h2 id="story-title">每一个结论，<br>都有证据可循。</h2>
-        <p class="story-description">核对商品材料与规则，将审核证据定位到原始页面。</p>
-        <div class="evidence-demo" data-tilt role="group" aria-label="审核流程示意">
-          <div class="evidence-demo-head"><span>材料与证据</span><span>流程示意</span></div>
-          <div class="evidence-sheet" aria-hidden="true">
-            <div class="sheet-label">商品材料</div>
-            <div class="sheet-line"></div><div class="sheet-line short"></div>
-            <div class="evidence-target"><span>型号 / 日期 / 计量单位</span><i class="evidence-scan"></i></div>
-            <div class="sheet-line"></div><div class="sheet-line short"></div>
-          </div>
-          <ol class="evidence-path"><li><span aria-hidden="true">01</span>读取材料</li><li><span aria-hidden="true">02</span>核对规则</li><li><span aria-hidden="true">03</span>定位证据</li></ol>
-          <p class="evidence-caption">通过 · 驳回 · 不确定<span>保留原始依据</span></p>
-        </div>
-        <p class="story-footnote">支持包装照片、附签与证明文件</p>
-      </aside>
     </div>
   </section>
   <header class="topbar">
@@ -108,6 +94,9 @@
       <label class="palette-option" data-palette="cobalt"><input name="palette" type="radio" value="cobalt" checked><span class="palette-swatch" aria-hidden="true"></span><span>深蓝 · 白 · 粉</span></label>
       <label class="palette-option" data-palette="midnight"><input name="palette" type="radio" value="midnight"><span class="palette-swatch" aria-hidden="true"></span><span>午夜黑 · 电蓝 · 橙</span></label>
       <label class="palette-option" data-palette="sapphire"><input name="palette" type="radio" value="sapphire"><span class="palette-swatch" aria-hidden="true"></span><span>宝石蓝 · 海蓝 · 绿</span></label>
+      <label class="palette-option" data-palette="sky"><input name="palette" type="radio" value="sky"><span class="palette-swatch" aria-hidden="true"></span><span>天蓝 · 白 · 热粉</span></label>
+      <label class="palette-option" data-palette="cloud"><input name="palette" type="radio" value="cloud"><span class="palette-swatch" aria-hidden="true"></span><span>天蓝 · 云白 · 琥珀红</span></label>
+      <label class="palette-option" data-palette="ember"><input name="palette" type="radio" value="ember"><span class="palette-swatch" aria-hidden="true"></span><span>橙红 · 雪白 · 荧光黄</span></label>
     </fieldset>
     <label class="motion-option"><input id="motion-toggle" type="checkbox" data-motion-toggle>减少动态效果</label>
   </div>
@@ -181,11 +170,10 @@
           <button type="button" class="chat-action chat-parent-action" id="chat-parent" title="返回原会话" aria-label="返回原会话" hidden>↰</button>
           <button type="button" class="chat-action chat-restore" id="chat-restore" title="恢复到当前会话" hidden>恢复归档</button>
           <span id="chat-runtime" class="chat-runtime" hidden></span>
-          <button id="chat-palette-toggle" class="chat-action chat-palette-toggle" type="button" popovertarget="chat-palette" aria-expanded="false" aria-controls="chat-palette" aria-label="Agent 配色"><i class="chat-swatch" aria-hidden="true"></i><span>配色</span></button>
+          <button id="chat-palette-toggle" class="chat-action chat-palette-toggle" type="button" popovertarget="theme-picker" aria-expanded="false" aria-controls="theme-picker" aria-label="Agent 配色"><i class="chat-swatch" aria-hidden="true"></i><span>配色</span></button>
         </header>
         <div class="chat-scroll" id="chat-scroll">
           <div class="chat-empty" id="chat-empty" data-reactive>
-            <div class="chat-art" aria-hidden="true"><span></span><span></span><span></span><i></i></div>
             <h2>想从哪一步开始？</h2>
             <p class="chat-empty-help">有审核单元就先找材料。有自己的文件，可以直接添加。</p>
             <div class="chat-starters" aria-label="开始对话">
@@ -193,6 +181,7 @@
               <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查取证要求</strong><small>从一条问题开始</small></span><b aria-hidden="true">↗</b></button>
               <button type="button" id="chat-start-upload"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>添加商品材料</strong><small>从图片或证明文件开始</small></span><b aria-hidden="true">↗</b></button>
             </div>
+            <a class="photo-credit chat-photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">摄影 · Ron Lach / Pexels</a>
           </div>
           <div id="chat-messages" class="chat-messages" aria-label="消息列表"></div>
         </div>
@@ -218,17 +207,6 @@
             <div id="chat-drop" class="chat-drop" aria-hidden="true">松开即可添加附件</div>
           </form>
         </div>
-      </div>
-      <div id="chat-palette" class="chat-palette" popover aria-label="Agent 配色选项">
-        <fieldset><legend>Agent 配色</legend>
-          <label data-chat-colors="sky"><input type="radio" name="chat-palette" value="sky"><i class="chat-swatch" aria-hidden="true"></i><span>天蓝 · 白 · 热粉</span></label>
-          <label data-chat-colors="midnight"><input type="radio" name="chat-palette" value="midnight" checked><i class="chat-swatch" aria-hidden="true"></i><span>午夜黑 · 电蓝 · 橙</span></label>
-          <label data-chat-colors="cobalt"><input type="radio" name="chat-palette" value="cobalt"><i class="chat-swatch" aria-hidden="true"></i><span>深蓝 · 白 · 粉</span></label>
-          <label data-chat-colors="cloud"><input type="radio" name="chat-palette" value="cloud"><i class="chat-swatch" aria-hidden="true"></i><span>天蓝 · 云白 · 琥珀红</span></label>
-          <label data-chat-colors="ember"><input type="radio" name="chat-palette" value="ember"><i class="chat-swatch" aria-hidden="true"></i><span>橙红 · 雪白 · 荧光黄</span></label>
-          <label data-chat-colors="sapphire"><input type="radio" name="chat-palette" value="sapphire"><i class="chat-swatch" aria-hidden="true"></i><span>宝石蓝 · 海蓝 · 霓虹绿</span></label>
-        </fieldset>
-        <label class="motion-option"><input type="checkbox" data-motion-toggle><span>减少动态效果</span></label>
       </div>
       <div id="chat-thread-menu" class="chat-thread-menu" popover role="dialog" aria-label="会话操作"></div>
       <dialog id="chat-name-dialog" class="chat-dialog" aria-labelledby="chat-name-title">

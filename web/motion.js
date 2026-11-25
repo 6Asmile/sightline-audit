@@ -4,6 +4,7 @@ const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const pointer = matchMedia('(hover: hover) and (pointer: fine)');
 const presses = new WeakMap();
 const metricTransitions = new WeakMap();
+export const motionTiming = Object.freeze({ feedback: 170, detail: 220, slide: 240, pulse: 550 });
 
 export function motionReduced() {
   return reduced.matches || document.documentElement.dataset.motion === 'reduced';
@@ -11,6 +12,7 @@ export function motionReduced() {
 
 export function installMotion() {
   const root = document.documentElement;
+  for (const [name, duration] of Object.entries(motionTiming)) root.style.setProperty(`--motion-${name}`, `${duration}ms`);
   const controls = [...document.querySelectorAll('[data-motion-toggle]')];
   const reactive = [...document.querySelectorAll('[data-reactive], [data-tilt]')];
   const preferenceKey = adminPortal ? 'o2-admin-reduce-motion' : 'o2-employee-reduce-motion';
@@ -70,11 +72,11 @@ export function installMotion() {
 
   document.addEventListener('click', (event) => {
     if (motionReduced() || !(event.target instanceof Element)) return;
-    const control = event.target.closest('.button, .icon-button, .profile-link, .theme-toggle, .settings-tabs button');
+    const control = event.target.closest('.button, .icon-button, .profile-link, .theme-toggle, .settings-tabs button, .auth-submit, .chat-action, .chat-library-tabs button');
     if (!control || control.matches(':disabled') || typeof control.animate !== 'function') return;
     presses.get(control)?.cancel();
     presses.set(control, control.animate([{ translate: '0 1px', filter: 'brightness(.9)' }, { translate: '0 0', filter: 'brightness(1)' }],
-      { duration: 210, easing: 'cubic-bezier(.17,.82,.26,1)' }));
+      { duration: motionTiming.feedback, easing: 'cubic-bezier(.17,.82,.26,1)' }));
   }, { capture: true });
 
   const progress = document.querySelector('.topbar');
@@ -122,7 +124,7 @@ export function updateMetricValue(target, value) {
   if (previous === '—' || value === '—' || motionReduced() || document.hidden || !target.getClientRects().length || typeof target.animate !== 'function') return;
   metricTransitions.set(target, target.animate(
     [{ translate: '0 .36em', opacity: .35 }, { translate: '0 0', opacity: 1 }],
-    { duration: 240, easing: 'cubic-bezier(.22,.7,.19,1)' },
+    { duration: motionTiming.slide, easing: 'cubic-bezier(.22,.7,.19,1)' },
   ));
 }
 

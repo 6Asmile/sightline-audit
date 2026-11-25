@@ -133,6 +133,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/audit-glass.jpg', ['audit-glass.jpg', 'image/jpeg']],
     ['/account-glass.jpg', ['account-glass.jpg', 'image/jpeg']],
     ['/auth-hero.jpg', ['auth-hero.jpg', 'image/jpeg']],
+    ['/packaging-photo.jpg', ['packaging-photo.jpg', 'image/jpeg']],
   ]);
   let active = 0;
   let host = '';

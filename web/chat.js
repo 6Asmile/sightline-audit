@@ -51,8 +51,7 @@ export function installChat() {
   const menu = $('chat-thread-menu');
   const railToggle = $('chat-rail-toggle');
   const railScrim = $('chat-rail-scrim');
-  const palette = $('chat-palette');
-  const paletteToggle = $('chat-palette-toggle');
+  const palette = $('theme-picker');
   const jump = $('chat-jump');
   const search = $('chat-search');
   const railStatus = $('chat-rail-feedback');
@@ -539,6 +538,16 @@ export function installChat() {
         turnNodes.set(turn.id, nodes);
         target.append(nodes.block);
       }
+      const previous = nodes.turn;
+      const lastStep = turn.steps.at(-1);
+      const previousStep = previous.steps.at(-1);
+      if (!motionReduced() && previous !== turn && previous.state === 'running' &&
+          (turn.state !== 'running' || (lastStep && (lastStep.at !== previousStep?.at || lastStep.kind !== previousStep?.kind) &&
+            ['tool_start', 'approval_wait', 'audit_result'].includes(lastStep.kind)))) {
+        nodes.answer.classList.remove('chat-stage-pulse');
+        void nodes.answer.offsetWidth;
+        nodes.answer.classList.add('chat-stage-pulse');
+      }
       nodes.turn = turn;
       nodes.block.dataset.state = turn.state;
       nodes.edit.disabled = nodes.fork.disabled = running();
@@ -855,24 +864,6 @@ export function installChat() {
       railNotice('会话名称已更新。');
     } catch (error) { dialog.close(); message(error.message, 'error'); }
     finally { save.disabled = false; }
-  });
-  const choices = [...palette.querySelectorAll('input[type=radio]')];
-  const paletteKey = 'o2-chat-palette';
-  const setPalette = (choice) => {
-    document.documentElement.dataset.chatPalette = choice.value;
-    layout.dataset.palette = choice.value;
-    choice.checked = true;
-    paletteToggle.title = '当前配色：' + choice.closest('label').innerText.trim();
-  };
-  setPalette(choices.find((choice) => choice.value === localStorage.getItem(paletteKey)) ?? choices.find((choice) => choice.defaultChecked));
-  palette.addEventListener('toggle', () => paletteToggle.setAttribute('aria-expanded', String(palette.matches(':popover-open'))));
-  palette.addEventListener('change', (event) => {
-    if (!choices.includes(event.target)) return;
-    const choice = event.target;
-    localStorage.setItem(paletteKey, choice.value);
-    const apply = () => { if (localStorage.getItem(paletteKey) === choice.value) setPalette(choice); };
-    if (document.startViewTransition && !motionReduced()) document.startViewTransition(apply);
-    else apply();
   });
   setRail(!mobile.matches && desktopRailOpen);
 

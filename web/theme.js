@@ -1,7 +1,8 @@
 import { motionReduced } from './motion.js';
 import { adminPortal } from './states.js';
 
-const paletteNames = { cobalt: '深蓝 · 白 · 粉', midnight: '午夜黑 · 电蓝 · 橙', sapphire: '宝石蓝 · 海蓝 · 绿' };
+const paletteNames = { sky: '天蓝 · 白 · 热粉', midnight: '午夜黑 · 电蓝 · 橙', cobalt: '深蓝 · 白 · 粉',
+  cloud: '天蓝 · 云白 · 琥珀红', ember: '橙红 · 雪白 · 荧光黄', sapphire: '宝石蓝 · 海蓝 · 绿' };
 const storageKey = adminPortal ? 'o2-admin-palette' : 'o2-employee-palette';
 
 export function installThemes(afterChange) {
@@ -11,7 +12,10 @@ export function installThemes(afterChange) {
   const root = document.documentElement;
   let remembered;
   let selection = 0;
-  try { remembered = localStorage.getItem(storageKey) ?? localStorage.getItem('o2-workbench-palette'); } catch { /* optional preference */ }
+  try {
+    remembered = localStorage.getItem(storageKey) ?? (adminPortal ? null : localStorage.getItem('o2-chat-palette'))
+      ?? localStorage.getItem('o2-workbench-palette');
+  } catch { /* optional preference */ }
   const apply = (value) => {
     root.dataset.theme = value;
     for (const choice of choices) choice.checked = choice.value === value;
