@@ -1,3 +1,4 @@
+import type { SupplierBrief } from './supplier.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { renderMaterial } from './audit.ts';
@@ -18,6 +19,7 @@ type Active = { owner: string; id: string; turn: ChatTurn; abort: AbortControlle
 type UnitSummary = { audit_unit_id: string; rule_id: string; rule_version: string };
 type AuditTools = {
   units: UnitSummary[];
+  brief: (args: Body) => Promise<SupplierBrief>;
   rule: (id: string) => Promise<unknown>;
   audit: (cfg: Config, owner: string, id: string, signal?: AbortSignal) => Promise<Prediction & { run_id: string }>;
 };
@@ -129,6 +131,31 @@ export class EmployeeChat {
         },
       }),
       defineTool({
+        name: 'read_supplier_case', label: '读取补证档案',
+        description: '读取员工自己的补证单，返回建单时的冻结规则、原页、当前回件和人工复核意见。关联会话可省略 id。若需识别回件内容再读取附件。',
+        parameters: { type:'object', properties:{ id:{type:'string'} }, additionalProperties:false },
+        execute: async (id,args,signal) => {
+          const target = String(args.id ?? run.id);
+          if (!uuid.test(target)) throw new AuditError('bad_request','补证单标识无效。');
+          if (!await approve(id,'读取补证档案',target,false,signal)) return denied();
+          return toolResult(await this.store.supplierCase(run.owner,target));
+        },
+      }),
+      defineTool({
+        name: 'open_supplier_case', label: '建立供应商补证单',
+        description: '按员工明确指定的材料页和待核字段，建立中英补件单及专用会话。先用 read_audit_rule 查到材料编号和页码。只在用户要求建立工单时调用。',
+        parameters: { type: 'object', properties: { unit: {type:'string'}, artifact_version: {type:'string'}, material: {type:'string'}, page: {type:'integer',minimum:0},
+          issue: {type:'string',enum:['blurred','cropped','mismatch']}, note: {type:'string'} },
+          required:['unit','artifact_version','material','page','issue','note'], additionalProperties:false },
+        execute: async (id, args, signal) => {
+          const brief = await sources.brief(args);
+          if (!await approve(id,'建立供应商补证单',brief.rule + ' · ' + brief.note,true,signal)) return denied();
+          const created = await this.store.openSupplierCase(run.owner,turn.id + ':' + id,brief);
+          this.step(run,'supplier_case','open_supplier_case',true,created.id);
+          return toolResult({ id:created.id, state:created.state, letter:created.brief.letter });
+        },
+      }),
+      defineTool({
         name: 'run_product_audit', label: '执行商品审核', description: '运行已加载的审核单元，使用其指定规则版本及原始材料。返回真实结论和证据。上传的附件可另用附件读取工具分析。',
         parameters: unitParameters,
         execute: async (id, args, signal) => {
@@ -189,6 +216,29 @@ export class EmployeeChat {
     body: () => Promise<Body>, send: (status: number, value: unknown) => void) {
     const path = address.pathname;
     const method = request.method;
+    if (path === '/api/chat/supplier') {
+      if (method === 'GET') return send(200,await this.store.supplierCases(owner));
+      if (method === 'POST') {
+        const args = await body();
+        if (typeof args.request_id !== 'string' || !uuid.test(args.request_id)) throw new AuditError('bad_request','补证请求标识无效。');
+        return send(201,await this.store.openSupplierCase(owner,args.request_id,await sources.brief(args)));
+      }
+    }
+    const supplierDetail = /^\/api\/chat\/supplier\/([0-9a-f-]+)$/.exec(path);
+    if (supplierDetail && uuid.test(supplierDetail[1]) && method === 'GET') return send(200,await this.store.supplierCase(owner,supplierDetail[1]));
+    const supplier = /^\/api\/chat\/supplier\/([0-9a-f-]+)\/(receipt|review)$/.exec(path);
+    if (supplier && uuid.test(supplier[1]) && method === 'POST') {
+      const revision = Number(address.searchParams.get('revision'));
+      if (!Number.isSafeInteger(revision) || revision < 1) throw new AuditError('bad_request','请重新打开补证单。');
+      if (supplier[2] === 'receipt') {
+        const file = await attachment(request,address.searchParams.get('name'));
+        return send(200,await this.store.changeSupplierCase(owner,supplier[1],revision,file));
+      }
+      const args = await body();
+      if (typeof args.accept !== 'boolean' || typeof args.note !== 'string' || !args.note.trim() || args.note.trim().length > 500)
+        throw new AuditError('bad_request','请填写 1 至 500 字的复核依据。');
+      return send(200,await this.store.changeSupplierCase(owner,supplier[1],revision,{ accept:args.accept, note:args.note.trim() }));
+    }
     if (path === '/api/chat/models' && method === 'GET') {
       const models = conversationModels(cfg);
       return send(200, { configured: Boolean(cfg.model.key), models: [

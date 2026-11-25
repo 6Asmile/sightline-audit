@@ -1,3 +1,4 @@
+import { supplierBrief } from './supplier.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -94,7 +95,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const snapshot = await activeArtifacts();
       if (!unit || !snapshot) throw new AuditError('task_missing', '该审核单元或产物未加载。');
       const { entry, policy } = snapshot.resolve(unit.rule_id, unit.rule_version);
-      return { title: policy.rule.title, rule: policy.rule.rule_text, artifact_version: entry.artifact_version };
+      return { title: policy.rule.title, rule: policy.rule.rule_text, artifact_version: entry.artifact_version,
+        materials: unit.materials.map(({material_id,page_index,role}) => ({material_id,page_index,role})) };
+    },
+    async brief(args: Record<string, unknown>) {
+      const unit = tasks.get(String(args.unit))?.[0];
+      if (!unit) throw new AuditError('bad_request','请选择已加载的审核单元。');
+      return supplierBrief(unit, await this.rule(unit.audit_unit_id), args);
     },
     async audit(runtime: Config, actor: string, id: string, signal?: AbortSignal) {
       const unit = tasks.get(id);
@@ -135,6 +142,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/states.js', ['states.js', 'text/javascript; charset=utf-8']],
     ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
     ['/account.js', ['account.js', 'text/javascript; charset=utf-8']],
+    ['/supplier.js', ['supplier.js', 'text/javascript; charset=utf-8']],
     ['/chat.js', ['chat.js', 'text/javascript; charset=utf-8']],
     ['/chat.css', ['chat.css', 'text/css; charset=utf-8']],
     ['/releases.js', ['releases.js', 'text/javascript; charset=utf-8']],
@@ -363,7 +371,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
         if (path === '/api/material') {
           const unit = tasks.get(address.searchParams.get('unit') ?? '');
-          const material = unit?.[0].materials.find((m) => m.material_id === address.searchParams.get('id'));
+          const page = address.searchParams.get('page');
+          const material = unit?.[0].materials.find(m => m.material_id === address.searchParams.get('id') && (page === null || String(m.page_index) === page));
           if (!material || !inputRoot) return json(response, 404, { code: 'material_missing', message: '审核单元中没有此材料。' });
           try {
             const image = readImage(inputRoot, material);
@@ -499,7 +508,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         account_disabled: 403, account_missing: 404, operator_protected: 403, invite_invalid: 403, refresh_reused: 401,
         mail_unconfigured: 503, mail_unavailable: 503, mail_code_invalid: 400, current_password_invalid: 400,
         artifact_version_missing: 404, candidate_missing: 404, report_missing: 404,
-        chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
+        revision_conflict: 409, chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
       json(response, codes[failure.code] ?? 422,
         { code: failure.code, message: failure.message, trace_id: operator ? traceId : undefined });
     }

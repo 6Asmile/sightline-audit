@@ -14,18 +14,21 @@
     <a class="product-brand" href="#top" aria-label="O2 商品审核 Agent，回到顶部"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>商品审核 Agent</span></a>
     <button class="chapter-toggle" type="button" aria-label="产品目录" aria-controls="chapter-nav" aria-expanded="false" hidden><span>目录</span><span aria-hidden="true">⌄</span></button>
     <nav class="chapter-index" id="chapter-nav" aria-label="介绍页目录">
-      <a href="#workflow">审核流程</a><a href="#materials">材料阅览</a><a href="#evidence">证据判读</a><a href="#permissions">工具授权</a><a href="#replay">运行回放</a><a href="#sessions">会话复核</a><a href="#questions">答疑</a>
+      <a href="#workflow">审核流程</a><a href="#materials">材料阅览</a><a href="#evidence">证据判读</a><a href="#permissions">工具授权</a><a href="#replay">运行回放</a><a href="#sessions">会话复核</a><a href="#supplier-story">补证交接</a><a href="#questions">答疑</a>
     </nav>
     <a class="product-login" href="./login">进入工作台 <span aria-hidden="true">↗</span></a>
   </header>
   <main class="product-main">
-    <section class="product-hero" aria-labelledby="product-title">
+    <div class="specimen-runway"><section class="product-hero" aria-labelledby="product-title">
       <div class="product-copy">
-        <h1 id="product-title">从一件商品，<br><em>读到证据。</em></h1>
-        <p>按指定版本核对商品图片、包装和证明文件。打开一条审核结论，就能回到它引用的原始页面和证据区域。</p>
+        <h1 id="product-title"><span id="hero-line">从一件商品，</span><br><em id="hero-emphasis">读到证据。</em></h1>
+        <p id="hero-reading">把包装原图摊开，先确认审的是哪件商品，再沿着引用找到支撑结论的那一处细节。</p>
+        <div class="hero-frames" role="group" aria-label="查看样张层次"><button type="button" data-plane="0" aria-pressed="true">原始材料</button><button type="button" data-plane="1" aria-pressed="false">定位局部</button><button type="button" data-plane="2" aria-pressed="false">判读边界</button></div>
         <div class="product-actions"><a class="product-primary" href="./login#audit">打开商品审核 <span aria-hidden="true">↗</span></a><a class="product-text-link" href="#workflow">了解审核流程 <span aria-hidden="true">↓</span></a></div>
       </div>
       <div class="specimen-zone" data-tilt>
+        <div class="specimen-loupe" aria-hidden="true"><span>纽扣局部 × 3.8</span></div>
+        <div class="specimen-slip" aria-hidden="true"><span>材料观察记录</span><strong>纽扣连接处</strong><small>可见 · 衣襟与纽扣位置<br>待证 · 型号、材质与申报的一致性</small></div>
         <figure class="specimen" id="specimen" data-detail="false" tabindex="0" aria-keyshortcuts="ArrowLeft ArrowRight Home" aria-describedby="specimen-instructions">
           <div class="specimen-image">
             <img src="/packaging-photo.jpg" width="1600" height="2399" alt="包装纸中的针织衫，衣襟上有两颗纽扣" fetchpriority="high" draggable="false">
@@ -36,7 +39,7 @@
         <span class="sr-only" id="specimen-instructions">左右拖动样张，或使用左右方向键旋转。按 Home 复位。</span>
         <button class="specimen-control" id="specimen-control" type="button" aria-controls="specimen" aria-pressed="false" aria-label="放大纽扣区域" hidden><span aria-hidden="true">⌖</span><span id="specimen-action">放大纽扣区域</span></button>
       </div>
-    </section>
+    </section></div>
     <section class="product-workflow chapter" id="workflow" aria-labelledby="workflow-title">
       <div class="workflow-body">
         <div class="workflow-lead">
@@ -159,15 +162,32 @@
         </div>
       </div>
     </section>
+    <section id="supplier-story" class="chapter dispatch-story" aria-labelledby="dispatch-heading">
+      <div class="chapter-inner dispatch-grid">
+        <div class="chapter-copy"><h2 id="dispatch-heading">把疑问寄出去，<br>把证据收回来。</h2>
+          <p>供应商发来一张外箱图，型号末位被胶带遮住了。翻开这份教学交接档案，看看员工怎样说明缺什么，供应商又该补什么。</p>
+          <div class="dispatch-tabs" role="group" aria-label="翻阅补证档案"><button type="button" data-dispatch="source" aria-pressed="true">原页</button><button type="button" data-dispatch="letter" aria-pressed="false">补件函</button><button type="button" data-dispatch="receipt" aria-pressed="false">回件</button></div>
+          <a href="/login#supplier?new=1">在员工端开补证单 ↗</a>
+        </div>
+        <div class="dispatch-folder">
+          <article class="dispatch-leaf" data-leaf="source"><header>原始材料 <span>包装标签 · 第 1 页</span></header><div class="dispatch-label"><small>商品型号 / MODEL</small><strong>KN–20<span class="taped">?</span></strong><span class="printed-bars" aria-hidden="true"></span></div><p>末位不可读。保留原图，要求补拍型号全称及关联标识。</p></article>
+          <article class="dispatch-leaf" data-leaf="letter" hidden><header>补件函 <span>致供应商</span></header><h3>请补一张能读清型号的照片。</h3><p lang="en">Please send an in-focus photo showing the full model number and the carton label in the same frame.</p><p>保留包装标签同框，方便将近景与原商品对应。</p></article>
+          <article class="dispatch-leaf" data-leaf="receipt" hidden><header>回件复核 <span>供应商回件 · 第 1 页</span></header><div class="dispatch-label"><small>商品型号 / MODEL</small><strong>KN–208</strong><span class="printed-bars" aria-hidden="true"></span></div><p>回件仅含裁出的型号文字。能确定它来自原包装吗？</p><div class="dispatch-verdict"><button type="button" data-response="accept">可以结单</button><button type="button" data-response="retry">要求补全景</button></div><p id="dispatch-response" role="status"></p></article>
+        </div>
+      </div>
+    </section>
     <section id="questions" class="chapter questions-chapter" aria-labelledby="questions-heading">
-      <div class="chapter-inner questions-grid"><div class="chapter-copy"><h2 id="questions-heading">开始之前。</h2><a class="product-primary" href="./login">进入工作台 ↗</a></div>
+      <div class="chapter-inner questions-grid"><div class="chapter-copy"><h2 id="questions-heading">审核现场<br>答疑手册。</h2><p>按你手里的问题查找处理依据。</p>
+          <div class="faq-index" role="group" aria-label="答疑分类"><button type="button" aria-pressed="true" data-faq="all">全部</button><button type="button" aria-pressed="false" data-faq="materials">材料取证</button><button type="button" aria-pressed="false" data-faq="rules">规则判定</button><button type="button" aria-pressed="false" data-faq="operations">供应商复核</button></div>
+          <a class="product-primary" href="./login">进入工作台 ↗</a></div>
         <div class="product-faq">
-          <details open><summary>材料看不清，还能直接给出结论吗？</summary><p>先查看被引用的原始页面和区域。看不清的标签与明确缺失的标签需要区别对待。可以在员工会话补充清晰图片，再核对相应规则。</p></details>
-          <details><summary>员工和管理员可以使用相同的账号名吗？</summary><p>可以分别注册。两端各自管理密码、会话和恢复邮箱。登录和找回密码时，请选择注册该账号的入口。</p></details>
-          <details><summary>归档后的会话在哪里？</summary><p>打开员工端会话列表的「已归档」，可按标题搜索并恢复到当前列表。运行编号、规则或单元的检索则在「我的记录」里。</p></details>
-          <details><summary>OCR 成功，就代表商品审核通过了吗？</summary><p>OCR 返回的是指定材料页的识别结果。判定商品是否通过，还要结合审核单元绑定的规则版本，核对字段和证据。员工会话里可分别展开工具记录和审核结论。</p></details>
-          <details><summary>同一条规则改版后，怎样复查上次的结论？</summary><p>在「我的记录」里找到原运行，核对规则编号和版本，再沿证据引用查看材料与页码。比较两次结果时，同时保留各自的运行编号。</p></details>
-          <details><summary>怎样关闭页面上的动态效果？</summary><p>在工作台右上角的配色菜单勾选「减少动态效果」。页面也会遵循系统的减少动态效果偏好，材料选择和工具授权仍可以通过键盘完成。</p></details>
+          <details data-topic="materials" open><summary>外箱型号被封箱胶带挡住，能按“缺少标签”驳回吗？</summary><p>先区分“有标签但不可读”和“已检查完整载体且确认缺失”。记录遮挡处的材料编号和页码，向供应商索取全景及无遮挡近照。再按当前规则处理未知项，并单独检查其他已证实的违规。</p></details>
+          <details data-topic="rules"><summary>同款商品的上一批通过，这批可以沿用旧结论吗？</summary><p>先核对本批申报型号、审核日期和指定规则版本，再核对证明的覆盖型号及有效期。历史结论可以指引取证位置，每批仍须引用本次单元里的材料。</p></details>
+          <details data-topic="materials"><summary>证明有多页，封面型号一致就能认定覆盖全部组件吗？</summary><p>找到列有组件编号和型号配对的明细页，逐项对照申报清单。注意附表是否完整，记录实际页码和行。缺页、字段不可读、明确错配分别留痕。</p></details>
+          <details data-topic="rules"><summary>外包装与附签的型号不一致，该信哪一个？</summary><p>确认两张图属于同一申报商品，分别记录可读字段、材料编号和页码，再查任务所用规则的载体要求、冲突优先级和例外。仅凭照片清晰度无法决定哪个载体优先。</p></details>
+          <details data-topic="operations"><summary>怎样给海外供应商发一份可执行的补拍要求？</summary><p>选中问题原页，在待核字段里写明位置和缺口，例如“包装侧面，型号最后一位”。生成中英补件单后，检查源页引用和英文拍摄要求。自填字段保留原文，可在该栏同时填写英文型号或字段名。</p></details>
+          <details data-topic="operations"><summary>回件只有裁切特写，看得清字却无法关联商品，如何收尾？</summary><p>将回件登记到原补证单，在关联会话中对照原页和回件。记录缺少的关联标识，选择「要求重补」。收到可核对的全景后再确认结单。正式审核结论仍以其绑定的规则及输入材料为准。</p></details>
+          <details data-topic="rules"><summary>OCR 超时和字迹不可辨，在运营记录里算同一种异常吗？</summary><p>工具超时属于执行错误，应检查工具配置和服务，再重试。原图确实无法辨认时，才按规则记录取证不足。把系统故障记成商品“不确定”，会误导补件处理。</p></details>
         </div>
       </div>
     </section>

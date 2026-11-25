@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Pool } from 'pg';
+import { build } from '../src/artifacts.ts';
+import { packagePath } from '../src/protocol.ts';
 import { config } from '../src/config.ts';
 import { ChatStore } from '../src/chat-store.ts';
 import { PgRuns } from '../src/store.ts';
@@ -24,6 +26,8 @@ test('employee conversations preserve history, branches, private uploads, and en
   const oldOptions = process.env.PGOPTIONS;
   const calls: { model: string; messages: { role: string; content: unknown }[] }[] = [];
   let fileId = '';
+  let supplierArgs: Record<string,unknown> = {};
+  let supplierId = '';
   const fixture = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -32,11 +36,13 @@ test('employee conversations preserve history, branches, private uploads, and en
     const last = payload.messages.at(-1);
     const foundTool = last?.role === 'tool';
     const local = JSON.stringify(last?.content).includes('查找夹具');
-    const needsTool = local || JSON.stringify(last?.content).includes('读取夹具');
+    const openCase = JSON.stringify(last?.content).includes('开补证夹具');
+    const readCase = JSON.stringify(last?.content).includes('回查补证夹具');
+    const needsTool = openCase || readCase || local || JSON.stringify(last?.content).includes('读取夹具');
     const delta = needsTool && !foundTool
       ? { tool_calls: [{ index: 0, id: 'tool_fixture', type: 'function', function: {
-        name: local ? 'find_audit_units' : 'read_chat_attachment',
-        arguments: JSON.stringify(local ? { query: '' } : { id: fileId }),
+        name: openCase ? 'open_supplier_case' : readCase ? 'read_supplier_case' : local ? 'find_audit_units' : 'read_chat_attachment',
+        arguments: JSON.stringify(openCase ? supplierArgs : readCase ? {id:supplierId} : local ? { query: '' } : { id: fileId }),
       } }] }
       : { content: foundTool && JSON.stringify(last?.content).includes('fixture private material') ? '已读取夹具材料' : '对话夹具回复' };
     const common = { id: 'chat-fixture', object: 'chat.completion.chunk', created: 1, model: payload.model };
@@ -77,7 +83,10 @@ test('employee conversations preserve history, branches, private uploads, and en
       await legacyRuns.start(legacyAdminRun, { audit_unit_id: 'legacy-unit', sample_id: 'legacy-sample', rule_id: 'B001',
         rule_version: '3.0', review_date: '2026-06-15', metadata: {}, materials: [] }, identity.username);
     } finally { await Promise.all([legacyChat.close(), legacyRuns.close()]); }
-    const boot = () => startWorkbench(cfg, { port: 0, captchaCode: testCaptcha });
+    const artifacts = join(root,'artifacts');
+    await build(cfg,packagePath(cfg,'01_规则包','基础规则版本.jsonl'),packagePath(cfg,'04_最小对接样例','config.json'),artifacts);
+    const input = packagePath(cfg,'03_公开开发集','inputs','audit_inputs.jsonl');
+    const boot = () => startWorkbench(cfg, { port: 0, artifacts, input, captchaCode: testCaptcha });
     app = await boot();
     async function signIn(account: typeof identity, register = false) {
       const route = register ? '/api/auth/register' : '/api/auth/login';
@@ -87,11 +96,11 @@ test('employee conversations preserve history, branches, private uploads, and en
       return response.headers.getSetCookie()[0].split(';', 1)[0];
     }
     let cookie = await signIn(identity, true);
-    const other = await signIn(legacyEmployee);
+    let other = await signIn(legacyEmployee);
     const legacyLogin = await fetch(app.url + '/api/admin/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ username: identity.username, password: legacyAdminPassword }) });
     assert.equal(legacyLogin.status, 200);
-    const admin = legacyLogin.headers.getSetCookie()[0].split(';', 1)[0];
+    let admin = legacyLogin.headers.getSetCookie()[0].split(';', 1)[0];
     function call(route: string, data?: unknown, headers: Record<string, string> = {}, method = data === undefined ? 'GET' : 'POST') {
       return fetch(app!.url + route, { method, headers: { cookie, 'content-type': 'application/json', ...headers },
         body: data === undefined ? undefined : JSON.stringify(data) });
@@ -183,6 +192,10 @@ test('employee conversations preserve history, branches, private uploads, and en
     await app.closed;
     app = await boot();
     cookie = await signIn(identity);
+    other = await signIn(legacyEmployee);
+    const adminAgain = await call('/api/admin/auth/login',{username:identity.username,password:legacyAdminPassword});
+    assert.equal(adminAgain.status,200);
+    admin = adminAgain.headers.getSetCookie()[0].split(';',1)[0];
     assert.equal((await value(branchRoute)).session.title, '保留第一轮');
     assert.equal((await value(branchRoute)).turns[0].answer, '已读取夹具材料');
     assert.ok((await value(branchRoute)).turns[0].files.some(({ id }: { id: string }) => id === imageFile.id));
@@ -192,6 +205,47 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(restored.archived_at, null);
     assert.equal(restored.pinned_at, pinned.pinned_at);
     assert.equal((await value(organize, { pinned: false }, 'PATCH')).pinned_at, null);
+    const units = await value('/api/tasks');
+    const unit = units.find((u: {rule_id:string}) => u.rule_id === 'B001');
+    const taskDetails = await value('/api/task?unit='+unit.audit_unit_id);
+    const source = taskDetails.materials[0];
+    supplierArgs = {unit:unit.audit_unit_id,artifact_version:taskDetails.version,material:source.material_id,page:source.page_index,issue:'blurred',note:'外箱标签型号末位'};
+    await send('开补证夹具','llm');
+    const opening = await wait(route,r=>r.approvals.length===1);
+    assert.equal(opening.approvals[0].tool,'建立供应商补证单');
+    await value(route+'/approval',{id:opening.approvals[0].id,allow:true});
+    const completed = await done();
+    supplierId = completed.turns.at(-1).steps.find((s:{kind:string})=>s.kind==='supplier_case').detail;
+    const inbox = '/api/chat/supplier';
+    assert.equal((await value(inbox))[0].id,supplierId);
+    let record = await value(inbox+'/'+supplierId);
+    assert.equal(record.id,supplierId);
+    assert.equal(record.brief.version,unit.rule_version);
+    assert.match(record.brief.letter,/Please send/);
+    assert.equal((await (await call(inbox,undefined,{cookie:other})).json()).length,0);
+    assert.equal((await call('/api/admin/chat/supplier',undefined,{cookie:admin})).status,403);
+    const draft = {...supplierArgs,request_id:randomUUID()};
+    assert.equal((await call(inbox,{...draft,artifact_version:'outdated'})).status,409);
+    const pair = await Promise.all([value(inbox,draft),value(inbox,draft)]);
+    assert.equal(pair[0].id,pair[1].id);
+    assert.equal((await call(inbox,{...draft,request_id:randomUUID(),material:'wrong'})).status,400);
+    const ticket = inbox+'/'+supplierId;
+    const uploadReceipt = (revision:number) => fetch(app!.url+ticket+'/receipt?name=label.txt&revision='+revision,
+      {method:'POST',headers:{cookie},body:'Model AX-17, lot 4B'});
+    const races = await Promise.all([uploadReceipt(1),uploadReceipt(1)]);
+    assert.deepEqual(races.map(r=>r.status).sort(),[200,409]);
+    record=await races.find(r=>r.ok)!.json();
+    assert.equal((await call('/api/chat/files/'+record.receipt.id,undefined,{cookie:other})).status,404);
+    assert.equal((await call(ticket+'/review?revision=2',{accept:true,note:'检查'}, {cookie:other})).status,404);
+    assert.equal((await value(ticket+'/review?revision=2',{accept:false,note:'缺少同框标识'})).state,'waiting');
+    assert.equal((await uploadReceipt(3)).status,200);
+    assert.equal((await value(ticket+'/review?revision=4',{accept:true,note:'已核对同框型号'})).state,'closed');
+    await send('回查补证夹具','llm');
+    await done();
+    assert.ok(calls.some(packet=>packet.messages.some(m=>m.role==='tool' && JSON.stringify(m.content).includes('已核对同框型号'))));
+    const caseDetail = await value('/api/chat/'+supplierId);
+    assert.equal(caseDetail.turns.length,5);
+    assert.equal(caseDetail.turns[1].files[0].id,record.receipt.id);
   } finally {
     if (app) { app.close(); await app.closed; }
     fixture.closeAllConnections();

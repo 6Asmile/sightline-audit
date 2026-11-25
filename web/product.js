@@ -1,4 +1,4 @@
-import { installMotion } from './motion.js';
+import { installMotion, motionReduced } from './motion.js';
 import { storedPalette } from './theme.js';
 
 document.documentElement.dataset.theme = storedPalette();
@@ -19,7 +19,7 @@ control.addEventListener('click', () => {
 let rotation = 0;
 let drag;
 function rotate(value) {
-  rotation = Math.round(Math.max(-24, Math.min(24, value)));
+  rotation = Math.round(Math.max(-42, Math.min(42, value)));
   specimen.toggleAttribute('data-turned', rotation !== 0);
   specimen.style.setProperty('--hand-angle', rotation + 'deg');
 }
@@ -34,7 +34,7 @@ specimen.addEventListener('pointerdown', (event) => {
   specimen.setPointerCapture(event.pointerId);
 });
 specimen.addEventListener('pointermove', (event) => {
-  if (drag?.id === event.pointerId) rotate(drag.angle + (event.clientX - drag.start) / 4);
+  if (drag?.id === event.pointerId) rotate(drag.angle + (event.clientX - drag.start) / 3.2);
 });
 specimen.addEventListener('lostpointercapture', () => { drag = undefined; });
 
@@ -162,6 +162,64 @@ branchPicker.addEventListener('click', event => {
     : '沿用原始材料，补一张标签近景，再核对成分文字是否清晰。';
 });
 
+const dispatchTabs = document.querySelector('.dispatch-tabs');
+dispatchTabs.addEventListener('click', event => {
+  const tab = event.target.closest('[data-dispatch]');
+  if (!tab) return;
+  selectButton(dispatchTabs,tab);
+  for (const leaf of document.querySelectorAll('[data-leaf]')) leaf.hidden = leaf.dataset.leaf !== tab.dataset.dispatch;
+});
+document.querySelector('.dispatch-verdict').addEventListener('click',event=>{
+  const answer=event.target.closest('[data-response]');
+  if(!answer)return;
+  selectButton(answer.parentElement,answer);
+  document.getElementById('dispatch-response').textContent = answer.dataset.response==='retry'
+    ? '对。请补交同框全景，标出原包装和该型号的对应关系。'
+    : '末位已经可读，但来源仍无法关联。先补一张包含包装标识的全景。';
+});
+const faqIndex=document.querySelector('.faq-index');
+faqIndex.addEventListener('click',event=>{
+  const choice=event.target.closest('[data-faq]');
+  if(!choice)return;
+  selectButton(faqIndex,choice);
+  for(const question of document.querySelectorAll('[data-topic]'))question.hidden=choice.dataset.faq!=='all' && question.dataset.topic!==choice.dataset.faq;
+});
+
+const runway=document.querySelector('.specimen-runway');
+const hero=runway.querySelector('.product-hero');
+const planes=hero.querySelector('.hero-frames');
+const wideScene=matchMedia('(min-width: 840px) and (min-height: 660px)');
+const frameText=[
+  '把包装原图摊开，先确认审的是哪件商品，再沿着引用找到支撑结论的那一处细节。',
+  '靠近纽扣与衣襟的连接处。保留原图位置，复核的人可以从同一区域重新观察。',
+  '照片能说明纽扣的位置。型号、材质与申报是否一致，还应核对标签和对应证明。',
+];
+let plane=-1;
+function setPlane(index){
+  if(plane===index)return;
+  plane=index;
+  hero.dataset.plane=String(index);
+  selectButton(planes,planes.children[index]);
+  document.getElementById('hero-reading').textContent=frameText[index];
+  document.getElementById('hero-line').textContent=['从一件商品，','找到纽扣，','位置可见，'][index];
+  document.getElementById('hero-emphasis').textContent=['读到证据。','看清连接处。','材质待核。'][index];
+}
+function positionScene(progress) {
+  hero.style.setProperty('--travel',progress.toFixed(3));
+  setPlane(Math.round(progress*2));
+}
+planes.addEventListener('click',e=>{
+  const btn=e.target.closest('[data-plane]');
+  if(!btn)return;
+  const progress=Number(btn.dataset.plane)/2;
+  if(wideScene.matches && !motionReduced()){
+    scrollTo({top:scrollY+runway.getBoundingClientRect().top-document.querySelector('.product-header').offsetHeight+
+      progress*(runway.offsetHeight-hero.offsetHeight),behavior:'instant'});
+  }
+  positionScene(progress);
+});
+positionScene(0);
+
 const chapterLinks = [...document.querySelectorAll('.chapter-index a')];
 const productHeader = document.querySelector('.product-header');
 const chapterToggle = document.querySelector('.chapter-toggle');
@@ -206,6 +264,10 @@ function activeAt(items, offset) {
 }
 function trackScroll() {
   frame = 0;
+  if(wideScene.matches && !motionReduced()){
+    const travel=runway.offsetHeight-hero.offsetHeight;
+    if(travel>0)positionScene(Math.max(0,Math.min(1,(productHeader.offsetHeight-runway.getBoundingClientRect().top)/travel)));
+  }
   const atEnd = Math.ceil(scrollY + innerHeight) >= document.documentElement.scrollHeight - 1;
   const chapter = atEnd ? chapters.length - 1 : activeAt(chapters, Math.min(innerHeight * .36, 250));
   if (chapter !== chapterIndex) {

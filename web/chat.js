@@ -9,9 +9,9 @@ const modes = {
   llm: '由模型选工具，材料读取或审核前确认',
   manual: '每次工具调用都需要确认',
 };
-const toolNames = { find_audit_units: '查找审核单元', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件' };
+const toolNames = { read_supplier_case:'读取补证档案', open_supplier_case: '生成补证单', register_supplier_receipt: '登记回件', review_supplier_receipt: '员工复核', find_audit_units: '查找审核单元', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件' };
 const eventNames = { model_start: '模型请求', model_end: '模型响应', tool_start: '调用工具', tool_end: '工具返回',
-  approval_wait: '等待授权', approval_decision: '权限决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论' };
+  approval_wait: '等待授权', approval_decision: '权限决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补证单' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '不确定' };
 const imageTypes = new Set(['image/png', 'image/jpeg']);
 const fileUrl = (id) => '/api/chat/files/' + encodeURIComponent(id);
@@ -376,7 +376,11 @@ export function installChat() {
     row.append(top);
     if (step.tool) row.append(element('span', step.kind === 'approval_decision' ? (step.ok ? '已批准' : '已跳过') : event));
     if (step.ok === false) row.dataset.outcome = 'warning';
-    if (step.kind === 'audit_result') {
+    if (step.kind === 'supplier_case') {
+      const link = element('a','查看供应商补证单','chat-action');
+      link.href = '#supplier?id=' + encodeURIComponent(step.detail);
+      row.append(link);
+    } else if (step.kind === 'audit_result') {
       try {
         const result = JSON.parse(step.detail);
         row.append(element('strong', labels[result.label] ?? '审核结束', 'chat-verdict'));
@@ -442,7 +446,7 @@ export function installChat() {
     const frame = element('div', '', 'chat-proof-image');
     const image = element('img');
     image.alt = proof.fact || '原始材料';
-    const source = '/api/material?' + new URLSearchParams({ unit, id: proof.material_id });
+    const source = '/api/material?' + new URLSearchParams({ unit, id: proof.material_id, ...(proof.page_index == null ? {} : {page:proof.page_index}) });
     let retry = true;
     image.addEventListener('error', async () => {
       if (retry) {
@@ -635,6 +639,8 @@ export function installChat() {
     clearTimeout(refresh);
     selected = next;
     sessionStorage.setItem(sessionKey, id);
+    if (location.hash.startsWith('#chat?session=') && new URLSearchParams(location.hash.split('?')[1]).get('session') !== id)
+      history.replaceState(history.state,'','#chat?session='+id);
     turns = [];
     approvals = [];
     turnNodes.clear();
@@ -915,7 +921,10 @@ export function installChat() {
         if (!shown) return;
         const currentSessions = sessions.filter((session) => !session.archived_at);
         const last = currentSessions.find(({ id }) => id === sessionStorage.getItem(sessionKey)) ?? currentSessions[0];
-        if (selected) await poll();
+        const requested = new URLSearchParams(location.hash.split('?')[1]).get('session');
+        if (requested && sessions.some(item => item.id === requested)) await select(requested);
+        else if (requested) { message('该会话不存在或不属于当前账号。','error'); return; }
+        else if (selected) await poll();
         else if (last && !draft().text && !uploads && !sending) await select(last.id);
         else render();
         if (!configured) message('模型尚未配置。可先在「商品审核」查看单元和源材料。');

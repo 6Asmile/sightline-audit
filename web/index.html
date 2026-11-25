@@ -113,6 +113,7 @@
           <a href="#chat" id="employee-chat-nav" hidden><b aria-hidden="true" data-icon="analysis"></b><span>Agent 会话</span></a>
           <a href="#audit"><b aria-hidden="true" data-icon="audit"></b><span>商品审核</span></a>
           <a href="#analysis"><b aria-hidden="true" data-icon="analysis"></b><span>规则问答</span></a>
+          <a id="employee-supplier-nav" href="#supplier" hidden><b data-icon="rules" aria-hidden="true"></b><span>供应商补证</span></a>
           <a href="#history"><b aria-hidden="true" data-icon="history"></b><span>我的记录</span></a>
         </div>
       </details>
@@ -162,6 +163,7 @@
           <nav aria-label="审核入口">
             <a href="#audit" title="商品审核" aria-label="商品审核"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>商品审核</strong><small>选单元、查看源材料</small></span></a>
             <a href="#analysis" title="规则问答" aria-label="规则问答"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>规则问答</strong><small>核对规则和取证要求</small></span></a>
+            <a href="#supplier" title="供应商补证" aria-label="供应商补证"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>供应商补证</strong><small>开具补件单，核对回件</small></span></a>
             <a href="#history" title="我的记录" aria-label="我的记录"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span><strong>我的记录</strong><small>追溯审核结论</small></span></a>
           </nav>
           <p id="chat-model-status" class="chat-model-status" hidden></p>
@@ -324,7 +326,7 @@
           <div class="surface-heading"><h2>单元与材料</h2></div>
           <div class="section-body">
             <form id="audit" class="form-stack"><label for="task">待审核商品</label><input id="task-filter" type="search" placeholder="搜索规则或商品编号" aria-label="筛选审核单元"><select id="task" required></select>
-              <div class="actions"><button id="run" class="button primary" type="submit" disabled>开始审核</button><button class="button" id="preflight" type="button" disabled data-operator>材料预检</button></div>
+              <div class="actions"><button id="run" class="button primary" type="submit" disabled>开始审核</button><a id="audit-supplier" hidden class="button" href="#supplier?new=1">为此商品开补证单</a><button class="button" id="preflight" type="button" disabled data-operator>材料预检</button></div>
             </form>
             <div id="audit-status" class="response" role="status"></div>
             <details id="task-detail" hidden><summary>规则原文与源材料</summary><pre id="rule-text"></pre><ul id="materials" class="materials"></ul></details>
@@ -339,6 +341,15 @@
       <section class="surface"><div class="surface-heading"><div class="segmented" aria-label="规则类别"><button id="published-tab" type="button" aria-pressed="true">规则产物</button><button id="draft-tab" type="button" aria-pressed="false">规则草稿</button><button id="deleted-tab" type="button" aria-pressed="false">已删除</button></div><input id="rule-filter" type="search" placeholder="搜索规则" aria-label="搜索规则"></div><div id="rules-data"></div></section>
     </section>
 
+    <section id="view-supplier" class="view" hidden>
+      <header class="agent-banner photo-heading" data-reactive><img class="work-photo" src="/inventory-log.jpg" alt="">
+        <div><h1>供应商补证</h1><p>从有疑问的原页开单，在同一份记录里核对供应商回件。</p></div>
+        <a class="button" href="#supplier?new=1">新建补证单</a></header>
+      <div class="supplier-grid">
+        <section class="surface"><div class="surface-heading"><h2>我的补证单</h2></div><div id="supplier-list"></div></section>
+        <section class="surface supplier-detail" aria-label="补证单详情"><div id="supplier-content"></div><div id="supplier-alert" role="status"></div></section>
+      </div>
+    </section>
     <section id="view-history" class="view" hidden>
       <header class="agent-banner photo-heading" data-reactive>
         <img class="work-photo inventory-scene" src="/inventory-log.jpg" width="1440" height="960" alt="" loading="lazy">
@@ -402,7 +413,7 @@
     <section id="view-profile" class="view" hidden>
       <header class="profile-heading photo-heading" data-reactive>
         <img class="work-photo merchant-scene" src="/merchant-desk.jpg" width="1440" height="960" alt="" loading="lazy">
-        <div><h1>个人中心</h1><p>管理当前入口的资料、偏好和安全设置。</p></div>
+        <div><h1>个人中心</h1><p>继续手头的工作，查看最近活动，管理账号。</p></div>
         <div class="actions">
           <a href="#overview" id="profile-operations" class="button" data-operator hidden>运营管理</a>
           <button id="sign-out" class="button profile-sign-out" type="button">退出登录</button>
@@ -415,7 +426,7 @@
             <div><strong id="profile-display"></strong><span id="profile-role" class="profile-role"></span></div>
           </div>
           <nav class="profile-tabs" aria-label="个人中心分类">
-            <div class="profile-nav-group"><span>我的账号</span><a href="#profile" id="profile-info-tab">资料与偏好</a><a href="#profile?tab=security" id="profile-security-tab">账号安全</a></div>
+            <div class="profile-nav-group"><span>我的账号</span><a href="#profile" id="profile-activity-tab">工作摘要</a><a href="#profile?tab=info" id="profile-info-tab">资料与偏好</a><a href="#profile?tab=security" id="profile-security-tab">账号安全</a></div>
             <div class="profile-nav-group" data-operator hidden><span>运营设置</span><a href="#profile?tab=settings" id="profile-settings-tab">运行配置</a></div>
           </nav>
           <div class="profile-side-summary">
@@ -426,7 +437,8 @@
           </div>
         </aside>
         <div class="profile-content" data-reveal>
-          <section class="surface profile-surface" id="profile-info">
+          <section id="profile-activity" class="profile-ledger" aria-label="工作摘要"><div id="profile-work-data"></div></section>
+          <section class="surface profile-surface" id="profile-info" hidden>
             <div class="surface-heading"><h2>账号资料</h2></div>
             <div class="section-body"><form id="profile-form" class="form-stack">
               <div class="profile-fields">

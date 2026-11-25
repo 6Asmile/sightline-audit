@@ -2,12 +2,14 @@ import { dismissDialog, installFileDrop, installMotion, transitionView, updateMe
 import { api, apiPath, element, errorView, refreshSession, stateView } from './states.js';
 import { installThemes } from './theme.js';
 import { installAccount } from './account.js';
+import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
 import { installReleases } from './releases.js';
 
 const $ = (id) => document.getElementById(id);
-const views = new Set(['overview', 'workflow', 'releases', 'chat', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'employees', 'profile', 'not-found']);
+const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'employees', 'profile', 'not-found']);
 const chat = installChat();
+const supplierPage = installSupplier({ sourceImage, button, panel });
 const labels = { running: '运行中', completed: '已完成', error: '执行错误', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '材料预检', 'preflight.finish': '预检结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
 const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
@@ -228,11 +230,11 @@ function populateTasks() {
   else stateView($('audit-status'), 'empty', { title: '没有匹配的审核单元', compact: true,
     actions: query ? [{ label: '清除筛选', run: () => resetFilters(['task-filter'], () => { populateTasks(); return selectedTask(); }) }] : [] });
 }
-function sourceImage(unit, materialId, caption, box, canExpand = true) {
+function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex) {
   const figure = element('figure', '', 'figure');
   const frame = element('div', '', 'image-frame');
   const image = element('img', '', 'evidence-img');
-  const imageUrl = apiPath(`/api/material?${qs({ unit, id: materialId })}`);
+  const imageUrl = apiPath(`/api/material?${qs({ unit, id: materialId, ...(pageIndex == null ? {} : {page:pageIndex}) })}`);
   let retryAccess = true;
   image.alt = caption;
   image.loading = 'lazy';
@@ -253,7 +255,7 @@ function sourceImage(unit, materialId, caption, box, canExpand = true) {
       }
     }
     errorView(frame, Object.assign(new Error(httpStatus === 404 ? '所选材料或源页不存在。' : '未能读取源图。'), { status: httpStatus }), {
-      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand)),
+      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand, pageIndex)),
     });
   });
   stateView(frame, 'loading', { title: '正在读取源图', compact: true });
@@ -272,7 +274,7 @@ function sourceImage(unit, materialId, caption, box, canExpand = true) {
   if (canExpand) {
     const expand = button('放大', () => {
       const viewer = $('evidence-viewer');
-      $('viewer-body').replaceChildren(sourceImage(unit, materialId, caption, box, false));
+      $('viewer-body').replaceChildren(sourceImage(unit, materialId, caption, box, false, pageIndex));
       viewer.showModal();
     }, 'button small image-expand');
     expand.setAttribute('aria-label', `放大图片 ${caption}`);
@@ -289,6 +291,8 @@ viewer.addEventListener('click', (event) => { if (event.target === viewer) close
 viewer.addEventListener('close', () => $('viewer-body').replaceChildren());
 async function selectedTask() {
   const unit = $('task').value;
+  $('audit-supplier').hidden = operator || !unit;
+  $('audit-supplier').href = '#supplier?' + qs({new:'1',unit});
   if (lastAuditRun && lastAuditRun.prediction?.audit_unit_id !== unit) {
     lastAuditRun = undefined;
     stateView($('audit-result'), 'empty', { title: '尚未执行审核', compact: true });
@@ -306,7 +310,7 @@ async function selectedTask() {
       const card = element('details', '', 'material-card');
       card.append(element('summary', caption));
       card.addEventListener('toggle', () => {
-        if (card.open && !card.querySelector('figure')) card.append(sourceImage(unit, material.material_id, caption));
+        if (card.open && !card.querySelector('figure')) card.append(sourceImage(unit, material.material_id, caption, undefined, true, material.page_index));
       });
       item.append(card);
       return item;
@@ -327,6 +331,11 @@ function renderRun(target, row) {
   }
   target.setAttribute('aria-busy', 'false');
   const links = element('div', '', 'actions');
+  if (!operator && evidence.length) {
+    const link = element('a','由此开补证单','button small');
+    link.href = '#supplier?' + qs({new:'1',unit,material:evidence[0].material_id, page:evidence[0].page_index});
+    links.append(link);
+  }
   links.append(button('查看应用规则', () => ruleDetail(prediction)));
   const inspect = inOperations();
   if (inspect && row.trace?.trace_id) links.append(button('查看运行链路', () => traceDetail(row.trace.trace_id)));
@@ -337,7 +346,7 @@ function renderRun(target, row) {
   }
   if (evidence.length) {
     const gallery = element('div', '', 'evidence-gallery');
-    gallery.append(...evidence.map((item) => sourceImage(unit, item.material_id, `第 ${item.page_index} 页 · ${item.fact}`, item.bbox)));
+    gallery.append(...evidence.map((item) => sourceImage(unit, item.material_id, `第 ${item.page_index} 页 · ${item.fact}`, item.bbox, true, item.page_index)));
     target.append(gallery);
   }
   if (inspect) {
@@ -1115,17 +1124,18 @@ const releasePage = installReleases({ table, button, drawer, notify, busy, isVis
 function profilePage() {
   const query = new URLSearchParams(location.hash.split('?')[1]);
   const requested = location.hash === '#settings' ? 'settings' : query.get('tab');
-  const selected = requested === 'settings' && operator ? 'settings' : requested === 'security' ? 'security' : 'info';
-  for (const [tab, content] of [['info', 'profile-info'], ['security', 'profile-security'], ['settings', 'env-settings']]) {
+  const selected = requested === 'settings' && operator ? 'settings' : requested === 'security' ? 'security' : requested === 'info' ? 'info' : 'activity';
+  for (const [tab, content] of [['activity','profile-activity'], ['info', 'profile-info'], ['security', 'profile-security'], ['settings', 'env-settings']]) {
     $(content).hidden = tab !== selected;
     const link = $(`profile-${tab}-tab`);
     if (tab === selected) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   if (selected === 'security' && query.get('focus') === 'email') $('profile-recovery-detail').open = true;
+  if (selected === 'activity') return profileWork({operator, panel, runDetail, button, time});
   if (selected === 'settings') return settingsPage();
 }
-const handlers = { overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage,
+const handlers = { supplier: supplierPage, overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage,
   'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
 const mobile = matchMedia('(max-width: 760px)');
 function menuState(open) {
@@ -1191,7 +1201,7 @@ function navigate(event) {
     page = wantsSettings ? 'profile' : 'chat';
     window.history.replaceState(window.history.state, '', '#' + page);
   }
-  if (operator && page === 'chat') page = 'audit';
+  if (operator && ['chat','supplier'].includes(page)) page = 'audit';
   if (previousPage === 'chat' && page !== 'chat') chat.leave();
   document.body.dataset.page = page;
   if (page !== 'profile' || wantsSettings) area = operator && wantsOperations ? 'operations' : 'agent';
@@ -1257,6 +1267,7 @@ installAccount((user, scope) => {
   operator = user.role === 'operator';
   document.body.dataset.role = user.role;
   $('employee-chat-nav').hidden = operator;
+  $('employee-supplier-nav').hidden = operator;
   if (!operator) $('employee-chat-nav').closest('.nav-items').querySelector('a[href="#analysis"]').hidden = true;
   if (!operator) document.querySelector('.topbar .brand').href = '#chat';
   $('area-switch').hidden = !operator;
