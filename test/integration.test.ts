@@ -18,6 +18,69 @@ import { AuthSessions } from '../src/auth-sessions.ts';
 import { runAgent } from '../src/runtime.ts';
 import { adminPath, authPayload, testCaptcha } from './auth-fixture.ts';
 
+test('verified email recovery preserves portal boundaries and invalidates previous credentials', async (t) => {
+  const { cfg } = await workspace(t);
+  const outbox: { email: string; purpose: string; code: string }[] = [];
+  const app = await startWorkbench(cfg, { port: 0, captchaCode: testCaptcha,
+    authMailer: async (email, purpose, code) => { outbox.push({ email, purpose, code }); } });
+  t.after(async () => { app.close(); await app.closed; });
+  const account = { username: 'reviewer-reset', password: 'isolated-test-password' };
+  const email = 'reviewer@example.test';
+  const post = (path: string, body: unknown, cookie?: string) => fetch(app.url + path, { method: 'POST',
+    headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) });
+  const signup = await post('/api/auth/register', await authPayload(app.url, '/api/auth/register', account));
+  assert.equal(signup.status, 201);
+  const cookies = (response: Response) => response.headers.getSetCookie().map((part) => part.split(';', 1)[0]).join('; ');
+  const cookie = cookies(signup);
+  const getCode = '/api/auth/recovery-email/request';
+  const bind = '/api/auth/recovery-email/confirm';
+  assert.equal((await post(getCode, { email, password: account.password })).status, 401);
+  assert.equal((await post(getCode, { email, password: 'wrong-current-password' }, cookie)).status, 400);
+  const issued = await post(getCode, { email, password: account.password }, cookie);
+  assert.equal(issued.status, 202);
+  const { id } = await issued.json();
+  const binding = outbox.at(-1)!;
+  assert.equal(binding.email, email);
+  assert.equal(binding.purpose, 'bind');
+  assert.match(binding.code, /^\d{6}$/);
+  assert.equal((await post(bind, { id, code: binding.code }, cookie)).status, 200);
+  assert.equal((await post(bind, { id, code: binding.code }, cookie)).status, 400);
+
+  const request = '/api/auth/password/reset/request';
+  const confirm = '/api/auth/password/reset/confirm';
+  for (const response of [
+    await post(request, { username: account.username, email: 'mismatch@example.test' }),
+    await post(adminPath(request), { username: account.username, email }),
+  ]) {
+    assert.equal(response.status, 202);
+    assert.equal((await response.json()).retry_after, 60);
+  }
+  assert.equal(outbox.length, 1);
+  const reset = await post(request, { username: account.username, email });
+  assert.equal(reset.status, 202);
+  const ticket = await reset.json();
+  const mail = outbox.at(-1)!;
+  assert.equal(mail.purpose, 'reset');
+  assert.equal(ticket.code, undefined);
+  const replacement = 'isolated-replacement-password';
+  const fields = { id: ticket.id, code: mail.code, password: replacement, password_confirm: replacement };
+  assert.equal((await post(adminPath(confirm), fields)).status, 400);
+  const incorrect = mail.code === '000000' ? '111111' : '000000';
+  assert.equal((await post(confirm, { ...fields, code: incorrect })).status, 400);
+  const attempts = await Promise.all([post(confirm, fields), post(confirm, fields)]);
+  assert.deepEqual(attempts.map(({ status }) => status).sort(), [200, 400]);
+  assert.equal((await post('/api/auth/refresh', {}, cookie)).status, 401);
+  assert.equal((await post('/api/auth/login', account)).status, 401);
+  const login = await post('/api/auth/login', { ...account, password: replacement });
+  assert.equal(login.status, 200);
+  assert.equal((await login.json()).recovery_email, email);
+  const changed = await post('/api/auth/password/change',
+    { current_password: replacement, password: account.password, password_confirm: account.password }, cookies(login));
+  assert.equal(changed.status, 200);
+  assert.equal((await post('/api/auth/refresh', {}, cookies(login))).status, 401);
+  assert.equal((await post('/api/auth/login', account)).status, 200);
+});
+
 async function workspace(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'o2-integration-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -257,7 +320,9 @@ test('login uses credentials, registration verifies its code and password policy
   t.after(async () => { app.close(); await app.closed; });
   const status = async () => (await (await fetch(app.url + '/api/auth/status')).json());
   const registration_password = { min: 8, max: 64 };
-  assert.deepEqual(await status(), { user: null, registration_password });
+  const { recovery_mail: mailConfigured, ...initialStatus } = await status();
+  assert.equal(typeof mailConfigured, 'boolean');
+  assert.deepEqual(initialStatus, { user: null, registration_password });
   const post = (path: string, fields: Record<string, unknown>) => fetch(app.url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(fields) });
   const submit = async (path: string, fields: Record<string, unknown>) => post(path, await authPayload(app.url, path, fields));
   const initialEmployee = { username: 'initial-employee', password: 'temporary-employee-password', role: 'operator' };

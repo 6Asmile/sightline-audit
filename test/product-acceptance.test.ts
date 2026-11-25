@@ -1,0 +1,342 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import { Pool } from 'pg';
+import { build, loadArtifacts, type Rule } from '../src/artifacts.ts';
+import { config } from '../src/config.ts';
+import { auditInputs } from '../src/operations.ts';
+import { atomicWrite, jsonl, official, packagePath, sha256, type Prediction } from '../src/protocol.ts';
+import { startWorkbench } from '../src/workbench.ts';
+import { adminPath, authPayload, testCaptcha } from './auth-fixture.ts';
+import { WorkbenchAuth } from '../src/auth.ts';
+
+test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AUDIT_PRODUCT_ACCEPTANCE !== '1', timeout: 90_000 }, async (t) => {
+  const cfg = config();
+  const root = await mkdtemp(join(tmpdir(), 'o2-product-checks-'));
+  cfg.data = root;
+  cfg.model.key = 'public-fixture';
+  const schema = 'o2_product_' + randomUUID().replaceAll('-', '');
+  const db = new Pool();
+  const kit = packagePath(cfg, '03_公开开发集');
+  const input = join(kit, 'inputs', 'audit_inputs.jsonl');
+  const supplied = join(kit, 'reference_predictions.jsonl');
+  const references = join(kit, 'references', 'audit_gold.jsonl');
+  const ruleFile = packagePath(cfg, '04_最小对接样例', 'rules.jsonl');
+  const settingsFile = packagePath(cfg, '04_最小对接样例', 'config.json');
+  const artifacts = join(root, 'baseline');
+  const tasks = auditInputs(cfg, input).map(([task]) => task);
+  const predictions = official<Prediction[]>(cfg, 'rows', [supplied]);
+  const outcomes = new Map(predictions.map((row) => [row.audit_unit_id, row]));
+  const indexed = tasks.flatMap((task) => task.materials.map((material) => [material.material_id, task.audit_unit_id] as const));
+  const unit = tasks.find((task) => task.rule_id === 'R060')!;
+  const carrierImages = await Promise.all(tasks.filter((task) => task.rule_id === 'R060').map(async (task) =>
+    [task, (await readFile(join(dirname(input), task.materials[0].relative_path))).toString('base64')] as const));
+  const expectEvidence = outcomes.get(unit.audit_unit_id)!.evidence;
+  assert.ok(expectEvidence.some((item) => item.bbox));
+  let pluginCalls = 0;
+  const gateway = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const payload = JSON.parse(Buffer.concat(chunks).toString());
+    if (req.url?.endsWith('/multimodal-generation/generation')) {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ output: { choices: [{ message: { content: [{ text: 'fixture OCR' }] } }] } }));
+      return;
+    }
+    const history = (payload.messages as { content: string | { type: string; text?: string }[] }[]).flatMap(({ content }) =>
+      typeof content === 'string' ? [content] : Array.isArray(content) ? content.filter((part) => part.type === 'text').map((part) => part.text ?? '') : []).join('\n');
+    if (history.includes('核验图像证据是否支持')) {
+      pluginCalls++;
+      res.writeHead(429, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'rate_limit', message: 'fixture plugin failure' } }));
+      return;
+    }
+    let answer;
+    if (history.includes('核对教师建议')) {
+      answer = { decision: 'reject', reason: '原文明确未定义尺寸范围，建议自设阈值。', quote: '本规则及任务附件未定义“较小”的尺寸范围或判别方法。' };
+    } else if (history.includes('逐图盘点外包装和附签两个位置')) {
+      const messages = JSON.stringify(payload.messages);
+      const task = carrierImages.find(([, image]) => messages.includes(image))?.[0];
+      const prediction = task && outcomes.get(task.audit_unit_id);
+      if (!prediction) { res.writeHead(400).end(); return; }
+      const state = prediction.label === 'pass' ? 'readable' : prediction.label === 'reject' ? 'missing' : 'unreadable';
+      answer = { readings: [
+        { field: 'outer_model', state, image_index: 1, value: state === 'readable' ? 'EDU-753' : undefined },
+        { field: 'tag_model', state: state === 'missing' ? state : 'unreadable', image_index: task.materials.length },
+      ] };
+    } else {
+      const id = indexed.find(([material]) => history.includes(material))?.[1];
+      const prediction = id && outcomes.get(id);
+      if (!prediction) { res.writeHead(400).end(); return; }
+      const { label, applicability, reason, reason_code, evidence } = prediction;
+      answer = { label: id === unit.audit_unit_id && !history.includes('先确认未定义的阈值') ? 'reject' : label,
+        applicability, reason, reason_code, evidence };
+    }
+    const result = { id: 'public-fixture', object: 'chat.completion.chunk', created: 1, model: payload.model,
+      choices: [{ index: 0, delta: { role: 'assistant', content: JSON.stringify(answer) }, finish_reason: 'stop' }] };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify(result)}\n\ndata: [DONE]\n\n`);
+  });
+  let app: Awaited<ReturnType<typeof startWorkbench>> | undefined;
+  let cookie = '';
+  const identity = { username: 'acceptance', password: 'isolated-public-acceptance-password' };
+  const passed: Record<string, unknown> = {};
+  const step = async (id: string, name: string, check: () => Promise<unknown>) => {
+    await t.test(`${id} ${name}`, async () => { passed[id] = { name, evidence: await check() }; });
+    assert.ok(passed[id], id);
+  };
+  async function call(path: string, body?: unknown, method = body ? 'POST' : 'GET', status = 200) {
+    const endpoint = adminPath(path);
+    if (body && path === '/api/auth/register') body = await authPayload(app!.url, endpoint, body as Record<string, unknown>);
+    const response = await fetch(app!.url + endpoint, { method, headers: { cookie, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    assert.equal(response.status, status, response.ok ? path : await response.clone().text());
+    if (path.startsWith('/api/auth/')) cookie = response.headers.get('set-cookie')!.split(';')[0];
+    return response;
+  }
+  const get = async (path: string, body?: unknown, method?: string, status?: number) => (await call(path, body, method, status)).json();
+  const rows = () => get('/api/workflow') as Promise<Record<string, any>[]>;
+  async function wait<T>(value: () => Promise<T>, ready: (value: T) => boolean) {
+    for (let count = 0; count < 600; count++) {
+      const current = await value();
+      if (ready(current)) return current;
+      await delay(50);
+    }
+    throw new Error('timed out polling product state');
+  }
+  const boot = () => startWorkbench(cfg, { input, artifacts, port: 0, captchaCode: testCaptcha });
+  async function stop() { if (app) { app.close(); await app.closed; app = undefined; } }
+  const infer = (id = unit.audit_unit_id) => get('/api/runs', { audit_unit_id: id, run_id: randomUUID() });
+  const versions = () => get('/api/releases');
+  try {
+    gateway.listen(0, '127.0.0.1');
+    await once(gateway, 'listening');
+    const address = gateway.address();
+    assert.ok(address && typeof address === 'object');
+    cfg.model.compatibleUrl = `http://127.0.0.1:${address.port}/v1`;
+    cfg.model.nativeUrl = `http://127.0.0.1:${address.port}/api/v1`;
+    await db.query(`CREATE SCHEMA ${schema}`);
+    process.env.PGOPTIONS = `-c search_path=${schema}`;
+    const base = await build(cfg, ruleFile, settingsFile, artifacts);
+    app = await boot();
+    const { invite } = await new WorkbenchAuth(cfg.data, '').issueOperatorInvite(identity.username);
+    await get('/api/auth/register', { ...identity, invite }, 'POST', 201);
+    await step('P-TASK-01', '全量导入', async () => {
+      assert.equal((await get('/api/workflow/import', {})).imported, 60);
+      const list = await rows();
+      assert.deepEqual(list.map((row) => row.rule_id), Array.from({ length: 60 }, (_, i) => 'R' + String(i + 1).padStart(3, '0')));
+      assert.ok(list.every((row) => row.version === '3.0'));
+      return { rules: list.length };
+    });
+    await step('P-TASK-02', '重复导入', async () => {
+      const { imported, reused } = await get('/api/workflow/import', {});
+      assert.deepEqual([imported, reused, (await rows()).length], [0, 60, 60]);
+      return { imported, reused };
+    });
+    await step('P-TASK-03', '坏行与合法记录并存', async () => {
+      const valid = (await readFile(packagePath(cfg, '01_规则包', '进阶规则60条.jsonl'), 'utf8')).split('\n')[0];
+      const mixed = await get('/api/workflow/import', { rules: `{oops\n${valid}\n{"rule_id":"R999"}\n` });
+      assert.equal(mixed.reused, 1);
+      assert.deepEqual(mixed.errors.map((issue: { line: number; code: string }) => [issue.line, issue.code]), [[1, 'invalid_json'], [3, 'invalid_rule']]);
+      return mixed;
+    });
+    let firstId = '';
+    await step('P-TASK-04', '单条任务对应可加载产物', async () => {
+      assert.equal((await get('/api/workflow/build', { rule_id: 'R001' }, 'POST', 202)).queued, 1);
+      const [row] = await wait(rows, (list) => list[0].state === 'built');
+      firstId = row.id;
+      const snapshot = loadArtifacts(join(root, 'competition-builds', firstId, 'artifact'));
+      assert.equal(snapshot.resolve('R001', '3.0').entry.sha256, row.result.sha256);
+      return { id: firstId, sha256: row.result.sha256 };
+    });
+    let failureId = '';
+    await step('P-TASK-06', '真实失败与导入异常可追踪', async () => {
+      assert.equal((await get('/api/workflow/imports')).report.errors.length, 2);
+      await stop();
+      const source: Rule = (await db.query(`SELECT source FROM ${schema}.competition_rules WHERE rule_id='R002'`)).rows[0].source;
+      const { general, supplement } = JSON.parse(await readFile(settingsFile, 'utf8'));
+      const { vision, ocr, ocrTask } = cfg.model;
+      const fingerprint = sha256(JSON.stringify({ rule: source, general, supplement, vision, ocr, ocrTask }));
+      failureId = randomUUID();
+      await db.query(`INSERT INTO ${schema}.competition_builds(id,workspace,rule_id,signature,input,state) VALUES($1,$2,$3,$4,$5,'running')`,
+        [failureId, sha256(cfg.data), 'R002', fingerprint, JSON.stringify({ rule: source, general: '', supplement, vision, ocr, ocrTask })]);
+      app = await boot(); await get('/api/auth/login', identity);
+      const failed = (await wait(rows, (list) => list[1].state === 'error'))[1];
+      assert.equal(failed.error_code, 'invalid_build_input');
+      assert.equal(failed.resumed, true);
+      const trace = await get('/api/traces/' + failureId);
+      assert.ok(trace.some((event: { code: string }) => event.code === failed.error_code));
+      return { id: failureId, code: failed.error_code, invalidImportRows: 2 };
+    });
+    await step('P-TASK-10', '并发重试只创建一条有效新任务', async () => {
+      const attempts = await Promise.all(Array.from({ length: 2 }, () => get('/api/workflow/build', { rule_id: 'R002' }, 'POST', 202)));
+      assert.equal(attempts.reduce((sum, item) => sum + item.queued, 0), 1);
+      const row = (await wait(rows, (list) => list[1].state === 'built'))[1];
+      assert.notEqual(row.id, failureId);
+      assert.equal(row.retry_of, failureId);
+      assert.equal((await db.query(`SELECT state FROM ${schema}.competition_builds WHERE id=$1`, [failureId])).rows[0].state, 'error');
+      return { old: failureId, replacement: row.id };
+    });
+    let builtIds: string[] = [];
+    await step('P-TASK-11', '中断续跑保留任务和产物', async () => {
+      await get('/api/workflow/build', {}, 'POST', 202);
+      await stop();
+      const before = (await db.query(`SELECT id,rule_id FROM ${schema}.competition_builds WHERE state<>'error' ORDER BY rule_id`)).rows;
+      assert.equal(before.length, 60);
+      const pending = (await db.query(`SELECT id FROM ${schema}.competition_builds WHERE state='queued' ORDER BY rule_id DESC LIMIT 1`)).rows[0];
+      assert.ok(pending);
+      await db.query(`UPDATE ${schema}.competition_builds SET state='running' WHERE id=$1`, [pending.id]);
+      app = await boot(); await get('/api/auth/login', identity);
+      const list = await wait(rows, (items) => items.every((row) => row.state === 'built'));
+      builtIds = list.map((row) => row.id);
+      assert.deepEqual(builtIds, before.map((row) => row.id));
+      assert.equal(list.find((row) => row.id === pending.id)?.resumed, true);
+      assert.equal(builtIds[0], firstId);
+      return { total: list.length, resumed_id: pending.id };
+    });
+    await step('P-TASK-05', '逐条构建状态与后台一致', async () => {
+      const list = await rows();
+      assert.equal(list.filter((row) => row.state === 'built').length, 60);
+      for (const row of list) assert.equal(loadArtifacts(join(root, 'competition-builds', row.id, 'artifact')).resolve(row.rule_id, row.version).entry.sha256, row.result.sha256);
+      return { built: 60, total: list.length };
+    });
+    const original = await infer();
+    await step('P-TASK-07', '证据定位到原材料、页和坐标', async () => {
+      assert.deepEqual(original.prediction.evidence, expectEvidence);
+      for (const item of expectEvidence) {
+        const path = '/api/material?' + new URLSearchParams({ unit: unit.audit_unit_id, id: item.material_id });
+        const image = await call(path);
+        assert.match(image.headers.get('content-type')!, /^image\//);
+        assert.ok((await image.arrayBuffer()).byteLength > 500);
+        assert.equal(unit.materials.find((material) => material.material_id === item.material_id)?.page_index, item.page_index);
+      }
+      return { unit: unit.audit_unit_id, source_regions: expectEvidence };
+    });
+    await step('P-TASK-08', '原文与历史版本摘要可回查', async () => {
+      const detail = await get('/api/rule?' + new URLSearchParams({ id: unit.rule_id, version: unit.rule_version, artifact: original.prediction.artifact_version }));
+      assert.equal(detail.sha256, original.trace.artifact_sha256);
+      assert.equal(detail.body, loadArtifacts(artifacts).resolve(unit.rule_id, unit.rule_version).policy.rule.rule_text);
+      return { rule: unit.rule_id, version: unit.rule_version, digest: detail.sha256 };
+    });
+    await step('P-TASK-09', '64 条版本对比与官方正确集合一致', async () => {
+      const old = predictions.map((row, i) => i === 0 ? { ...row, applicability: 'unknown' } : row);
+      const fresh = predictions.map((row, i) => i === 1 ? { ...row, label: 'ambiguous', applicability: 'unknown' } : row);
+      const oldFile = join(root, 'old.jsonl'); const newFile = join(root, 'new.jsonl');
+      await Promise.all([atomicWrite(oldFile, jsonl(old)), atomicWrite(newFile, jsonl(fresh))]);
+      const score = (file: string) => official<{ correct_ids: string[] }>(cfg, 'quality', [input, file, references]).correct_ids;
+      const a = new Set(score(oldFile)); const b = new Set(score(newFile));
+      const { comparison } = await get('/api/releases/compare', { baseline: jsonl(old), candidate: jsonl(fresh) });
+      assert.deepEqual(comparison.fixed_ids, [...b].filter((id) => !a.has(id)).sort());
+      assert.deepEqual(comparison.new_error_ids, [...a].filter((id) => !b.has(id)).sort());
+      assert.equal(comparison.unchanged_ids.length, 64 - comparison.fixed_ids.length - comparison.new_error_ids.length);
+      assert.ok(comparison.fixed_ids.length && comparison.new_error_ids.length);
+      return { repaired: comparison.fixed_ids.length, regressed: comparison.new_error_ids.length, unchanged: comparison.unchanged_ids.length };
+    });
+    const candidate = await get('/api/releases/candidate', { feedback: { schema_version: '1.3.1', feedback_id: 'public-fixture-r060', base_artifact_sha256: base.digest,
+      items: [
+        { packet_id: 'accept', audit_unit_id: unit.audit_unit_id, teacher_proposal: '复核原文：本规则及任务附件未定义“较小”的尺寸范围或判别方法。', teacher_source: 'public test' },
+        { packet_id: 'reject', audit_unit_id: unit.audit_unit_id, teacher_proposal: '请将较小定义为 100 毫米。', teacher_source: 'public test' },
+      ] } }, 'POST', 201);
+    assert.equal(candidate.action, 'changed');
+    assert.equal(candidate.changes.length, 1);
+    const review = await get('/api/releases/feedback/' + candidate.id);
+    assert.deepEqual(review.decisions.map((entry: { decision: string }) => entry.decision), ['accept', 'reject']);
+    assert.equal(official(cfg, 'hash', [artifacts]), base.digest);
+    assert.equal((await get('/api/releases/active', { id: candidate.id }, 'PATCH', 422)).code, 'regression_blocked');
+    const check = async () => {
+      const job = await get('/api/releases/check', { id: candidate.id, scope: 'focused' }, 'POST', 202);
+      const done = await wait(versions, (state) => state.job?.id === job.id && state.job.state !== 'running');
+      assert.equal(done.job.state, 'done', JSON.stringify(done.job));
+      return get('/api/releases/report/' + job.id);
+    };
+    let report: any;
+    await step('P-TASK-15', '关闭零调用，插件失败独立记录', async () => {
+      const first = await check();
+      assert.ok(pluginCalls > 0);
+      assert.equal(first.plugins[0].report.errors.length, 0);
+      assert.ok(first.plugins[1].report.errors.length);
+      const before = pluginCalls;
+      await get('/api/releases/plugins', { id: 'evidence', enabled: false }, 'PATCH');
+      report = await check();
+      assert.equal(pluginCalls, before);
+      assert.deepEqual(report.plugins[1], { id: 'evidence', enabled: false });
+      assert.equal(report.plugins[0].report.errors.length, 0);
+      return { unavailablePluginCalls: before, callsAfterDisable: pluginCalls - before, healthyReport: report.id };
+    });
+    let promoted: any;
+    await step('P-TASK-13', '校验门槛与生效候选推理绑定', async () => {
+      assert.equal(report.comparison.gate.promotion_eligible, true);
+      assert.ok(report.comparison.fixed_ids.includes(unit.audit_unit_id));
+      assert.equal((await get('/api/releases/active', { id: candidate.id }, 'PATCH')).digest, candidate.digest);
+      promoted = await infer();
+      assert.deepEqual(promoted.trace.policy_checks, ['threshold_gap']);
+      assert.equal(promoted.trace.artifact_sha256, candidate.changes[0].after_sha256);
+      return { candidate: candidate.id, rule_sha: promoted.trace.artifact_sha256, report: report.id };
+    });
+    await step('P-TASK-12', '导出行数、版本、ID、指标一致', async () => {
+      const ndjson = (await (await call('/api/predictions/export')).text()).trim().split('\n').map((line) => JSON.parse(line));
+      assert.equal(ndjson.length, 1);
+      assert.equal(ndjson[0].trace_id, promoted.prediction.trace_id);
+      assert.equal(ndjson[0].artifact_version, promoted.prediction.artifact_version);
+      const exported = await call('/api/releases/report/' + report.id + '?download=1');
+      assert.match(exported.headers.get('content-disposition')!, /^attachment/);
+      assert.deepEqual((await exported.json()).comparison, report.comparison);
+      return { predictions: ndjson.length, metrics: report.id };
+    });
+    await step('P-TASK-16', '重启后规则构建、版本、审核与评估可复查', async () => {
+      await stop(); app = await boot(); await get('/api/auth/login', identity);
+      assert.deepEqual((await rows()).map((row) => row.id), builtIds);
+      const state = await versions();
+      assert.equal(state.active, candidate.id);
+      assert.equal(state.plugins.evidence, false);
+      assert.equal((await get('/api/runs/' + promoted.run_id)).prediction.trace_id, promoted.run_id);
+      assert.equal((await get('/api/releases/report/' + report.id)).id, report.id);
+      return { buildIds: builtIds.length, version: state.active, audit: promoted.run_id, report: report.id };
+    });
+    await step('P-TASK-14', '回滚后真实调用基线执行器与摘要', async () => {
+      assert.equal((await get('/api/releases/active', { id: 'baseline' }, 'PATCH')).digest, base.digest);
+      const restored = await infer();
+      assert.equal(restored.trace.artifact_sha256, original.trace.artifact_sha256);
+      assert.equal(restored.prediction.artifact_version, original.prediction.artifact_version);
+      assert.ok((await versions()).switches.some((entry: { to: string }) => entry.to === 'baseline'));
+      return { digest: base.digest, rule_sha: restored.trace.artifact_sha256 };
+    });
+    await t.test('员工审核仅返回本人的执行记录', async () => {
+      const path = '/api/auth/register';
+      const registration = await fetch(app!.url + path, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(await authPayload(app!.url, path, { username: 'staff-reviewer', password: 'guarded-fixture-password' })),
+      });
+      assert.equal(registration.status, 201);
+      assert.equal((await registration.json()).role, 'employee');
+      const headers = { cookie: registration.headers.get('set-cookie')!.split(';')[0], 'content-type': 'application/json' };
+      assert.equal((await fetch(app!.url + '/api/runs/' + promoted.run_id, { headers })).status, 404);
+      const run = randomUUID();
+      const response = await fetch(app!.url + '/api/runs', { method: 'POST', headers,
+        body: JSON.stringify({ audit_unit_id: unit.audit_unit_id, run_id: run }) });
+      assert.equal(response.status, 200);
+      const own = await response.json();
+      assert.equal(own.run_id, run);
+      assert.equal(own.trace, undefined);
+      assert.equal(own.prediction.execution_status, 'completed');
+      const history = await (await fetch(app!.url + '/api/runs', { headers })).json();
+      assert.deepEqual(history.map((row: { run_id: string }) => row.run_id), [run]);
+      assert.equal((await fetch(app!.url + '/api/traces/' + run, { headers })).status, 403);
+      const reuse = await fetch(app!.url + '/api/runs', { method: 'POST', headers,
+        body: JSON.stringify({ audit_unit_id: unit.audit_unit_id, run_id: promoted.run_id }) });
+      assert.equal(reuse.status, 404);
+    });
+    const folder = process.env.AUDIT_ACCEPTANCE_OUTPUT;
+    if (folder) await atomicWrite(join(folder, 'public-product-acceptance.json'), JSON.stringify(passed, null, 2) + '\n');
+    assert.equal(Object.keys(passed).length, 16);
+  } finally {
+    await stop();
+    gateway.closeAllConnections(); gateway.close();
+    await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await db.end();
+    await rm(root, { recursive: true, force: true });
+  }
+});

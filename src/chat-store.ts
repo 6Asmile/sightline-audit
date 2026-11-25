@@ -1,0 +1,179 @@
+import { randomUUID } from 'node:crypto';
+import { Pool, type PoolClient } from 'pg';
+import { AuditError } from './config.ts';
+import type { ChatRole } from './models.ts';
+
+export type ChatMode = 'full' | 'llm' | 'manual';
+export type ChatFile = { id: string; name: string; media_type: string; size: number };
+export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string };
+export type ChatApproval = { id: string; tool: string; detail: string };
+export type ChatSession = {
+  id: string; title: string; mode: ChatMode; model: ChatRole; fork_id: string | null; updated_at: Date;
+};
+export type ChatTurn = {
+  id: string; prompt: string; answer: string; files: ChatFile[]; steps: ChatStep[]; mode: ChatMode; model: ChatRole;
+  state: 'running' | 'completed' | 'error' | 'cancelled'; error: string | null; started_at: Date; finished_at: Date | null;
+};
+
+const fields = 'id,title,mode,model,fork_id,updated_at';
+const turnFields = 'id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at';
+const missing = () => new AuditError('chat_missing', '此会话已不存在。');
+
+export class ChatStore {
+  private readonly pool = new Pool({ max: 4, connectionTimeoutMillis: 3000 });
+  private ready?: Promise<unknown>;
+
+  constructor() { this.pool.on('error', () => { this.ready = undefined; }); }
+
+  private async open() {
+    await (this.ready ??= this.pool.query(`
+      CREATE TABLE IF NOT EXISTS o2_chat_sessions (
+        id uuid PRIMARY KEY, owner text NOT NULL, title text NOT NULL, mode text NOT NULL,
+        model text NOT NULL, fork_id uuid, updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS o2_chat_sessions_owner_idx ON o2_chat_sessions(owner,updated_at DESC);
+      CREATE TABLE IF NOT EXISTS o2_chat_turns (
+        id uuid PRIMARY KEY, session_id uuid NOT NULL REFERENCES o2_chat_sessions(id),
+        seq bigserial NOT NULL, prompt text NOT NULL, answer text NOT NULL DEFAULT '', files jsonb NOT NULL,
+        steps jsonb NOT NULL DEFAULT '[]', mode text NOT NULL, model text NOT NULL,
+        state text NOT NULL, error text, started_at timestamptz NOT NULL DEFAULT now(),
+        finished_at timestamptz, deadline timestamptz NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS o2_chat_turns_order_idx ON o2_chat_turns(session_id,seq);
+      CREATE UNIQUE INDEX IF NOT EXISTS o2_chat_turns_running_idx ON o2_chat_turns(session_id) WHERE state='running';
+      CREATE TABLE IF NOT EXISTS o2_chat_files (
+        id uuid PRIMARY KEY, session_id uuid NOT NULL REFERENCES o2_chat_sessions(id),
+        owner text NOT NULL, name text NOT NULL, media_type text NOT NULL, size integer NOT NULL, bytes bytea NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS o2_chat_files_owner_idx ON o2_chat_files(owner);
+    `).catch((error) => { this.ready = undefined; throw error; }));
+  }
+
+  private async transaction<T>(work: (client: PoolClient) => Promise<T>) {
+    await this.open();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async list(owner: string) {
+    await this.open();
+    return (await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 ORDER BY updated_at DESC,id`, [owner])).rows;
+  }
+
+  async create(owner: string, title: string, mode: ChatMode, model: ChatRole) {
+    await this.open();
+    const { rows: [session] } = await this.pool.query<ChatSession>(
+      `INSERT INTO o2_chat_sessions(id,owner,title,mode,model) VALUES ($1,$2,$3,$4,$5) RETURNING ${fields}`,
+      [randomUUID(), owner, title, mode, model]);
+    return session;
+  }
+
+  async rename(owner: string, id: string, title: string) {
+    await this.open();
+    const { rows: [session] } = await this.pool.query<ChatSession>(
+      `UPDATE o2_chat_sessions SET title=$3,updated_at=now() WHERE owner=$1 AND id=$2 RETURNING ${fields}`, [owner, id, title]);
+    if (!session) throw missing();
+    return session;
+  }
+
+  private async reconcile(query: Pick<PoolClient, 'query'>, id: string) {
+    await query.query(`UPDATE o2_chat_turns SET state='error',error='运行已中断，可以重新发送。',finished_at=now()
+      WHERE session_id=$1 AND state='running' AND deadline<=now()`, [id]);
+  }
+
+  async detail(owner: string, id: string) {
+    await this.open();
+    const { rows: [session] } = await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2`, [owner, id]);
+    if (!session) throw missing();
+    await this.reconcile(this.pool, id);
+    const { rows: turns } = await this.pool.query<ChatTurn>(`SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 ORDER BY seq`, [id]);
+    return { session, turns };
+  }
+
+  async branch(owner: string, id: string, through?: string, before = false) {
+    return this.transaction(async (client) => {
+      const { rows: [parent] } = await client.query<ChatSession>(
+        `SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2 FOR UPDATE`, [owner, id]);
+      if (!parent) throw missing();
+      await this.reconcile(client, id);
+      const { rows } = await client.query<{ id: string; state: ChatTurn['state'] }>('SELECT id,state FROM o2_chat_turns WHERE session_id=$1 ORDER BY seq', [id]);
+      if (rows.some((row) => row.state === 'running')) throw new AuditError('chat_busy', '请等待当前回复结束再创建分支。');
+      const index = through ? rows.findIndex((row) => row.id === through) : rows.length - 1;
+      if (through && index < 0) throw missing();
+      const { rows: [session] } = await client.query<ChatSession>(
+        `INSERT INTO o2_chat_sessions(id,owner,title,mode,model,fork_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${fields}`,
+        [randomUUID(), owner, parent.title.slice(0, 76) + ' · 分支', parent.mode, parent.model, id]);
+      const selected = rows.slice(0, Math.max(0, index + (before ? 0 : 1))).map((row) => row.id);
+      await client.query(`INSERT INTO o2_chat_turns(id,session_id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline)
+        SELECT new_id,$1,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline FROM o2_chat_turns
+        JOIN unnest($2::uuid[],$3::uuid[]) AS copied(old_id,new_id) ON id=old_id ORDER BY seq`,
+        [session.id, selected, selected.map(() => randomUUID())]);
+      return session;
+    });
+  }
+
+  async upload(owner: string, id: string, name: string, type: string, bytes: Buffer) {
+    return this.transaction(async (client) => {
+      const lock = await client.query('SELECT id FROM o2_chat_sessions WHERE id=$1 AND owner=$2 FOR UPDATE', [id, owner]);
+      if (!lock.rowCount) throw missing();
+      const { rows: [usage] } = await client.query<{ bytes: number }>(
+        'SELECT coalesce(sum(size),0)::integer AS bytes FROM o2_chat_files WHERE session_id=$1', [id]);
+      if (usage.bytes + bytes.length > 96 * 1024 * 1024) throw new AuditError('chat_file_quota', '此会话的文件空间已满，请新建会话。');
+      const { rows: [file] } = await client.query<ChatFile>(
+        `INSERT INTO o2_chat_files(id,session_id,owner,name,media_type,size,bytes) VALUES ($1,$2,$3,$4,$5,$6,$7)
+         RETURNING id,name,media_type,size`, [randomUUID(), id, owner, name, type, bytes.length, bytes]);
+      return file;
+    });
+  }
+
+  async file(owner: string, id: string) {
+    await this.open();
+    const { rows: [file] } = await this.pool.query<ChatFile & { bytes: Buffer }>(
+      'SELECT id,name,media_type,size,bytes FROM o2_chat_files WHERE owner=$1 AND id=$2', [owner, id]);
+    if (!file) throw new AuditError('chat_file_missing', '没有找到该文件。');
+    return file;
+  }
+
+  async start(owner: string, id: string, turnId: string, prompt: string, selected: string[], mode: ChatMode, model: ChatRole, lease: number) {
+    return this.transaction(async (client) => {
+      const { rows: [session] } = await client.query<ChatSession>(
+        `SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2 FOR UPDATE`, [owner, id]);
+      if (!session) throw missing();
+      await this.reconcile(client, id);
+      const { rows: [previous] } = await client.query<ChatTurn>(
+        `SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 AND id=$2`, [id, turnId]);
+      if (previous) return { turn: previous };
+      const { rows: prior } = await client.query<ChatTurn>(
+        `SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 ORDER BY seq DESC LIMIT 25`, [id]);
+      if (prior.some((row) => row.state === 'running')) throw new AuditError('chat_busy', '此会话已有回复在运行。');
+      const { rows: found } = await client.query<ChatFile>(
+        'SELECT id,name,media_type,size FROM o2_chat_files WHERE owner=$1 AND id=ANY($2::uuid[])', [owner, selected]);
+      if (found.length !== selected.length) throw new AuditError('chat_file_missing', '有文件已失效，请重新添加。');
+      const files = selected.map((fileId) => found.find((file) => file.id === fileId)!);
+      const { rows: [turn] } = await client.query<ChatTurn>(
+        `INSERT INTO o2_chat_turns(id,session_id,prompt,files,mode,model,state,deadline)
+         VALUES ($1,$2,$3,$4,$5,$6,'running',now()+$7*interval '1 millisecond')
+         ON CONFLICT (id) DO NOTHING RETURNING ${turnFields}`, [turnId, id, prompt, JSON.stringify(files), mode, model, lease]);
+      if (!turn) throw new AuditError('bad_request', '消息标识已被使用。');
+      const title = !prior.length && session.title === '新会话' ? (prompt.trim() || files[0]?.name || session.title).replace(/\s+/g, ' ').slice(0, 42) : session.title;
+      await client.query('UPDATE o2_chat_sessions SET title=$2,mode=$3,model=$4,updated_at=now() WHERE id=$1', [id, title, mode, model]);
+      return { turn, prior: prior.reverse() };
+    });
+  }
+
+  async finish(id: string, state: ChatTurn['state'], answer: string, steps: ChatStep[], error: string | null) {
+    await this.open();
+    await this.pool.query(`UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
+      WHERE id=$1 AND state='running'`, [id, state, answer, JSON.stringify(steps), error]);
+  }
+
+  async close() { await this.pool.end(); }
+}

@@ -1,6 +1,7 @@
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const pointer = matchMedia('(hover: hover) and (pointer: fine)');
 const presses = new WeakMap();
+const metricTransitions = new WeakMap();
 
 export function installMotion() {
   for (const hero of document.querySelectorAll('[data-reactive]')) {
@@ -63,17 +64,34 @@ export function installMotion() {
   }
 }
 
-export function dismissDrawer(dialog) {
+export function updateMetricValue(target, value) {
+  const previous = target.textContent;
+  if (previous === value) return;
+  target.textContent = value;
+  metricTransitions.get(target)?.cancel();
+  if (previous === '—' || value === '—' || reduced.matches || document.hidden || !target.getClientRects().length || typeof target.animate !== 'function') return;
+  metricTransitions.set(target, target.animate(
+    [{ translate: '0 .36em', opacity: .35 }, { translate: '0 0', opacity: 1 }],
+    { duration: 240, easing: 'cubic-bezier(.22,.7,.19,1)' },
+  ));
+}
+
+export function dismissDialog(dialog, exitAnimation) {
   if (!dialog.open || dialog.classList.contains('closing')) return;
   if (reduced.matches) { dialog.close(); return; }
-  const finish = () => {
+  const reset = () => {
     dialog.removeEventListener('animationend', animationEnd);
+    dialog.removeEventListener('close', reset);
     clearTimeout(timer);
     dialog.classList.remove('closing');
+  };
+  const finish = () => {
+    reset();
     if (dialog.open) dialog.close();
   };
-  const animationEnd = (event) => { if (event.animationName === 'drawer-out') finish(); };
+  const animationEnd = (event) => { if (event.target === dialog && event.animationName === exitAnimation) finish(); };
   const timer = setTimeout(finish, 245);
+  dialog.addEventListener('close', reset, { once: true });
   dialog.addEventListener('animationend', animationEnd);
   dialog.classList.add('closing');
 }

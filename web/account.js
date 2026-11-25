@@ -6,6 +6,10 @@ export function installAccount(onReady) {
   const title = $('auth-title');
   const loginForm = $('login-form');
   const registerForm = $('register-form');
+  const resetRequest = $('reset-request');
+  const resetConfirm = $('reset-confirm');
+  const mailRequest = $('profile-mail-request');
+  const mailConfirm = $('profile-mail-confirm');
   const loginButton = loginForm.querySelector('[type=submit]');
   const registerButton = registerForm.querySelector('[type=submit]');
   const registerPassword = $('register-password');
@@ -16,17 +20,29 @@ export function installAccount(onReady) {
   const otherPortal = $('auth-portal');
   const invite = $('admin-invite');
   const entry = adminPortal ? '/admin' : '';
+  const recoveryUsername = adminPortal ? 'o2-admin-recovery-username' : 'o2-employee-recovery-username';
   const profileFeedback = $('profile-feedback');
   const reload = $('auth-reload');
   const code = $('auth-code');
   const image = $('auth-image');
   let policy;
+  let recoveryConfigured = false;
+  let resetTicket;
+  let mailTicket;
+  let resendTimer;
   let challenge;
   let submitting = false;
   let loadingCode = false;
   let checking;
   loginForm.action = apiPath('/api/auth/login');
   registerForm.action = apiPath('/api/auth/register');
+  $('forgot-link').href = entry + '/forgot-password';
+  resetRequest.action = apiPath('/api/auth/password/reset/request');
+  resetConfirm.action = apiPath('/api/auth/password/reset/confirm');
+  mailRequest.action = apiPath('/api/auth/recovery-email/request');
+  mailConfirm.action = apiPath('/api/auth/recovery-email/confirm');
+  $('profile-password-form').action = apiPath('/api/auth/password/change');
+  $('forgot-link').addEventListener('click', () => sessionStorage.setItem(recoveryUsername, $('login-user').value));
   invite.required = adminPortal;
   invite.closest('.auth-field').hidden = !adminPortal;
   otherPortal.href = adminPortal ? '/login' : '/admin/login';
@@ -40,6 +56,10 @@ export function installAccount(onReady) {
     $('profile-avatar').textContent = initial;
     $('profile-display').textContent = user.display_name;
     $('profile-role').textContent = user.role === 'operator' ? '运营账号' : '员工账号';
+    $('profile-mail-state').textContent = user.recovery_email || '未绑定';
+    $('profile-mail').value ||= user.recovery_email ?? '';
+    $('profile-mail-send').disabled = !recoveryConfigured;
+    if (!recoveryConfigured) notice($('profile-mail-feedback'), '邮箱验证码服务尚未配置。');
   }
 
   function syncControls() {
@@ -55,6 +75,15 @@ export function installAccount(onReady) {
       void retry();
     } }] : [];
     stateView(feedback, 'error', { title: error.message, compact: true, actions });
+  }
+
+  function notice(target, text) {
+    target.setAttribute('aria-busy', 'false');
+    const status = document.createElement('p');
+    status.className = 'account-notice';
+    status.setAttribute('role', 'status');
+    status.textContent = text;
+    target.replaceChildren(status);
   }
 
   async function refreshChallenge() {
@@ -111,13 +140,31 @@ export function installAccount(onReady) {
     }
   }
 
+  function showForgot() {
+    title.textContent = '找回密码';
+    resetConfirm.hidden = true;
+    resetRequest.hidden = false;
+    $('reset-user').value ||= sessionStorage.getItem(recoveryUsername) || '';
+    $('reset-send').disabled = !recoveryConfigured;
+    switcher.querySelector('span').textContent = '';
+    switchLink.textContent = '返回登录';
+    switchLink.href = entry + '/login';
+    switcher.hidden = false;
+    if (!recoveryConfigured) notice(feedback, '邮箱验证码服务尚未配置。');
+  }
+
   function check() {
     if (checking) return checking;
     checking = (async () => {
-      loginForm.hidden = registerForm.hidden = switcher.hidden = true;
+      loginForm.hidden = registerForm.hidden = resetRequest.hidden = resetConfirm.hidden = switcher.hidden = true;
       stateView(feedback, 'loading', { compact: true, title: '正在连接 Agent' });
       try {
         const status = await api('/api/auth/status');
+        policy = status.registration_password;
+        recoveryConfigured = status.recovery_mail;
+        for (const field of ['reset-password', 'reset-repeat', 'profile-new-password', 'profile-password-repeat']) {
+          $(field).maxLength = policy.max * 2;
+        }
         const user = status.user ?? await refreshSession();
         feedback.replaceChildren();
         feedback.removeAttribute('aria-busy');
@@ -131,8 +178,11 @@ export function installAccount(onReady) {
           document.body.classList.remove('locked');
           onReady(user);
         } else {
-          policy = status.registration_password;
-          showForm(location.pathname.endsWith('/register'));
+          if (location.pathname.endsWith('/forgot-password')) showForgot();
+          else {
+            showForm(location.pathname.endsWith('/register'));
+            if (new URLSearchParams(location.search).get('password') === 'changed') notice(feedback, '密码已更新，请重新登录。');
+          }
         }
       } catch (error) { authError(error, check); }
       finally { checking = undefined; }
@@ -140,27 +190,35 @@ export function installAccount(onReady) {
     return checking;
   }
 
-  function registerFields() {
-    const length = Array.from(registerPassword.value).length;
+  function validPasswordPair(field, repeat) {
+    const length = Array.from(field.value).length;
     if (length < policy.min || length > policy.max) {
-      registerPassword.setCustomValidity(`请输入 ${policy.min}–${policy.max} 个字符。`);
-      registerPassword.reportValidity();
-      return;
+      field.setCustomValidity(`请输入 ${policy.min}–${policy.max} 个字符。`);
+      field.reportValidity();
+      return false;
     }
-    if (confirmation.value !== registerPassword.value) {
-      confirmation.setCustomValidity('两次密码不一致。');
-      confirmation.reportValidity();
-      return;
+    if (repeat.value !== field.value) {
+      repeat.setCustomValidity('两次密码不一致。');
+      repeat.reportValidity();
+      return false;
     }
+    return true;
+  }
+
+  function registerFields() {
+    if (!validPasswordPair(registerPassword, confirmation)) return;
     return { password_confirm: confirmation.value, challenge_id: challenge, captcha: code.value,
       ...(adminPortal ? { invite: invite.value.trim() } : {}) };
   }
 
-  registerPassword.addEventListener('input', () => {
-    registerPassword.setCustomValidity('');
-    confirmation.setCustomValidity('');
-  });
-  confirmation.addEventListener('input', () => confirmation.setCustomValidity(''));
+  for (const [field, repeat] of [[registerPassword, confirmation], [$('reset-password'), $('reset-repeat')],
+    [$('profile-new-password'), $('profile-password-repeat')]]) {
+    field.addEventListener('input', () => {
+      field.setCustomValidity('');
+      repeat.setCustomValidity('');
+    });
+    repeat.addEventListener('input', () => repeat.setCustomValidity(''));
+  }
 
   async function submit(event) {
     event.preventDefault();
@@ -200,6 +258,105 @@ export function installAccount(onReady) {
 
   loginForm.addEventListener('submit', submit);
   registerForm.addEventListener('submit', submit);
+
+  async function securityAction(form, target, task) {
+    const control = form.querySelector('[type=submit]');
+    if (control.disabled) return;
+    control.disabled = true;
+    control.setAttribute('aria-busy', 'true');
+    target.replaceChildren();
+    try { await task(); }
+    catch (error) { errorView(target, error, { compact: true }); }
+    finally { control.disabled = false; control.removeAttribute('aria-busy'); }
+  }
+
+  async function sendReset() {
+    resetTicket = await api('/api/auth/password/reset/request', { username: $('reset-user').value, email: $('reset-email').value });
+    resetRequest.hidden = true;
+    resetConfirm.hidden = false;
+    $('reset-code').value = '';
+    $('reset-code').focus();
+    notice(feedback, '账号与绑定邮箱匹配时会收到验证码。');
+    clearInterval(resendTimer);
+    const until = Date.now() + resetTicket.retry_after * 1000;
+    const resend = $('reset-resend');
+    function countdown() {
+      const remaining = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      resend.disabled = remaining > 0;
+      resend.textContent = remaining ? `重发验证码 · ${remaining}s` : '重发验证码';
+      if (!remaining) clearInterval(resendTimer);
+    }
+    countdown();
+    resendTimer = setInterval(countdown, 1000);
+  }
+
+  resetRequest.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void securityAction(resetRequest, feedback, sendReset);
+  });
+  $('reset-resend').addEventListener('click', (event) => {
+    const control = event.currentTarget;
+    control.disabled = true;
+    void sendReset().catch((error) => { control.disabled = false; authError(error); });
+  });
+  $('reset-edit').addEventListener('click', () => {
+    clearInterval(resendTimer);
+    resetTicket = undefined;
+    resetConfirm.reset();
+    feedback.replaceChildren();
+    showForgot();
+    $('reset-user').focus();
+  });
+  const signInAgain = () => location.replace(entry + '/login?password=changed');
+  resetConfirm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!resetTicket || !validPasswordPair($('reset-password'), $('reset-repeat'))) return;
+    void securityAction(resetConfirm, feedback, async () => {
+      await api('/api/auth/password/reset/confirm', { id: resetTicket.id, code: $('reset-code').value,
+        password: $('reset-password').value, password_confirm: $('reset-repeat').value });
+      signInAgain();
+    });
+  });
+  mailRequest.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void securityAction(mailRequest, $('profile-mail-feedback'), async () => {
+      mailTicket = await api('/api/auth/recovery-email/request', { email: $('profile-mail').value, password: $('profile-mail-password').value });
+      $('profile-mail-password').value = '';
+      mailRequest.hidden = true;
+      mailConfirm.hidden = false;
+      $('profile-mail-code').focus();
+      notice($('profile-mail-feedback'), '验证码已发送。');
+    });
+  });
+  $('profile-mail-edit').addEventListener('click', () => {
+    mailTicket = undefined;
+    mailConfirm.reset();
+    mailConfirm.hidden = true;
+    mailRequest.hidden = false;
+    $('profile-mail-feedback').replaceChildren();
+    $('profile-mail').focus();
+  });
+  mailConfirm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!mailTicket) return;
+    void securityAction(mailConfirm, $('profile-mail-feedback'), async () => {
+      showProfile(await api('/api/auth/recovery-email/confirm', { id: mailTicket.id, code: $('profile-mail-code').value }));
+      mailTicket = undefined;
+      mailConfirm.reset();
+      mailConfirm.hidden = true;
+      mailRequest.hidden = false;
+      notice($('profile-mail-feedback'), '恢复邮箱已绑定。');
+    });
+  });
+  $('profile-password-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!validPasswordPair($('profile-new-password'), $('profile-password-repeat'))) return;
+    void securityAction(event.currentTarget, $('profile-password-feedback'), async () => {
+      await api('/api/auth/password/change', { current_password: $('profile-current-password').value,
+        password: $('profile-new-password').value, password_confirm: $('profile-password-repeat').value });
+      signInAgain();
+    });
+  });
   $('profile-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const button = $('save-profile');

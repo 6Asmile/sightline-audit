@@ -26,6 +26,8 @@ type RunOptions = {
   manager?: SessionManager;
   signal?: AbortSignal;
   onEvent?: (event: RunEvent) => void;
+  history?: { role: 'user' | 'assistant'; text: string }[];
+  onText?: (text: string) => void;
 };
 
 function modelFailure(message: string) {
@@ -57,6 +59,15 @@ export async function runAgent(cfg: Config, options: RunOptions) {
   });
   await resourceLoader.reload();
   const manager = options.manager ?? SessionManager.inMemory(projectDir);
+  for (const message of options.history ?? []) {
+    const content = [{ type: 'text' as const, text: message.text }];
+    const timestamp = Date.now();
+    if (message.role === 'user') manager.appendMessage({ role: 'user', content, timestamp });
+    else manager.appendMessage({
+      role: 'assistant', api: model.api, provider: model.provider, model: model.id, content, timestamp, stopReason: 'stop',
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    });
+  }
   const { session, modelFallbackMessage } = await createAgentSession({
     cwd: projectDir, agentDir, modelRuntime: runtime, model, thinkingLevel: 'off',
     settingsManager: settings, resourceLoader, sessionManager: manager,
@@ -72,6 +83,9 @@ export async function runAgent(cfg: Config, options: RunOptions) {
   let lastStop: string | undefined;
   let providerError: AuditError | undefined;
   const observe = (event: AgentEvent) => {
+    if (event.type === 'message_update' && event.message.role === 'assistant' && event.assistantMessageEvent.type === 'text_delta') {
+      options.onText?.(event.message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n'));
+    }
     if (event.type === 'turn_start') {
       if (++turns > 4) {
         turnLimit = true;

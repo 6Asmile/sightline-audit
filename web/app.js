@@ -1,13 +1,15 @@
-import { dismissDrawer, installFileDrop, installMotion } from './motion.js';
+import { dismissDialog, installFileDrop, installMotion, updateMetricValue } from './motion.js';
 import { api, apiPath, element, errorView, refreshSession, stateView } from './states.js';
 import { installThemes } from './theme.js';
 import { installAccount } from './account.js';
+import { installChat } from './chat.js';
 import { installReleases } from './releases.js';
 
 const $ = (id) => document.getElementById(id);
-const views = new Set(['overview', 'workflow', 'releases', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'employees', 'profile', 'not-found']);
+const views = new Set(['overview', 'workflow', 'releases', 'chat', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'employees', 'profile', 'not-found']);
+const chat = installChat();
 const labels = { running: '运行中', completed: '已完成', error: '执行错误', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
-const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '材料预检', 'preflight.finish': '预检结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.end': '模型调用', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
+const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '材料预检', 'preflight.finish': '预检结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
 const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
 const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -181,10 +183,10 @@ async function loadMetrics() {
     const next = await api(`/api/metrics?range=${range}`);
     if (ticket !== metricsRequest) return;
     metrics = next;
-    set('metric-total', number.format(next.total - next.failed));
-    set('metric-errors', next.total ? `${(next.failed * 100 / next.total).toFixed(1)}%` : '—');
-    set('metric-p95', duration(next.p95_ms));
-    set('metric-models', number.format(next.model_calls));
+    updateMetricValue($('metric-total'), number.format(next.total - next.failed));
+    updateMetricValue($('metric-errors'), next.total ? `${(next.failed * 100 / next.total).toFixed(1)}%` : '—');
+    updateMetricValue($('metric-p95'), duration(next.p95_ms));
+    updateMetricValue($('metric-models'), number.format(next.model_calls));
     target.hidden = next.total > 0;
     if (!next.total) stateView(target, 'empty', { title: '此时间范围暂无审核', compact: true });
     else target.setAttribute('aria-busy', 'false');
@@ -280,8 +282,10 @@ function sourceImage(unit, materialId, caption, box, canExpand = true) {
   return figure;
 }
 const viewer = $('evidence-viewer');
-$('viewer-close').addEventListener('click', () => viewer.close());
-viewer.addEventListener('click', (event) => { if (event.target === viewer) viewer.close(); });
+const closeViewer = () => dismissDialog(viewer, 'viewer-out');
+$('viewer-close').addEventListener('click', closeViewer);
+viewer.addEventListener('cancel', (event) => { event.preventDefault(); closeViewer(); });
+viewer.addEventListener('click', (event) => { if (event.target === viewer) closeViewer(); });
 viewer.addEventListener('close', () => $('viewer-body').replaceChildren());
 async function selectedTask() {
   const unit = $('task').value;
@@ -391,7 +395,7 @@ function drawer(title) {
   return (render) => { if ($('inspector').open && ticket === drawerRequest) { $('drawer-body').setAttribute('aria-busy', 'false'); render($('drawer-body')); } };
 }
 const drawerPanel = $('inspector');
-const closeDrawer = () => dismissDrawer(drawerPanel);
+const closeDrawer = () => dismissDialog(drawerPanel, 'drawer-out');
 $('close-drawer').addEventListener('click', closeDrawer);
 drawerPanel.addEventListener('cancel', (event) => { event.preventDefault(); closeDrawer(); });
 drawerPanel.addEventListener('click', (event) => { if (event.target === drawerPanel) closeDrawer(); });
@@ -408,6 +412,7 @@ let traceSelected;
 let traceRead = 0;
 let traceListRead = 0;
 let tracePoll;
+let traceSnapshot;
 let traceGroupState = new Map();
 
 function traceDetail(id) { location.hash = traceHref(id); }
@@ -437,6 +442,13 @@ function renderTraceThread(events, id) {
   const start = events[0];
   const finish = events.findLast((row) => row.state && row.state !== 'running');
   const status = finish?.state ?? 'running';
+  if (!finish) tracePoll = setTimeout(() => {
+    tracePoll = undefined;
+    if (page === 'traces' && traceSelected === id && !document.hidden) void showTrace(id, false);
+  }, 2500);
+  const previous = traceSnapshot?.id === id ? traceSnapshot : undefined;
+  const last = events.at(-1).id;
+  if (previous && previous.first === start.id && previous.last === last && previous.count === events.length) return;
   const began = Date.parse(start.time);
   const steps = events.filter((row) => row !== start && row !== finish);
   const usage = events.filter((row) => row.input_tokens != null || row.output_tokens != null);
@@ -444,14 +456,20 @@ function renderTraceThread(events, id) {
   const bands = [];
   for (const row of steps) {
     const label = group(row);
-    if (bands.at(-1)?.label !== label) bands.push({ label, rows: [] });
+    if (bands.at(-1)?.label !== label) bands.push({ label, key: row.id, rows: [] });
     bands.at(-1).rows.push(row);
   }
+  const phase = bands.at(-1)?.key;
+  traceSnapshot = { id, first: start.id, last, count: events.length, phase, status };
+  const advanced = previous?.status === 'running' && previous.phase !== phase;
+  const focusedStep = target.contains(document.activeElement) ? document.activeElement.closest('.trace-step')?.dataset.traceGroup : undefined;
+  let restoreFocus;
   set('trace-title', traceName(start.action));
   $('trace-tools').hidden = false;
   $('trace-expand').hidden = !bands.length;
-  const header = element('div', '', 'trace-request');
-  header.append(element('time', time(start.time)), element('strong', start.message || traceName(start.action)),
+  const displayedHeader = previous?.first === start.id && target.querySelector('.trace-request');
+  const header = displayedHeader || element('div', '', 'trace-request');
+  if (!displayedHeader) header.append(element('time', time(start.time)), element('strong', start.message || traceName(start.action)),
     element('code', start.unit_id || id, 'mono'));
   const summary = element('dl', '', 'trace-metrics');
   const tokens = (field) => usage.some((row) => row[field] != null) ? number.format(usage.reduce((sum, row) => sum + (row[field] ?? 0), 0)) : '—';
@@ -463,33 +481,37 @@ function renderTraceThread(events, id) {
     summary.append(stat);
   }
   const flow = element('div', '', 'trace-flow');
-  bands.forEach(({ label, rows }, index) => {
-    const key = `${label}:${index}`;
+  for (const { label, key, rows } of bands) {
     const hasError = rows.some((row) => row.level === 'error');
     const card = element('details', '', 'trace-step');
+    card.dataset.traceGroup = key;
+    if (!finish && key === phase) {
+      card.setAttribute('aria-current', 'step');
+      card.toggleAttribute('data-trace-pulse', advanced);
+    }
     card.open = traceGroupState.get(key) ?? hasError;
     card.addEventListener('toggle', () => {
       if (target.contains(card)) { traceGroupState.set(key, card.open); updateTraceExpand(); }
     });
     const head = element('summary');
+    if (key === focusedStep) restoreFocus = head;
     head.append(element('strong', label), element('span', `${rows.length} 个事件`));
     if (hasError) head.append(pill('error'));
     const timeline = element('ol', '', 'trace-events');
     timeline.append(...rows.map((row) => traceEvent(row, began)));
     card.append(head, timeline);
     flow.append(card);
-  });
+  }
   const result = element('div', '', 'trace-result');
   result.dataset.state = status;
+  result.toggleAttribute('data-trace-pulse', Boolean(finish) && previous?.status === 'running');
   result.append(pill(status), element('strong', finish?.message || '执行中'));
   if (finish?.code) result.append(element('code', finish.code));
   target.setAttribute('aria-busy', 'false');
   target.replaceChildren(header, summary, flow, result);
+  restoreFocus?.focus({ preventScroll: true });
   updateTraceExpand();
-  if (!finish) tracePoll = setTimeout(() => {
-    if (page === 'traces' && traceSelected === id && !document.hidden) void showTrace(id, false);
-  }, 2500);
-  else {
+  if (finish) {
     const row = traceRows?.find((item) => item.trace_id === id);
     if (row && row.state !== status) {
       Object.assign(row, { state: status, count: events.length, duration_ms: finish.duration_ms });
@@ -517,8 +539,10 @@ $('trace-copy').addEventListener('click', async () => {
 async function showTrace(id, loading = true) {
   const ticket = ++traceRead;
   clearTimeout(tracePoll);
+  tracePoll = undefined;
   const target = $('trace-detail');
   if (loading) {
+    traceSnapshot = undefined;
     set('trace-title', '执行详情');
     $('trace-tools').hidden = true;
     if (id) stateView(target, 'loading', { title: '正在读取链路' });
@@ -528,7 +552,10 @@ async function showTrace(id, loading = true) {
     const events = await api(`/api/traces/${encodeURIComponent(id)}`);
     if (ticket === traceRead && page === 'traces') renderTraceThread(events, id);
   } catch (error) {
-    if (ticket === traceRead && page === 'traces') errorView(target, error, { retry: () => showTrace(id), missingTitle: '链路不存在' });
+    if (ticket === traceRead && page === 'traces') {
+      traceSnapshot = undefined;
+      errorView(target, error, { retry: () => showTrace(id), missingTitle: '链路不存在' });
+    }
   }
 }
 
@@ -545,8 +572,15 @@ function selectTrace(force = false) {
     if (id !== traceSelected) traceGroupState = new Map();
     traceSelected = id;
     void showTrace(id);
+  } else if (!tracePoll && traceSnapshot?.status === 'running') {
+    void showTrace(id, false);
   }
 }
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && page === 'traces' && traceSelected && !tracePoll && traceSnapshot?.status === 'running') {
+    void showTrace(traceSelected, false);
+  }
+});
 function renderTraceList(force = false, followFilter = false) {
   const query = $('trace-filter').value.trim().toLowerCase();
   const kind = $('trace-kind').value;
@@ -1087,7 +1121,7 @@ function profilePage() {
   $(selected ? 'profile-settings-tab' : 'profile-info-tab').setAttribute('aria-current', 'page');
   if (selected) return settingsPage();
 }
-const handlers = { overview, workflow: workflowPage, releases: releasePage, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage,
+const handlers = { overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage,
   'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
 const mobile = matchMedia('(max-width: 760px)');
 function menuState(open) {
@@ -1148,11 +1182,14 @@ function navigate(event) {
   const focus = document.activeElement;
   const wantsSettings = requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings';
   const wantsOperations = operationsPages.has(requested) || wantsSettings || params.get('area') === 'operations';
-  page = requested === 'settings' ? 'profile' : !requested ? 'audit' : views.has(requested) ? requested : 'not-found';
+  page = requested === 'settings' ? 'profile' : !requested ? operator ? 'audit' : 'chat' : views.has(requested) ? requested : 'not-found';
   if (!operator && wantsOperations) {
-    page = wantsSettings ? 'profile' : 'audit';
+    page = wantsSettings ? 'profile' : 'chat';
     window.history.replaceState(window.history.state, '', '#' + page);
   }
+  if (operator && page === 'chat') page = 'audit';
+  if (previousPage === 'chat' && page !== 'chat') chat.leave();
+  document.body.dataset.page = page;
   if (page !== 'profile' || wantsSettings) area = operator && wantsOperations ? 'operations' : 'agent';
   document.body.dataset.area = area;
   for (const group of document.querySelectorAll('[data-view-area]')) group.hidden = group.dataset.viewArea !== area;
@@ -1169,6 +1206,7 @@ function navigate(event) {
   if (page !== 'releases' && $('release-confirm').open) $('release-confirm').close('cancel');
   if (previousPage === 'traces' && page !== 'traces') {
     clearTimeout(tracePoll);
+    tracePoll = undefined;
     traceRead++;
   }
   for (const view of views) $('view-' + view).hidden = view !== page;
@@ -1202,6 +1240,9 @@ menuState(!mobile.matches);
 installAccount((user) => {
   operator = user.role === 'operator';
   document.body.dataset.role = user.role;
+  $('employee-chat-nav').hidden = operator;
+  if (!operator) $('employee-chat-nav').closest('.nav-items').querySelector('a[href="#analysis"]').hidden = true;
+  if (!operator) document.querySelector('.topbar .brand').href = '#chat';
   $('area-switch').hidden = !operator;
   for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
   sessionKey = `analysis-session:${user.username}`;

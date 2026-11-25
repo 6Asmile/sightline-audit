@@ -6,6 +6,7 @@ import { captchaImage } from './captcha.ts';
 import { AuditError } from './config.ts';
 import { atomicWrite } from './protocol.ts';
 import { AuthSessions, digest, token as opaque, tokenFormat, type Identity, type Role } from './auth-sessions.ts';
+import { emailAddress, RecoveryCodes } from './auth-mail.ts';
 
 const derive = promisify(scrypt);
 const minute = 60_000;
@@ -13,19 +14,37 @@ const usernamePattern = /^[a-z0-9][a-z0-9_.-]{2,31}$/;
 const randomCode = () => String(randomInt(100_000)).padStart(5, '0');
 export const registrationPassword = { min: 8, max: 64 } as const;
 
-type Account = { username: string; display_name: string; salt: string; verifier: string; role?: Role };
+type Account = { username: string; display_name: string; salt: string; verifier: string; role?: Role; recovery_email?: string };
 type Access = { enabled: boolean; revision: string };
 type StoredAccount = { account: Account; role: Role; file: string; access?: Access };
 type Challenge = { hash: string; image: Buffer; expires: number; role: Role };
 type Invite = { username: string; expires: number };
-export type Profile = Pick<Account, 'username' | 'display_name'> & { role: Role };
-function publicProfile({ account: { username, display_name }, role }: StoredAccount): Profile { return { username, display_name, role }; }
+export type Profile = Pick<Account, 'username' | 'display_name' | 'recovery_email'> & { role: Role };
+function publicProfile({ account: { username, display_name, recovery_email }, role }: StoredAccount): Profile {
+  return { username, display_name, role, ...(recovery_email ? { recovery_email } : {}) };
+}
 function staffProfile({ account: { username, display_name }, access }: StoredAccount) {
   return { username, display_name, enabled: access?.enabled ?? true };
 }
 
 function username(value: unknown) { return typeof value === 'string' ? value.trim().toLowerCase() : ''; }
 function password(value: unknown) { return typeof value === 'string' && value.length <= 256 ? value : ''; }
+function newPassword(value: unknown, confirmation: unknown) {
+  const secret = password(value);
+  const size = Array.from(secret).length;
+  if (size < registrationPassword.min || size > registrationPassword.max) {
+    throw new AuditError('bad_request', `密码须为 ${registrationPassword.min} 至 ${registrationPassword.max} 个字符。`);
+  }
+  if (confirmation !== secret) throw new AuditError('bad_request', '两次密码不一致。');
+  return secret;
+}
+async function passwordFields(secret: string) {
+  const salt = randomBytes(24).toString('hex');
+  return { salt, verifier: (await derive(secret, salt, 64) as Buffer).toString('hex') };
+}
+function revision(found: StoredAccount) {
+  return digest((found.access?.revision ?? '') + ':' + found.account.verifier);
+}
 function displayName(value: unknown) {
   const name = typeof value === 'string' ? value.trim() : '';
   if (!name || name.length > 40) throw new AuditError('bad_request', '请输入 1 至 40 字的显示名称。');
@@ -59,11 +78,13 @@ export class WorkbenchAuth {
   private readonly invitesDir: string;
   private readonly sessions: AuthSessions;
   private readonly challenges = new Map<string, Challenge>();
+  private readonly writes = new Map<string, Promise<void>>();
   private readonly code: () => string;
+  private readonly recovery: RecoveryCodes;
   private readonly dummySalt = opaque();
-  private limits = { expires: 0, challenge: 0, register: 0, login: 0 };
+  private limits = { expires: 0, challenge: 0, register: 0, login: 0, mail_send: 0, mail_verify: 0 };
 
-  constructor(data: string, cookieName: string, code = randomCode) {
+  constructor(data: string, cookieName: string, code = randomCode, recovery = new RecoveryCodes()) {
     this.ownerFile = join(data, 'workbench-account.json');
     this.accountsDir = join(data, 'accounts');
     this.accessDir = join(data, 'account-access');
@@ -71,11 +92,14 @@ export class WorkbenchAuth {
     this.invitesDir = join(data, 'account-invites');
     this.sessions = new AuthSessions(cookieName);
     this.code = code;
+    this.recovery = recovery;
   }
 
-  private throttle(kind: 'challenge' | 'register' | 'login', max: number) {
+  get mailConfigured() { return this.recovery.configured; }
+
+  private throttle(kind: 'challenge' | 'register' | 'login' | 'mail_send' | 'mail_verify', max: number) {
     const now = Date.now();
-    if (now >= this.limits.expires) this.limits = { expires: now + minute, challenge: 0, register: 0, login: 0 };
+    if (now >= this.limits.expires) this.limits = { expires: now + minute, challenge: 0, register: 0, login: 0, mail_send: 0, mail_verify: 0 };
     if (this.limits[kind] >= max) throw new AuditError('auth_rate_limited', '操作频繁，请稍后重试。');
     this.limits[kind]++;
   }
@@ -129,14 +153,98 @@ export class WorkbenchAuth {
   private async resolve(identity: Identity) {
     const found = await this.find(identity.username);
     if (found && found.access?.enabled !== false && found.role === identity.role &&
-        (found.access?.revision ?? '') === identity.revision) return found;
+        revision(found) === identity.revision) return found;
   }
 
   private signIn(found: StoredAccount, previous?: string) {
     const cookies = this.sessions.start({
-      username: found.account.username, role: found.role, revision: found.access?.revision ?? '',
+      username: found.account.username, role: found.role, revision: revision(found),
     }, previous);
     return { user: publicProfile(found), cookies };
+  }
+
+  private serialize<T>(login: string, update: () => Promise<T>) {
+    const task = (this.writes.get(login) ?? Promise.resolve()).then(update);
+    const pending = task.then(() => {}, () => {});
+    this.writes.set(login, pending);
+    return task.finally(() => { if (this.writes.get(login) === pending) this.writes.delete(login); });
+  }
+
+  async resetLocalOperator(value: unknown, replacement: string) {
+    const login = username(value);
+    const secret = newPassword(replacement, replacement);
+    return this.serialize(login, async () => {
+      const found = await this.find(login);
+      if (!found || found.role !== 'operator') throw new AuditError('account_missing', '找不到该管理员账号。');
+      await atomicWrite(found.file, JSON.stringify({ ...found.account, ...await passwordFields(secret) }));
+    });
+  }
+
+  private async requireAccount(cookie: string | undefined, role: Role) {
+    const found = await this.sessions.user(cookie, role, (identity) => this.resolve(identity));
+    if (!found) throw new AuditError('auth_required', '请登录 O2 审核 Agent。');
+    return found;
+  }
+
+  private async requirePassword(found: StoredAccount, value: unknown) {
+    const actual = await derive(password(value), found.account.salt, 64) as Buffer;
+    if (!timingSafeEqual(actual, Buffer.from(found.account.verifier, 'hex'))) {
+      throw new AuditError('current_password_invalid', '当前密码不正确。');
+    }
+  }
+
+  async requestRecoveryEmail(cookie: string | undefined, role: Role, input: Record<string, unknown>) {
+    this.throttle('mail_send', 20);
+    const found = await this.requireAccount(cookie, role);
+    const email = emailAddress(input.email);
+    await this.requirePassword(found, input.password);
+    return this.recovery.issue({ username: found.account.username, role, purpose: 'bind', email, revision: revision(found) }, 'bind');
+  }
+
+  async confirmRecoveryEmail(cookie: string | undefined, role: Role, input: Record<string, unknown>) {
+    this.throttle('mail_verify', 40);
+    const found = await this.requireAccount(cookie, role);
+    const claim = this.recovery.consume(input.id, input.code, 'bind', role, found.account.username);
+    return this.serialize(claim.username, async () => {
+      const current = await this.resolve(claim);
+      if (!current) throw new AuditError('mail_code_invalid', '验证码已失效，请重新获取。');
+      current.account.recovery_email = claim.email;
+      await atomicWrite(current.file, JSON.stringify(current.account));
+      return publicProfile(current);
+    });
+  }
+
+  async requestPasswordReset(role: Role, input: Record<string, unknown>) {
+    this.throttle('mail_send', 20);
+    const email = emailAddress(input.email);
+    const found = await this.find(username(input.username));
+    const match = found && found.role === role && found.access?.enabled !== false && found.account.recovery_email === email;
+    return this.recovery.issue(match ? { username: found.account.username, role, purpose: 'reset', email, revision: revision(found) } : undefined, 'reset');
+  }
+
+  async confirmPasswordReset(role: Role, input: Record<string, unknown>) {
+    this.throttle('mail_verify', 40);
+    const secret = newPassword(input.password, input.password_confirm);
+    const claim = this.recovery.consume(input.id, input.code, 'reset', role);
+    await this.serialize(claim.username, async () => {
+      const current = await this.resolve(claim);
+      if (!current || current.account.recovery_email !== claim.email) {
+        throw new AuditError('mail_code_invalid', '验证码已失效，请重新获取。');
+      }
+      await atomicWrite(current.file, JSON.stringify({ ...current.account, ...await passwordFields(secret) }));
+    });
+  }
+
+  async changePassword(cookie: string | undefined, role: Role, input: Record<string, unknown>) {
+    this.throttle('login', 25);
+    const found = await this.requireAccount(cookie, role);
+    const secret = newPassword(input.password, input.password_confirm);
+    await this.serialize(found.account.username, async () => {
+      const current = await this.resolve({ username: found.account.username, role, revision: revision(found) });
+      if (!current) throw new AuditError('auth_required', '请登录 O2 审核 Agent。');
+      await this.requirePassword(current, input.current_password);
+      await atomicWrite(current.file, JSON.stringify({ ...current.account, ...await passwordFields(secret) }));
+    });
   }
 
   async status(cookie: string | undefined, role: Role) {
@@ -172,17 +280,11 @@ export class WorkbenchAuth {
   async register(input: Record<string, unknown>, role: Role, previous?: string) {
     this.verifyRegistration(input, role);
     const login = username(input.username);
-    const secret = password(input.password);
-    const length = Array.from(secret).length;
     if (!usernamePattern.test(login)) throw new AuditError('bad_request', '账号须为 3 至 32 位字母、数字、点、短横线或下划线。');
-    if (length < registrationPassword.min || length > registrationPassword.max) {
-      throw new AuditError('bad_request', `密码须为 ${registrationPassword.min} 至 ${registrationPassword.max} 个字符。`);
-    }
-    if (input.password_confirm !== secret) throw new AuditError('bad_request', '两次密码不一致。');
+    const secret = newPassword(input.password, input.password_confirm);
     if (await this.find(login)) throw new AuditError('account_exists', '该账号已存在，请登录。');
-    const salt = randomBytes(24).toString('hex');
     const account: Account = { username: login, display_name: input.display_name === undefined ? login : displayName(input.display_name),
-      salt, verifier: (await derive(secret, salt, 64) as Buffer).toString('hex'), role };
+      ...await passwordFields(secret), role };
     if (role === 'operator') await this.useOperatorInvite(input.invite, login);
     const path = join(this.accountsDir, `${login}.json`);
     if (!(await createAccount(path, account))) throw new AuditError('account_exists', '该账号已存在，请登录。');
@@ -201,11 +303,14 @@ export class WorkbenchAuth {
   }
 
   async update(cookie: string | undefined, role: Role, input: Record<string, unknown>) {
-    const found = await this.sessions.user(cookie, role, (identity) => this.resolve(identity));
-    if (!found) throw new AuditError('auth_required', '请登录 O2 审核 Agent。');
-    found.account.display_name = displayName(input.display_name);
-    await atomicWrite(found.file, JSON.stringify(found.account));
-    return publicProfile(found);
+    const found = await this.requireAccount(cookie, role);
+    return this.serialize(found.account.username, async () => {
+      const current = await this.resolve({ username: found.account.username, role, revision: revision(found) });
+      if (!current) throw new AuditError('auth_required', '请登录 O2 审核 Agent。');
+      current.account.display_name = displayName(input.display_name);
+      await atomicWrite(current.file, JSON.stringify(current.account));
+      return publicProfile(current);
+    });
   }
 
   async staff(query: string) {

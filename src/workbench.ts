@@ -13,11 +13,21 @@ import { Telemetry } from './telemetry.ts';
 import type { RunEvent } from './runtime.ts';
 import { WorkbenchSettings } from './settings.ts';
 import { WorkbenchAuth, registrationPassword } from './auth.ts';
+import { RecoveryCodes, smtpMailer, type AuthMailer } from './auth-mail.ts';
+import { EmployeeChat } from './chat.ts';
 import { CompetitionWorkflow } from './workflow.ts';
 import { Releases } from './releases.ts';
 import { jsonl } from './protocol.ts';
 
-type WebOptions = { input?: string; artifacts?: string; signal?: AbortSignal; port?: number; settingsFile?: string; captchaCode?: () => string };
+type WebOptions = { input?: string; artifacts?: string; signal?: AbortSignal; port?: number; settingsFile?: string;
+  captchaCode?: () => string; authMailer?: AuthMailer };
+const runtimeActions: Partial<Record<RunEvent['type'], readonly [string, string]>> = {
+  model_start: ['model.start', '开始调用模型'],
+  model_end: ['model.end', '模型请求结束'],
+  tool_start: ['ocr.start', '提交 OCR 取证'],
+  tool_end: ['ocr.end', 'OCR 取证结束'],
+  failure: ['agent.failure', 'Agent 运行失败'],
+};
 
 async function requestBody(request: IncomingMessage, maxBytes = 128 * 1024) {
   if (request.headers['content-type']?.split(';')[0] !== 'application/json') throw new AuditError('bad_request', '请求必须使用 JSON');
@@ -68,6 +78,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   if (Boolean(options.input) !== Boolean(options.artifacts)) throw new AuditError('input_not_configured', '请同时传入 --input 和 --artifacts');
   const inputRoot = options.input ? dirname(options.input) : undefined;
   const tasks = new Map(options.input ? auditInputs(cfg, options.input).map((row) => [row[0].audit_unit_id, row]) : []);
+  const chat = new EmployeeChat();
+  const chatUnits = [...tasks.values()].map(([{ audit_unit_id, rule_id, rule_version }]) => ({ audit_unit_id, rule_id, rule_version }));
   const artifacts = options.artifacts ? loadArtifacts(options.artifacts) : undefined;
   const telemetry = new Telemetry(cfg.data);
   const store = new PgRuns(() => telemetry.record({ level: 'warn', action: 'postgres.disconnect', message: 'PostgreSQL 连接中断', code: 'postgres_unavailable' }));
@@ -75,21 +87,48 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const releases = options.input && options.artifacts && artifacts
     ? new Releases(cfg, options.input, options.artifacts, artifacts, [...tasks.values()], store, telemetry) : undefined;
   const activeArtifacts = (artifactVersion?: string) => releases?.current(artifactVersion) ?? Promise.resolve(artifacts);
+  const chatTools = {
+    units: chatUnits,
+    async rule(id: string) {
+      const unit = tasks.get(id)?.[0];
+      const snapshot = await activeArtifacts();
+      if (!unit || !snapshot) throw new AuditError('task_missing', '该审核单元或产物未加载。');
+      const { entry, policy } = snapshot.resolve(unit.rule_id, unit.rule_version);
+      return { title: policy.rule.title, rule: policy.rule.rule_text, artifact_version: entry.artifact_version };
+    },
+    async audit(runtime: Config, actor: string, id: string, signal?: AbortSignal) {
+      const unit = tasks.get(id);
+      const snapshot = await activeArtifacts();
+      if (!unit || !inputRoot || !snapshot) throw new AuditError('task_missing', '该审核单元或产物未加载。');
+      const runId = randomUUID();
+      await store.start(runId, unit[0], actor);
+      const result = await auditUnit(runtime, ...unit, inputRoot, snapshot, signal, { traceId: runId, onEvent: () => {} });
+      await store.finish(runId, result);
+      telemetry.record({ level: result.prediction.execution_status === 'error' ? 'error' : 'info', action: 'audit.finish',
+        message: '会话审核已结束', trace_id: runId, unit_id: id, duration_ms: result.prediction.latency_ms,
+        state: result.prediction.execution_status, code: result.prediction.error_code });
+      return { run_id: runId, ...result.prediction };
+    },
+  };
   const settings = new WorkbenchSettings(options.settingsFile ?? join(projectDir, '.env'));
   const entry = ['index.html', 'text/html; charset=utf-8'];
   const files = new Map([
     ['/', entry],
     ['/login', entry],
     ['/register', entry],
+    ['/forgot-password', entry],
     ['/admin', entry],
     ['/admin/login', entry],
     ['/admin/register', entry],
+    ['/admin/forgot-password', entry],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/app.css', ['app.css', 'text/css; charset=utf-8']],
     ['/motion.js', ['motion.js', 'text/javascript; charset=utf-8']],
     ['/states.js', ['states.js', 'text/javascript; charset=utf-8']],
     ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
     ['/account.js', ['account.js', 'text/javascript; charset=utf-8']],
+    ['/chat.js', ['chat.js', 'text/javascript; charset=utf-8']],
+    ['/chat.css', ['chat.css', 'text/css; charset=utf-8']],
     ['/releases.js', ['releases.js', 'text/javascript; charset=utf-8']],
     ['/audit-glass.jpg', ['audit-glass.jpg', 'image/jpeg']],
     ['/account-glass.jpg', ['account-glass.jpg', 'image/jpeg']],
@@ -102,19 +141,18 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     const runtime = liveConfig;
     response.setHeader('cache-control', 'no-store');
     response.setHeader('x-content-type-options', 'nosniff');
-    response.setHeader('content-security-policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    response.setHeader('content-security-policy', "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     let operation = 'http.request';
     let traceId: string | undefined;
     let unitId: string | undefined;
     let started: number | undefined;
     let operator = false;
     const record = (event: RunEvent) => {
-      if (event.type === 'model_end' || event.type === 'tool_start' || event.type === 'tool_end' || event.type === 'failure') {
-        const action = event.type === 'model_end' ? 'model.end' : event.type === 'tool_start' ? 'ocr.start' : event.type === 'tool_end' ? 'ocr.end' : 'agent.failure';
-        telemetry.record({ level: event.ok === false || event.type === 'failure' ? 'error' : 'info', action,
-          message: { 'model.end': '模型请求结束', 'ocr.start': '提交 OCR 取证', 'ocr.end': 'OCR 取证结束', 'agent.failure': 'Agent 运行失败' }[action],
-          trace_id: traceId, unit_id: unitId, code: event.code, input_tokens: event.usage?.input, output_tokens: event.usage?.output });
-      }
+      const stage = runtimeActions[event.type];
+      if (!stage) return;
+      const [action, message] = stage;
+      telemetry.record({ level: event.ok === false || event.type === 'failure' ? 'error' : 'info', action, message,
+        trace_id: traceId, unit_id: unitId, code: event.code, input_tokens: event.usage?.input, output_tokens: event.usage?.output });
     };
     try {
       if (request.headers.host !== host || (request.headers.origin && request.headers.origin !== `http://${host}`)) {
@@ -135,7 +173,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       const cookie = request.headers.cookie;
       if (path === '/api/auth/status' && request.method === 'GET') {
-        return json(response, 200, { ...await auth.status(cookie, portal), registration_password: registrationPassword });
+        return json(response, 200, { ...await auth.status(cookie, portal), registration_password: registrationPassword, recovery_mail: auth.mailConfigured });
       }
       if (path === '/api/auth/challenge' && request.method === 'GET') {
         return json(response, 200, auth.issue(address.searchParams.get('mode'), portal));
@@ -162,6 +200,14 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         response.setHeader('set-cookie', auth.logout(cookie, portal));
         return json(response, 200, { signed_out: true });
       }
+      if (path === '/api/auth/password/reset/request' && request.method === 'POST') {
+        return json(response, 202, await auth.requestPasswordReset(portal, await requestBody(request)));
+      }
+      if (path === '/api/auth/password/reset/confirm' && request.method === 'POST') {
+        await auth.confirmPasswordReset(portal, await requestBody(request));
+        response.setHeader('set-cookie', auth.logout(cookie, portal));
+        return json(response, 200, { changed: true });
+      }
       if (path === '/api/auth/setup') return json(response, 404, { code: 'not_found', message: '请选择对应角色的注册入口。' });
       if (!path.startsWith('/api/')) return json(response, 404, { code: 'not_found', message: '找不到该入口' });
       const { user } = await auth.status(cookie, portal);
@@ -172,6 +218,22 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       if (request.method === 'PATCH' && path === '/api/auth/profile') {
         return json(response, 200, await auth.update(cookie, portal, await requestBody(request)));
+      }
+      if (request.method === 'POST' && path === '/api/auth/recovery-email/request') {
+        return json(response, 202, await auth.requestRecoveryEmail(cookie, portal, await requestBody(request)));
+      }
+      if (request.method === 'POST' && path === '/api/auth/recovery-email/confirm') {
+        return json(response, 200, await auth.confirmRecoveryEmail(cookie, portal, await requestBody(request)));
+      }
+      if (request.method === 'POST' && path === '/api/auth/password/change') {
+        await auth.changePassword(cookie, portal, await requestBody(request));
+        response.setHeader('set-cookie', auth.logout(cookie, portal));
+        return json(response, 200, { changed: true });
+      }
+      if (path === '/api/chat' || path.startsWith('/api/chat/')) {
+        if (operator) return json(response, 403, { code: 'employee_required', message: '此会话属于员工入口。' });
+        return await chat.request(request, response, address, runtime, user.username, chatTools,
+          () => requestBody(request), (status, value) => json(response, status, value));
       }
       if (path === '/api/employees') {
         if (request.method === 'GET') return json(response, 200, await auth.staff(query));
@@ -424,7 +486,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const codes: Record<string, number> = { bad_request: 400, settings_conflict: 409, postgres_unavailable: 503, account_exists: 409,
         invalid_credentials: 401, captcha_expired: 400, captcha_incorrect: 400, auth_required: 401, auth_rate_limited: 429, release_conflict: 409, check_busy: 409,
         account_disabled: 403, account_missing: 404, operator_protected: 403, invite_invalid: 403, refresh_reused: 401,
-        artifact_version_missing: 404, candidate_missing: 404, report_missing: 404 };
+        mail_unconfigured: 503, mail_unavailable: 503, mail_code_invalid: 400, current_password_invalid: 400,
+        artifact_version_missing: 404, candidate_missing: 404, report_missing: 404,
+        chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
       json(response, codes[failure.code] ?? 422,
         { code: failure.code, message: failure.message, trace_id: operator ? traceId : undefined });
     }
@@ -434,10 +498,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Agent 监听失败');
   host = `${cfg.webHost}:${address.port}`;
-  auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`, options.captchaCode);
+  auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`, options.captchaCode,
+    new RecoveryCodes(options.authMailer ?? smtpMailer(process.env), () => {
+      telemetry.record({ level: 'warn', action: 'auth.mail', message: '验证码邮件发送失败', code: 'mail_unavailable' });
+    }));
   telemetry.record({ level: 'info', action: 'workbench.start', message: 'Agent 服务已启动' });
   workflow.kick();
-  const closed = once(server, 'close').then(async () => { await Promise.all([workflow.close(), releases?.close()]); await store.close(); });
+  const closed = once(server, 'close').then(async () => { await Promise.all([workflow.close(), releases?.close(), chat.close()]); await store.close(); });
   const close = () => server.close();
   if (options.signal?.aborted) close();
   else options.signal?.addEventListener('abort', close, { once: true });

@@ -19,9 +19,13 @@ export const auditSystem = '你审核虚构练习市场的商品。只使用冻�
 
 export function readImage(root: string, material: Material): ImageContent {
   const bytes = readContained(root, material.relative_path, 12 * 1024 * 1024);
-  if (material.media_type === 'application/pdf') {
+  return renderMaterial(bytes, material.media_type, material.page_index);
+}
+
+export function renderMaterial(bytes: Buffer, mediaType: string, pageIndex = 1): ImageContent {
+  if (mediaType === 'application/pdf') {
     if (!bytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))) throw new AuditError('material_signature_mismatch', '材料文件与申报 PDF 类型不一致');
-    const page = String(material.page_index);
+    const page = String(pageIndex);
     const result = spawnSync('pdftoppm', ['-f', page, '-l', page, '-singlefile', '-scale-to', '2500', '-png'], {
       input: bytes, maxBuffer: 16 * 1024 * 1024, timeout: 10000, env: { PATH: process.env.PATH },
     });
@@ -31,15 +35,15 @@ export function readImage(root: string, material: Material): ImageContent {
     }
     return { type: 'image', mimeType: 'image/png', data: result.stdout.toString('base64') };
   }
-  if (material.media_type !== 'image/png' && material.media_type !== 'image/jpeg') {
+  if (mediaType !== 'image/png' && mediaType !== 'image/jpeg') {
     throw new AuditError('unsupported_media', '当前材料适配器支持 PNG、JPEG 和 PDF');
   }
   const png = bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
   const jpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  if ((material.media_type === 'image/png' && !png) || (material.media_type === 'image/jpeg' && !jpeg)) {
+  if ((mediaType === 'image/png' && !png) || (mediaType === 'image/jpeg' && !jpeg)) {
     throw new AuditError('material_signature_mismatch', '材料文件与申报图片类型不一致');
   }
-  return { type: 'image', mimeType: material.media_type, data: bytes.toString('base64') };
+  return { type: 'image', mimeType: mediaType, data: bytes.toString('base64') };
 }
 
 function checkApplicability(task: Task, conditions = b001Applicability): Verdict | undefined {

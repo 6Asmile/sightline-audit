@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>O2 审核 Agent</title>
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/chat.css">
   <script src="/app.js" type="module"></script>
 </head>
 <body class="locked">
@@ -23,7 +24,7 @@
             <input id="login-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
           </div>
           <div class="auth-field">
-            <label for="login-password">密码</label>
+            <div class="auth-label-row"><label for="login-password">密码</label><a id="forgot-link" href="/forgot-password">忘记密码？</a></div>
             <div class="auth-input">
               <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
               <button type="button" data-password="login-password" aria-label="显示密码" aria-pressed="false">显示</button>
@@ -62,6 +63,18 @@
           </div>
           <button type="submit" class="auth-submit">注册</button>
         </form>
+        <form id="reset-request" class="auth-form" method="post" aria-labelledby="auth-title" hidden>
+          <div class="auth-field"><label for="reset-user">账号</label><input id="reset-user" autocomplete="username" autocapitalize="none" maxlength="32" spellcheck="false" required></div>
+          <div class="auth-field"><label for="reset-email">已绑定的邮箱</label><input id="reset-email" type="email" autocomplete="email" maxlength="254" required></div>
+          <button type="submit" id="reset-send" class="auth-submit">发送验证码</button>
+        </form>
+        <form id="reset-confirm" class="auth-form" method="post" aria-labelledby="auth-title" hidden>
+          <div class="auth-field"><label for="reset-code">邮箱验证码</label><input id="reset-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></div>
+          <div class="auth-field"><label for="reset-password">新密码</label><input id="reset-password" type="password" autocomplete="new-password" required></div>
+          <div class="auth-field"><label for="reset-repeat">确认新密码</label><input id="reset-repeat" type="password" autocomplete="new-password" required></div>
+          <button type="submit" class="auth-submit">重置密码</button>
+          <div class="auth-recovery-actions"><button type="button" id="reset-edit">修改账号或邮箱</button><button type="button" id="reset-resend">重发验证码</button></div>
+        </form>
         <div id="auth-feedback"></div>
         <p class="auth-switch" id="auth-switch" hidden><span></span> <a href="/register">注册账号</a></p>
         <p class="auth-portal"><a id="auth-portal" href="/admin/login">管理员登录</a></p>
@@ -86,6 +99,7 @@
       <details data-nav-group="agent" data-view-area="agent" open>
         <summary title="审核助手"><b data-icon="review-group" aria-hidden="true"></b><span>审核助手</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
+          <a href="#chat" id="employee-chat-nav" hidden><b aria-hidden="true" data-icon="analysis"></b><span>Agent 会话</span></a>
           <a href="#audit"><b aria-hidden="true" data-icon="audit"></b><span>商品审核</span></a>
           <a href="#analysis"><b aria-hidden="true" data-icon="analysis"></b><span>规则问答</span></a>
           <a href="#history"><b aria-hidden="true" data-icon="history"></b><span>我的记录</span></a>
@@ -119,6 +133,88 @@
   </aside>
 
   <main id="main">
+    <section id="view-chat" class="view chat-layout" aria-label="Agent 会话" hidden>
+      <button class="chat-rail-scrim" id="chat-rail-scrim" type="button" aria-label="关闭会话列表" hidden></button>
+      <aside class="chat-rail" id="chat-rail" aria-label="会话列表">
+        <div class="chat-rail-heading">
+          <button type="button" class="chat-action chat-new" id="chat-new" aria-label="新会话" title="新会话"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i><span>新会话</span></button>
+          <h2>会话</h2>
+        </div>
+        <div class="chat-threads" id="chat-threads" aria-label="会话及分支"></div>
+        <div class="chat-rail-foot">
+          <nav aria-label="审核入口">
+            <a href="#audit" title="商品审核" aria-label="商品审核"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品审核</span></a>
+            <a href="#analysis" title="规则问答" aria-label="规则问答"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>规则问答</span></a>
+            <a href="#history" title="我的记录" aria-label="我的记录"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span>我的记录</span></a>
+          </nav>
+        </div>
+      </aside>
+      <div class="chat-conversation">
+        <header class="chat-bar">
+          <button type="button" class="chat-action chat-rail-toggle" id="chat-rail-toggle" aria-label="切换会话列表" title="切换会话列表" aria-controls="chat-rail" aria-expanded="false"><i class="chat-icon" data-glyph="sidebar" aria-hidden="true"></i></button>
+          <h1 id="chat-title">新会话</h1>
+          <button type="button" class="chat-action chat-parent-action" id="chat-parent" title="返回原会话" aria-label="返回原会话" hidden>↰</button>
+          <span id="chat-runtime" class="chat-runtime" hidden></span>
+          <button id="chat-palette-toggle" class="chat-action chat-palette-toggle" type="button" popovertarget="chat-palette" aria-expanded="false" aria-controls="chat-palette" aria-label="Agent 配色"><i class="chat-swatch" aria-hidden="true"></i><span>配色</span></button>
+        </header>
+        <div class="chat-scroll" id="chat-scroll">
+          <div class="chat-empty" id="chat-empty" data-reactive>
+            <div class="chat-art" aria-hidden="true"><span></span><span></span><span></span><i></i></div>
+            <h2>要审核什么？</h2>
+            <div class="chat-starters" aria-label="开始对话">
+              <button type="button" data-chat-start="查找 B001 的可用审核单元，并列出两版规则要求。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i>查找审核单元 <span aria-hidden="true">↗</span></button>
+              <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i>核对取证要求 <span aria-hidden="true">↗</span></button>
+              <button type="button" data-chat-start="请阅读我上传的材料，列出可核实的字段与缺项。"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i>分析上传材料 <span aria-hidden="true">↗</span></button>
+            </div>
+          </div>
+          <div id="chat-messages" class="chat-messages" aria-label="消息列表"></div>
+        </div>
+        <div class="chat-compose-area">
+          <button class="chat-action chat-jump" id="chat-jump" type="button" aria-label="回到最新消息" title="回到最新消息" hidden>↓</button>
+          <div id="chat-feedback" class="chat-feedback" role="status" hidden></div>
+          <form id="chat-compose" class="chat-composer">
+            <input id="chat-file" type="file" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.md,.csv,.json" hidden>
+            <div id="chat-files" class="chat-files" hidden></div>
+            <label for="chat-prompt" class="sr-only">输入消息</label>
+            <textarea id="chat-prompt" rows="2" maxlength="12000" placeholder="输入问题，或将材料拖到这里"></textarea>
+            <div class="chat-compose-bar">
+              <button type="button" id="chat-attach" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
+              <label class="sr-only" for="chat-model">模型</label>
+              <select id="chat-model"><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
+              <label class="sr-only" for="chat-mode">工具权限</label>
+              <select id="chat-mode">
+                <option value="full">完全</option><option value="llm" selected>LLM 决定</option><option value="manual">自己决定</option>
+              </select>
+              <button type="button" id="chat-cancel" class="chat-action chat-stop" hidden>停止</button>
+              <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
+            </div>
+            <div id="chat-drop" class="chat-drop" aria-hidden="true">松开即可添加附件</div>
+          </form>
+        </div>
+      </div>
+      <div id="chat-palette" class="chat-palette" popover aria-label="Agent 配色选项">
+        <fieldset><legend>Agent 配色</legend>
+          <label data-chat-colors="sky"><input type="radio" name="chat-palette" value="sky"><i class="chat-swatch" aria-hidden="true"></i><span>天蓝 · 白 · 热粉</span></label>
+          <label data-chat-colors="midnight"><input type="radio" name="chat-palette" value="midnight" checked><i class="chat-swatch" aria-hidden="true"></i><span>午夜黑 · 电蓝 · 橙</span></label>
+          <label data-chat-colors="cobalt"><input type="radio" name="chat-palette" value="cobalt"><i class="chat-swatch" aria-hidden="true"></i><span>深蓝 · 白 · 粉</span></label>
+          <label data-chat-colors="cloud"><input type="radio" name="chat-palette" value="cloud"><i class="chat-swatch" aria-hidden="true"></i><span>天蓝 · 云白 · 琥珀红</span></label>
+          <label data-chat-colors="ember"><input type="radio" name="chat-palette" value="ember"><i class="chat-swatch" aria-hidden="true"></i><span>橙红 · 雪白 · 荧光黄</span></label>
+          <label data-chat-colors="sapphire"><input type="radio" name="chat-palette" value="sapphire"><i class="chat-swatch" aria-hidden="true"></i><span>宝石蓝 · 海蓝 · 霓虹绿</span></label>
+        </fieldset>
+      </div>
+      <div id="chat-thread-menu" class="chat-thread-menu" popover role="dialog" aria-label="会话操作"></div>
+      <dialog id="chat-name-dialog" class="chat-dialog" aria-labelledby="chat-name-title">
+        <form id="chat-name-form">
+          <h2 id="chat-name-title">重命名会话</h2><label class="sr-only" for="chat-name-input">会话名称</label>
+          <input id="chat-name-input" maxlength="80" required>
+          <div><button type="button" class="chat-action" id="chat-name-cancel">取消</button><button class="chat-action chat-save" id="chat-name-save" type="submit">保存</button></div>
+        </form>
+      </dialog>
+      <dialog id="chat-proof-dialog" class="chat-dialog chat-proof-dialog" aria-labelledby="chat-proof-title">
+        <div class="chat-proof-head"><h2 id="chat-proof-title">原图证据</h2><a id="chat-proof-download" class="chat-action" hidden>下载</a><button type="button" id="chat-proof-close" class="chat-action">关闭</button></div>
+        <div id="chat-proof-body"></div>
+      </dialog>
+    </section>
     <section id="view-overview" class="view" aria-label="运行概览">
       <div class="hero" data-reactive>
         <div class="hero-copy"><h1>运营概览</h1><div class="hero-actions"><a class="button primary" href="#audit?area=operations">审核与预检</a><a class="button glass" href="#traces">运行链路</a></div></div>
@@ -303,6 +399,33 @@
           <div class="actions"><button id="save-profile" class="button primary" type="submit">保存资料</button><button class="button" id="profile-theme" type="button">界面配色</button></div>
           <div id="profile-feedback" role="status"></div>
         </form></div>
+        <details class="profile-security">
+          <summary>恢复邮箱 <span id="profile-mail-state">未绑定</span></summary>
+          <div class="section-body">
+            <form id="profile-mail-request" class="form-stack" method="post">
+              <label for="profile-mail">邮箱</label><input id="profile-mail" type="email" autocomplete="email" maxlength="254" required>
+              <label for="profile-mail-password">当前密码</label><input id="profile-mail-password" type="password" autocomplete="current-password" maxlength="256" required>
+              <div class="actions"><button type="submit" id="profile-mail-send" class="button">发送验证码</button></div>
+            </form>
+            <form id="profile-mail-confirm" class="form-stack" method="post" hidden>
+              <label for="profile-mail-code">邮箱验证码</label><input id="profile-mail-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+              <div class="actions"><button type="submit" class="button primary">绑定邮箱</button><button type="button" id="profile-mail-edit" class="button">返回</button></div>
+            </form>
+            <div id="profile-mail-feedback" role="status"></div>
+          </div>
+        </details>
+        <details class="profile-security">
+          <summary>更改密码</summary>
+          <div class="section-body">
+            <form id="profile-password-form" class="form-stack" method="post">
+              <label for="profile-current-password">当前密码</label><input id="profile-current-password" type="password" autocomplete="current-password" maxlength="256" required>
+              <label for="profile-new-password">新密码</label><input id="profile-new-password" type="password" autocomplete="new-password" required>
+              <label for="profile-password-repeat">确认新密码</label><input id="profile-password-repeat" type="password" autocomplete="new-password" required>
+              <div class="actions"><button type="submit" class="button primary">更改密码</button></div>
+              <div id="profile-password-feedback" role="status"></div>
+            </form>
+          </div>
+        </details>
       </section>
       <form id="env-settings" class="surface settings-shell" autocomplete="off" hidden>
         <div class="surface-heading settings-heading"><div class="settings-tabs" role="tablist" aria-label="配置分类" data-index="0">
