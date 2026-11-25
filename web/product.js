@@ -294,3 +294,310 @@ window.addEventListener('scroll', queueScroll, { passive: true });
 window.addEventListener('resize', queueScroll);
 window.addEventListener('pageshow', queueScroll);
 trackScroll();
+
+
+const caseList = document.querySelector('.case-list');
+const caseRows = [...caseList.querySelectorAll('.folio-row')];
+const caseView = document.getElementById('case-view');
+const caseStory = document.getElementById('case-story');
+const finePointer = matchMedia('(hover: hover) and (pointer: fine)');
+let expandedRow;
+let currentCase;
+let returnLink;
+let entrance;
+let closing = false;
+for (const row of caseRows) row.querySelector('.case-cover').href = '#case-' + row.dataset.case;
+function cardClip(card) {
+  const rect = card.getBoundingClientRect();
+  const inset = [rect.top, innerWidth - rect.right, innerHeight - rect.bottom, rect.left];
+  return 'inset(' + inset.map(value => Math.max(0, Math.round(value)) + 'px').join(' ') + ' round 24px)';
+}
+
+let caseAudio;
+let soundOn = false;
+const soundButtons = [...document.querySelectorAll('.case-sound')];
+function playCaseTone(frequency) {
+  if (!soundOn || caseAudio?.state !== 'running') return;
+  const tone = caseAudio.createOscillator();
+  const volume = caseAudio.createGain();
+  const now = caseAudio.currentTime;
+  tone.frequency.setValueAtTime(frequency, now);
+  tone.frequency.exponentialRampToValueAtTime(frequency * .8, now + .1);
+  volume.gain.setValueAtTime(.0001, now);
+  volume.gain.exponentialRampToValueAtTime(.028, now + .012);
+  volume.gain.exponentialRampToValueAtTime(.0001, now + .12);
+  tone.connect(volume).connect(caseAudio.destination);
+  tone.onended = () => { tone.disconnect(); volume.disconnect(); };
+  tone.start(now);
+  tone.stop(now + .13);
+}
+for (const toggle of soundButtons) {
+  toggle.hidden = !window.AudioContext;
+  toggle.addEventListener('click', async () => {
+    soundOn = !soundOn;
+    if (soundOn) {
+      try {
+        caseAudio ||= new AudioContext();
+        await caseAudio.resume();
+        playCaseTone(460);
+      } catch { soundOn = false; }
+    }
+    for (const control of soundButtons) {
+      control.setAttribute('aria-pressed',String(soundOn));
+      control.lastElementChild.textContent = soundOn ? '音效开' : '音效关';
+    }
+  });
+}
+function expandRow(row) {
+  if (expandedRow === row) return;
+  expandedRow?.removeAttribute('data-expanded');
+  row?.setAttribute('data-expanded', '');
+  expandedRow = row;
+  if (row) playCaseTone(350);
+}
+caseList.addEventListener('pointermove', event => {
+  if (finePointer.matches && event.pointerType !== 'touch') expandRow(event.target.closest('.folio-row'));
+}, { passive: true });
+caseList.addEventListener('pointerleave', () => {
+  if (!caseView.open) expandRow(caseList.querySelector(':focus-visible')?.closest('.folio-row'));
+});
+caseList.addEventListener('focusin', event => {
+  if (event.target.matches(':focus-visible')) expandRow(event.target.closest('.folio-row'));
+});
+caseList.addEventListener('focusout', event => {
+  if (!caseList.contains(event.relatedTarget) && !caseView.open) expandRow(null);
+});
+
+function showCase(row, from) {
+  if (row !== currentCase || !caseView.open) {
+    currentCase = row;
+    playCaseTone(530);
+    caseStory.replaceChildren(row.querySelector('template').content.cloneNode(true));
+    const figure = caseStory.querySelector('figure');
+    const img = figure.querySelector('img');
+    const lens = document.createElement('button');
+    lens.type = 'button';
+    lens.className = 'case-lens';
+    lens.setAttribute('aria-label','放大样张，放大后可用方向键移动');
+    lens.setAttribute('aria-pressed','false');
+    const hint = document.createElement('span');
+    hint.textContent = '放大样张 ＋';
+    img.replaceWith(lens);
+    lens.append(img,hint);
+    const original = document.createElement('a');
+    original.href = img.src;
+    original.textContent = '打开原图 ↗';
+    original.target = '_blank';
+    original.rel = 'noopener';
+    figure.querySelector('figcaption').append(original);
+    document.getElementById('case-position').textContent =
+      String(caseRows.indexOf(row) + 1).padStart(2,'0') + ' / ' + String(caseRows.length).padStart(2,'0');
+  }
+  if (!caseView.open) {
+    caseView.showModal();
+    caseView.querySelector('.case-back').focus({ preventScroll: true });
+    if (from && !motionReduced()) {
+      entrance = caseView.animate([{ clipPath: cardClip(from) }, { clipPath: 'inset(0 round 0px)' }],
+        { duration: 220, easing: 'cubic-bezier(.22,.7,.19,1)' });
+    }
+  }
+  caseView.scrollTop = 0;
+  updateReadingProgress();
+}
+function syncCase() {
+  const row = caseRows.find(item => location.hash === '#case-' + item.dataset.case);
+  if (row) {
+    returnLink ||= row.querySelector('a');
+    showCase(row);
+  } else if (caseView.open) {
+    entrance?.cancel();
+    caseView.close();
+    returnLink?.focus({ preventScroll: true });
+    returnLink = undefined;
+  }
+}
+caseList.addEventListener('click', event => {
+  const cover = event.target.closest('a.case-cover');
+  if (!cover || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  returnLink = cover;
+  const row = cover.closest('.folio-row');
+  history.pushState({ o2CaseEntry: true }, '', '#case-' + row.dataset.case);
+  showCase(row, cover);
+});
+async function backToCases() {
+  if (closing) return;
+  closing = true;
+  const originalHash = location.hash;
+  if (returnLink && !motionReduced() && history.state?.o2CaseEntry) {
+    entrance?.cancel();
+    const exit = caseView.animate([{ clipPath: 'inset(0 round 0px)' }, { clipPath: cardClip(returnLink) }],
+      { duration: 220, easing: 'cubic-bezier(.22,.7,.19,1)', fill: 'forwards' });
+    try { await exit.finished; } finally { exit.cancel(); }
+  }
+  closing = false;
+  if (originalHash !== location.hash || !caseView.open) return;
+  if (history.state?.o2CaseEntry) history.back();
+  else {
+    history.replaceState(null, '', '#work');
+    syncCase();
+    document.getElementById('work').scrollIntoView({ behavior: 'instant' });
+  }
+}
+caseView.querySelector('.case-back').addEventListener('click', backToCases);
+caseView.addEventListener('cancel', event => { event.preventDefault(); backToCases(); });
+caseView.querySelector('.case-next').addEventListener('click', () => {
+  const next = caseRows[(caseRows.indexOf(currentCase) + 1) % caseRows.length];
+  history.replaceState(history.state, '', '#case-' + next.dataset.case);
+  showCase(next);
+  const heading = document.getElementById('case-heading');
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+});
+caseStory.addEventListener('click', event => {
+  const action = event.target.closest('.case-try');
+  if (!action || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  history.pushState(null, '', action.hash);
+  syncCase();
+  const chapter = document.querySelector(action.hash);
+  chapter.tabIndex = -1;
+  chapter.focus({ preventScroll: true });
+  chapter.scrollIntoView({ behavior: motionReduced() ? 'instant' : 'smooth' });
+});
+function updateReadingProgress() {
+  const travel = caseView.scrollHeight - caseView.clientHeight;
+  caseView.style.setProperty('--reading', travel > 0 ? caseView.scrollTop / travel : 0);
+}
+caseView.addEventListener('scroll', updateReadingProgress, { passive:true });
+window.addEventListener('resize', () => { if (caseView.open) updateReadingProgress(); });
+caseStory.addEventListener('click', event => {
+  const lens = event.target.closest('.case-lens');
+  if (!lens) return;
+  const zoom = lens.getAttribute('aria-pressed') !== 'true';
+  lens.setAttribute('aria-pressed', String(zoom));
+  lens.lastElementChild.textContent = zoom ? '收起放大 −' : '放大样张 ＋';
+  lens.setAttribute('aria-label', zoom ? '收起放大，方向键移动观察位置' : '放大样张，放大后可用方向键移动');
+  if (event.detail) setLensOrigin(lens, event);
+});
+function setLensOrigin(lens, event) {
+  const box = lens.getBoundingClientRect();
+  lens.style.setProperty('--lens-x', (event.clientX-box.left)/box.width*100+'%');
+  lens.style.setProperty('--lens-y', (event.clientY-box.top)/box.height*100+'%');
+}
+caseStory.addEventListener('pointermove', event => {
+  const lens = event.target.closest('.case-lens[aria-pressed=true]');
+  if (lens && event.pointerType === 'mouse') setLensOrigin(lens, event);
+}, { passive:true });
+caseStory.addEventListener('keydown', event => {
+  const lens = event.target.closest('.case-lens[aria-pressed=true]');
+  const step = { ArrowLeft:['--lens-x',-10], ArrowRight:['--lens-x',10], ArrowUp:['--lens-y',-10], ArrowDown:['--lens-y',10] }[event.key];
+  if (!lens || !step) return;
+  event.preventDefault();
+  const previous = parseFloat(lens.style.getPropertyValue(step[0]));
+  lens.style.setProperty(step[0], Math.min(100,Math.max(0,(Number.isFinite(previous) ? previous : 50)+step[1]))+'%');
+});
+window.addEventListener('hashchange', syncCase);
+window.addEventListener('popstate', syncCase);
+syncCase();
+
+
+
+// Smooth discrete wheel notches while keeping the original travel distance.
+// Trackpads, touch, zoom gestures and nested controls retain their native scrolling.
+let wheelFrame = 0;
+let wheelTarget;
+let wheelGoal = 0;
+let wheelStart = 0;
+let wheelFrom = 0;
+function stopGlide() {
+  cancelAnimationFrame(wheelFrame);
+  wheelFrame = 0;
+}
+function glide(now) {
+  const time = Math.min(1, (now - wheelStart) / 220);
+  wheelTarget.scrollTo({ top: wheelFrom + (wheelGoal-wheelFrom)*(1-(1-time)**3), behavior: 'instant' });
+  wheelFrame = time < 1 && !motionReduced() ? requestAnimationFrame(glide) : 0;
+}
+window.addEventListener('wheel', event => {
+  if (event.defaultPrevented || event.ctrlKey || event.shiftKey || event.metaKey || event.altKey ||
+      !finePointer.matches || motionReduced() || Math.abs(event.deltaX) > 0 ||
+      (!event.deltaMode && (Math.abs(event.deltaY) < 80 || !Number.isInteger(event.deltaY))) ||
+      event.target.closest('input,textarea,select,pre,[contenteditable=true]')) {
+    stopGlide();
+    return;
+  }
+  const target = caseView.open ? caseView : document.scrollingElement;
+  for (let node = event.target; node && node !== target; node = node.parentElement) {
+    if (node.scrollHeight > node.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(node).overflowY)) {
+      stopGlide();
+      return;
+    }
+  }
+  const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? target.clientHeight : 1);
+  const base = wheelFrame && wheelTarget === target && Math.sign(delta) === Math.sign(wheelGoal-target.scrollTop)
+    ? wheelGoal : target.scrollTop;
+  const end = Math.max(0, Math.min(target.scrollHeight-target.clientHeight, base+delta));
+  if (!event.cancelable || end === target.scrollTop) { stopGlide(); return; }
+  event.preventDefault();
+  stopGlide();
+  wheelTarget = target;
+  wheelFrom = target.scrollTop;
+  wheelGoal = end;
+  wheelStart = performance.now();
+  wheelFrame = requestAnimationFrame(glide);
+}, { passive: false });
+for (const type of ['pointerdown','keydown','popstate','hashchange','pagehide']) window.addEventListener(type, stopGlide, { capture:true });
+
+// Short, transparent wakes follow the pointer over the catalogue and project reader.
+let lastWake = 0;
+let lastPoint;
+document.addEventListener('pointermove', event => {
+  if (event.pointerType !== 'mouse' || !finePointer.matches || motionReduced() ||
+      !event.target.closest('.case-gallery,.case-view')) { lastPoint = undefined; return; }
+  const now = performance.now();
+  if (now-lastWake < 45) return;
+  const previous = lastPoint;
+  lastPoint = { x:event.clientX, y:event.clientY };
+  lastWake = now;
+  if (!previous) return;
+  const dx = previous.x-event.clientX, dy = previous.y-event.clientY;
+  if (Math.hypot(dx,dy) < 4) return;
+  const wake = document.createElement('i');
+  wake.className = 'case-wake';
+  wake.setAttribute('aria-hidden','true');
+  const surface = caseView.open ? caseView : document.body;
+  surface.append(wake);
+  wake.style.left = event.clientX + 'px';
+  wake.style.top = event.clientY + 'px';
+  const animation = wake.animate([
+    { opacity:0, transform:'translate(-50%,-50%) scale(.55)' },
+    { opacity:.28, offset:.22 },
+    { opacity:0, transform:'translate(calc(-50% + ' + Math.max(-36,Math.min(dx,36)) + 'px),calc(-50% + ' +
+      Math.max(-28,Math.min(dy,28)) + 'px)) scale(1.35)' },
+  ], { duration:360, easing:'ease-out' });
+  animation.finished.then(() => wake.remove(), () => wake.remove());
+}, { passive:true });
+
+
+const casePointer = document.createElement('span');
+casePointer.className = 'case-pointer';
+casePointer.setAttribute('aria-hidden','true');
+casePointer.hidden = true;
+document.body.append(casePointer);
+function resetPointer() {
+  casePointer.hidden = true;
+  delete caseList.dataset.customPointer;
+}
+caseList.addEventListener('pointermove', event => {
+  if (!finePointer.matches || motionReduced() || event.pointerType !== 'mouse' || !event.target.closest('.case-cover')) {
+    resetPointer();
+    return;
+  }
+  caseList.dataset.customPointer = '';
+  casePointer.hidden = false;
+  casePointer.style.translate = event.clientX + 'px ' + event.clientY + 'px';
+}, { passive:true });
+for (const type of ['pointerleave','pointercancel','click','keydown']) caseList.addEventListener(type, resetPointer);
+window.addEventListener('blur', resetPointer);
+window.addEventListener('scroll', resetPointer, { passive:true });

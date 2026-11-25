@@ -1,3 +1,4 @@
+import { updateMetricValue } from './motion.js';
 import { api, element, errorView, refreshSession, stateView } from './states.js';
 
 const $ = (id) => document.getElementById(id);
@@ -348,61 +349,97 @@ export function installSupplier({ sourceImage, button, panel }) {
 }
 
 export async function profileWork({ operator, panel, runDetail, button, time }) {
+  const target = $('profile-work-data');
+  const previousCounts = new Map([...target.querySelectorAll('.work-stat')].map(stat => [
+    stat.querySelector('strong').textContent, stat.querySelector('b').textContent,
+  ]));
   await panel(
     'profile-work-data',
     async () =>
       Promise.all([api('/api/runs?mine=1'), operator ? [] : api(root), operator ? [] : api('/api/chat')]),
     ([runs, cases, chats]) => {
-      const head = element('header', '', 'ledger-head');
-      head.append(element('h2', '工作摘要'), element('span', operator ? '运营账号' : '员工账号'));
-      const counts = element('div', '', 'ledger-counts');
-      const groups = operator
-        ? [
-            ['最近运行', runs.length, '#history', '最近 100 条内'],
-            ['执行错误', runs.filter((r) => r.state === 'error').length, '#history', '最近 100 条内'],
-          ]
-        : [
-            ['待供应商回件', cases.filter((c) => c.state === 'waiting').length, '#supplier', '补证台'],
-            ['待人工复核', cases.filter((c) => c.state === 'review').length, '#supplier', '补证台'],
-            ['当前会话', chats.filter((c) => !c.archived_at).length, '#chat', 'Agent'],
-          ];
-      for (const [title, value, href, caption] of groups) {
-        const item = link('', href, 'ledger-stat');
-        if (!operator && title !== '当前会话') {
-          const first = cases.find((c) => c.state === (title === '待人工复核' ? 'review' : 'waiting'));
-          if (first) item.href = '#supplier?id=' + first.id;
+      const review = cases.filter(item => item.state === 'review');
+      const waiting = cases.filter(item => item.state === 'waiting');
+      const active = chats.filter(item => !item.archived_at);
+      const failed = runs.filter(item => item.state === 'error');
+      const caseHref = item => '#supplier?id=' + encodeURIComponent(item.id);
+      const chatHref = item => '#chat?session=' + encodeURIComponent(item.id);
+      const runAction = (run, label, style) => button(label, () => runDetail(run.run_id), style);
+
+      const focus = element('section', '', 'work-focus');
+      const queue = element('section', '', 'work-queue');
+      const feed = element('section', '', 'work-feed');
+      const primary = (label, href) => link(label, href, 'work-action');
+      let title, detail, action;
+      if (review.length || waiting.length) {
+        const item = review[0] || waiting[0];
+        title = review.length ? '复核供应商回件' : '跟进供应商补证';
+        detail = item.brief.rule + ' @ ' + item.brief.version + ' · ' + item.brief.note;
+        action = primary(review.length ? '打开待复核回件' : '查看补件要求', caseHref(item));
+      } else if (operator && failed.length) {
+        title = '查看最近的执行错误';
+        detail = failed[0].rule_id + ' @ ' + failed[0].rule_version + ' · ' + time(failed[0].created_at);
+        action = runAction(failed[0], '查看错误详情', 'work-action');
+      } else if (active.length) {
+        title = '继续最近的会话';
+        detail = active[0].title;
+        action = primary('回到 Agent 会话', chatHref(active[0]));
+      } else if (runs.length) {
+        title = '回看最近一次审核';
+        detail = runs[0].rule_id + ' @ ' + runs[0].rule_version + ' · ' + time(runs[0].created_at);
+        action = runAction(runs[0], '打开审核记录', 'work-action');
+      } else {
+        title = '开始第一件商品审核';
+        detail = '先选定商品和规则版本，再展开原始材料。';
+        action = primary('选择审核单元', operator ? '#audit?area=operations' : '#audit');
+      }
+      const arrow = () => {
+        const icon = element('span', '↗', 'work-arrow');
+        icon.setAttribute('aria-hidden', 'true');
+        return icon;
+      };
+      action.append(arrow());
+      focus.append(element('h2', '工作摘要'), element('h3', title), element('p', detail), action);
+      queue.append(element('h3', operator ? '我的运行' : '我的队列'));
+      const groups = operator ? [
+        ['最近运行', runs, '#history', '最近 100 条内'],
+        ['执行错误', failed, '#history', '最近 100 条内'],
+      ] : [
+        ['待供应商回件', waiting, waiting.length ? caseHref(waiting[0]) : '#supplier', '补证单'],
+        ['待人工复核', review, review.length ? caseHref(review[0]) : '#supplier', '回件'],
+        ['当前会话', active, '#chat', '未归档'],
+      ];
+      for (const [label, items, href, caption] of groups) {
+        const stat = items === failed && items.length ? runAction(items[0], '', 'work-stat') : link('', href, 'work-stat');
+        const text = element('span');
+        text.append(element('strong', label), element('small', caption));
+        stat.append(text, element('b', previousCounts.get(label) ?? '—'), arrow());
+        queue.append(stat);
+      }
+      const events = [
+        ...cases.map(item => ({ kind: states[item.state], title: item.brief.note, at: item.updated_at, href: caseHref(item) })),
+        ...active.map(item => ({ kind: 'Agent 会话', title: item.title, at: item.updated_at, href: chatHref(item) })),
+        ...runs.map(item => ({ kind: '商品审核', title: item.rule_id + ' @ ' + item.rule_version, at: item.created_at, run: item })),
+      ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 3);
+      feed.append(element('h3', '最近动态'));
+      if (events.length) {
+        const list = element('ul');
+        for (const event of events) {
+          const li = element('li');
+          const entry = event.run ? runAction(event.run, '', 'work-event') : link('', event.href, 'work-event');
+          const date = element('time', time(event.at));
+          date.dateTime = event.at;
+          entry.append(element('small', event.kind), element('strong', event.title), date, arrow());
+          li.append(entry);
+          list.append(li);
         }
-        item.append(element('span', title), element('strong', String(value)), element('small', caption + ' ↗'));
-        counts.append(item);
+        feed.append(list);
+      } else {
+        feed.append(element('p', operator ? '执行一次商品审核后，可在这里重新打开记录。' : '开始审核、会话或补证后，可在这里接着处理。'));
       }
-      const recent = element('div', '', 'ledger-lines');
-      recent.append(element('h3', '接着上次的工作'));
-      function line(label, text, action) {
-        const row = element('div', '', 'ledger-row');
-        row.append(element('small', label), element('strong', text), action);
-        recent.append(row);
-      }
-      if (!operator) {
-        const c = cases.find((c) => c.state === 'review') || cases.find((c) => c.state === 'waiting');
-        line(
-          '补证交接',
-          c ? c.brief.note + ' · ' + states[c.state] : '还没有待处理的回件',
-          link(c ? '处理补证单 ↗' : '建立首张补证单 ↗', c ? '#supplier?id=' + c.id : '#supplier?new=1'),
-        );
-        const last = chats.find((c) => !c.archived_at);
-        line(
-          '最近会话',
-          last ? last.title : '还没有员工会话',
-          link(last ? '继续会话 ↗' : '进入 Agent ↗', last ? '#chat?session=' + last.id : '#chat'),
-        );
-      }
-      const run = runs[0];
-      line(
-        '最近审核',
-        run ? run.rule_id + ' @ ' + run.rule_version + ' · ' + time(run.created_at) : '尚无个人审核记录',
-        run ? button('查看原记录 ↗', () => runDetail(run.run_id)) : link('选择审核单元 ↗', '#audit'),
-      );
-      $('profile-work-data').replaceChildren(head, counts, recent);
+      target.replaceChildren(focus, queue, feed);
+      const values = queue.querySelectorAll('.work-stat b');
+      groups.forEach((group, index) => updateMetricValue(values[index], String(group[1].length)));
     },
   );
 }
