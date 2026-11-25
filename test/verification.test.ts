@@ -3,7 +3,10 @@ import { test } from 'node:test';
 import type { Task } from '../src/protocol.ts';
 import { dateParts, normalizeModel, restoreSources, verifyReadings } from '../src/verification.ts';
 import { nativeBox } from '../src/annotation-box.ts';
-import { checkCarrierReadings, extractLiteralFields } from '../src/ocr-verification.ts';
+import { b001OtherFieldsMatch, certificateCoversDeclaredModel, checkCarrierReadings, checkSupplementIdentity, extractLiteralFields } from '../src/ocr-verification.ts';
+import { observePackaging, reviewB001, reviewLabel } from '../src/visual-review.ts';
+import type { B001Sop } from '../src/b001-sop.ts';
+import type { Verdict } from '../src/protocol.ts';
 
 const task: Task = { audit_unit_id: 'fixture', sample_id: 'fixture', rule_id: 'R041', rule_version: '3.0',
   review_date: '2029-07-11', metadata: {}, materials: [{ material_id: 'page', relative_path: 'image.png', media_type: 'image/png', role: 'package_photos', page_index: 1 }] };
@@ -71,6 +74,65 @@ test('candidate carrier check requires evidence before resolving an unspecified 
   assert.equal(check('missing', 'missing'), 'reject');
   assert.equal(check('missing', 'readable'), 'ambiguous');
   assert.equal(check('missing', 'unreadable'), 'ambiguous');
+});
+
+test('confirmed B001 violations and material conflicts take precedence over an occluded model', () => {
+  const observed = observePackaging({ carrier: 'outer', model: 'occluded', model_bbox_2d: [100, 200, 350, 400] }, task.materials[0]);
+  const sop = { carrier: { min_outer_mm: 80 }, source_quotes: [] } as unknown as B001Sop;
+  const rejected: Verdict = { label: 'reject', applicability: 'applicable', reason_code: 'checked', reason: '原结论', evidence: [] };
+  const uncertain = reviewB001(sop, 90, observed, rejected, false);
+  assert.equal(uncertain.label, 'ambiguous');
+  assert.equal(uncertain.applicability, 'applicable');
+  assert.equal(uncertain.evidence[0].material_id, 'page');
+  assert.deepEqual(uncertain.evidence[0].bbox, [0.1, 0.2, 0.35, 0.4]);
+  assert.equal(reviewB001(sop, 90, observed, rejected, true), rejected);
+  const conflict: Verdict = { ...rejected, label: 'ambiguous', reason_code: 'material_conflict' };
+  assert.equal(reviewB001(sop, 90, observed, conflict, false), conflict);
+});
+
+test('label observation resolves confirmed violations and leaves a concealed boundary ambiguous', () => {
+  const check = (observation: object) => reviewLabel(observation, task.materials[0], '同一标签规则');
+  assert.equal(check({ relation: 'same' })?.label, 'pass');
+  assert.equal(check({ relation: 'separate' })?.label, 'reject');
+  assert.equal(check({ relation: 'incomplete', missing_field: '材料编号' })?.label, 'reject');
+  assert.equal(check({ relation: 'unknown' })?.label, 'ambiguous');
+  assert.equal(check({ relation: 'incomplete' }), undefined);
+});
+
+test('supplements with confirmed different material identifiers cannot resolve a visible obstruction', () => {
+  const original: Verdict = { label: 'ambiguous', applicability: 'applicable', reason_code: 'identity_unknown', reason: '关联不明', evidence: [] };
+  const alternate = { ...task.materials[0], material_id: 'second' };
+  const input = { ...task, materials: [...task.materials, alternate] };
+  const seen = [
+    { material_id: 'page', page_index: 1, text: '材料编号：QLAB-002175', bbox: [.1, .2, .4, .5] },
+    { material_id: 'second', page_index: 1, text: '材料编号：QLAB-002176', bbox: [.1, .2, .4, .5] },
+  ];
+  const corrected = checkSupplementIdentity(original, 1, input, seen, '补图规则');
+  assert.equal(corrected.label, 'reject');
+  assert.deepEqual(corrected.evidence.map((item) => item.material_id), ['page', 'second']);
+  assert.equal(checkSupplementIdentity(original, null, input, seen, '补图规则'), original);
+  assert.equal(checkSupplementIdentity(original, 1, input, seen.slice(0, 1), '补图规则'), original);
+  const matching = [seen[0], { ...seen[1], text: seen[0].text }, { ...seen[0], text: '型号：' }, { ...seen[1], text: '型号：EDU-99' }];
+  const withTarget = { ...input, metadata: { target_field: '型号' } };
+  assert.equal(checkSupplementIdentity(original, 1, withTarget, matching, '补图规则', true).label, 'pass');
+  assert.equal(checkSupplementIdentity(original, 1, withTarget, matching.slice(0, 3), '补图规则', true), original);
+  const unreadableIdentifier = matching.filter((line) => line !== matching[1]);
+  assert.equal(checkSupplementIdentity({ ...original, label: 'reject' }, 1, withTarget, unreadableIdentifier, '补图规则', true, true).label, 'ambiguous');
+  const cert = [{ ...seen[0], text: '覆盖型号：EDU-099、EDU-99' }];
+  assert.equal(certificateCoversDeclaredModel(cert, 'edu 99'), true);
+  assert.equal(certificateCoversDeclaredModel(cert, 'edu 9'), false);
+});
+
+test('readable independent B001 fields support occlusion only when identifiers, coverage, and review dates agree', () => {
+  const line = (text: string) => ({ material_id: 'page', page_index: 1, text, bbox: [.15, .3, .3, .35] });
+  const number = line('材料编号：QLAB-002175');
+  const certificate = [number, line('覆盖型号：EDU-99'), line('有效起始日：2029-06-01'), line('有效截止日：2029-07-11')];
+  const declared = { ...task, metadata: { declared_model: 'edu 99' } };
+  const carrier = [.1, .2, .5, .7];
+  assert.equal(b001OtherFieldsMatch([number], certificate, declared, carrier), true);
+  assert.equal(b001OtherFieldsMatch([number], certificate, { ...declared, review_date: '2029-07-12' }, carrier), false);
+  assert.equal(b001OtherFieldsMatch([number, line('材料编号：QLAB-002176')], certificate, declared, carrier), false);
+  assert.equal(b001OtherFieldsMatch([number], certificate, declared, [.4, .2, .5, .7]), false);
 });
 
 test('literal OCR preserves case and cannot substitute compatibility or batch text', () => {

@@ -8,15 +8,16 @@ import { reviewChecks, type ReviewCheck } from './review-checks.ts';
 import { compileVerification, reviewGuidance, type Verification } from './verification.ts';
 
 export type Rule = { rule_id: string; version: string; title: string; rule_text: string; required_metadata?: string[]; material_role_candidates?: unknown };
-export const currentExecutor = 'pi-visual-5' as const;
-export type BuildExecutor = 'pi-visual-4' | typeof currentExecutor | 'pi-visual-6';
+export const currentExecutor = 'pi-visual-13' as const;
+const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', currentExecutor] as const;
+export type BuildExecutor = typeof buildExecutors[number];
 export type RulePolicy = {
   rule: Rule;
   ruleSourceSha: string;
   general: string;
   supplement: string;
   models: { vision: string; ocr: string; ocrTask: string };
-  executor: 'pi-visual-1' | 'pi-visual-2' | 'pi-visual-3' | 'pi-visual-4' | 'pi-visual-5' | 'pi-visual-6';
+  executor: 'pi-visual-1' | 'pi-visual-2' | 'pi-visual-3' | BuildExecutor;
   review?: ReviewCheck[];
   verification?: Verification;
   guidance?: string[];
@@ -31,7 +32,7 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
     throw new AuditError('invalid_build_input', '需要规则记录和非空 general 总则');
   }
   const executor = settings.executor ?? currentExecutor;
-  if (executor !== 'pi-visual-4' && executor !== currentExecutor && executor !== 'pi-visual-6') {
+  if (!buildExecutors.includes(executor)) {
     throw new AuditError('invalid_build_input', '不支持指定的构建执行器');
   }
   const structured = executor !== 'pi-visual-4';
@@ -99,8 +100,8 @@ export function loadArtifacts(root: string) {
         throw new AuditError('artifact_hash_mismatch', '规则产物摘要与清单不一致');
       }
       const policy = JSON.parse(bytes.toString('utf8')) as RulePolicy;
-      const structured = policy.executor === 'pi-visual-5' || policy.executor === 'pi-visual-6';
-      if (!['pi-visual-1', 'pi-visual-2', 'pi-visual-3', 'pi-visual-4', 'pi-visual-5', 'pi-visual-6'].includes(policy.executor) || policy.rule.rule_id !== ruleId || policy.rule.version !== version
+      const structured = buildExecutors.some((executor) => executor === policy.executor && executor !== 'pi-visual-4');
+      if (!['pi-visual-1', 'pi-visual-2', 'pi-visual-3', ...buildExecutors].includes(policy.executor) || policy.rule.rule_id !== ruleId || policy.rule.version !== version
         || sha256(policy.rule.rule_text) !== policy.ruleSourceSha) throw new AuditError('artifact_policy_mismatch', '规则产物内容与请求版本不一致');
       if (policy.executor !== 'pi-visual-1' && (JSON.stringify(policy.verification) !== JSON.stringify(compileVerification(policy.rule.rule_text, policy.executor !== 'pi-visual-2'))
         || JSON.stringify(policy.guidance) !== JSON.stringify(reviewGuidance(policy.rule.rule_text, structured)))) {

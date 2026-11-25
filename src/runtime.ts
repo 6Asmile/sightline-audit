@@ -7,7 +7,7 @@ import { AuditError, projectDir, type Config } from './config.ts';
 import { openChatModel, type ChatRole, type ModelUsage } from './models.ts';
 
 export type RunEvent = {
-  type: 'start' | 'tool_start' | 'tool_end' | 'model_end' | 'finish' | 'failure';
+  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure';
   time: string;
   tool?: string;
   ok?: boolean;
@@ -72,9 +72,11 @@ export async function runAgent(cfg: Config, options: RunOptions) {
   let lastStop: string | undefined;
   let providerError: AuditError | undefined;
   const observe = (event: AgentEvent) => {
-    if (event.type === 'turn_start' && ++turns > 4) {
-      turnLimit = true;
-      abort();
+    if (event.type === 'turn_start') {
+      if (++turns > 4) {
+        turnLimit = true;
+        abort();
+      } else if (!signal.aborted) emit({ type: 'model_start' });
     }
     if (event.type === 'tool_execution_start') emit({ type: 'tool_start', tool: event.toolName });
     if (event.type === 'tool_execution_end') emit({ type: 'tool_end', tool: event.toolName, ok: !event.isError,

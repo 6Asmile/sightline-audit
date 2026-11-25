@@ -1,7 +1,7 @@
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { textLines } from './annotation-box.ts';
-import type { Task } from './protocol.ts';
-import type { Verification } from './verification.ts';
+import type { Task, Verdict } from './protocol.ts';
+import { dateParts, normalizeModel, type Verification } from './verification.ts';
 
 type Line = { text: string; bbox: number[]; material_id: string; page_index: number };
 
@@ -43,4 +43,97 @@ export function checkCarrierReadings(raw: object, lines: Line[]) {
     if (!page.length || page.some((line) => /^型号\s*[:：]/.test(line.text))) return row;
     return { ...row, state: 'unreadable', value: undefined };
   }) };
+}
+
+export function checkSupplementIdentity(verdict: Verdict, occludedIndex: unknown, task: Task, lines: Line[], rule: string, verifyMatch = false, verifyUnknown = false): Verdict {
+  if (verdict.applicability !== 'applicable' || typeof occludedIndex !== 'number' || !Number.isInteger(occludedIndex)) return verdict;
+  const main = task.materials[occludedIndex - 1];
+  if (main?.role !== 'package_photos') return verdict;
+  const alternates = task.materials.filter((item) => item.role === 'package_photos' && item !== main);
+  if (!alternates.length) return verdict;
+  const numbers = [main, ...alternates].map((page) => {
+    const matches = lines.filter((line) => line.material_id === page.material_id && line.page_index === page.page_index);
+    const hits = matches.flatMap((line) => {
+      const id = /^材料编号\s*[:：]\s*(QLAB-[0-9]{6})\s*$/.exec(line.text.normalize('NFKC').trim())?.[1];
+      return id ? [{ line, id }] : [];
+    });
+    return hits.length === 1 ? hits[0] : undefined;
+  });
+  const mainNumber = numbers[0];
+  if (!mainNumber) return verdict;
+  const cite = (line: Line, fact: string) => ({ material_id: line.material_id, page_index: line.page_index, fact, bbox: line.bbox, rule_quote: rule });
+  const mainEvidence = (verdict.evidence ?? []).filter((item) => item.material_id === main.material_id && item.page_index === main.page_index);
+  if (verifyMatch && typeof task.metadata.target_field === 'string') {
+    const target = task.metadata.target_field.normalize('NFKC').trim();
+    const targetLine = (page: Task['materials'][number]) => {
+      const hits = lines.filter((line) => line.material_id === page.material_id && line.page_index === page.page_index)
+        .flatMap((line) => {
+          const reading = /^([^:]+):\s*(.*)$/.exec(line.text.normalize('NFKC').trim());
+          return reading?.[1].trim() === target ? [{ line, value: reading[2].trim() }] : [];
+        });
+      return hits.length === 1 ? hits[0] : undefined;
+    };
+    const marked = targetLine(main);
+    const options = alternates.map((page, index) => ({
+      number: numbers[index + 1], reading: targetLine(page),
+    })).filter(({ reading }) => reading?.value && !/^[\[\]{}?*\s]+$|^\{.*\}$/.test(reading.value));
+    const matched = marked && options.find(({ number }) => number?.id === mainNumber.id);
+    if (marked && matched?.number && matched.reading) return {
+      label: 'pass', applicability: 'applicable', reason_code: 'supplement_business_id_match',
+      reason: '主视图的目标字段被遮挡，补图显示相同材料编号和同名目标字段的可读值。',
+      evidence: [...mainEvidence, cite(mainNumber.line, `主图的材料编号为 ${mainNumber.id}。`),
+        cite(matched.number.line, `补图的材料编号为 ${matched.number.id}。`),
+        cite(matched.reading.line, `补图中的${target}为 ${matched.reading.value}。`)],
+    };
+    const unknown = verifyUnknown && marked && options.find(({ number }) => !number);
+    if (unknown && unknown.reading) return {
+      label: 'ambiguous', applicability: 'applicable', reason_code: 'supplement_identity_unconfirmed',
+      reason: '主视图的目标字段被遮挡。补图能读出同名字段，关联编号无法确认，无法核实补图身份。',
+      evidence: [...mainEvidence, cite(unknown.reading.line, `补图中的${target}为 ${unknown.reading.value}。`)],
+    };
+  }
+  if (!numbers.slice(1).every((value) => value && value.id !== mainNumber.id)) return verdict;
+  const numbersEvidence = numbers.flatMap((value) => value ? [{
+    material_id: value.line.material_id, page_index: value.line.page_index,
+    fact: `图中可读材料编号为 ${value.id}。`, bbox: value.line.bbox, rule_quote: rule,
+  }] : []);
+  return { label: 'reject', applicability: 'applicable', reason_code: 'supplement_business_id_mismatch',
+    reason: '主视图目标字段被遮挡，已有补图均显示与主视图不同的材料编号，未提供同一标签的合格补图。',
+    evidence: [...mainEvidence, ...numbersEvidence],
+  };
+}
+
+export function certificateCoversDeclaredModel(lines: Line[], declared: unknown) {
+  if (typeof declared !== 'string' || !normalizeModel(declared)) return false;
+  const records = lines.flatMap(({ text }) => {
+    const models = /^覆盖型号\s*:\s*(.+)$/.exec(text.normalize('NFKC').trim())?.[1];
+    return models ? [models] : [];
+  });
+  return records.length === 1 && records[0].split(/[,、;/]/).some((item) => normalizeModel(item) === normalizeModel(declared));
+}
+
+export function b001OtherFieldsMatch(packaging: Line[], certificate: Line[], task: Task, carrierBox: number[]) {
+  const unique = (lines: Line[], expression: RegExp) => {
+    const matches = lines.flatMap((line) => {
+      const match = expression.exec(line.text.normalize('NFKC').trim());
+      return match ? [{ line, value: match[1] }] : [];
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  if ([...packaging, ...certificate].some(({ text }) => /作废/.test(text))) return false;
+  const identifier = /^材料编号\s*:\s*(.*?)\s*$/;
+  const onPackage = unique(packaging, identifier);
+  const onCertificate = unique(certificate, identifier);
+  if (!onPackage || !/^QLAB-[0-9]{6}$/.test(onPackage.value) || onPackage.value !== onCertificate?.value
+    || !certificateCoversDeclaredModel(certificate, task.metadata.declared_model)) return false;
+  const box = onPackage.line.bbox;
+  if (box[0] < carrierBox[0] || box[1] < carrierBox[1] || box[2] > carrierBox[2] || box[3] > carrierBox[3]) return false;
+  const start = unique(certificate, /^有效起始日\s*:\s*(\d{4}-\d{2}-\d{2})$/)?.value;
+  const end = unique(certificate, /^有效截止日\s*:\s*(\d{4}-\d{2}-\d{2})$/)?.value;
+  const review = task.review_date;
+  const valid = (date: string) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+    return m && dateParts(Number(m[1]), Number(m[2]), Number(m[3]));
+  };
+  return !!(start && end && valid(start) && valid(end) && valid(review) && start <= review && review <= end);
 }

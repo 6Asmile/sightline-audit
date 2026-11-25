@@ -77,11 +77,13 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
       if (++evidenceCalls === 1) return { content: 'fixture malformed output' };
       return { content: JSON.stringify({ grounded: false, reason: '夹具判定不支持' }) };
     }
+    if (transcript.includes('outer_model_label') && !transcript.includes('指定规则')) {
+      return { content: JSON.stringify({ carrier: 'attached_tag', model: 'readable', outer_model_label: 'absent', carrier_bbox_2d: [100, 200, 400, 700] }) };
+    }
     if (!chat.messages.some((message) => message.role === 'tool')) {
       return { tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: { name: 'ocr_material', arguments: '{"image_index":1}' } }] };
     }
-    const isV3_1 = JSON.stringify(chat.messages).includes('指定规则 B001@3.1');
-    return { content: JSON.stringify({ label: isV3_1 ? 'reject' : 'pass', applicability: 'applicable', reason_code: 'fixture', reason: '接口夹具',
+    return { content: JSON.stringify({ label: 'pass', applicability: 'applicable', reason_code: 'fixture', reason: '接口夹具',
       evidence: [{ material_id: 'photo-1', page_index: 1, fact: '标签', bbox: [0.1, 0.2, 0.4, 0.7] }] }) };
   });
   cfg.model.compatibleUrl = `${mock.url}/v1`;
@@ -94,7 +96,7 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
   assert.deepEqual(await build(cfg, rules, settings, artifactRoot), { ...initial, reused: true });
   await writeFile(join(root, 'tag.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/u6kAAAAASUVORK5CYII=', 'base64'));
   const task: Task = { audit_unit_id: 'unit', sample_id: 'sample', rule_id: 'B001', rule_version: '3.0', review_date: '2026-06-15',
-    metadata: { market: 'Q', category: '桌面灯', power_mode: '可充电' },
+    metadata: { market: 'Q', category: '桌面灯', power_mode: '可充电', package_longest_edge_mm: 90 },
     materials: [{ material_id: 'photo-1', relative_path: 'tag.png', media_type: 'image/png', role: 'package_photos', page_index: 1 }] };
   const artifacts = loadArtifacts(artifactRoot);
   const old = await auditUnit(cfg, task, true, root, artifacts);
@@ -104,8 +106,12 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
   assert.notEqual(old.prediction.artifact_version, fresh.prediction.artifact_version);
   assert.equal(old.prediction.evidence[0].material_id, 'photo-1');
   assert.equal(mock.ocrCalls(), 2);
-  assert.deepEqual(mock.chats[0].tools?.map((tool) => tool.function.name), ['ocr_material']);
+  assert.equal(mock.chats[0].tools?.length ?? 0, 0);
+  assert.deepEqual(mock.chats[1].tools?.map((tool) => tool.function.name), ['ocr_material']);
+  assert.deepEqual(fresh.prediction.evidence[0].bbox, [0.1, 0.2, 0.4, 0.7]);
   assert.ok(old.trace.events.some((event) => event.type === 'tool_end' && event.ok));
+  const modelPhases = old.trace.events.filter((event) => event.type === 'model_start' || event.type === 'model_end');
+  assert.deepEqual(modelPhases.map((event) => event.type), ['model_start', 'model_end', 'model_start', 'model_end', 'model_start', 'model_end']);
   assert.ok(old.trace.events.some((event) => event.usage?.input === 7));
   const tasksFile = join(root, 'tasks.jsonl');
   await writeFile(tasksFile, `${JSON.stringify(task)}\n`);
