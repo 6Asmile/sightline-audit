@@ -5,7 +5,7 @@ import { Pool, type PoolClient } from 'pg';
 import { AuditError } from './config.ts';
 import type { ChatRole } from './models.ts';
 
-export type ChatMode = 'full' | 'llm' | 'manual';
+export type ChatMode = 'full' | 'llm' | 'manual' | 'dialogue';
 export type ChatFile = { id: string; name: string; media_type: string; size: number };
 export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string };
 export type ChatApproval = { id: string; tool: string; detail: string };

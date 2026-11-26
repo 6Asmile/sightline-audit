@@ -61,7 +61,32 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
   }
 
   async function detail(version) {
-    const show = drawer(`教师反馈 · ${version.feedback_id}`);
+    if (version.source) {
+      const show = drawer('变更来源 · ' + version.source.title);
+      show(target => {
+        const origin = version.source.kind === 'draft' ? '规则草稿 · 修订 ' + version.source.revision : '规则构建产物';
+        target.replaceChildren(element('p', origin), element('code', version.source.id, 'mono'), element('p', '对照版本摘要'),
+          element('code', version.parent, 'mono'));
+        for (const change of version.changes) {
+          const section = element('section', '', 'release-decision');
+          section.append(element('h3', change.rule_id + '@' + change.rule_version),
+            element('p', '此前产物 ' + (change.before_sha256 || '新增规则')),
+            element('p', '候选产物 ' + change.after_sha256));
+          const view = button('读取候选原文', async () => {
+            try {
+              const q = new URLSearchParams({ id:change.rule_id, version:change.rule_version, artifact:'pi-' + change.after_sha256.slice(0,20) });
+              const result = await api('/api/rule?' + q);
+              section.append(element('pre',result.body));
+              view.remove();
+            } catch (error) { errorView(section,error,{compact:true}); }
+          });
+          section.append(view);
+          target.append(section);
+        }
+      });
+      return;
+    }
+    const show = drawer('教师反馈 · ' + version.feedback_id);
     try {
       const result = await api(`/api/releases/feedback/${version.id}`);
       show((target) => {
@@ -94,10 +119,12 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     const candidates = $('candidate-data');
     if (!state.candidates.length) { stateView(candidates, 'empty', { title: '暂无候选版本', compact: true }); return; }
     const cards = element('div', '', 'release-cards');
+    const selectedCandidate = new URLSearchParams(location.hash.split('?')[1]).get('candidate');
     for (const version of state.candidates.slice().reverse()) {
       const card = element('article', '', 'release-card');
       const active = version.id === state.active;
       card.toggleAttribute('data-active', active);
+      card.toggleAttribute('data-selected', version.id === selectedCandidate);
       const head = element('div', '', 'release-card-head');
       head.append(element('h3', version.feedback_id));
       if (active) head.append(element('span', '活动', 'pill completed'));
@@ -106,7 +133,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       const identity = element('div', '', 'release-card-identity');
       identity.append(element('span', short(version.id), 'mono'), sha);
       const actions = element('footer', '', 'actions');
-      actions.append(button('反馈记录', () => detail(version)));
+      actions.append(button(version.source ? '查看变更' : '反馈记录', () => detail(version)));
       const status = version.check ? `${version.check.eligible ? '通过' : '未通过'} · ${scopeLabel(version.check.scope)}` : '待校验';
       if (version.action === 'changed') {
         const start = button('回归校验', (event) => act(event.currentTarget, async () => {

@@ -319,6 +319,18 @@ test('employee conversations preserve history, branches, private uploads, and en
     const closed = await value(inbox+'/'+newCase);
     assert.equal(closed.state,'closed');
     assert.ok(closed.review_note.includes(latest.run_id));
+    const executable = await fetch(app.url + route + '/upload?name=installer.exe',
+      { method:'POST', headers:{cookie}, body:'format validation fixture' });
+    assert.equal(executable.status,415);
+    assert.match((await executable.json()).message,/可执行文件/);
+    await send('解释目前的进度', 'dialogue', 'rule', [label.id]);
+    const dialogue = (await done()).turns.at(-1);
+    assert.equal(dialogue.state,'completed');
+    assert.equal(dialogue.mode,'dialogue');
+    assert.ok(dialogue.steps.every((step: {kind:string}) => step.kind !== 'tool_start'));
+    const packet = calls.at(-1) as { tools?: unknown[]; messages: unknown[] };
+    assert.equal(packet.tools?.length ?? 0, 0);
+    assert.ok(!JSON.stringify(packet.messages.at(-1)).includes(label.id));
   } finally {
     if (app) { app.close(); await app.closed; }
     fixture.closeAllConnections();

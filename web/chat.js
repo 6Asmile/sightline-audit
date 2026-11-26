@@ -5,10 +5,12 @@ const $ = (id) => document.getElementById(id);
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const day = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
 const modes = {
-  full: '自动调用当前 Agent 的审核与材料工具',
-  llm: '由模型选工具，材料读取或审核前确认',
-  manual: '每次工具调用都需要确认',
+  full: ['自主执行', '允许 Agent 自行读取材料、执行审核和处理补证'],
+  llm: ['关键步骤确认', '可自行查规则，读附件、审核或变更工单前向你确认'],
+  manual: ['逐步授权', '每次调用工具都先征求你的同意'],
+  dialogue: ['仅对话', '围绕当前对话交流，停用工具调用'],
 };
+const modelChoices = { vision: ['多模态审核', '适合图片、PDF 和商品材料'], rule: ['规则解读', '适合条款问答和文字分析'] };
 const toolNames = { find_audit_rules: "查询项目记忆", audit_uploaded_product: "审核上传商品", recheck_supplier_receipt: "用回件重审", read_audit_records: "回查审核记录", read_supplier_case:'读取补证档案', open_supplier_case: '生成补证单', register_supplier_receipt: '登记回件', review_supplier_receipt: '员工复核', find_audit_units: '查找审核单元', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件' };
 const eventNames = { model_start: '模型请求', model_end: '模型响应', tool_start: '调用工具', tool_end: '工具返回',
   approval_wait: '等待授权', approval_decision: '权限决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补证单' };
@@ -44,8 +46,11 @@ function replyText(text) {
 export function installChat() {
   const layout = $('view-chat');
   const prompt = $('chat-prompt');
-  const mode = $('chat-mode');
-  const model = $('chat-model');
+  const mode = { value: 'llm' };
+  const model = { value: 'vision' };
+  let modelIds = {};
+  const chooseMode = $('chat-mode-trigger');
+  const chooseModel = $('chat-model-trigger');
   const scroll = $('chat-scroll');
   const loadStatus = $('chat-load-status');
   const conversation = layout.querySelector('.chat-conversation');
@@ -107,14 +112,21 @@ export function installChat() {
   function controls() {
     const active = running();
     const files = draft().files;
-    $('chat-send').disabled = !loadStatus.hidden || sending || files.some((file) => !file.id) || active || !(prompt.value.trim() || files.length);
+    $('chat-send').disabled = !loadStatus.hidden || sending || files.some(file => file.state === 'uploading') || active || !(prompt.value.trim() || mode.value !== 'dialogue' && files.some(file => file.id));
     $('chat-send').hidden = active;
     $('chat-cancel').hidden = !active;
     $('chat-parent').hidden = !selected?.fork_id;
     $('chat-restore').hidden = !selected?.archived_at;
     $('chat-restore').disabled = organizing.has(selected?.id);
     $('chat-title').textContent = selected?.title ?? '新会话';
-    mode.title = modes[mode.value];
+    const choice = modes[mode.value] ?? modes.llm;
+    chooseMode.querySelector('span').textContent = choice[0];
+    chooseMode.title = choice[1];
+    chooseModel.querySelector('span').textContent = modelChoices[model.value]?.[0] ?? modelChoices.vision[0];
+    chooseModel.title = modelIds[model.value] ?? '';
+    for (const [id, value] of [['chat-model-menu',model.value],['chat-mode-menu',mode.value]]) {
+      for (const item of $(id).querySelectorAll('[data-value]')) item.setAttribute('aria-checked', String(item.dataset.value === value));
+    }
   }
 
   function downloadFile(link, file) {
@@ -147,7 +159,7 @@ export function installChat() {
     if (file.state) card.dataset.state = file.state;
     const info = element('span', '', 'chat-attachment-info');
     info.append(element('strong', file.name), element('small',
-      file.state === 'uploading' ? '上传中…' : file.state === 'error' ? '上传失败' : fileSize(file.size)));
+      file.state === 'uploading' ? '上传中…' : file.state === 'error' ? file.error || '上传失败' : fileSize(file.size)));
     if (picture) {
       const preview = button('', () => showImage(file), 'chat-image-preview');
       preview.setAttribute('aria-label', '预览 ' + file.name);
@@ -172,8 +184,28 @@ export function installChat() {
     return card;
   }
 
+  function renderUploadNotice(current = draft()) {
+    const alert = $('chat-upload-alert');
+    const notice = current.uploadNotice;
+    alert.hidden = !notice;
+    alert.dataset.tone = notice?.tone ?? '';
+    $('chat-upload-details').textContent = notice?.text ?? '';
+  }
+
+  function uploadNotice(current, text, tone = 'error') {
+    current.uploadNotice = { text, tone };
+    if (current === draft()) renderUploadNotice(current);
+  }
+
+  $('chat-upload-dismiss').addEventListener('click', () => {
+    delete draft().uploadNotice;
+    renderUploadNotice();
+    prompt.focus({ preventScroll: true });
+  });
+
   function composerFiles() {
     const current = draft();
+    renderUploadNotice(current);
     const tray = $('chat-files');
     tray.hidden = !current.files.length;
     tray.replaceChildren(...current.files.map((file) => attachmentCard(file, () => {
@@ -736,18 +768,30 @@ export function installChat() {
   async function addFiles(items) {
     if (!items.length) return;
     const currentDraft = draft();
-    const capacity = 24 - currentDraft.files.length;
-    if (items.length > capacity) {
-      message('本条消息还可添加 ' + capacity + ' 个文件，请分批选择。', 'error');
+    const accepted = new Set($('chat-file').accept.split(','));
+    const problems = [];
+    const candidates = items.filter(file => {
+      const ext = file.name.match(/\.[^.]+$/)?.[0]?.toLowerCase() || '';
+      if (accepted.has(ext)) return true;
+      problems.push(file.name + '：' + (/^\.(exe|msi|bat|cmd|ps1|dll|com|scr)$/i.test(ext)
+        ? '可执行文件无法作为审核材料，请改传截图、PDF 或原始文件。'
+        : '格式暂不支持，请上传图片、PDF、文档或常用压缩包。'));
+      return false;
+    });
+    if (problems.length) uploadNotice(currentDraft, problems.slice(0,3).join('  ') + (problems.length > 3 ? ' 等 ' + problems.length + ' 个文件' : ''));
+    if (!candidates.length) return;
+    const capacity = 24 - currentDraft.files.filter(file => file.state !== 'error').length;
+    if (candidates.length > capacity) {
+      uploadNotice(currentDraft, '本条消息还可添加 ' + capacity + ' 个文件，请分批选择。');
       return;
     }
-    const staged = items.map((file) => {
+    const staged = candidates.map((file) => {
       const media = /\.png$/i.test(file.name) ? 'image/png' : /\.jpe?g$/i.test(file.name) ? 'image/jpeg' : file.type;
       return { file, card: { name: file.name, size: file.size, state: 'uploading', media_type: media,
         localUrl: imageTypes.has(media) && file.size <= 8 * 1048576 ? URL.createObjectURL(file) : undefined } };
     });
-    message();
-    if (!staged.length) return;
+    if (!problems.length) { delete currentDraft.uploadNotice; renderUploadNotice(currentDraft); }
+    let added = 0;
     currentDraft.files.push(...staged.map(({ card }) => card));
     uploads += 1;
     composerFiles();
@@ -757,31 +801,39 @@ export function installChat() {
       for (const { file, card } of staged) {
         if (!currentDraft.files.includes(card)) continue;
         try {
-          const saved = await uploadFile(current.id, file, 25 - currentDraft.files.length);
+          const saved = await uploadFile(current.id, file, 25 - currentDraft.files.filter(item => item.state !== 'error').length);
           if (card.localUrl) URL.revokeObjectURL(card.localUrl);
           const index = currentDraft.files.indexOf(card);
           if (index >= 0) currentDraft.files.splice(index, 1, ...(saved.members ?? [saved]));
-          if (saved.skipped?.length) message(file.name + ' · 已跳过不支持的文件：' + saved.skipped.join('、'), 'error');
+          added += saved.members?.length ?? 1;
+          if (saved.skipped?.length) problems.push(file.name + '：已跳过不支持的文件 ' + saved.skipped.slice(0,4).join('、'));
         } catch (error) {
           card.state = 'error';
-          if (currentDraft === draft() && currentDraft.files.includes(card)) message(file.name + ' · ' + error.message, 'error');
+          card.error = error.message;
+          problems.push(file.name + '：' + error.message);
+          if (currentDraft === draft()) uploadNotice(currentDraft, problems.slice(0,3).join('  '));
         }
         if (currentDraft === draft()) composerFiles();
       }
     } catch (error) {
-      for (const { card } of staged) card.state = 'error';
+      for (const { card } of staged) { card.state = 'error'; card.error = error.message; }
+      problems.push(error.message);
       if (currentDraft === draft()) {
-        message(error.message, 'error');
         composerFiles();
       }
     }
-    finally { uploads -= 1; controls(); }
+    finally {
+      if (problems.length) uploadNotice(currentDraft, problems.slice(0,3).join('  ') + (problems.length > 3 ? ' 等 ' + problems.length + ' 条提示' : ''));
+      else if (added) uploadNotice(currentDraft, '已添加 ' + added + ' 份材料。', 'ok');
+      uploads -= 1;
+      controls();
+    }
   }
 
   async function send() {
     if ($('chat-send').disabled) return;
     const currentDraft = draft();
-    const outgoing = { prompt: prompt.value, files: currentDraft.files.map(({ id }) => id), mode: mode.value, model: model.value };
+    const outgoing = { prompt: prompt.value, files: currentDraft.files.flatMap(({ id }) => id ? [id] : []), mode: mode.value, model: model.value };
     sending = true;
     controls();
     message();
@@ -838,25 +890,83 @@ export function installChat() {
     scroll.scrollTo({ top: scroll.scrollHeight, behavior: motionReduced() ? 'instant' : 'smooth' });
     prompt.focus({ preventScroll: true });
   });
+  function installPicker(picker, toggle, alignEnd = false) {
+    function place() {
+      const rect = toggle.getBoundingClientRect();
+      const width = Math.min(284, innerWidth - 16);
+      const left = alignEnd ? rect.right - width : rect.left;
+      picker.style.left = Math.max(8, Math.min(left, innerWidth - width - 8)) + 'px';
+      picker.style.bottom = (innerHeight - rect.top + 9) + 'px';
+      picker.style.maxHeight = Math.max(100, rect.top - 14) + 'px';
+    }
+    picker.addEventListener('beforetoggle', event => { if (event.newState === 'open') place(); });
+    picker.addEventListener('toggle', event => {
+      const open = event.newState === 'open';
+      toggle.setAttribute('aria-expanded', String(open));
+      if (open) (picker.querySelector('[aria-checked=true]') ?? picker.querySelector('button'))?.focus({ preventScroll:true });
+    });
+    picker.addEventListener('keydown', event => {
+      if (!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
+      const options = [...picker.querySelectorAll('button:not(:disabled)')];
+      if (!options.length) return;
+      const index = options.indexOf(document.activeElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 :
+        (index + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+      event.preventDefault();
+      options[next].focus();
+    });
+    window.addEventListener('resize', () => { if (picker.matches(':popover-open')) place(); });
+  }
+
+  function populateChoices(menu, toggle, choices, selected, details = {}) {
+    menu.setAttribute('role','menu');
+    const options = Object.entries(choices).map(([value, [label, description]]) => {
+      const option = button('', () => {
+        selected.value = value;
+        menu.hidePopover();
+        controls();
+        toggle.focus({ preventScroll: true });
+      }, '');
+      option.dataset.value = value;
+      option.setAttribute('role','menuitemradio');
+      option.setAttribute('aria-checked',String(selected.value === value));
+      const text = element('span',label);
+      text.append(element('small',details[value] ? description + ' · ' + details[value] : description));
+      option.append(text, element('i','','chat-picker-check'));
+      return option;
+    });
+    menu.replaceChildren(...options);
+  }
+
+  const modelMenu = $('chat-model-menu');
+  const modeMenu = $('chat-mode-menu');
+  function populateModelMenu() { populateChoices(modelMenu, chooseModel, modelChoices, model, modelIds); }
+  populateModelMenu();
+  populateChoices(modeMenu, chooseMode, modes, mode);
+  installPicker(modelMenu, chooseModel);
+  installPicker(modeMenu, chooseMode, true);
+
   const addMenu = $('chat-add-menu');
   const attach = $('chat-attach');
-  const placeMenu = () => {
-    const rect = attach.getBoundingClientRect();
-    addMenu.style.left = Math.max(8, Math.min(rect.left, innerWidth - 252)) + 'px';
-    addMenu.style.bottom = (innerHeight - rect.top + 8) + 'px';
-  };
-  addMenu.addEventListener('beforetoggle', event => { if (event.newState === 'open') placeMenu(); });
-  window.addEventListener('resize', () => { if (addMenu.matches(':popover-open')) placeMenu(); });
-  addMenu.addEventListener('click', event => {
+  installPicker(addMenu, attach);
+  addMenu.addEventListener('click', async event => {
     const action = event.target.closest('button');
     if (!action) return;
     addMenu.hidePopover();
-    if (action.dataset.pick) $(action.dataset.pick).click();
-    else {
-      prompt.value = [prompt.value, action.dataset.insert].filter(Boolean).join('\n');
-      prompt.dispatchEvent(new Event('input'));
-      prompt.focus();
+    if (action.dataset.pick) { $(action.dataset.pick).click(); return; }
+    try {
+      const entries = await navigator.clipboard.read();
+      const images = [];
+      for (const item of entries) {
+        const type = item.types.find(type => imageTypes.has(type));
+        if (type) images.push(new File([await item.getType(type)], '剪贴板图片-' + (images.length + 1) + '.' + type.split('/')[1], { type }));
+      }
+      if (!images.length) throw new Error('剪贴板没有可用图片。');
+      void addFiles(images);
+    } catch {
+      uploadNotice(draft(), '无法读取剪贴板图片。请先复制或截取图片，再在输入框里按 Ctrl+V 粘贴。');
     }
+    prompt.focus({ preventScroll:true });
   });
   $('chat-start-upload').addEventListener('click', () => $('chat-file').click());
   for (const picker of [$('chat-file'), $('chat-folder')]) picker.addEventListener('change', (event) => {
@@ -865,6 +975,12 @@ export function installChat() {
     void addFiles(items);
   });
   const composer = $('chat-compose');
+  composer.addEventListener('paste', event => {
+    const images = [...(event.clipboardData?.files ?? [])].filter(file => imageTypes.has(file.type));
+    if (!images.length) return;
+    event.preventDefault();
+    void addFiles(images.map((image, index) => new File([image], '粘贴图片-' + (index + 1) + '.' + image.type.split('/')[1], { type:image.type })));
+  });
   composer.addEventListener('dragover', (event) => {
     if (![...event.dataTransfer.types].includes('Files')) return;
     event.preventDefault();
@@ -894,7 +1010,6 @@ export function installChat() {
     controls();
     prompt.focus();
   });
-  mode.addEventListener('change', controls);
   $('chat-cancel').addEventListener('click', async (event) => {
     const control = event.currentTarget;
     control.disabled = true;
@@ -935,9 +1050,9 @@ export function installChat() {
       try {
         const { models, configured } = await api('/api/chat/models');
         if (!shown) return;
-        const current = model.value;
-        model.replaceChildren(...models.map((entry) => new Option(entry.label, entry.id)));
-        model.value = current;
+        modelIds = Object.fromEntries(models.map(entry => [entry.id, entry.label]));
+        populateModelMenu();
+        controls();
         const modelStatus = $('chat-model-status');
         modelStatus.hidden = false;
         modelStatus.dataset.ready = String(configured);

@@ -332,6 +332,39 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.ok((await versions()).switches.some((entry: { to: string }) => entry.to === 'baseline'));
       return { digest: base.digest, rule_sha: restored.trace.artifact_sha256 };
     });
+    await t.test('待审草稿和构建产物接入同一发布门禁', async () => {
+      const draftCandidateUrl = '/api/releases/draft-candidate';
+      await get(draftCandidateUrl, { id:createdDraft.id, revision:4 }, 'POST', 400);
+      const originalText = loadArtifacts(artifacts).resolve(unit.rule_id, unit.rule_version).policy.rule.rule_text;
+      const edited = await get(draftUrl, { ...memoryDraft, status:'review', revision:4,
+        body:originalText + '\n先确认未定义的阈值是否确实影响各项审核结论。' }, 'PATCH');
+      await get(draftCandidateUrl, { id:createdDraft.id, revision:4 }, 'POST', 409);
+      const staged = await get(draftCandidateUrl, { id:createdDraft.id, revision:edited.revision }, 'POST', 201);
+      assert.equal(staged.source.revision,edited.revision);
+      assert.equal((await get(draftCandidateUrl, { id:createdDraft.id, revision:edited.revision }, 'POST', 201)).id,staged.id);
+      assert.equal((await get('/api/memory?q=R060@3.0'))[0].artifact_version,originalMemoryVersion);
+      assert.equal((await get('/api/releases/active',{ id:staged.id },'PATCH',422)).code,'regression_blocked');
+      const job = await get('/api/releases/check',{ id:staged.id, scope:'focused' },'POST',202);
+      await wait(versions, state => state.job?.id === job.id && state.job.state !== 'running');
+      const report = await get('/api/releases/report/' + job.id);
+      assert.equal(report.comparison.gate.promotion_eligible,true);
+      await get('/api/releases/active',{ id:staged.id },'PATCH');
+      assert.equal((await get('/api/memory/history?rule=R060'))[0].release,staged.id);
+      const unchangedRule = (await get('/api/memory?q=R001@3.0'))[0].artifact_version;
+      const previousVision = cfg.model.vision;
+      cfg.model.vision = 'distinct-build-fixture';
+      try { assert.equal((await get('/api/workflow/build',{rule_id:'R001'},'POST',202)).queued,1); }
+      finally { cfg.model.vision = previousVision; }
+      const builds = await wait(rows,list => list.some(row=>row.rule_id==='R001' && row.id!==firstId && row.state==='built'));
+      const built = builds.find(row=>row.rule_id==='R001')!;
+      const fromBuild = await get('/api/releases/build-candidate',{id:built.id},'POST',201);
+      assert.equal(fromBuild.source.kind,'build');
+      assert.equal(fromBuild.parent,staged.digest);
+      assert.equal(fromBuild.changes[0].after_sha256,built.result.sha256);
+      assert.equal((await get('/api/releases/check',{id:fromBuild.id,scope:'focused'},'POST',422)).code,'public_coverage_missing');
+      assert.equal((await get('/api/memory?q=R001@3.0'))[0].artifact_version,unchangedRule);
+      await get('/api/releases/active',{id:'baseline'},'PATCH');
+    });
     await t.test('员工审核仅返回本人的执行记录', async () => {
       const path = '/api/auth/register';
       const registration = await fetch(app!.url + path, {

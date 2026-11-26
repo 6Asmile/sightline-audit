@@ -765,6 +765,27 @@ function draftForm(target, entry = {}) {
   });
   target.replaceChildren(form);
 }
+async function stageCandidate(control, kind, source) {
+  busy(control, true);
+  try {
+    const result = await api('/api/releases/' + kind + '-candidate', { id: source.id, revision: source.revision });
+    notify('已生成候选版本，进入回归评估');
+    location.hash = '#releases?candidate=' + encodeURIComponent(result.id);
+  } catch (error) { notify(error.message, 'error'); }
+  finally { busy(control, false); }
+}
+
+function draftRowActions(entry) {
+  const actions = element('div', '', 'actions');
+  actions.append(button('编辑', async () => {
+    const show = drawer('编辑规则草稿');
+    try { const draft = await api('/api/drafts/' + entry.id); show(target => draftForm(target, draft)); }
+    catch (error) { show(target => errorView(target, error, { missingTitle: '规则草稿不存在' })); }
+  }));
+  if (entry.status === 'review') actions.append(button('生成候选', event => stageCandidate(event.currentTarget, 'draft', entry), 'button small'));
+  return actions;
+}
+
 function draftTrashActions(entry, restore) {
   const actions = element('div', '', 'actions');
   actions.append(button('查看历史', () => draftHistory(entry)), button('恢复', restore));
@@ -883,11 +904,7 @@ async function rulesPage() {
             await rulesPage();
           } catch (error) { notify(error.message, 'error'); }
           finally { control.disabled = false; }
-        }) : button('编辑', async () => {
-          const show = drawer('编辑规则草稿');
-          try { const draft = await api(`/api/drafts/${entry.id}`); show((target) => draftForm(target, draft)); }
-          catch (error) { show((target) => errorView(target, error, { missingTitle: '规则草稿不存在' })); }
-        }),
+        }) : draftRowActions(entry),
       ]), q ? { title: '没有匹配的规则草稿', actions: [{ label: '清除筛选', run: () => resetFilters(['rule-filter'], rulesPage) }] }
         : deleted ? { title: '暂无已删除草稿' } : { title: '暂无规则草稿', actions: [{ label: '新建草稿', run: () => $('new-draft').click() }] });
     }
@@ -955,6 +972,7 @@ async function workflowPage(force = false) {
         const actions = element('div', '', 'actions');
         actions.append(button('查看原文', () => workflowSource(row)));
         if (!row.state || row.state === 'error') actions.append(button(row.state === 'error' ? '重试' : '构建', (event) => queueRules(event.currentTarget, row.rule_id)));
+        if (row.state === 'built') actions.append(button('纳入候选', event => stageCandidate(event.currentTarget, 'build', row), 'button small'));
         const stateCell = element('div', row.resumed && ['queued', 'running'].includes(row.state) ? '恢复中' : buildStates[row.state ?? 'not_built']);
         if (row.error_code) stateCell.append(element('div', `${row.error_code} · ${row.error_message}`));
         const attempts = element('div', '', 'actions');
@@ -1284,8 +1302,8 @@ function navigate(event) {
   const previousArea = area;
   const focus = document.activeElement;
   const wantsSettings = requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings';
-  const wantsOperations = (operationsPages.has(requested) && (route !== 'memory' || operator)) || wantsSettings || params.get('area') === 'operations';
-  page = requested === 'settings' ? 'profile' : !requested ? operator ? 'audit' : 'chat' : views.has(requested) ? requested : 'not-found';
+  const wantsOperations = (operator && !requested) || (operationsPages.has(requested) && (route !== 'memory' || operator)) || wantsSettings || params.get('area') === 'operations';
+  page = requested === 'settings' ? 'profile' : !requested ? operator ? 'overview' : 'chat' : views.has(requested) ? requested : 'not-found';
   if (!operator && wantsOperations) {
     page = wantsSettings ? 'profile' : 'chat';
     window.history.replaceState(window.history.state, '', '#' + page);
@@ -1362,7 +1380,9 @@ if (location.pathname === '/' && !location.hash) {
     $('employee-supplier-nav').hidden = operator;
     $('employee-memory-nav').hidden = operator;
     if (!operator) $('employee-chat-nav').closest('.nav-items').querySelector('a[href="#analysis"]').hidden = true;
-    if (!operator) document.querySelector('.topbar .brand').href = '#chat';
+    const brand = document.querySelector('.topbar .brand');
+    brand.href = operator ? '#overview' : '#chat';
+    if (operator) brand.lastElementChild.textContent = 'O2 运营工作台';
     $('area-switch').hidden = !operator;
     for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
     sessionKey = `analysis-session:${scope ?? `${user.role}:${user.username}`}`;

@@ -37,6 +37,13 @@ export class CompetitionWorkflow {
   list() { return this.store.competitionStatus(this.workspace); }
   lastImport() { return this.store.lastImport(this.workspace); }
 
+  async built(id: string) {
+    const row = (await this.list()).find(entry => entry.id === id && entry.state === 'built');
+    if (!row?.result?.digest) throw new AuditError('candidate_missing', '找不到当前已完成的构建产物。');
+    return { id, title:String(row.title), rule_id:String(row.rule_id), version:String(row.version),
+      root:join(this.cfg.data, 'competition-builds', id, 'artifact'), digest:String(row.result.digest) };
+  }
+
   async source(id: string) { return (await this.store.competitionRules(this.workspace, id))[0]; }
 
   async importRules(text?: unknown) {

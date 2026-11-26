@@ -229,6 +229,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/admin/forgot-password', entry],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/app.css', ['app.css', 'text/css; charset=utf-8']],
+    ['/admin.css', ['admin.css', 'text/css; charset=utf-8']],
     ['/motion.js', ['motion.js', 'text/javascript; charset=utf-8']],
     ['/states.js', ['states.js', 'text/javascript; charset=utf-8']],
     ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
@@ -382,6 +383,16 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         if (action === '/candidate' && request.method === 'POST') {
           const body = await requestBody(request);
           return json(response, 201, await releases.generate(runtime, body.feedback));
+        }
+        if (request.method === 'POST' && (action === '/draft-candidate' || action === '/build-candidate')) {
+          const body = await requestBody(request);
+          if (typeof body.id !== 'string' || !uuid.test(body.id)) throw new AuditError('bad_request', '来源编号无效。');
+          if (action === '/build-candidate') return json(response, 201, await releases.stageBuild(await workflow.built(body.id)));
+          const draft = await store.draft(body.id);
+          if (!draft || draft.revision !== revision(body.revision))
+            throw new AuditError('revision_conflict', '草稿已变更，请刷新后生成候选。');
+          if (draft.status !== 'review') throw new AuditError('bad_request', '请先把修订保存为待审。');
+          return json(response, 201, await releases.stageDraft(runtime, draft));
         }
         if (action === '/check' && request.method === 'POST') {
           const body = await requestBody(request);

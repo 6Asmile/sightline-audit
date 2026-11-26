@@ -19,7 +19,10 @@ const archive = /\.(zip|7z|rar|tar|tgz|tbz2|txz|gz|bz2|xz)$/i;
 let unpacking = 0;
 
 function check(name: string, bytes: Buffer): IntakeFile {
-  const type = formats[extname(name).toLowerCase()];
+  const extension = extname(name).toLowerCase();
+  if (/^\.(exe|msi|bat|cmd|ps1|dll|com|scr)$/.test(extension))
+    throw new AuditError('chat_file_type', '可执行文件无法作为审核材料，请改传截图、PDF 或原始文件。');
+  const type = formats[extension];
   if (!type) throw new AuditError('chat_file_type', '可上传 PNG/JPEG/WebP/BMP、PDF、DOCX/XLSX、文本，或 ZIP、7Z、RAR、TAR、GZ、BZ2、XZ 材料包。');
   const correct = type === 'image/webp' ? bytes.toString('ascii',0,4) === 'RIFF' && bytes.toString('ascii',8,12) === 'WEBP'
     : type === 'image/bmp' ? bytes.toString('ascii',0,2) === 'BM' : type.startsWith('application/vnd.openxmlformats') ? bytes.subarray(0, 4).equals(Buffer.from('504b0304','hex')) : type === 'application/pdf' ? bytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))

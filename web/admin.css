@@ -1,0 +1,99 @@
+/* Operations keeps the selected O2 palette across the workspace and its actions. */
+body[data-role=operator] {
+  --ops-paper: color-mix(in srgb,var(--palette-primary) 4%,#fafbfc);
+  --ops-line: color-mix(in srgb,var(--palette-primary) 11%,#e0e6ec);
+  --ops-selected: color-mix(in srgb,var(--palette-primary) 13%,white);
+  --ops-icon: color-mix(in srgb,var(--palette-primary) 60%,#172338);
+}
+body[data-role=operator] .topbar { background:var(--sidebar-mid); }
+body[data-role=operator] .sidebar {
+  padding-block: 20px;
+  background: linear-gradient(160deg,color-mix(in srgb,var(--sidebar-top) 89%,transparent),var(--sidebar-mid) 67%),
+    url('/merchant-desk.jpg') center / cover;
+}
+body[data-role=operator] .sidebar nav { gap: 14px; }
+body[data-role=operator] .sidebar details {
+  padding: 2px 0 10px; border: 0; border-bottom: 1px solid #dcecff22; border-radius: 0; background: transparent;
+}
+body[data-role=operator] .sidebar details:last-child { border-bottom: 0; }
+body[data-role=operator] .sidebar summary { color: #c8d6eb; font-weight: 550; min-height: 32px; }
+body[data-role=operator] .sidebar summary i { opacity:.7; }
+body[data-role=operator] .sidebar .nav-items a {
+  border-radius: 999px; padding-inline: 12px; min-height: 40px;
+  transition: background-color 170ms var(--ease-out),color 170ms var(--ease-out),box-shadow 170ms var(--ease-out);
+}
+body[data-role=operator] .sidebar .nav-items a[aria-current=page] {
+  color: var(--sidebar-mid); background: #f7faff; box-shadow: 0 4px 12px #00112630;
+}
+body[data-role=operator] .sidebar b[data-icon=settings]::before { content: "⚙"; }
+
+body[data-role=operator][data-area=operations] main {
+  background: linear-gradient(150deg, var(--ops-paper), #fff 83%) !important;
+  border-color: var(--ops-line); box-shadow: none;
+}
+body[data-role=operator][data-area=operations] .view { max-width: 1320px; }
+body[data-role=operator][data-area=operations] :is(.surface,.metric-strip,.release-card) {
+  border-color: var(--ops-line); border-radius: 21px; background: #fff; box-shadow: 0 6px 18px #14253f09;
+}
+body[data-role=operator][data-area=operations] :is(.surface-heading,.page-heading) { gap: 12px; }
+body[data-role=operator][data-area=operations] .page-heading h1 { font-weight: 740; letter-spacing: -.035em; }
+body[data-role=operator][data-area=operations] :is(.button,.segmented,.segmented button,.trace-filter button) { border-radius: 999px; }
+body[data-role=operator][data-area=operations] .table-wrap :is(th,td) { border-color: var(--ops-line); }
+body[data-role=operator][data-area=operations] .table-wrap th { background:var(--ops-paper); color: #445369; }
+body[data-role=operator][data-area=operations] .table-wrap tr:hover td { background: color-mix(in srgb,var(--ops-paper) 75%,white); }
+body[data-role=operator][data-area=operations] .metric-strip > div { background: transparent; border-color: var(--ops-line); }
+body[data-role=operator][data-area=operations] .release-card[data-active],
+body[data-role=operator][data-area=operations] .release-card[data-selected] {
+  border-color: color-mix(in srgb,var(--ops-icon) 45%,var(--ops-line)); background: var(--ops-paper);
+}
+.ops-opening { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(270px,1fr); gap:16px; margin-block-end:24px; }
+.ops-intro {
+  position: relative; isolation: isolate; display: flex; align-items: end; overflow: hidden; min-height: 270px;
+  border-radius: 23px; color:#f6faff; background: var(--sidebar-mid);
+}
+.ops-intro::before,.ops-intro::after { content:''; position:absolute; z-index:-1; pointer-events:none; }
+.ops-intro::before {
+  inset:-14px; background:linear-gradient(90deg,var(--sidebar-mid) 5%,color-mix(in srgb,var(--sidebar-mid) 91%,transparent) 44%,#050a1747),
+    url('/order-packing.jpg') 58% 53% / cover;
+  translate:var(--art-x,0) var(--art-y,0);
+}
+.ops-intro::after {
+  inset:0; background:radial-gradient(280px at var(--light-x,50%) var(--light-y,50%),#f8f4e31f,transparent);
+  opacity:0; transition:opacity 240ms var(--ease-out);
+}
+.ops-intro[data-pointer=inside]::after { opacity:1; }
+.ops-intro-copy { padding: clamp(23px,4vw,43px); }
+.ops-intro h1 { font-size:clamp(33px,4.4vw,58px); letter-spacing:-.035em; line-height:1.08; margin:0; }
+.ops-intro p { color:#e6eefc; max-width:25em; margin:12px 0 20px; line-height:1.6; }
+.ops-intro .button { color:var(--sidebar-mid); border:0; background:#f7faff; }
+.ops-intro .button:hover { background:var(--ops-selected); }
+.ops-rule-path {
+  padding: 17px 19px; border:1px solid var(--ops-line); border-radius:23px; background:#fff;
+}
+.ops-rule-path h2 { margin:0 0 10px; font-size:17px; }
+.ops-rule-path ol { margin:0; padding:0; list-style:none; counter-reset:ops-step; }
+.ops-rule-path li { counter-increment:ops-step; }
+.ops-rule-path li + li { border-top:1px solid var(--ops-line); }
+.ops-rule-path a {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; column-gap:12px; padding:9px 8px;
+  border-radius:13px; color:var(--ink); transition:background-color 170ms var(--ease-out);
+}
+.ops-rule-path a:hover { background:var(--ops-paper); }
+.ops-rule-path a::before {
+  content:counter(ops-step); grid-row:span 2; width:30px; height:30px; display:grid; place-items:center;
+  border-radius:50%; color:var(--ops-icon); background:var(--ops-selected); font-size:12px; font-weight:670;
+}
+.ops-rule-path a span { font-size:14px; font-weight:680; }
+.ops-rule-path a small { grid-column:2; color:var(--muted); font-size:12px; }
+.ops-rule-path a b { grid-column:3; grid-row:1 / span 2; color:var(--ops-icon); }
+@media (min-width:761px) {
+  body[data-role=operator].nav-collapsed .sidebar :is(summary,.nav-items a) { padding-inline:0; }
+}
+@media (max-width:940px) { .ops-opening { grid-template-columns:1fr; } }
+@media (max-width:530px) {
+  .ops-opening { gap:12px; }
+  .ops-intro { min-height:218px; }
+  body[data-role=operator][data-area=operations] .top-right .workbench-product-link { display:none; }
+}
+@media (prefers-reduced-motion:reduce) { .ops-intro::before { translate:none; } }
+:root[data-motion=reduced] .ops-intro::before { translate:none; }

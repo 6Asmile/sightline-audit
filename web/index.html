@@ -6,6 +6,7 @@
   <title>O2 审核 Agent</title>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/chat.css">
+  <link rel="stylesheet" href="/admin.css">
   <script src="/app.js" type="module"></script>
 </head>
 <body class="locked">
@@ -119,19 +120,19 @@
         </div>
       </details>
       <details data-nav-group="review" data-view-area="operations" open>
-        <summary title="运营管理"><b data-icon="review-group" aria-hidden="true"></b><span>运营管理</span><i aria-hidden="true"></i></summary>
+        <summary title="审核运营"><b data-icon="review-group" aria-hidden="true"></b><span>审核运营</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
-          <a href="#overview"><b aria-hidden="true" data-icon="overview"></b><span>运行概览</span></a>
+          <a href="#overview"><b aria-hidden="true" data-icon="overview"></b><span>运营总览</span></a>
           <a href="#audit?area=operations"><b aria-hidden="true" data-icon="audit"></b><span>审核与预检</span></a>
-          <a href="#memory"><b aria-hidden="true" data-icon="rules"></b><span>项目记忆</span></a>
           <a href="#employees"><b aria-hidden="true" data-icon="employees"></b><span>员工管理</span></a>
         </div>
       </details>
       <details data-nav-group="competition" data-view-area="operations" open>
         <summary title="构建与发布"><b data-icon="competition-group" aria-hidden="true"></b><span>构建与发布</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
-          <a href="#workflow"><b aria-hidden="true" data-icon="workflow"></b><span>构建任务</span></a>
-          <a href="#releases"><b aria-hidden="true" data-icon="versions"></b><span>版本与评估</span></a>
+          <a href="#memory"><b aria-hidden="true" data-icon="rules"></b><span>项目记忆</span></a>
+          <a href="#workflow"><b aria-hidden="true" data-icon="workflow"></b><span>规则构建</span></a>
+          <a href="#releases"><b aria-hidden="true" data-icon="versions"></b><span>回归与发布</span></a>
         </div>
       </details>
       <details data-nav-group="observability" data-view-area="operations" open>
@@ -140,6 +141,7 @@
           <a href="#history?area=operations"><b aria-hidden="true" data-icon="history"></b><span>运行历史</span></a>
           <a href="#traces"><b aria-hidden="true" data-icon="trace"></b><span>运行链路</span></a>
           <a href="#logs"><b aria-hidden="true" data-icon="logs"></b><span>后台日志</span></a>
+          <a href="#profile?tab=settings"><b aria-hidden="true" data-icon="settings"></b><span>服务配置</span></a>
         </div>
       </details>
     </nav>
@@ -194,26 +196,25 @@
         <div class="chat-compose-area">
           <button class="chat-action chat-jump" id="chat-jump" type="button" aria-label="回到最新消息" title="回到最新消息" hidden>↓</button>
           <div id="chat-feedback" class="chat-feedback" role="status" hidden></div>
-          <div class="chat-input-shell">
+          <div id="chat-upload-alert" class="chat-upload-alert" hidden><p id="chat-upload-details" role="alert"></p><button type="button" id="chat-upload-dismiss" aria-label="关闭附件提示">×</button></div>
+          <div class="chat-input-shell" data-reactive>
             <form id="chat-compose" class="chat-composer">
               <input id="chat-file" type="file" multiple accept=".png,.webp,.bmp,.jpg,.jpeg,.pdf,.docx,.xlsx,.txt,.md,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.tbz2,.xz,.txz" hidden>
               <input id="chat-folder" type="file" multiple webkitdirectory hidden>
-              <div id="chat-add-menu" class="chat-add-menu" popover aria-label="添加到会话">
-                <button type="button" data-pick="chat-file"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>文件或压缩包<small>图片、文档和商品材料包</small></span></button>
-                <button type="button" data-pick="chat-folder"><i class="chat-icon" data-glyph="folder" aria-hidden="true"></i><span>商品文件夹<small>一起添加目录中的材料</small></span></button>
-                <button type="button" data-insert="请查看我最近的审核记录，列出需要补件的商品。"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>引用审核记录</span></button>
+              <div id="chat-add-menu" class="chat-picker" popover aria-label="添加到会话">
+                <button type="button" data-pick="chat-file"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>导入材料<small>图片、文档和压缩包</small></span></button>
+                <button type="button" data-pick="chat-folder"><i class="chat-icon" data-glyph="folder" aria-hidden="true"></i><span>整目录导入<small>选取文件夹中的材料</small></span></button>
+                <button type="button" id="chat-paste"><i class="chat-icon" data-glyph="clipboard" aria-hidden="true"></i><span>粘贴剪贴板图片<small>导入刚截取或复制的图片</small></span></button>
               </div>
               <div id="chat-files" class="chat-files" hidden></div>
               <label for="chat-prompt" class="sr-only">输入消息</label>
               <textarea id="chat-prompt" rows="1" maxlength="12000" placeholder="描述商品和审核要求，或拖入材料包…"></textarea>
               <div class="chat-compose-bar">
                 <button type="button" id="chat-attach" popovertarget="chat-add-menu" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
-                <label class="sr-only" for="chat-model">模型</label>
-                <select id="chat-model"><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
-                <label class="sr-only" for="chat-mode">工具授权</label>
-                <select id="chat-mode">
-                  <option value="full">自动使用工具</option><option value="llm" selected>关键操作确认</option><option value="manual">逐次确认</option>
-                </select>
+                <button type="button" id="chat-model-trigger" class="chat-action chat-choice" popovertarget="chat-model-menu" aria-label="选择模型"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span>多模态审核</span><b aria-hidden="true">⌄</b></button>
+                <div id="chat-model-menu" class="chat-picker" popover aria-label="选择模型"></div>
+                <button type="button" id="chat-mode-trigger" class="chat-action chat-choice" popovertarget="chat-mode-menu" aria-label="工具授权"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>关键步骤确认</span><b aria-hidden="true">⌄</b></button>
+                <div id="chat-mode-menu" class="chat-picker" popover aria-label="工具授权"></div>
                 <button type="button" id="chat-cancel" class="chat-action chat-stop" hidden>停止</button>
                 <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
               </div>
@@ -236,8 +237,22 @@
       </dialog>
     </section>
     <section id="view-overview" class="view" aria-label="运行概览">
-      <div class="hero" data-reactive>
-        <div class="hero-copy"><h1>运营概览</h1><div class="hero-actions"><a class="button primary" href="#audit?area=operations">审核与预检</a><a class="button glass" href="#traces">运行链路</a></div></div>
+      <div class="ops-opening">
+        <div class="ops-intro" data-reactive>
+          <div class="ops-intro-copy">
+            <h1>审核运营台</h1>
+            <p>核对商品审核的运行状态，从规则修订一路跟到回归和发布。</p>
+            <a class="button primary" href="#audit?area=operations">审核与预检 <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+        <section class="ops-rule-path" aria-labelledby="ops-release-heading">
+          <h2 id="ops-release-heading">规则上线流程</h2>
+          <ol>
+            <li><a href="#memory"><span>准备规则</span><small>核对原文，提交更新草稿</small><b aria-hidden="true">↗</b></a></li>
+            <li><a href="#workflow"><span>构建产物</span><small>批量构建，选取待发布产物</small><b aria-hidden="true">↗</b></a></li>
+            <li><a href="#releases"><span>回归与发布</span><small>比较审核结果，激活或回滚</small><b aria-hidden="true">↗</b></a></li>
+          </ol>
+        </section>
       </div>
       <div class="section-heading"><h2>运行指标</h2><label class="sr-only" for="range">时间范围</label><select id="range"><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option></select></div>
       <div class="metric-strip" id="metrics" aria-live="polite" data-reveal>
@@ -260,7 +275,7 @@
     </section>
 
     <section id="view-workflow" class="view" hidden>
-      <div class="page-heading"><h1>赛题工作流</h1><div class="actions">
+      <div class="page-heading"><h1>规则构建</h1><div class="actions">
         <button id="import-public" class="button primary" type="button">导入 60 条规则</button>
         <button id="import-file" class="button" type="button">导入 JSONL</button>
         <input id="rule-import-file" type="file" accept=".jsonl,.ndjson" multiple hidden>
@@ -276,7 +291,7 @@
     </section>
 
     <section id="view-releases" class="view" hidden>
-      <div class="page-heading"><h1>版本与评估</h1></div>
+      <div class="page-heading"><h1>回归与发布</h1></div>
       <div class="release-tabs segmented" role="group" aria-label="版本与评估分类">
         <button type="button" data-release-tab="versions" aria-pressed="true" aria-controls="release-versions">版本</button>
         <button type="button" data-release-tab="compare" aria-pressed="false" aria-controls="release-compare">版本对比</button>
