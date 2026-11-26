@@ -9,11 +9,11 @@ const modes = {
   llm: '由模型选工具，材料读取或审核前确认',
   manual: '每次工具调用都需要确认',
 };
-const toolNames = { read_supplier_case:'读取补证档案', open_supplier_case: '生成补证单', register_supplier_receipt: '登记回件', review_supplier_receipt: '员工复核', find_audit_units: '查找审核单元', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件' };
+const toolNames = { find_audit_rules: "查询项目记忆", audit_uploaded_product: "审核上传商品", recheck_supplier_receipt: "用回件重审", read_audit_records: "回查审核记录", read_supplier_case:'读取补证档案', open_supplier_case: '生成补证单', register_supplier_receipt: '登记回件', review_supplier_receipt: '员工复核', find_audit_units: '查找审核单元', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件' };
 const eventNames = { model_start: '模型请求', model_end: '模型响应', tool_start: '调用工具', tool_end: '工具返回',
   approval_wait: '等待授权', approval_decision: '权限决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补证单' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '不确定' };
-const imageTypes = new Set(['image/png', 'image/jpeg']);
+const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/bmp']);
 const fileUrl = (id) => '/api/chat/files/' + encodeURIComponent(id);
 const fileKind = (name) => (name.includes('.') ? name.split('.').at(-1).toUpperCase().slice(0, 8) : '文件');
 const fileSize = (bytes) => bytes < 1024 ? bytes + ' B' : bytes < 1048576
@@ -383,7 +383,7 @@ export function installChat() {
     } else if (step.kind === 'audit_result') {
       try {
         const result = JSON.parse(step.detail);
-        row.append(element('strong', labels[result.label] ?? '审核结束', 'chat-verdict'));
+        row.append(element('strong', labels[result.label] ?? (result.error ? '审核失败 · ' + result.error : '审核结束'), 'chat-verdict'));
         for (const proof of result.evidence || []) {
           row.append(button(proof.fact || '查看原图', () => showProof(result.id, proof), 'chat-evidence-link'));
         }
@@ -724,10 +724,10 @@ export function installChat() {
     finally { forkInFlight = false; }
   }
 
-  async function uploadFile(id, file, retry = true) {
-    const path = endpoint(id) + '/upload?' + new URLSearchParams({ name: file.name });
+  async function uploadFile(id, file, capacity, retry = true) {
+    const path = endpoint(id) + '/upload?' + new URLSearchParams({ name: file.webkitRelativePath || file.name, capacity });
     const response = await fetch(path, { method: 'POST', body: file, signal: AbortSignal.timeout(45000) });
-    if (response.status === 401 && retry && await refreshSession()) return uploadFile(id, file, false);
+    if (response.status === 401 && retry && await refreshSession()) return uploadFile(id, file, capacity, false);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.message || '附件上传失败。');
     return data;
@@ -736,13 +736,17 @@ export function installChat() {
   async function addFiles(items) {
     if (!items.length) return;
     const currentDraft = draft();
-    const capacity = 8 - currentDraft.files.length;
-    const staged = items.slice(0, capacity).map((file) => {
+    const capacity = 24 - currentDraft.files.length;
+    if (items.length > capacity) {
+      message('本条消息还可添加 ' + capacity + ' 个文件，请分批选择。', 'error');
+      return;
+    }
+    const staged = items.map((file) => {
       const media = /\.png$/i.test(file.name) ? 'image/png' : /\.jpe?g$/i.test(file.name) ? 'image/jpeg' : file.type;
       return { file, card: { name: file.name, size: file.size, state: 'uploading', media_type: media,
         localUrl: imageTypes.has(media) && file.size <= 8 * 1048576 ? URL.createObjectURL(file) : undefined } };
     });
-    message(items.length > capacity ? '每条消息最多添加 8 个文件。' : '', 'error');
+    message();
     if (!staged.length) return;
     currentDraft.files.push(...staged.map(({ card }) => card));
     uploads += 1;
@@ -753,9 +757,11 @@ export function installChat() {
       for (const { file, card } of staged) {
         if (!currentDraft.files.includes(card)) continue;
         try {
-          const saved = await uploadFile(current.id, file);
+          const saved = await uploadFile(current.id, file, 25 - currentDraft.files.length);
           if (card.localUrl) URL.revokeObjectURL(card.localUrl);
-          Object.assign(card, saved, { state: undefined, localUrl: undefined });
+          const index = currentDraft.files.indexOf(card);
+          if (index >= 0) currentDraft.files.splice(index, 1, ...(saved.members ?? [saved]));
+          if (saved.skipped?.length) message(file.name + ' · 已跳过不支持的文件：' + saved.skipped.join('、'), 'error');
         } catch (error) {
           card.state = 'error';
           if (currentDraft === draft() && currentDraft.files.includes(card)) message(file.name + ' · ' + error.message, 'error');
@@ -832,9 +838,28 @@ export function installChat() {
     scroll.scrollTo({ top: scroll.scrollHeight, behavior: motionReduced() ? 'instant' : 'smooth' });
     prompt.focus({ preventScroll: true });
   });
-  $('chat-attach').addEventListener('click', () => $('chat-file').click());
+  const addMenu = $('chat-add-menu');
+  const attach = $('chat-attach');
+  const placeMenu = () => {
+    const rect = attach.getBoundingClientRect();
+    addMenu.style.left = Math.max(8, Math.min(rect.left, innerWidth - 252)) + 'px';
+    addMenu.style.bottom = (innerHeight - rect.top + 8) + 'px';
+  };
+  addMenu.addEventListener('beforetoggle', event => { if (event.newState === 'open') placeMenu(); });
+  window.addEventListener('resize', () => { if (addMenu.matches(':popover-open')) placeMenu(); });
+  addMenu.addEventListener('click', event => {
+    const action = event.target.closest('button');
+    if (!action) return;
+    addMenu.hidePopover();
+    if (action.dataset.pick) $(action.dataset.pick).click();
+    else {
+      prompt.value = [prompt.value, action.dataset.insert].filter(Boolean).join('\n');
+      prompt.dispatchEvent(new Event('input'));
+      prompt.focus();
+    }
+  });
   $('chat-start-upload').addEventListener('click', () => $('chat-file').click());
-  $('chat-file').addEventListener('change', (event) => {
+  for (const picker of [$('chat-file'), $('chat-folder')]) picker.addEventListener('change', (event) => {
     const items = [...event.currentTarget.files];
     event.currentTarget.value = '';
     void addFiles(items);
@@ -921,13 +946,22 @@ export function installChat() {
         if (!shown) return;
         const currentSessions = sessions.filter((session) => !session.archived_at);
         const last = currentSessions.find(({ id }) => id === sessionStorage.getItem(sessionKey)) ?? currentSessions[0];
-        const requested = new URLSearchParams(location.hash.split('?')[1]).get('session');
+        const params = new URLSearchParams(location.hash.split('?')[1]);
+        const requested = params.get('session');
         if (requested && sessions.some(item => item.id === requested)) await select(requested);
         else if (requested) { message('该会话不存在或不属于当前账号。','error'); return; }
         else if (selected) await poll();
         else if (last && !draft().text && !uploads && !sending) await select(last.id);
         else render();
-        if (!configured) message('模型尚未配置。可先在「商品审核」查看单元和源材料。');
+        const rule = params.get('rule');
+        if (rule && /^[A-Z][A-Z0-9]{0,31}@\d+(\.\d+)*$/.test(rule)) {
+          prompt.value = [draft().text, '请按项目记忆中的 ' + rule + ' 审核商品，并告知需要哪些材料和申报字段。'].filter(Boolean).join('\n');
+          prompt.dispatchEvent(new Event('input'));
+          params.delete('rule');
+          history.replaceState(history.state, '', '#chat' + (params.size ? '?' + params : ''));
+          prompt.focus({ preventScroll: true });
+        }
+        if (!configured) message('可以先添加材料。管理员配置模型密钥后，即可在会话里开始审核。');
       } catch (error) { if (shown) message(error.message, 'error'); }
     },
     leave() {

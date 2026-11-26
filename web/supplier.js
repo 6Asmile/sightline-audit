@@ -242,7 +242,7 @@ export function installSupplier({ sourceImage, button, panel }) {
       const input = element('input');
       input.type = 'file';
       input.required = true;
-      input.accept = '.pdf,.png,.jpg,.jpeg,.txt,.md,.csv,.json';
+      input.accept = '.pdf,.png,.jpg,.jpeg,.webp,.bmp,.docx,.xlsx,.txt,.md,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml';
       const submit = element('button', '登记回件', 'button primary');
       form.append(field('供应商回件（单个文件，最多 8 MB）', input), submit);
       form.onsubmit = (e) => {

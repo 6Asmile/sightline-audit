@@ -119,6 +119,33 @@ export class Releases {
     throw new AuditError('artifact_version_missing', '未找到这份历史规则产物');
   }
 
+  async ruleMemory(ruleId: string) {
+    const saved = await this.get();
+    const state = saved?.state;
+    const active = state?.active ?? 'baseline';
+    const switches = state?.switches ?? [];
+    const candidates = new Map(state?.candidates.map(candidate => [candidate.id, candidate]));
+    const changed = new Set([...candidates.values()].filter(candidate => candidate.changes.some(change => change.rule_id === ruleId)).map(candidate => candidate.id));
+    const applied = [...new Set(switches.slice().reverse().map(event => event.to).filter(id => changed.has(id)))];
+    const activeCandidate = candidates.get(active);
+    const current = activeCandidate ? this.open(activeCandidate) : this.initial;
+    const activeVersions = new Set(current.entries.filter(entry => entry.rule_id === ruleId).map(entry => entry.artifact_version));
+    const versions = new Map<string, { rule_id: string; rule_version: string; artifact_version: string; release: string; applied_at: string | null; active: boolean; feedback_id?: string }>();
+    for (const id of [...new Set([active, ...applied, 'baseline'])]) {
+      const candidate = candidates.get(id);
+      const snapshot = id === active ? current : candidate ? this.open(candidate) : this.initial;
+      const at = switches.findLast(event => event.to === id)?.at ?? null;
+      for (const { rule_id, rule_version, artifact_version, sha256: digest } of snapshot.entries) {
+        if (rule_id !== ruleId || (candidate && !candidate.changes.some(change => change.rule_id === ruleId &&
+          change.rule_version === rule_version && change.after_sha256 === digest))) continue;
+        if (versions.has(artifact_version)) continue;
+        versions.set(artifact_version, { rule_id, rule_version, artifact_version, release: id, applied_at: at,
+          active: activeVersions.has(artifact_version), feedback_id: candidate?.feedback_id });
+      }
+    }
+    return [...versions.values()].sort((a, b) => Number(b.active) - Number(a.active) || (b.applied_at ?? '').localeCompare(a.applied_at ?? ''));
+  }
+
   private open(version: Version) {
     let snapshot = this.loaded.get(version.id);
     if (!snapshot) {

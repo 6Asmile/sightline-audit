@@ -1,3 +1,4 @@
+import type { IntakeFile } from './chat-intake.ts';
 import type { SupplierBrief } from './supplier.ts';
 import { randomUUID } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
@@ -128,14 +129,14 @@ export class ChatStore {
   }
 
   async changeSupplierCase(owner: string, id: string, revision: number, change:
-    { name: string; type: string; bytes: Buffer } | { accept: boolean; note: string }) {
+    { name: string; type: string; bytes: Buffer } | { accept: boolean; note: string }, actingTurn?: string) {
     return this.transaction(async client => {
       const current = (await client.query<SupplierCase>(`SELECT ${caseFields} FROM o2_supplier_cases WHERE id=$1 AND owner=$2 FOR UPDATE`,[id,owner])).rows[0];
       if (!current) throw missing();
       if (revision !== current.revision) throw new AuditError('revision_conflict','补证单已更新，请刷新后查看。');
       await client.query('SELECT id FROM o2_chat_sessions WHERE id=$1 FOR UPDATE',[id]);
       await this.reconcile(client,id);
-      if ((await client.query("SELECT id FROM o2_chat_turns WHERE session_id=$1 AND state='running'",[id])).rowCount)
+      if ((await client.query("SELECT id FROM o2_chat_turns WHERE session_id=$1 AND state='running' AND id IS DISTINCT FROM $2::uuid",[id, actingTurn ?? null])).rowCount)
         throw new AuditError('chat_busy','会话正在运行，请在本轮结束后更新补证单。');
       let receipt = current.receipt;
       let next: SupplierCase['state'];
@@ -180,6 +181,11 @@ export class ChatStore {
       WHERE session_id=$1 AND state='running' AND deadline<=now()`, [id]);
   }
 
+  async assertSession(owner: string, id: string) {
+    await this.open();
+    if (!(await this.pool.query('SELECT 1 FROM o2_chat_sessions WHERE id=$1 AND owner=$2', [id, owner])).rowCount) throw missing();
+  }
+
   async detail(owner: string, id: string) {
     await this.open();
     const { rows: [session] } = await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2`, [owner, id]);
@@ -211,11 +217,13 @@ export class ChatStore {
     });
   }
 
-  async upload(owner: string, id: string, name: string, type: string, bytes: Buffer) {
+  async uploadBatch(owner: string, id: string, files: IntakeFile[]) {
     return this.transaction(async (client) => {
       const lock = await client.query('SELECT id FROM o2_chat_sessions WHERE id=$1 AND owner=$2 FOR UPDATE', [id, owner]);
       if (!lock.rowCount) throw missing();
-      return this.insertFile(client,owner,id,name,type,bytes);
+      const saved: ChatFile[] = [];
+      for (const file of files) saved.push(await this.insertFile(client, owner, id, file.name, file.type, file.bytes));
+      return saved;
     });
   }
 

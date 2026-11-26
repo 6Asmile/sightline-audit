@@ -82,10 +82,11 @@ function restoreEvidenceBoxes(verdict: Verdict) {
 }
 
 export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean, inputRoot: string, artifacts: ReturnType<typeof loadArtifacts>, signal?: AbortSignal,
-  tracking?: { traceId: string; onEvent: (event: RunEvent) => void }) {
+  tracking?: { traceId: string; onEvent: (event: RunEvent) => void; image?: (material: Material) => Promise<ImageContent> }) {
   const traceId = tracking?.traceId ?? randomUUID();
   const started = performance.now();
   const events: RunEvent[] = [];
+  const report = (event: RunEvent) => { events.push(event); tracking?.onEvent(event); };
   let artifactVersion = 'unresolved';
   let artifactSha: string | undefined;
   let modelId: string | undefined;
@@ -106,13 +107,14 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       modelId = policy.models.vision;
       policyChecks = policy.review;
       if (task.materials.length > 12) throw new AuditError('too_many_materials', '单个审核单元超过当前模型的材料数量限制');
-      const images = task.materials.map((material) => readImage(inputRoot, material));
+      const images: ImageContent[] = [];
+      for (const material of task.materials) images.push(tracking?.image ? await tracking.image(material) : readImage(inputRoot, material));
       const modelCfg = { ...cfg, model: { ...cfg.model, ...policy.models } };
       const cached = new Map<number, ReturnType<typeof recognizeImage>>();
       const runOcr = (index: number, toolSignal?: AbortSignal) => {
         if (!cached.has(index)) cached.set(index, recognizeImage(modelCfg, images[index], toolSignal).catch((error) => {
           cached.delete(index);
-          throw error;
+          throw error instanceof AuditError ? error : new AuditError('ocr_failed', 'OCR 执行失败');
         }));
         return cached.get(index)!;
       };
@@ -127,21 +129,24 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
             const result = await runOcr(imageIndex, toolSignal);
             return { content: [{ type: 'text' as const, text: JSON.stringify(result.content) }], details: { model: result.model, usage: result.usage } };
           } catch (error) {
-            ocrFailure = error instanceof AuditError ? error : new AuditError('ocr_failed', 'OCR 执行失败');
+            ocrFailure ??= error instanceof AuditError ? error : new AuditError('ocr_failed', 'OCR 执行失败');
             throw ocrFailure;
           }
         },
       })] : [];
       const { metadata, review_date } = task;
       const materials = task.materials.map(({ relative_path: _, ...ref }, index) => ({ ...ref, image_index: index + 1 }));
-      const run = (system: string, prompt: string, observationImages?: ImageContent[]) => runAgent(modelCfg, {
-        role: 'vision', images: observationImages ?? images, tools: observationImages ? [] : tools, signal, onEvent: (event) => {
-          events.push(event);
-          tracking?.onEvent(event);
-        },
-        system,
-        prompt,
-      });
+      const run = async (system: string, prompt: string, observationImages?: ImageContent[]) => {
+        try {
+          return await runAgent(modelCfg, {
+            role: 'vision', images: observationImages ?? images, tools: observationImages ? [] : tools,
+            signal, onEvent: report, system, prompt,
+          });
+        } finally {
+          // Pi can pass a tool error back to the model and continue the turn.
+          if (ocrFailure) throw ocrFailure;
+        }
+      };
       const taskData = `任务数据：${JSON.stringify({ metadata, review_date, materials })}`;
       const preRead = policy.executor === 'pi-visual-6';
       const executorVersion = Number(policy.executor.slice('pi-visual-'.length));
@@ -156,15 +161,26 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       const literalOcr = structured || policy.executor === 'pi-visual-4';
       const modern = literalOcr || policy.executor === 'pi-visual-3';
       const refined = policy.executor !== 'pi-visual-1';
+      const preReadOcr = async (index: number) => {
+        report({ type: 'tool_start', time: new Date().toISOString(), tool: 'ocr_material' });
+        try {
+          const result = await runOcr(index, signal);
+          report({ type: 'tool_end', time: new Date().toISOString(), tool: 'ocr_material', ok: true, usage: result.usage });
+          return result;
+        } catch (error) {
+          report({ type: 'tool_end', time: new Date().toISOString(), tool: 'ocr_material', ok: false,
+            code: error instanceof AuditError ? error.code : 'ocr_failed' });
+          throw error;
+        }
+      };
       const readPages = async (indexes = images.map((_, index) => index)) => {
-        const lines = await Promise.all(indexes.map(async (index) => {
-          const report = (event: RunEvent) => { events.push(event); tracking?.onEvent(event); };
-          report({ type: 'tool_start', time: new Date().toISOString(), tool: 'ocr_material' });
-          const result = await runOcr(index, signal).catch(() => undefined);
-          report({ type: 'tool_end', time: new Date().toISOString(), tool: 'ocr_material', ok: !!result, usage: result?.usage });
-          return result ? sourceText(images[index], result.content, task, index) : [];
-        }));
-        return lines.flat();
+        // Finish recording all in-flight pages before returning the audit trace.
+        const results = await Promise.allSettled(indexes.map((index) => preReadOcr(index)));
+        return results.flatMap((result, offset) => {
+          if (result.status === 'rejected') throw result.reason;
+          const index = indexes[offset];
+          return sourceText(images[index], result.value.content, task, index);
+        });
       };
       const supplemental = policy.rule.rule_text.includes('同一字段无遮挡的补充视图');
       const sameLabel = policy.rule.rule_text.includes('同一张具有可辨认边界的标签');
@@ -286,33 +302,20 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         const lines: ReturnType<typeof sourceText> = [];
         if (literalOcr && policy.models.ocrTask === 'advanced_recognition' && ['primary_model', 'language_phrase', 'threshold_carrier'].includes(check.kind)) {
           for (const [index, image] of images.entries()) {
-            const start: RunEvent = { type: 'tool_start', time: new Date().toISOString(), tool: 'ocr_material' };
-            events.push(start);
-            tracking?.onEvent(start);
-            const resolved = await runOcr(index, signal).catch(() => undefined);
-            const finish: RunEvent = { type: 'tool_end', time: new Date().toISOString(), tool: 'ocr_material', ok: !!resolved, usage: resolved?.usage };
-            events.push(finish);
-            tracking?.onEvent(finish);
-            if (resolved) lines.push(...sourceText(image, resolved.content, task, index));
+            const result = await preReadOcr(index);
+            lines.push(...sourceText(image, result.content, task, index));
           }
           const extracted = extractLiteralFields(check, task, lines);
           if (extracted) verdict = verifyReadings(check, extracted, task, policy.rule.rule_text);
         }
         if (modern && check.kind === 'batch_date' && images.length === 1 && policy.models.ocrTask === 'advanced_recognition') {
-          const recognized = await runOcr(0, signal).catch(() => undefined);
-          if (recognized) {
-            const hits = textLines(images[0], recognized.content).flatMap((line) => {
-              const value = /^批次号\s*[:：]\s*(\S+)\s*$/.exec(line.text)?.[1];
-              return value ? [{ field: 'batch_code', state: 'readable', value, bbox: line.bbox,
-                material_id: task.materials[0].material_id, page_index: task.materials[0].page_index }] : [];
-            });
-            if (hits.length === 1) {
-              verdict = verifyReadings(check, { readings: hits }, task, policy.rule.rule_text);
-              const event: RunEvent = { type: 'tool_end', time: new Date().toISOString(), tool: 'ocr_material', ok: true, usage: recognized.usage };
-              events.push(event);
-              tracking?.onEvent(event);
-            }
-          }
+          const recognized = await preReadOcr(0);
+          const hits = textLines(images[0], recognized.content).flatMap((line) => {
+            const value = /^批次号\s*[:：]\s*(\S+)\s*$/.exec(line.text)?.[1];
+            return value ? [{ field: 'batch_code', state: 'readable', value, bbox: line.bbox,
+              material_id: task.materials[0].material_id, page_index: task.materials[0].page_index }] : [];
+          });
+          if (hits.length === 1) verdict = verifyReadings(check, { readings: hits }, task, policy.rule.rule_text);
         }
         if (!verdict) {
           const ocrContext = literalOcr && carrier && lines.length
@@ -368,7 +371,6 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
             precise || checked.label !== 'pass' ? confirmed_other_violation : undefined);
         }
       }
-      if (ocrFailure) throw ocrFailure;
       if (task.rule_id === 'B001' && verdict.applicability !== 'applicable') {
         throw new AuditError('applicability_mismatch', 'B001 的模型适用性与申报字段核验不一致');
       }

@@ -10,7 +10,7 @@ import { config } from '../src/config.ts';
 import { build, loadArtifacts } from '../src/artifacts.ts';
 import { auditUnit } from '../src/audit.ts';
 import { analyze } from '../src/sessions.ts';
-import { annotate, infer, iterate, evaluatePlugin } from '../src/operations.ts';
+import { annotate, auditInputs, infer, iterate, evaluatePlugin } from '../src/operations.ts';
 import { packagePath, official, type Task } from '../src/protocol.ts';
 import { startWorkbench } from '../src/workbench.ts';
 import { WorkbenchAuth } from '../src/auth.ts';
@@ -109,7 +109,7 @@ async function workspace(t: TestContext) {
 
 type ChatRequest = { model: string; messages: { role: string; content: string | { text?: string; type: string }[] }[]; tools?: { function: { name: string } }[] };
 
-async function fakeDashScope(t: TestContext, handler: (request: ChatRequest) => object | undefined) {
+async function fakeDashScope(t: TestContext, handler: (request: ChatRequest) => object | undefined, ocrStatus = 200) {
   let ocrCalls = 0;
   const chats: ChatRequest[] = [];
   const server = createServer(async (request, response) => {
@@ -120,6 +120,7 @@ async function fakeDashScope(t: TestContext, handler: (request: ChatRequest) => 
     if (request.url?.endsWith('/multimodal-generation/generation')) {
       ++ocrCalls;
       if (message.parameters.ocr_options.task !== 'advanced_recognition') { response.writeHead(400).end(); return; }
+      if (ocrStatus !== 200) { response.writeHead(ocrStatus).end(); return; }
       response.setHeader('content-type', 'application/json');
       response.end(JSON.stringify({ output: { choices: [{ message: { content: [{ text: '型号 EDU-9' }] } }] }, usage: { input_tokens: 2, output_tokens: 3 } }));
       return;
@@ -220,6 +221,40 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
   assert.equal((await iterate(cfg, artifactRoot, feedback, tasksFile, candidate)).action, 'no_change');
   assert.equal(official(cfg, 'hash', [artifactRoot]), initial.digest);
   assert.equal(loadArtifacts(candidate).resolve('B001', '3.0').entry.sha256, artifacts.resolve('B001', '3.0').entry.sha256);
+});
+
+test('OCR pre-read failure is an execution error even if vision can return a conclusion', async (t) => {
+  const { root, cfg } = await workspace(t);
+  cfg.model.ocrTask = 'advanced_recognition';
+  const artifactRoot = join(root, 'artifacts');
+  await build(cfg, packagePath(cfg, '01_规则包', '进阶规则60条.jsonl'),
+    packagePath(cfg, '04_最小对接样例', 'config.json'), artifactRoot);
+  const artifacts = loadArtifacts(artifactRoot);
+  const inputRoot = packagePath(cfg, '03_公开开发集', 'inputs');
+  const tasks = auditInputs(cfg, join(inputRoot, 'audit_inputs.jsonl'));
+  for (const rule of ['R014', 'R010', 'R005']) {
+    await t.test(rule, async (subtest) => {
+      const unit = tasks.find(([task]) => task.rule_id === rule && task.materials.length > 0);
+      assert.ok(unit);
+      const source = unit[0].materials[0];
+      const mock = await fakeDashScope(subtest, () => ({ content: JSON.stringify({
+        label: 'pass', applicability: 'applicable', reason_code: 'fixture', reason: '测试视觉响应',
+        evidence: [{ material_id: source.material_id, page_index: source.page_index, fact: '测试字段' }],
+      }) }), 401);
+      cfg.model.nativeUrl = `${mock.url}/api/v1`;
+      cfg.model.compatibleUrl = `${mock.url}/v1`;
+
+      const { prediction, trace } = await auditUnit(cfg, ...unit, inputRoot, artifacts);
+      assert.equal(prediction.execution_status, 'error');
+      assert.equal(prediction.label, null);
+      assert.equal(prediction.error_code, 'ocr_http_401');
+      assert.ok(mock.ocrCalls() > 0);
+      assert.equal(mock.chats.length, 0);
+      const ended = trace.events.filter((event) => event.type === 'tool_end');
+      assert.equal(ended.length, mock.ocrCalls());
+      assert.ok(ended.every((event) => event.ok === false && event.code === 'ocr_http_401'));
+    });
+  }
 });
 
 test('analysis resumes a Pi transcript and runtime can cancel an in-flight request', async (t) => {

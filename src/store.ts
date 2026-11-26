@@ -4,6 +4,7 @@ import type { Prediction, Task } from './protocol.ts';
 import type { auditUnit } from './audit.ts';
 import type { BuildExecutor, Rule } from './artifacts.ts';
 
+type RuleSource = { version: string; artifact: string };
 export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review' };
 export type BuildJob = { id: string; rule_id: string; input: { rule: Rule; general: string; supplement: string; vision: string; ocr: string; ocrTask: string;
   executor?: BuildExecutor } };
@@ -44,6 +45,7 @@ export class PgRuns {
       finished_at timestamptz
     );
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS actor text;
+    ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS chat_task jsonb;
     CREATE INDEX IF NOT EXISTS audit_runs_created_idx ON audit_runs (created_at DESC);
     CREATE INDEX IF NOT EXISTS audit_runs_actor_created_idx ON audit_runs (actor, created_at DESC);
     CREATE TABLE IF NOT EXISTS rule_drafts (
@@ -58,6 +60,13 @@ export class PgRuns {
       archived_at timestamptz
     );
     CREATE INDEX IF NOT EXISTS rule_drafts_active_idx ON rule_drafts (updated_at DESC) WHERE archived_at IS NULL;
+    ALTER TABLE rule_drafts ADD COLUMN IF NOT EXISTS source jsonb;
+    CREATE TABLE IF NOT EXISTS rule_draft_revisions (
+      draft_id uuid NOT NULL REFERENCES rule_drafts(id),
+      revision integer NOT NULL,
+      snapshot jsonb NOT NULL,
+      PRIMARY KEY (draft_id, revision)
+    );
     CREATE TABLE IF NOT EXISTS competition_rules (
       workspace text NOT NULL, rule_id text NOT NULL, source jsonb NOT NULL,
       PRIMARY KEY (workspace, rule_id)
@@ -86,11 +95,19 @@ export class PgRuns {
     await this.ready;
   }
 
-  async start(id: string, task: Task, actor?: string) {
+  async chatTask(unit: string, actor: string) {
+    if (!/^chat-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(unit)) return undefined;
     await this.ensureTable();
-    const result = await this.pool.query(`INSERT INTO audit_runs (run_id, audit_unit_id, rule_id, rule_version, state, actor)
-      VALUES ($1, $2, $3, $4, 'running', $5) ON CONFLICT (run_id) DO NOTHING`,
-    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null]);
+    const { rows } = await this.pool.query<{ chat_task: { task: Task; artifact: string } }>(
+      'SELECT chat_task FROM audit_runs WHERE run_id=$1 AND actor=$2 AND audit_unit_id=$3', [unit.slice(5), actor, unit]);
+    return rows[0]?.chat_task;
+  }
+
+  async start(id: string, task: Task, actor?: string, chatArtifact?: string, receipt?: { id: string; revision: number }) {
+    await this.ensureTable();
+    const result = await this.pool.query(`INSERT INTO audit_runs (run_id, audit_unit_id, rule_id, rule_version, state, actor, chat_task)
+      VALUES ($1, $2, $3, $4, 'running', $5, $6) ON CONFLICT (run_id) DO NOTHING`,
+    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null, chatArtifact ? JSON.stringify({ task, artifact: chatArtifact, receipt }) : null]);
     return result.rowCount === 1;
   }
 
@@ -219,8 +236,8 @@ export class PgRuns {
 
   async listDrafts(query: string, deleted: boolean) {
     await this.ensureTable();
-    const { rows } = await this.pool.query(`SELECT id, rule_code, title, status, revision, updated_at FROM rule_drafts
-      WHERE (archived_at IS NOT NULL)=$2 AND ($1='' OR strpos(lower(rule_code || ' ' || title), lower($1))>0)
+    const { rows } = await this.pool.query(`SELECT id, rule_code, title, status, revision, updated_at, source FROM rule_drafts
+      WHERE (archived_at IS NOT NULL)=$2 AND ($1='' OR strpos(lower(concat_ws(' ', rule_code, title, body, source->>'version', source->>'artifact')), lower($1))>0)
       ORDER BY updated_at DESC, id LIMIT 100`, [query, deleted]);
     return rows;
   }
@@ -231,25 +248,44 @@ export class PgRuns {
     return rows[0] ?? null;
   }
 
-  async createDraft(id: string, draft: RuleDraft) {
+  async draftHistory(id: string) {
     await this.ensureTable();
-    const { rows } = await this.pool.query(`INSERT INTO rule_drafts(id, rule_code, title, body, status)
-      VALUES ($1,$2,$3,$4,$5) RETURNING *`, [id, draft.rule_code, draft.title, draft.body, draft.status]);
+    const { rows } = await this.pool.query(`SELECT snapshot FROM (
+      SELECT revision, to_jsonb(d) AS snapshot FROM rule_drafts d WHERE id=$1
+      UNION ALL SELECT revision, snapshot FROM rule_draft_revisions WHERE draft_id=$1
+    ) AS history ORDER BY revision DESC`, [id]);
+    return rows.map(row => row.snapshot);
+  }
+
+  async createDraft(id: string, draft: RuleDraft, source?: RuleSource) {
+    await this.ensureTable();
+    const { rows } = await this.pool.query(`INSERT INTO rule_drafts(id, rule_code, title, body, status, source)
+      VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`, [id, draft.rule_code, draft.title, draft.body, draft.status, source ?? null]);
     return rows[0];
   }
 
   async updateDraft(id: string, revision: number, draft: RuleDraft) {
-    await this.ensureTable();
-    const { rows } = await this.pool.query(`UPDATE rule_drafts SET rule_code=$3, title=$4, body=$5, status=$6,
-      updated_at=now(), revision=revision+1 WHERE id=$1 AND revision=$2 AND archived_at IS NULL RETURNING *`,
-    [id, revision, draft.rule_code, draft.title, draft.body, draft.status]);
-    return rows[0] ?? null;
+    return this.reviseDraft(id, revision, 'rule_code=$3, title=$4, body=$5, status=$6',
+      'archived_at IS NULL AND (source IS NULL OR rule_code=$3)', [draft.rule_code, draft.title, draft.body, draft.status]);
   }
 
   async setDraftDeleted(id: string, revision: number, deleted: boolean) {
+    return Boolean(await this.reviseDraft(id, revision, 'archived_at=CASE WHEN $3::boolean THEN now() ELSE NULL END',
+      '(archived_at IS NULL)=$3', [deleted]));
+  }
+
+  private async reviseDraft(id: string, revision: number, fields: string, condition: string, values: unknown[]) {
     await this.ensureTable();
-    const result = await this.pool.query(`UPDATE rule_drafts SET archived_at=CASE WHEN $3::boolean THEN now() ELSE NULL END,
-      updated_at=now(), revision=revision+1 WHERE id=$1 AND revision=$2 AND (archived_at IS NULL)=$3`, [id, revision, deleted]);
-    return result.rowCount === 1;
+    const { rows } = await this.pool.query(`WITH old AS MATERIALIZED (
+      SELECT id, revision, to_jsonb(d) AS snapshot FROM rule_drafts d WHERE id=$1 AND revision=$2
+    ), changed AS (
+      UPDATE rule_drafts SET ${fields}, updated_at=now(), revision=revision+1
+      WHERE id=$1 AND revision=$2 AND ${condition} RETURNING *
+    ), archived AS (
+      INSERT INTO rule_draft_revisions(draft_id, revision, snapshot)
+      SELECT old.id, old.revision, old.snapshot FROM old JOIN changed USING(id)
+    )
+    SELECT * FROM changed`, [id, revision, ...values]);
+    return rows[0] ?? null;
   }
 }

@@ -1,0 +1,90 @@
+import { execFile } from 'node:child_process';
+import type { IncomingMessage } from 'node:http';
+import { extname, join } from 'node:path';
+import { renderMaterial } from './audit.ts';
+import { AuditError, projectDir } from './config.ts';
+
+export type IntakeFile = { name: string; type: string; bytes: Buffer };
+const mb = 1024 * 1024;
+const formats: Record<string, string> = {
+  '.webp': 'image/webp', '.bmp': 'image/bmp', '.png': 'image/png', '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.tsv': 'text/tab-separated-values',
+  '.json': 'application/json', '.jsonl': 'application/x-ndjson', '.xml': 'application/xml',
+  '.yaml': 'text/yaml', '.yml': 'text/yaml',
+};
+export const textMedia = new Set(Object.values(formats).filter(type => !type.startsWith('image/') && type !== 'application/pdf'));
+const archive = /\.(zip|7z|rar|tar|tgz|tbz2|txz|gz|bz2|xz)$/i;
+let unpacking = 0;
+
+function check(name: string, bytes: Buffer): IntakeFile {
+  const type = formats[extname(name).toLowerCase()];
+  if (!type) throw new AuditError('chat_file_type', '可上传 PNG/JPEG/WebP/BMP、PDF、DOCX/XLSX、文本，或 ZIP、7Z、RAR、TAR、GZ、BZ2、XZ 材料包。');
+  const correct = type === 'image/webp' ? bytes.toString('ascii',0,4) === 'RIFF' && bytes.toString('ascii',8,12) === 'WEBP'
+    : type === 'image/bmp' ? bytes.toString('ascii',0,2) === 'BM' : type.startsWith('application/vnd.openxmlformats') ? bytes.subarray(0, 4).equals(Buffer.from('504b0304','hex')) : type === 'application/pdf' ? bytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))
+    : type === 'image/png' ? bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+    : type === 'image/jpeg' ? bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex')) : !bytes.includes(0);
+  if (!bytes.length || !correct) throw new AuditError('chat_file_type', name + ' 为空或内容与扩展名不符。');
+  return { name, bytes, type };
+}
+
+async function pythonOutput(script: string, args: string[], bytes: Buffer, maxBuffer: number) {
+  return new Promise<string>((resolve, reject) => {
+    const worker = execFile(process.platform === 'win32' ? 'python' : 'python3',
+      ['-I', '-B', join(projectDir, 'scripts', script), ...args],
+      { timeout: 20000, maxBuffer, windowsHide: true, encoding: 'utf8' },
+      (error, stdout) => error ? reject(new AuditError('chat_file_type', '材料读取失败，请检查 Python 环境或拆分文件。')) : resolve(stdout));
+    worker.stdin!.on('error', () => {});
+    worker.stdin!.end(bytes);
+  });
+}
+
+export async function renderChatPage(bytes: Buffer, type: string, page: number) {
+  if (type !== 'image/webp' && type !== 'image/bmp') return renderMaterial(bytes, type, page);
+  const photo = JSON.parse(await pythonOutput('chat_photo.py', [type === 'image/webp' ? 'WEBP' : 'BMP'], bytes, 26 * mb));
+  if (photo.error) throw new AuditError('chat_file_type', photo.error);
+  return { type: 'image' as const, mimeType: 'image/png', data: String(photo.data) };
+}
+
+export async function readDeclaration(name: string, bytes: Buffer, offset: number) {
+  const extension = extname(name).toLowerCase();
+  if (extension === '.docx' || extension === '.xlsx') {
+    const result = JSON.parse(await pythonOutput('chat_office.py', [extension.slice(1), String(offset)], bytes, 100000));
+    if (result.error) throw new AuditError('chat_file_type', result.error);
+    return { name, ...result };
+  }
+  const text = bytes.toString('utf8');
+  return { name, text: text.slice(offset, offset + 6000), next_offset: text.length > offset + 6000 ? offset + 6000 : null };
+}
+
+async function expand(name: string, bytes: Buffer) {
+  if (unpacking >= 2) throw new AuditError('busy', '正在处理其他材料包，请稍后重试。');
+  unpacking++;
+  try {
+    const output = await pythonOutput('chat_archive.py', [name.toLowerCase()], bytes, 46 * mb);
+    const payload = JSON.parse(output);
+    if (payload.error) throw new AuditError('chat_file_type', payload.error);
+    const files = (payload.members as { name: string; data: string }[]).map(entry => check(name + ' / ' + entry.name, Buffer.from(entry.data, 'base64')));
+    return { files, skipped: payload.skipped as string[] };
+  } finally { unpacking--; }
+}
+
+export async function receiveFiles(request: IncomingMessage, filename: string | null, allowArchive: boolean) {
+  const name = filename?.replace(/[\u0000-\u001f\u007f/\\]/g, ' ').trim().slice(0, 160);
+  if (!name) throw new AuditError('bad_request', '文件名无效。');
+  const packed = archive.test(name);
+  if (packed && !allowArchive) throw new AuditError('chat_file_type', '此入口每次登记一份回件。可在 Agent 会话上传材料包并指定回件。');
+  const limit = (packed ? 16 : 8) * mb;
+  const sizeError = () => new AuditError('chat_file_size', '文件超过 ' + limit / mb + ' MB，请拆分后上传。');
+  if (Number(request.headers['content-length']) > limit) throw sizeError();
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > limit) throw sizeError();
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks, size);
+  return packed ? expand(name, bytes) : { files: [check(name, bytes)], skipped: [] as string[] };
+}

@@ -18,7 +18,11 @@ import { RecoveryCodes, smtpMailer, type AuthMailer } from './auth-mail.ts';
 import { EmployeeChat } from './chat.ts';
 import { CompetitionWorkflow } from './workflow.ts';
 import { Releases } from './releases.ts';
-import { jsonl } from './protocol.ts';
+import { reviewChecks } from './review-checks.ts';
+import { chatMaterials, type Selection } from './chat-materials.ts';
+import type { SupplierCase } from './chat-store.ts';
+import { renderChatPage } from './chat-intake.ts';
+import { jsonl, type Material, type Task } from './protocol.ts';
 
 type WebOptions = { input?: string; artifacts?: string; signal?: AbortSignal; port?: number; settingsFile?: string;
   captchaCode?: () => string; authMailer?: AuthMailer };
@@ -88,22 +92,109 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const releases = options.input && options.artifacts && artifacts
     ? new Releases(cfg, options.input, options.artifacts, artifacts, [...tasks.values()], store, telemetry) : undefined;
   const activeArtifacts = (artifactVersion?: string) => releases?.current(artifactVersion) ?? Promise.resolve(artifacts);
+  async function resolveTask(id: string, owner: string) {
+    const saved = await store.chatTask(id, owner);
+    const task = saved?.task ?? tasks.get(id)?.[0];
+    if (!task) throw new AuditError('task_missing', '找不到这份审核材料。');
+    return { task, artifact: saved?.artifact };
+  }
+  async function sourceImage(owner: string, material: Material) {
+    if (material.relative_path === 'chat:' + material.material_id) {
+      const file = await chat.file(owner, material.material_id);
+      return renderChatPage(file.bytes, file.media_type, material.page_index);
+    }
+    if (!inputRoot) throw new AuditError('task_missing', '源材料未加载。');
+    return readImage(inputRoot, material);
+  }
+  async function runPrivate(runtime: Config, owner: string, task: Task, artifact: string, signal?: AbortSignal, receipt?: { id: string; revision: number }) {
+    const snapshot = await activeArtifacts(artifact);
+    if (!snapshot || snapshot.resolve(task.rule_id, task.rule_version).entry.artifact_version !== artifact)
+      throw new AuditError('revision_conflict', '未找到审核所需的冻结版本。');
+    const runId = randomUUID();
+    task = { ...task, audit_unit_id: 'chat-' + runId };
+    await store.start(runId, task, owner, artifact, receipt);
+    const result = await auditUnit(runtime, task, true, inputRoot ?? '', snapshot, signal,
+      { traceId: runId, onEvent: () => {}, image: m => sourceImage(owner, m) });
+    await store.finish(runId, result);
+    return { run_id: runId, ...result.prediction };
+  }
+  async function projectRules(query: string) {
+    const snapshot = await activeArtifacts();
+    if (!snapshot) return [];
+    const match = query.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return snapshot.entries.flatMap(entry => {
+      const {policy} = snapshot.resolve(entry.rule_id, entry.rule_version);
+      const source = policy.rule;
+      const key = entry.rule_id + '@' + entry.rule_version;
+      const searchable = [key, source.title, source.rule_text, ...(source.required_metadata ?? [])].join(' ').normalize('NFKC').toLowerCase();
+      return match.every(term => searchable.includes(term)) ? [{ entry, policy }] : [];
+    });
+  }
   const chatTools = {
-    units: chatUnits,
-    async rule(id: string) {
-      const unit = tasks.get(id)?.[0];
+    async rules(query: string) {
+      const exact = query.trim().toUpperCase();
+      return (await projectRules(query)).map(({entry, policy}) => ({
+        rule: entry.rule_id, version: entry.rule_version, artifact: entry.artifact_version, title: policy.rule.title,
+        ...(exact === entry.rule_id || exact === entry.rule_id + '@' + entry.rule_version ? {
+          text: policy.rule.rule_text, required_metadata: policy.rule.required_metadata, material_roles: policy.rule.material_role_candidates,
+          checks: (policy.review ?? []).map(check => reviewChecks[check].instruction),
+        } : {}),
+      }));
+    },
+    async uploaded(runtime: Config, owner: string, rule: string, version: string, artifact: string, metadata: Record<string, unknown>,
+      selections: Selection[], signal?: AbortSignal) {
       const snapshot = await activeArtifacts();
+      if (!snapshot || snapshot.resolve(rule, version).entry.artifact_version !== artifact)
+        throw new AuditError('revision_conflict', '规则版本已更新，请重新从项目记忆匹配生效规则。');
+      const materials = await chatMaterials(selections, id => chat.file(owner, id));
+      return runPrivate(runtime, owner, { audit_unit_id: '', sample_id: randomUUID(), rule_id: rule,
+        rule_version: version, review_date: new Date().toISOString().slice(0, 10), metadata, materials }, artifact, signal);
+    },
+    async recheck(runtime: Config, owner: string, row: SupplierCase, page?: number, declaration?: Record<string, unknown>, signal?: AbortSignal) {
+      if (row.state !== 'review' || !row.receipt) throw new AuditError('revision_conflict', '请先登记待复核的回件。');
+      const { task } = await resolveTask(row.brief.unit, owner);
+      const matches = (m: Material) => m.material_id === row.brief.material && m.page_index === row.brief.page;
+      const original = task.materials.find(matches);
+      if (!original) throw new AuditError('task_missing', '找不到补件针对的原页。');
+      const replacement = await chatMaterials([{ id: row.receipt.id, role: original.role, page }], id => chat.file(owner, id));
+      const materials = task.materials.flatMap(m => matches(m) ? replacement : [m]);
+      if (materials.length > 12) throw new AuditError('bad_request', '新材料合计超过 12 页，请指定回件页码。');
+      const metadata = { ...task.metadata, ...declaration };
+      const context = metadata.material_context as Record<string, unknown> | undefined;
+      if (context && !materials.some(m => m.material_id === original.material_id)) {
+        const updated = { ...context }; delete updated[original.material_id]; metadata.material_context = updated;
+      }
+      return runPrivate(runtime, owner, { ...task, metadata, materials }, row.brief.artifact, signal, { id: row.id, revision: row.revision });
+    },
+    async verifiedReceipt(owner: string, id: string, row: SupplierCase) {
+      const run = await store.get(id, owner);
+      const link = run?.chat_task?.receipt;
+      const p = run?.prediction as import('./protocol.ts').Prediction | undefined;
+      return link?.id === row.id && link?.revision === row.revision && p?.execution_status === 'completed' &&
+        p.label === 'pass' && p.applicability === 'applicable' && p.evidence.some(e => e.material_id === row.receipt?.id);
+    },
+    async records(owner: string, id?: string) {
+      if (!id) return (await store.history(undefined, '', owner)).slice(0, 30);
+      const record = await store.get(id, owner);
+      if (!record) throw new AuditError('task_missing', '未找到这条审核记录。');
+      return { state: record.state, prediction: record.prediction };
+    },
+    units: chatUnits,
+    async rule(id: string, owner: string) {
+      const {task: unit, artifact} = await resolveTask(id, owner);
+      const snapshot = await activeArtifacts(artifact);
       if (!unit || !snapshot) throw new AuditError('task_missing', '该审核单元或产物未加载。');
       const { entry, policy } = snapshot.resolve(unit.rule_id, unit.rule_version);
       return { title: policy.rule.title, rule: policy.rule.rule_text, artifact_version: entry.artifact_version,
         materials: unit.materials.map(({material_id,page_index,role}) => ({material_id,page_index,role})) };
     },
-    async brief(args: Record<string, unknown>) {
-      const unit = tasks.get(String(args.unit))?.[0];
-      if (!unit) throw new AuditError('bad_request','请选择已加载的审核单元。');
-      return supplierBrief(unit, await this.rule(unit.audit_unit_id), args);
+    async brief(args: Record<string, unknown>, owner: string) {
+      const {task: unit} = await resolveTask(String(args.unit), owner);
+      return supplierBrief(unit, await this.rule(unit.audit_unit_id, owner), args);
     },
     async audit(runtime: Config, actor: string, id: string, signal?: AbortSignal) {
+      const saved = await store.chatTask(id, actor);
+      if (saved) return runPrivate(runtime, actor, saved.task, saved.artifact, signal);
       const unit = tasks.get(id);
       const snapshot = await activeArtifacts();
       if (!unit || !inputRoot || !snapshot) throw new AuditError('task_missing', '该审核单元或产物未加载。');
@@ -344,6 +435,15 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const events = telemetry.trace(traceKey);
           return json(response, events.length ? 200 : 404, events.length ? events : { code: 'trace_missing', message: '这条链路可能已轮转，或从未记录。' });
         }
+        if (path === '/api/memory') return json(response, 200, (await projectRules(query)).map(({entry, policy}) => ({
+          rule_id: entry.rule_id, rule_version: entry.rule_version, artifact_version: entry.artifact_version, title: policy.rule.title,
+        })));
+        if (path === '/api/memory/history') {
+          const id = address.searchParams.get('rule') ?? '';
+          if (!/^[A-Z][A-Z0-9]{0,31}$/.test(id)) throw new AuditError('bad_request', '规则编号无效。');
+          const versions = await releases?.ruleMemory(id) ?? [];
+          return json(response, 200, versions.map(({feedback_id, ...version}) => operator ? { ...version, feedback_id } : version));
+        }
         if (path === '/api/rules') return json(response, 200, ((await activeArtifacts())?.entries ?? []).map(({ path: _, ...entry }) => entry));
         if (path === '/api/rule') {
           const id = address.searchParams.get('id') ?? '';
@@ -355,18 +455,20 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             return json(response, 404, { code: 'rule_missing', message: '当前规则包中没有这个规则版本。' });
           }
           const { entry, policy } = snapshot.resolve(id, version);
-          return json(response, 200, { title: policy.rule.title, body: policy.rule.rule_text, sha256: entry.sha256, artifactVersion: entry.artifact_version });
+          return json(response, 200, { title: policy.rule.title, body: policy.rule.rule_text, sha256: entry.sha256, artifactVersion: entry.artifact_version,
+            checks: (policy.review ?? []).map(check => ({ id: check, text: reviewChecks[check].instruction })) });
         }
         if (path === '/api/drafts') return json(response, 200, await store.listDrafts(query, address.searchParams.get('deleted') === '1'));
         if (path === '/api/tasks') return json(response, 200, [...tasks.values()].map(([task]) => ({
           audit_unit_id: task.audit_unit_id, rule_id: task.rule_id, rule_version: task.rule_version,
         })));
         if (path === '/api/task') {
-          const unit = tasks.get(address.searchParams.get('unit') ?? '');
-          if (!unit) return json(response, 404, { code: 'task_missing', message: '当前输入中没有这个审核单元。' });
-          const snapshot = await activeArtifacts();
+          const unitId = address.searchParams.get('unit') ?? '';
+          const saved = await store.chatTask(unitId, dataKey);
+          const task = saved?.task ?? tasks.get(unitId)?.[0];
+          if (!task) return json(response, 404, { code: 'task_missing', message: '当前输入中没有这个审核单元。' });
+          const snapshot = await activeArtifacts(saved?.artifact);
           if (!snapshot) throw new AuditError('rule_not_built', '尚未加载规则产物');
-          const [task] = unit;
           const { entry, policy } = snapshot.resolve(task.rule_id, task.rule_version);
           const materials = task.materials.map(({ relative_path: _, ...material }) => material);
           return json(response, 200, { materials, title: policy.rule.title, rule: policy.rule.rule_text, version: entry.artifact_version });
@@ -379,15 +481,16 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         if (path.startsWith('/api/runs/') && uuid.test(runId)) {
           const run = await store.get(runId, operator ? undefined : dataKey);
           if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
-          return json(response, 200, operator ? run : { ...run, trace: undefined, actor: undefined });
+          return json(response, 200, { ...run, chat_task: undefined, ...(!operator && { trace: undefined, actor: undefined }) });
         }
         if (path === '/api/material') {
-          const unit = tasks.get(address.searchParams.get('unit') ?? '');
+          const unitId = address.searchParams.get('unit') ?? '';
+          const task = (await store.chatTask(unitId, dataKey))?.task ?? tasks.get(unitId)?.[0];
           const page = address.searchParams.get('page');
-          const material = unit?.[0].materials.find(m => m.material_id === address.searchParams.get('id') && (page === null || String(m.page_index) === page));
+          const material = task?.materials.find(m => m.material_id === address.searchParams.get('id') && (page === null || String(m.page_index) === page));
           if (!material || !inputRoot) return json(response, 404, { code: 'material_missing', message: '审核单元中没有此材料。' });
           try {
-            const image = readImage(inputRoot, material);
+            const image = await sourceImage(dataKey, material);
             response.writeHead(200, { 'content-type': image.mimeType });
             return response.end(request.method === 'HEAD' ? undefined : Buffer.from(image.data, 'base64'));
           } catch (error) {
@@ -405,6 +508,11 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return json(response, 200, updated.response);
       }
       const draftId = path.slice('/api/drafts/'.length);
+      const draftHistory = /^\/api\/drafts\/([a-f0-9-]+)\/history$/.exec(path)?.[1];
+      if (request.method === 'GET' && draftHistory && uuid.test(draftHistory)) {
+        const versions = await store.draftHistory(draftHistory);
+        return json(response, versions.length ? 200 : 404, versions.length ? versions : { code: 'draft_missing', message: '找不到这份规则草稿。' });
+      }
       const restoreId = /^\/api\/drafts\/([a-f0-9-]+)\/restore$/.exec(path)?.[1];
       if (request.method === 'POST' && restoreId && uuid.test(restoreId)) {
         const payload = await requestBody(request);
@@ -428,7 +536,19 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
       }
       if (request.method === 'POST' && path === '/api/drafts') {
-        const draft = await store.createDraft(randomUUID(), draftInput(await requestBody(request)));
+        const payload = await requestBody(request);
+        const input = draftInput(payload);
+        let source;
+        if (payload.source !== undefined) {
+          const offered = payload.source as { version?: unknown; artifact?: unknown } | null;
+          if (!offered || typeof offered.version !== 'string' || typeof offered.artifact !== 'string')
+            throw new AuditError('bad_request', '来源规则版本无效。');
+          const versions = await releases?.ruleMemory(input.rule_code) ?? [];
+          if (!versions.some(item => item.rule_version === offered.version && item.artifact_version === offered.artifact))
+            throw new AuditError('revision_conflict', '找不到草稿引用的已发布版本，请重新打开规则。');
+          source = { version: offered.version, artifact: offered.artifact };
+        }
+        const draft = await store.createDraft(randomUUID(), input, source);
         telemetry.record({ level: 'info', action: 'draft.create', message: '已新建规则草稿' });
         return json(response, 201, draft);
       }

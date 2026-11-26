@@ -718,6 +718,7 @@ function field(form, label, name, type, value, max) {
 function draftForm(target, entry = {}) {
   const form = element('form', '', 'form-stack');
   const code = field(form, '规则编号', 'rule-code', 'text', entry.rule_code || '', 32);
+  code.readOnly = Boolean(entry.source);
   code.pattern = String.raw`[A-Za-z][A-Za-z0-9\-]{0,31}`;
   const title = field(form, '标题', 'title', 'text', entry.title || '', 100);
   const body = field(form, '规则正文', 'body', 'textarea', entry.body || '', 20000);
@@ -746,7 +747,9 @@ function draftForm(target, entry = {}) {
     actions.replaceChildren(cancel, confirm);
     cancel.focus();
   }, 'button danger') : null;
-  if (remove) actions.append(remove);
+  if (remove) actions.append(remove, button('草稿历史', () => draftHistory(entry)));
+  const source = entry.source ? element('p', '来源版本 ' + entry.source.version + ' · ' + entry.source.artifact, 'muted') : null;
+  if (source) form.prepend(source);
   form.append(label, state, actions, feedback);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -754,39 +757,124 @@ function draftForm(target, entry = {}) {
     save.disabled = true; if (remove) remove.disabled = true;
     try {
       await api(entry.id ? `/api/drafts/${entry.id}` : '/api/drafts', {
-        rule_code: code.value, title: title.value, body: body.value, status: state.value, revision: entry.revision,
+        rule_code: code.value, title: title.value, body: body.value, status: state.value, revision: entry.revision, ...(!entry.id && entry.source ? { source: entry.source } : {}),
       }, entry.id ? 'PATCH' : 'POST');
-      ruleTab = 'draft'; closeDrawer(); await rulesPage();
+      ruleTab = 'draft'; $('rule-filter').value = ''; closeDrawer(); notify('已保存更新草稿'); await rulesPage();
     } catch (error) { feedback.textContent = error.message; }
     finally { save.disabled = false; if (remove) remove.disabled = false; }
   });
   target.replaceChildren(form);
 }
-async function ruleDetail(rule) {
-  const show = drawer(`${rule.rule_id} · 版本 ${rule.rule_version}`);
-  try {
-    const item = await api(`/api/rule?${qs({ id: rule.rule_id, version: rule.rule_version, ...(rule.artifact_version ? { artifact: rule.artifact_version } : {}) })}`);
-    show((target) => target.replaceChildren(element('h2', item.title), element('p', `SHA-256 · ${item.sha256}`, 'mono muted'),
-      element('pre', item.body)));
-  } catch (error) { show((target) => errorView(target, error, { retry: () => ruleDetail(rule), missingTitle: '规则版本不存在' })); }
+function draftTrashActions(entry, restore) {
+  const actions = element('div', '', 'actions');
+  actions.append(button('查看历史', () => draftHistory(entry)), button('恢复', restore));
+  return actions;
 }
+
+async function draftHistory(entry) {
+  const show = drawer('草稿历史');
+  try {
+    const versions = await api('/api/drafts/' + entry.id + '/history');
+    show(target => {
+      const timeline = element('div', '', 'memory-history');
+      for (const version of versions) {
+        const details = element('details');
+        details.append(element('summary', '修订 ' + version.revision + ' · ' + time(version.updated_at) +
+          (version.archived_at ? ' · 已删除' : '')));
+        details.append(element('h3', version.title), element('pre', version.body));
+        if (!versions[0].archived_at && version.revision !== versions[0].revision) {
+          details.append(button('用此版本编辑', () => {
+            const edit = drawer('编辑更新草稿');
+            edit(body => draftForm(body, { ...versions[0], rule_code: version.rule_code, title: version.title, body: version.body, status: version.status }));
+          }));
+        }
+        timeline.append(details);
+      }
+      target.replaceChildren(timeline);
+    });
+  } catch (error) { show(target => errorView(target, error, { retry: () => draftHistory(entry) })); }
+}
+
+async function ruleDetail(rule) {
+  const show = drawer(rule.rule_id + ' · 版本 ' + rule.rule_version);
+  try {
+    const [item, versions] = await Promise.all([
+      api('/api/rule?' + qs({ id: rule.rule_id, version: rule.rule_version, artifact: rule.artifact_version })),
+      api('/api/memory/history?' + qs({ rule: rule.rule_id })),
+    ]);
+    show(target => {
+      const selected = versions.find(version => version.artifact_version === item.artifactVersion);
+      const current = selected?.active ?? true;
+      const actions = element('div', '', 'actions');
+      if (operator) {
+        actions.append(button('起草更新', () => {
+          const edit = drawer('起草规则更新');
+          edit(body => draftForm(body, { rule_code: rule.rule_id, title: item.title, body: item.body,
+            source: { version: rule.rule_version, artifact: item.artifactVersion } }));
+        }, 'button primary'));
+      } else if (current) {
+        const inChat = element('a', '在会话中使用', 'button primary');
+        inChat.href = '#chat?' + qs({ rule: rule.rule_id + '@' + rule.rule_version });
+        actions.append(inChat);
+      }
+      target.replaceChildren(element('h2', item.title), element('p', item.artifactVersion + (current ? ' · 生效' : ' · 历史版本'), 'mono muted'),
+        actions, element('pre', item.body));
+      if (item.checks?.length) {
+        const list = element('ul');
+        for (const check of item.checks) list.append(element('li', check.text));
+        target.append(element('h3', '复核动作'), list);
+      }
+      if (versions.length) {
+        const list = element('div', '', 'memory-history');
+        for (const version of versions) {
+          const row = element('div', '', 'memory-version');
+          const name = version.rule_id + '@' + version.rule_version;
+          const currentVersion = version.artifact_version === item.artifactVersion;
+          const caption = element('small', version.artifact_version +
+            (version.applied_at ? ' · ' + time(version.applied_at) : ' · 基线'), 'muted');
+          const summary = element('span');
+          summary.append(element('strong', name + (version.active ? ' · 生效' : ' · 历史')), caption);
+          if (version.feedback_id) summary.append(element('small', '反馈来源 ' + version.feedback_id, 'muted'));
+          row.append(summary, currentVersion ? element('span', '正在查看', 'muted') : button('查看版本', () => ruleDetail(version)));
+          list.append(row);
+        }
+        target.append(element('h3', '规则版本记录'), list);
+      }
+    });
+  } catch (error) { show(target => errorView(target, error, { retry: () => ruleDetail(rule), missingTitle: '规则版本不存在' })); }
+}
+
 async function rulesPage() {
-  const published = ruleTab === 'published';
+  const published = !operator || ruleTab === 'published';
   const deleted = ruleTab === 'deleted';
   $('published-tab').setAttribute('aria-pressed', String(published));
   $('draft-tab').setAttribute('aria-pressed', String(ruleTab === 'draft'));
   $('deleted-tab').setAttribute('aria-pressed', String(deleted));
-  const q = $('rule-filter').value.trim().toLowerCase();
-  await panel('rules-data', () => published ? api('/api/rules') : api(`/api/drafts?${qs({ q, deleted: deleted ? 1 : 0 })}`), (entries) => {
+  const q = $('rule-filter').value.trim();
+  $('memory-count').textContent = '';
+  await panel('rules-data', () => published ? api('/api/memory?' + qs({ q })) : api('/api/drafts?' + qs({ q, deleted: deleted ? 1 : 0 })), (entries) => {
+    $('memory-count').textContent = entries.length + ' 条';
     if (published) {
-      table($('rules-data'), ['规则 ID', '规则版本', '产物版本', 'SHA-256', '详情'], entries.filter((rule) => `${rule.rule_id} ${rule.rule_version}`.toLowerCase().includes(q)).map((rule) => [
-        rule.rule_id, rule.rule_version, element('span', rule.artifact_version, 'mono'), element('span', short(rule.sha256), 'mono'),
-        button('查看原文', () => ruleDetail(rule)),
-    ]), q ? { title: '没有匹配的规则产物', actions: [{ label: '清除筛选', run: () => resetFilters(['rule-filter'], rulesPage) }] }
-      : { title: '暂无规则产物', detail: '请先构建规则包。' });
+      const target = $('rules-data');
+      if (!entries.length) {
+        stateView(target, 'empty', q ? { title: '没有匹配的规则', actions: [{ label: '清除搜索', run: () => resetFilters(['rule-filter'], rulesPage) }] }
+          : { title: '暂无生效规则', detail: '规则工作区加载后，Pi 可在此查询规则。' });
+        return;
+      }
+      const list = element('ul', '', 'memory-list');
+      for (const rule of entries) {
+        const row = element('li');
+        const link = button('', () => ruleDetail(rule), 'memory-rule');
+        const catalog = element('span');
+        catalog.append(element('strong', rule.title), element('small', rule.rule_id + ' · 版本 ' + rule.rule_version, 'muted'));
+        link.append(catalog, element('span', '查看原文 ›', 'memory-open'));
+        row.append(link);
+        list.append(row);
+      }
+      target.replaceChildren(list);
     } else {
       table($('rules-data'), ['规则编号', '标题', '状态', '更新时间', '管理'], entries.map((entry) => [
-        entry.rule_code, entry.title, deleted ? '已删除' : pill(entry.status), time(entry.updated_at), deleted ? button('恢复', async (event) => {
+        entry.rule_code, entry.title, deleted ? '已删除' : pill(entry.status), time(entry.updated_at), deleted ? draftTrashActions(entry, async (event) => {
           const control = event.currentTarget;
           control.disabled = true;
           try {
@@ -1189,13 +1277,14 @@ $('refresh').addEventListener('click', async () => {
 });
 function navigate(event) {
   if (document.body.classList.contains('locked')) return;
-  const [requested, query] = location.hash.slice(1).split('?');
+  const [route, query] = location.hash.slice(1).split('?');
+  const requested = route === 'memory' ? 'rules' : route;
   const params = new URLSearchParams(query);
   const previousPage = page;
   const previousArea = area;
   const focus = document.activeElement;
   const wantsSettings = requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings';
-  const wantsOperations = operationsPages.has(requested) || wantsSettings || params.get('area') === 'operations';
+  const wantsOperations = (operationsPages.has(requested) && (route !== 'memory' || operator)) || wantsSettings || params.get('area') === 'operations';
   page = requested === 'settings' ? 'profile' : !requested ? operator ? 'audit' : 'chat' : views.has(requested) ? requested : 'not-found';
   if (!operator && wantsOperations) {
     page = wantsSettings ? 'profile' : 'chat';
@@ -1226,7 +1315,7 @@ function navigate(event) {
   for (const view of views) $('view-' + view).hidden = view !== page;
   for (const link of document.querySelectorAll('.sidebar nav a')) {
     const group = link.closest('details');
-    if (link.hash.split('?')[0] === '#' + page && !group.hidden) {
+    if ((link.hash.split('?')[0] === '#' + page || page === 'rules' && link.hash === '#memory') && !group.hidden) {
       link.setAttribute('aria-current', 'page');
       if (event && (previousPage !== page || previousArea !== area)) group.open = true;
     }
@@ -1271,6 +1360,7 @@ if (location.pathname === '/' && !location.hash) {
     document.body.dataset.role = user.role;
     $('employee-chat-nav').hidden = operator;
     $('employee-supplier-nav').hidden = operator;
+    $('employee-memory-nav').hidden = operator;
     if (!operator) $('employee-chat-nav').closest('.nav-items').querySelector('a[href="#analysis"]').hidden = true;
     if (!operator) document.querySelector('.topbar .brand').href = '#chat';
     $('area-switch').hidden = !operator;

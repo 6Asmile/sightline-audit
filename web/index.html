@@ -114,6 +114,7 @@
           <a href="#audit"><b aria-hidden="true" data-icon="audit"></b><span>商品审核</span></a>
           <a href="#analysis"><b aria-hidden="true" data-icon="analysis"></b><span>规则问答</span></a>
           <a id="employee-supplier-nav" href="#supplier" hidden><b data-icon="rules" aria-hidden="true"></b><span>供应商补证</span></a>
+          <a href="#memory" id="employee-memory-nav" hidden><b aria-hidden="true" data-icon="rules"></b><span>项目记忆</span></a>
           <a href="#history"><b aria-hidden="true" data-icon="history"></b><span>我的记录</span></a>
         </div>
       </details>
@@ -122,7 +123,7 @@
         <div class="nav-items">
           <a href="#overview"><b aria-hidden="true" data-icon="overview"></b><span>运行概览</span></a>
           <a href="#audit?area=operations"><b aria-hidden="true" data-icon="audit"></b><span>审核与预检</span></a>
-          <a href="#rules"><b aria-hidden="true" data-icon="rules"></b><span>规则管理</span></a>
+          <a href="#memory"><b aria-hidden="true" data-icon="rules"></b><span>项目记忆</span></a>
           <a href="#employees"><b aria-hidden="true" data-icon="employees"></b><span>员工管理</span></a>
         </div>
       </details>
@@ -162,7 +163,7 @@
           <h2>审核工具</h2>
           <nav aria-label="审核入口">
             <a href="#audit" title="商品审核" aria-label="商品审核"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>商品审核</strong><small>选单元、查看源材料</small></span></a>
-            <a href="#analysis" title="规则问答" aria-label="规则问答"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>规则问答</strong><small>核对规则和取证要求</small></span></a>
+            <a href="#memory" title="项目记忆" aria-label="项目记忆"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>项目记忆</strong><small>查找规则和历史版本</small></span></a>
             <a href="#supplier" title="供应商补证" aria-label="供应商补证"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>供应商补证</strong><small>开具补件单，核对回件</small></span></a>
             <a href="#history" title="我的记录" aria-label="我的记录"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span><strong>我的记录</strong><small>追溯审核结论</small></span></a>
           </nav>
@@ -180,11 +181,11 @@
           <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
           <div class="chat-empty" id="chat-empty" hidden>
             <h2>想从哪一步开始？</h2>
-            <p class="chat-empty-help">有审核单元就先找材料。有自己的文件，可以直接添加。</p>
+            <p class="chat-empty-help">拖入商品材料包，告诉我商品信息和审核要求。我可以按规则审核、发起补件并用回件复核。</p>
             <div class="chat-starters" aria-label="开始对话">
-              <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>选择审核单元</strong><small>查看源材料再开始审核</small></span><b aria-hidden="true">↗</b></a>
+              <button type="button" data-chat-start="我想审核一件商品，请帮我匹配规则，并告诉我需要申报哪些字段和上传哪些材料。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>开始商品审核</strong><small>在会话里匹配规则和材料</small></span><b aria-hidden="true">↗</b></button>
               <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查取证要求</strong><small>从一条问题开始</small></span><b aria-hidden="true">↗</b></button>
-              <button type="button" id="chat-start-upload"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>添加商品材料</strong><small>从图片或证明文件开始</small></span><b aria-hidden="true">↗</b></button>
+              <button type="button" id="chat-start-upload"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>添加商品材料</strong><small>支持图片、PDF、表格和压缩包</small></span><b aria-hidden="true">↗</b></button>
             </div>
             <a class="photo-credit chat-photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">摄影 · Ron Lach / Pexels</a>
           </div>
@@ -195,12 +196,18 @@
           <div id="chat-feedback" class="chat-feedback" role="status" hidden></div>
           <div class="chat-input-shell">
             <form id="chat-compose" class="chat-composer">
-              <input id="chat-file" type="file" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.md,.csv,.json" hidden>
+              <input id="chat-file" type="file" multiple accept=".png,.webp,.bmp,.jpg,.jpeg,.pdf,.docx,.xlsx,.txt,.md,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.tbz2,.xz,.txz" hidden>
+              <input id="chat-folder" type="file" multiple webkitdirectory hidden>
+              <div id="chat-add-menu" class="chat-add-menu" popover aria-label="添加到会话">
+                <button type="button" data-pick="chat-file"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>文件或压缩包<small>图片、文档和商品材料包</small></span></button>
+                <button type="button" data-pick="chat-folder"><i class="chat-icon" data-glyph="folder" aria-hidden="true"></i><span>商品文件夹<small>一起添加目录中的材料</small></span></button>
+                <button type="button" data-insert="请查看我最近的审核记录，列出需要补件的商品。"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>引用审核记录</span></button>
+              </div>
               <div id="chat-files" class="chat-files" hidden></div>
               <label for="chat-prompt" class="sr-only">输入消息</label>
-              <textarea id="chat-prompt" rows="2" maxlength="12000" placeholder="输入问题，或将材料拖到这里"></textarea>
+              <textarea id="chat-prompt" rows="1" maxlength="12000" placeholder="描述商品和审核要求，或拖入材料包…"></textarea>
               <div class="chat-compose-bar">
-                <button type="button" id="chat-attach" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
+                <button type="button" id="chat-attach" popovertarget="chat-add-menu" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
                 <label class="sr-only" for="chat-model">模型</label>
                 <select id="chat-model"><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
                 <label class="sr-only" for="chat-mode">工具授权</label>
@@ -337,8 +344,25 @@
     </section>
 
     <section id="view-rules" class="view" hidden>
-      <div class="page-heading"><div><h1>规则管理</h1></div><button id="new-draft" class="button primary" type="button" disabled>新建草稿</button></div>
-      <section class="surface"><div class="surface-heading"><div class="segmented" aria-label="规则类别"><button id="published-tab" type="button" aria-pressed="true">规则产物</button><button id="draft-tab" type="button" aria-pressed="false">规则草稿</button><button id="deleted-tab" type="button" aria-pressed="false">已删除</button></div><input id="rule-filter" type="search" placeholder="搜索规则" aria-label="搜索规则"></div><div id="rules-data"></div></section>
+      <div class="page-heading memory-heading">
+        <div><h1>项目记忆</h1><p>查看 Pi 审核时使用的规则、原文和版本记录。</p></div>
+        <div class="actions" data-operator hidden>
+          <a class="button" href="#releases">版本与评估</a>
+          <button id="new-draft" class="button primary" type="button" disabled>新建规则草稿</button>
+        </div>
+      </div>
+      <section class="surface">
+        <div class="surface-heading memory-toolbar">
+          <div class="segmented" aria-label="规则状态" data-operator hidden>
+            <button id="published-tab" type="button" aria-pressed="true">生效规则</button>
+            <button id="draft-tab" type="button" aria-pressed="false">更新草稿</button>
+            <button id="deleted-tab" type="button" aria-pressed="false">已删除</button>
+          </div>
+          <input id="rule-filter" type="search" maxlength="128" placeholder="搜索编号、标题或规则原文" aria-label="搜索规则">
+          <output id="memory-count" aria-live="polite"></output>
+        </div>
+        <div id="rules-data"></div>
+      </section>
     </section>
 
     <section id="view-supplier" class="view" hidden>

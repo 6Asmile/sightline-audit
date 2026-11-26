@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID, scryptSync } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Pool } from 'pg';
-import { build } from '../src/artifacts.ts';
+import { build, loadArtifacts } from '../src/artifacts.ts';
 import { packagePath } from '../src/protocol.ts';
 import { config } from '../src/config.ts';
 import { ChatStore } from '../src/chat-store.ts';
@@ -28,6 +29,7 @@ test('employee conversations preserve history, branches, private uploads, and en
   let fileId = '';
   let supplierArgs: Record<string,unknown> = {};
   let supplierId = '';
+  let requested: { name: string; arguments: Record<string, unknown> } | undefined;
   const fixture = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -38,13 +40,18 @@ test('employee conversations preserve history, branches, private uploads, and en
     const local = JSON.stringify(last?.content).includes('查找夹具');
     const openCase = JSON.stringify(last?.content).includes('开补证夹具');
     const readCase = JSON.stringify(last?.content).includes('回查补证夹具');
-    const needsTool = openCase || readCase || local || JSON.stringify(last?.content).includes('读取夹具');
+    const scripted = requested && JSON.stringify(last?.content).includes("业务链夹具") ? requested : undefined;
+    const needsTool = scripted || openCase || readCase || local || JSON.stringify(last?.content).includes('读取夹具');
+    const visualText = Array.isArray(last?.content) ? last.content.find((part: {type:string;text?:string}) => part.type === 'text' && part.text?.includes('任务数据：'))?.text : undefined;
+    const sourceId = visualText && /"material_id":"([^"]+)"/.exec(visualText)?.[1];
+    const verdict = sourceId ? JSON.stringify({label:'pass',applicability:'applicable',reason_code:'verified',reason:'测试网关确认包装主视图。',
+      evidence:[{material_id:sourceId,page_index:1,fact:'测试图可定位'}]}) : undefined;
     const delta = needsTool && !foundTool
       ? { tool_calls: [{ index: 0, id: 'tool_fixture', type: 'function', function: {
-        name: openCase ? 'open_supplier_case' : readCase ? 'read_supplier_case' : local ? 'find_audit_units' : 'read_chat_attachment',
-        arguments: JSON.stringify(openCase ? supplierArgs : readCase ? {id:supplierId} : local ? { query: '' } : { id: fileId }),
+        name: scripted ? scripted.name : openCase ? 'open_supplier_case' : readCase ? 'read_supplier_case' : local ? 'find_audit_units' : 'read_chat_attachment',
+        arguments: JSON.stringify(scripted ? scripted.arguments : openCase ? supplierArgs : readCase ? {id:supplierId} : local ? { query: '' } : { id: fileId }),
       } }] }
-      : { content: foundTool && JSON.stringify(last?.content).includes('fixture private material') ? '已读取夹具材料' : '对话夹具回复' };
+      : { content: verdict ?? (foundTool && JSON.stringify(last?.content).includes('fixture private material') ? '已读取夹具材料' : '对话夹具回复') };
     const common = { id: 'chat-fixture', object: 'chat.completion.chunk', created: 1, model: payload.model };
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(`data: ${JSON.stringify({ ...common, choices: [{ index: 0, delta: { role: 'assistant', ...delta },
@@ -65,6 +72,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     cfg.model.key = 'chat-test-key';
     cfg.chatModels.rule = 'chat-rule-fixture';
     cfg.model.compatibleUrl = `http://127.0.0.1:${address.port}/v1`;
+    cfg.model.nativeUrl = cfg.model.compatibleUrl;
     const legacyRecord = (username: string, password: string) => {
       const salt = randomUUID();
       return JSON.stringify({ username, display_name: username, salt, verifier: scryptSync(password, salt, 64).toString('hex') });
@@ -84,7 +92,13 @@ test('employee conversations preserve history, branches, private uploads, and en
         rule_version: '3.0', review_date: '2026-06-15', metadata: {}, materials: [] }, identity.username);
     } finally { await Promise.all([legacyChat.close(), legacyRuns.close()]); }
     const artifacts = join(root,'artifacts');
-    await build(cfg,packagePath(cfg,'01_规则包','基础规则版本.jsonl'),packagePath(cfg,'04_最小对接样例','config.json'),artifacts);
+    const basic = await readFile(packagePath(cfg,'01_规则包','基础规则版本.jsonl'),'utf8');
+    const advanced = await readFile(packagePath(cfg,'01_规则包','进阶规则60条.jsonl'),'utf8');
+    const photo = advanced.trim().split(/\r?\n/).find(line => JSON.parse(line).rule_id === 'R001');
+    assert.ok(photo);
+    const sourceRules = join(root,'chat-rules.jsonl');
+    await writeFile(sourceRules,basic.trimEnd()+'\n'+photo+'\n');
+    await build(cfg,sourceRules,packagePath(cfg,'04_最小对接样例','config.json'),artifacts);
     const input = packagePath(cfg,'03_公开开发集','inputs','audit_inputs.jsonl');
     const boot = () => startWorkbench(cfg, { port: 0, artifacts, input, captchaCode: testCaptcha });
     app = await boot();
@@ -125,6 +139,8 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(adminHistory.status, 200);
     assert.equal((await adminHistory.json())[0].run_id, legacyAdminRun);
     assert.equal(await readFile(ownerPath, 'utf8'), ownerRecord);
+    assert.equal((await call('/api/drafts')).status,403);
+    assert.ok((await value('/api/memory?q=R001@3.0')).some((rule: {rule_id:string}) => rule.rule_id === 'R001'));
     const conversation = await value('/api/chat', {});
     const route = '/api/chat/' + conversation.id;
     assert.equal((await call(route, undefined, { cookie: other })).status, 404);
@@ -246,6 +262,63 @@ test('employee conversations preserve history, branches, private uploads, and en
     const caseDetail = await value('/api/chat/'+supplierId);
     assert.equal(caseDetail.turns.length,5);
     assert.equal(caseDetail.turns[1].files[0].id,record.receipt.id);
+
+    const packed = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c',
+      "import io,zipfile,sys; b=io.BytesIO(); z=zipfile.ZipFile(b,'w'); z.writestr('pack/label.png',sys.stdin.buffer.read()); z.writestr('fields.tsv','sku\\tA17'); z.writestr('other.bin','skip'); z.close(); sys.stdout.buffer.write(b.getvalue())"], {input:pixel});
+    assert.equal(packed.status,0);
+    const imported = await fetch(app.url + route + '/upload?name=sample.zip', {method:'POST', headers:{cookie},body:packed.stdout});
+    assert.equal(imported.status,201);
+    const batch = await imported.json();
+    assert.equal(batch.members.length,2);
+    assert.deepEqual(batch.skipped,['other.bin']);
+    const label = batch.members[0];
+    async function invoke(name: string, args: Record<string,unknown>, attachments: string[] = []) {
+      requested = {name,arguments:args};
+      await send('业务链夹具','full','vision',attachments);
+      const turn = (await done()).turns.at(-1);
+      assert.equal(turn.state,'completed');
+      assert.ok(turn.steps.some((s: {tool:string}) => s.tool === name));
+      return turn;
+    }
+    await invoke('find_audit_rules',{query:unit.rule_id});
+    const firstRun = await invoke('audit_uploaded_product',{rule:unit.rule_id,version:unit.rule_version,
+      artifact:taskDetails.version,metadata:{},files:[{id:label.id,role:'package_photos'}]}, [label.id]);
+    const resultOf = (turn: any) => JSON.parse(turn.steps.find((s: {kind:string}) => s.kind==='audit_result').detail);
+    const original = resultOf(firstRun);
+    assert.equal(original.label,'ambiguous'); // missing declared applicability fields
+    const evidenceUrl = '/api/material?' + new URLSearchParams({unit:original.id,id:label.id,page:'1'});
+    assert.deepEqual(Buffer.from(await (await call(evidenceUrl)).arrayBuffer()),pixel);
+    assert.equal((await call(evidenceUrl,undefined,{cookie:other})).status,404);
+    const ticketTurn = await invoke('open_supplier_case',{...supplierArgs,unit:original.id,material:label.id,page:1});
+    const privateTicket = ticketTurn.steps.find((s:{kind:string})=>s.kind==='supplier_case').detail;
+    await invoke('register_supplier_receipt',{case_id:privateTicket,file:imageFile.id},[imageFile.id]);
+    const registered = await value(inbox+'/'+privateTicket);
+    assert.equal(registered.state,'review');
+    const checked = resultOf(await invoke('recheck_supplier_receipt',{case_id:privateTicket}));
+    assert.notEqual(checked.id,original.id);
+    assert.equal((await call('/api/material?'+new URLSearchParams({unit:checked.id,id:registered.receipt.id,page:'1'}))).status,200);
+    assert.equal((await call('/api/material?'+new URLSearchParams({unit:checked.id,id:label.id,page:'1'}))).status,404);
+    await invoke('review_supplier_receipt',{case_id:privateTicket,accept:true,run_id:checked.run_id,note:'尝试结单'});
+    assert.equal((await value(inbox+'/'+privateTicket)).state,'review');
+    await invoke('review_supplier_receipt',{case_id:privateTicket,accept:false,note:'请补充商品申报字段'});
+    assert.equal((await value(inbox+'/'+privateTicket)).state,'waiting');
+    await invoke('read_audit_records',{run_id:original.run_id});
+    const photoRule = loadArtifacts(artifacts).resolve('R001','3.0').entry;
+    const photoPolicy = {version:photoRule.artifact_version};
+    const audited = resultOf(await invoke('audit_uploaded_product',{rule:photoRule.rule_id,version:photoRule.rule_version,
+      artifact:photoPolicy.version,metadata:{},files:[{id:label.id,role:'package_photos'}]},[label.id]));
+    assert.equal(audited.label,'pass',JSON.stringify(audited));
+    assert.equal(audited.evidence[0].material_id,label.id);
+    const opened = await invoke('open_supplier_case',{...supplierArgs,unit:audited.id,artifact_version:photoPolicy.version,material:label.id,page:1});
+    const newCase = opened.steps.find((s:{kind:string})=>s.kind==='supplier_case').detail;
+    await invoke('register_supplier_receipt',{case_id:newCase,file:imageFile.id},[imageFile.id]);
+    const latest = resultOf(await invoke('recheck_supplier_receipt',{case_id:newCase}));
+    assert.equal(latest.label,'pass',JSON.stringify(latest));
+    assert.notEqual(latest.evidence[0].material_id,label.id);
+    await invoke('review_supplier_receipt',{case_id:newCase,accept:true,run_id:latest.run_id,note:'已确认回件证据'});
+    const closed = await value(inbox+'/'+newCase);
+    assert.equal(closed.state,'closed');
+    assert.ok(closed.review_note.includes(latest.run_id));
   } finally {
     if (app) { app.close(); await app.closed; }
     fixture.closeAllConnections();

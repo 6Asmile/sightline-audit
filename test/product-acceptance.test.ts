@@ -124,6 +124,25 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
     app = await boot();
     const { invite } = await new WorkbenchAuth(cfg.data, '').issueOperatorInvite(identity.username);
     await get('/api/auth/register', { ...identity, invite }, 'POST', 201);
+    const initialMemory = await get('/api/memory?q=R060@3.0');
+    assert.equal(initialMemory.length, 1);
+    assert.equal(initialMemory[0].rule_id, 'R060');
+    const originalMemoryVersion = initialMemory[0].artifact_version;
+    const memoryDraft = { rule_code:'R060', title:'复核标签边界', body:'保留完整包装原页。', status:'draft',
+      source:{version:'3.0', artifact:originalMemoryVersion} };
+    const createdDraft = await get('/api/drafts', memoryDraft, 'POST', 201);
+    const draftUrl = '/api/drafts/' + createdDraft.id;
+    assert.equal(createdDraft.source.artifact, originalMemoryVersion);
+    await get(draftUrl, { ...memoryDraft, body:'保留原页和面标识。', revision:1 }, 'PATCH');
+    await get(draftUrl, { ...memoryDraft, revision:1 }, 'PATCH', 409);
+    const draftMatches = await get('/api/drafts?q=' + encodeURIComponent('面标识'));
+    assert.equal(draftMatches[0].id, createdDraft.id);
+    await get(draftUrl, { revision:2 }, 'DELETE');
+    assert.equal((await get('/api/drafts?deleted=1'))[0].id, createdDraft.id);
+    await get(draftUrl + '/restore', { revision:3 });
+    const versionsOfDraft = await get(draftUrl + '/history');
+    assert.deepEqual(versionsOfDraft.map((row: {revision:number}) => row.revision), [4,3,2,1]);
+    assert.equal(versionsOfDraft[3].body, memoryDraft.body);
     await step('P-TASK-01', '全量导入', async () => {
       assert.equal((await get('/api/workflow/import', {})).imported, 60);
       const list = await rows();
@@ -271,6 +290,12 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.equal(report.comparison.gate.promotion_eligible, true);
       assert.ok(report.comparison.fixed_ids.includes(unit.audit_unit_id));
       assert.equal((await get('/api/releases/active', { id: candidate.id }, 'PATCH')).digest, candidate.digest);
+      const memory = await get('/api/memory/history?rule=R060');
+      assert.equal(memory[0].release, candidate.id);
+      assert.equal(memory[0].active, true);
+      assert.equal(memory.find((row: {artifact_version:string}) => row.artifact_version === originalMemoryVersion).active, false);
+      const updated = await get('/api/memory?q=R060@3.0');
+      assert.equal(updated[0].artifact_version, memory[0].artifact_version);
       promoted = await infer();
       assert.deepEqual(promoted.trace.policy_checks, ['threshold_gap']);
       assert.equal(promoted.trace.artifact_sha256, candidate.changes[0].after_sha256);
@@ -298,6 +323,9 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
     });
     await step('P-TASK-14', '回滚后真实调用基线执行器与摘要', async () => {
       assert.equal((await get('/api/releases/active', { id: 'baseline' }, 'PATCH')).digest, base.digest);
+      const memory = await get('/api/memory/history?rule=R060');
+      assert.equal(memory[0].artifact_version, originalMemoryVersion);
+      assert.equal(memory.find((row: {release:string}) => row.release === candidate.id).active, false);
       const restored = await infer();
       assert.equal(restored.trace.artifact_sha256, original.trace.artifact_sha256);
       assert.equal(restored.prediction.artifact_version, original.prediction.artifact_version);

@@ -16,6 +16,7 @@ export type RunEvent = {
 };
 
 type RunOptions = {
+  maxTurns?: number;
   role: ChatRole;
   modelId?: string;
   system: string;
@@ -87,7 +88,7 @@ export async function runAgent(cfg: Config, options: RunOptions) {
       options.onText?.(event.message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n'));
     }
     if (event.type === 'turn_start') {
-      if (++turns > 4) {
+      if (++turns > (options.maxTurns ?? 4)) {
         turnLimit = true;
         abort();
       } else if (!signal.aborted) emit({ type: 'model_start' });
@@ -126,7 +127,7 @@ export async function runAgent(cfg: Config, options: RunOptions) {
   } catch (error) {
     const failure = options.signal?.aborted ? new AuditError('cancelled', '运行已取消')
       : deadline.aborted ? new AuditError('model_timeout', '模型运行超时')
-        : turnLimit ? new AuditError('agent_turn_limit', '工具循环超过四轮')
+        : turnLimit ? new AuditError('agent_turn_limit', '工具调用达到本轮上限，请继续会话。')
           : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败');
     emit({ type: 'failure', code: failure.code });
     throw failure;
