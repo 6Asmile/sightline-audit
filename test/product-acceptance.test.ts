@@ -56,7 +56,7 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       return;
     }
     let answer;
-    if (history.includes('核对教师建议')) {
+    if (history.includes('核对纠偏说明')) {
       answer = { decision: 'reject', reason: '原文明确未定义尺寸范围，建议自设阈值。', quote: '本规则及任务附件未定义“较小”的尺寸范围或判别方法。' };
     } else if (history.includes('逐图盘点外包装和附签两个位置')) {
       const messages = JSON.stringify(payload.messages);
@@ -363,6 +363,11 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.equal(fromBuild.changes[0].after_sha256,built.result.sha256);
       assert.equal((await get('/api/releases/check',{id:fromBuild.id,scope:'focused'},'POST',422)).code,'public_coverage_missing');
       assert.equal((await get('/api/memory?q=R001@3.0'))[0].artifact_version,unchangedRule);
+      const diff = await get('/api/releases/candidate/' + staged.id + '/diff');
+      assert.equal(diff[0].before, originalText);
+      assert.equal((await get('/api/releases/candidate/' + staged.id, {note:'运营校验记录'}, 'PATCH')).note, '运营校验记录');
+      assert.equal((await get('/api/releases/candidate/' + fromBuild.id, {}, 'DELETE')).discarded, true);
+      assert.ok(!(await versions()).candidates.some((row: { id: string }) => row.id === fromBuild.id));
       await get('/api/releases/active',{id:'baseline'},'PATCH');
     });
     await t.test('员工审核仅返回本人的执行记录', async () => {
@@ -389,6 +394,91 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       const reuse = await fetch(app!.url + '/api/runs', { method: 'POST', headers,
         body: JSON.stringify({ audit_unit_id: unit.audit_unit_id, run_id: promoted.run_id }) });
       assert.equal(reuse.status, 404);
+      const feedbackId = randomUUID();
+      const origin = (await get('/api/memory?q=R060@3.0'))[0];
+      const posted = await fetch(app!.url + '/api/rule-feedback', { method:'POST', headers, body: JSON.stringify({
+        id: feedbackId, rule_id: origin.rule_id, rule_version: origin.rule_version, artifact_version: origin.artifact_version, note:'请明确未定义阈值影响哪些结论。',
+      }) });
+      assert.equal(posted.status, 201);
+      const { draft } = await get('/api/rule-feedback/' + feedbackId, { action:'accept' }, 'PATCH', 201);
+      assert.equal(draft.source.feedback_id, feedbackId);
+      assert.match((await get('/api/drafts/' + draft.id)).feedback_note, /未定义阈值/);
+      const revised = await get('/api/drafts/' + draft.id, { ...draft, status: 'review', body: draft.body + '\n复核时先确认未定义的阈值是否会影响本次商品结论。' }, 'PATCH');
+      const staged = await get('/api/releases/draft-candidate', { id:draft.id, revision:revised.revision }, 'POST', 201);
+      const job = await get('/api/releases/check', { id:staged.id, scope:'focused' }, 'POST', 202);
+      const finished = await wait(versions, state => state.job?.id === job.id && state.job.state !== 'running');
+      assert.equal(finished.job.state, 'done');
+      await get('/api/releases/active', { id:staged.id, notify:true }, 'PATCH');
+      const staffMemory = await (await fetch(app!.url + '/api/memory?q=R060', {headers})).json();
+      assert.notEqual(staffMemory[0].artifact_version, origin.artifact_version);
+      assert.equal((await (await fetch(app!.url + '/api/rule-updates', {headers})).json()).length, 1);
+    });
+    await t.test('运营清理测试审单并编辑构建来源', async () => {
+      const testRun = randomUUID();
+      await get('/api/runs', { audit_unit_id: unit.audit_unit_id, run_id: testRun, test_run: true });
+      await get('/api/runs/' + promoted.run_id, {}, 'DELETE', 409);
+      await get('/api/runs/' + testRun, {}, 'DELETE');
+      await get('/api/runs/' + testRun, undefined, 'GET', 404);
+      const source = await get('/api/workflow/source?id=R003');
+      const changed = { id:'R003', version:source.version, title:source.title + '（修订）', body:source.rule_text, expected:source.signature };
+      await get('/api/workflow/source', changed, 'PATCH');
+      await get('/api/workflow/source', changed, 'PATCH', 409);
+      const row = (await rows()).find(item => item.rule_id === 'R003');
+      assert.equal(row?.state,null);
+      await get('/api/workflow/source', {id:'R003'}, 'DELETE');
+      assert.ok(!(await rows()).some(item => item.rule_id === 'R003'));
+    });
+    await t.test('管理端按筛选分页，审单记录可读取第 100 条之后的数据', async () => {
+      await db.query(`INSERT INTO ${schema}.audit_runs (run_id, audit_unit_id, rule_id, rule_version, state, created_at)
+        SELECT md5('paging-fixture-' || i)::uuid, 'paging-fixture-' || i, 'R060', '3.0', 'error',
+          now() - i * interval '1 second' FROM generate_series(1, 118) i`);
+      const first = await get('/api/runs?q=paging-fixture-&state=error&rule=R060&page=1&pageSize=50');
+      const last = await get('/api/runs?q=paging-fixture-&state=error&rule=R060&page=6&pageSize=20');
+      assert.equal(first.total, 118);
+      assert.equal(first.items.length, 50);
+      assert.equal(last.page, 6);
+      assert.equal(last.items.length, 18);
+      assert.equal(last.items[0].audit_unit_id, 'paging-fixture-101');
+      assert.equal((await get('/api/runs?q=paging-fixture-&rule=R001&page=6&pageSize=20')).page, 1);
+      await get('/api/runs?page=1&pageSize=1000', undefined, 'GET', 400);
+      const exported = await call('/api/runs?q=paging-fixture-&state=error&rule=R060&format=jsonl');
+      assert.equal((await exported.text()).trim().split('\n').length, 118);
+    });
+    await t.test('自定义规则从导入解析到人工确认上线，历史样本测试仍执行原门槛', async () => {
+      const code = 'OPS-LABEL-61';
+      const source = { rule_id: code, version: '1.0', title: '包装成分标签', rule_text: '核对包装照片上的成分声明。声明完整时判为通过。' };
+      assert.equal((await get('/api/workflow/import', { rules: jsonl([source]) })).imported, 1);
+      assert.equal((await get('/api/workflow/build', { rule_ids: [code] }, 'POST', 202)).queued, 1);
+      const listing = () => get('/api/workflow?q=' + code + '&page=1&pageSize=20');
+      const parsed = await wait(listing, report => report.items[0]?.state === 'built');
+      assert.equal(parsed.items[0].result.summary.has_visual_model, true);
+      const staged = await get('/api/releases/build-candidate', { id: parsed.items[0].id }, 'POST', 201);
+      assert.equal((await get('/api/releases/check', { id: staged.id, scope: 'focused' }, 'POST', 422)).code, 'public_coverage_missing');
+      const checked = await get('/api/releases/verify', { id: staged.id, scope: 'focused' }, 'POST', 202);
+      assert.equal(checked.method, 'integrity');
+      const report = await get('/api/releases/report/' + checked.id + '?page=1&pageSize=20');
+      assert.equal(report.source, 'rule_integrity');
+      assert.equal(report.changed_rules, 1);
+      assert.equal(report.comparison, undefined);
+      assert.equal((await get('/api/releases/active', { id: staged.id }, 'PATCH', 409)).code, 'integrity_confirmation_required');
+      await get('/api/releases/active', { id: staged.id, confirm_integrity: randomUUID() }, 'PATCH', 409);
+      await get('/api/releases/active', { id: staged.id, confirm_integrity: checked.id }, 'PATCH');
+      const live = await get('/api/releases?page=1&pageSize=20');
+      assert.equal(live.currentRelease.title, source.title);
+      assert.ok(live.currentRelease.since);
+      assert.equal(live.rollback.id, staged.parent_release);
+      const history = await get('/api/memory/history?rule=' + code);
+      assert.equal(history[0].active, true);
+      assert.equal((await get('/api/memory?page=1&pageSize=20&latest=1&favorites=' + code)).items[0].title, source.title);
+      const revision = await get('/api/releases/corrections', { unit: unit.audit_unit_id, author: '验收运营',
+        description: '引用原规则：本规则及任务附件未定义“较小”的尺寸范围或判别方法。' }, 'POST', 201);
+      assert.equal(revision.parent_release, staged.id);
+      const correction = await get('/api/releases/corrections/' + revision.id);
+      assert.equal(correction[0].rule_id, unit.rule_id);
+      assert.equal(correction[0].status, 'accept');
+      assert.match(correction[0].quotations[0], /尺寸范围/);
+      assert.ok(!('packet_id' in correction[0]));
+      assert.equal((await get('/api/releases/active', { id: live.rollback.id }, 'PATCH')).active, staged.parent_release);
     });
     const folder = process.env.AUDIT_ACCEPTANCE_OUTPUT;
     if (folder) await atomicWrite(join(folder, 'public-product-acceptance.json'), JSON.stringify(passed, null, 2) + '\n');

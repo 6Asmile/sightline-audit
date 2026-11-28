@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { captchaImage } from './captcha.ts';
 import { AuditError } from './config.ts';
+import { paginate, type PageRequest } from './pagination.ts';
 import { atomicWrite } from './protocol.ts';
 import { AuthSessions, digest, token as opaque, tokenFormat, type Identity, type Role } from './auth-sessions.ts';
 import { emailAddress, RecoveryCodes } from './auth-mail.ts';
@@ -15,7 +16,7 @@ const randomCode = () => String(randomInt(100_000)).padStart(5, '0');
 export const registrationPassword = { min: 8, max: 64 } as const;
 
 type Account = { username: string; display_name: string; salt: string; verifier: string; role?: Role; recovery_email?: string };
-type Access = { enabled: boolean; revision: string };
+type Access = { enabled: boolean; revision: string; deleted_at?: string };
 type StoredAccount = { account: Account; role: Role; file: string; dataKey: string; access?: Access };
 type Challenge = { hash: string; image: Buffer; expires: number };
 type Invite = { username: string; expires: number };
@@ -79,6 +80,7 @@ export class WorkbenchAuth {
   private readonly accountsDir: string;
   private readonly roleAccountsDir: string;
   private readonly accessDir: string;
+  private readonly presenceDir: string;
   private readonly operatorsDir: string;
   private readonly invitesDir: string;
   private readonly sessions: AuthSessions;
@@ -94,6 +96,7 @@ export class WorkbenchAuth {
     this.accountsDir = join(data, 'accounts');
     this.roleAccountsDir = join(data, 'accounts-by-role');
     this.accessDir = join(data, 'account-access');
+    this.presenceDir = join(data, 'account-presence');
     this.operatorsDir = join(data, 'account-operators');
     this.invitesDir = join(data, 'account-invites');
     this.sessions = new AuthSessions(cookieName);
@@ -334,6 +337,9 @@ export class WorkbenchAuth {
       throw new AuditError('invalid_credentials', '账号或密码不正确。');
     }
     if (found.access?.enabled === false) throw new AuditError('account_disabled', '账号已停用，请联系运营人员。');
+    if (role === 'employee') {
+      await atomicWrite(join(this.presenceDir, found.dataKey + '.json'), JSON.stringify(new Date().toISOString())).catch(() => {});
+    }
     return this.signIn(found, previous);
   }
 
@@ -348,7 +354,7 @@ export class WorkbenchAuth {
     });
   }
 
-  async staff(query: string) {
+  async staff(query: string, state: string | null, request?: PageRequest) {
     const directories = [this.accountsDir, join(this.roleAccountsDir, 'employee')];
     const entries = await Promise.all(directories.map(async (directory) => {
       try { return await readdir(directory, { withFileTypes: true }); }
@@ -361,13 +367,39 @@ export class WorkbenchAuth {
     const usernames = new Set(entries.flat().filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
       .map((entry) => entry.name.slice(0, -5)));
     const accounts = await Promise.all([...usernames].map((login) => this.find(login, 'employee')));
-    return accounts.flatMap((found) => found?.role === 'employee' &&
+    const selected = accounts.flatMap((found) => found?.role === 'employee' && !found.access?.deleted_at &&
       [found.account.username, found.account.display_name].some((value) => value.toLowerCase().includes(needle))
-      ? [staffProfile(found)] : []).sort((left, right) => left.username.localeCompare(right.username));
+      ? [found] : []).sort((left, right) => left.account.username.localeCompare(right.account.username));
+    const result = paginate(selected.filter(found => !state || staffProfile(found).enabled === (state === 'enabled')), request);
+    const rows = Array.isArray(result) ? result : result.items;
+    const profiles = await Promise.all(rows.map(async found => ({
+      ...staffProfile(found), dataKey: found.dataKey,
+      last_seen: await readJson<string>(join(this.presenceDir, found.dataKey + '.json')),
+    })));
+    return Array.isArray(result) ? profiles : { ...result, items: profiles };
   }
 
-  async updateStaff(login: unknown, enabled: unknown) {
-    if (typeof enabled !== 'boolean') throw new AuditError('bad_request', '请选择员工账号状态。');
+  async staffIdentity(login: unknown, includeDeleted = false) {
+    const found = await this.find(username(login), 'employee');
+    if (!found || !includeDeleted && found.access?.deleted_at) throw new AuditError('account_missing', '找不到该员工账号。');
+    return { ...staffProfile(found), dataKey: found.dataKey };
+  }
+
+  async createStaff(input: Record<string, unknown>) {
+    const login = username(input.username);
+    if (!usernamePattern.test(login)) throw new AuditError('bad_request', '账号须为 3 至 32 位字母、数字、点、短横线或下划线。');
+    const secret = newPassword(input.password, input.password_confirm);
+    return this.serialize('employee', login, async () => {
+      const duplicate = () => new AuditError('account_exists', '该员工账号已存在。');
+      if (await this.find(login, 'employee')) throw duplicate();
+      const account: Account = { username: login, display_name: displayName(input.display_name), ...await passwordFields(secret), role: 'employee' };
+      if (!await createAccount(this.accountFile('employee', login), account)) throw duplicate();
+      return staffProfile({ account, role: 'employee', file: this.accountFile('employee', login), dataKey: roleKey('employee', login) });
+    });
+  }
+
+  async updateStaff(login: unknown, enabled: unknown, input: Record<string, unknown> = {}, remove = false) {
+    if (enabled !== undefined && typeof enabled !== 'boolean') throw new AuditError('bad_request', '请选择员工账号状态。');
     const name = username(login);
     return this.serialize('employee', name, async () => {
       const found = await this.find(name, 'employee');
@@ -375,8 +407,18 @@ export class WorkbenchAuth {
         if (await this.find(name, 'operator')) throw new AuditError('operator_protected', '运营账号不能在员工管理中停用。');
         throw new AuditError('account_missing', '找不到该员工账号。');
       }
-      if (enabled !== (found.access?.enabled ?? true)) {
-        const access: Access = { enabled, revision: opaque() };
+      if (found.access?.deleted_at) throw new AuditError('account_missing', '找不到该员工账号。');
+      if (input.display_name !== undefined || input.password !== undefined) {
+        const patch = {
+          ...(input.display_name !== undefined && { display_name: displayName(input.display_name) }),
+          ...(input.password !== undefined && await passwordFields(newPassword(input.password, input.password_confirm))),
+        };
+        const account = { ...found.account, ...patch };
+        await atomicWrite(found.file, JSON.stringify(account));
+        found.account = account;
+      }
+      if (remove || typeof enabled === 'boolean' && enabled !== (found.access?.enabled ?? true)) {
+        const access: Access = { enabled: remove ? false : enabled as boolean, revision: opaque(), ...(remove && { deleted_at: new Date().toISOString() }) };
         await mkdir(this.accessDir, { recursive: true, mode: 0o700 });
         await atomicWrite(join(this.accessDir, `${found.dataKey}.json`), JSON.stringify(access));
         found.access = access;

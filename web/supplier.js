@@ -1,9 +1,19 @@
 import { updateMetricValue } from './motion.js';
-import { api, element, errorView, refreshSession, stateView } from './states.js';
+import { api, element, errorView, readableRuleReferences, refreshSession, ruleVersionLabel, stateView } from './states.js';
 
 const $ = (id) => document.getElementById(id);
 const root = '/api/chat/supplier';
-const states = { waiting: '待回件', review: '待复核', closed: '已结单' };
+const states = { waiting: '待重传', review: '待核验', closed: '已完成' };
+const issues = {
+  blurred: '文字模糊看不清', cropped: '画面被裁切不完整', mismatch: '无法对应到具体商品',
+  '字段不可读': '文字模糊看不清', '页面不完整': '画面被裁切不完整', '型号关联待确认': '无法对应到具体商品',
+};
+const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/bmp']);
+function statusBadge(state) {
+  const badge = element('span', states[state], 'case-state');
+  badge.dataset.caseState = state;
+  return badge;
+}
 const roles = {
   package_photos: '包装照片',
   product_photos: '商品照片',
@@ -26,14 +36,14 @@ function remark() {
   return input;
 }
 async function uploadReceipt(path, file, retry = true) {
-  if (file.size > 8 * 1024 * 1024) throw new Error('单个回件不能超过 8 MB。');
+  if (file.size > 8 * 1024 * 1024) throw new Error('单个文件不能超过 8 MB。');
   const res = await fetch(path, { method: 'POST', body: file, signal: AbortSignal.timeout(45000) });
   if (res.status === 401 && retry && (await refreshSession())) return uploadReceipt(path, file, false);
   const body = await res.json();
-  if (!res.ok) throw Object.assign(new Error(body.message || '回件上传失败。'), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(body.message || '新图上传失败。'), { status: res.status });
   return body;
 }
-export function installSupplier({ sourceImage, button, panel }) {
+export function installSupplier({ sourceImage, openEvidenceViewer, button, panel, notify }) {
   let visit = 0;
   let retryKey;
   let previousInput;
@@ -69,11 +79,11 @@ export function installSupplier({ sourceImage, button, panel }) {
       ruleCopy = element('p');
     rule.append(element('summary', '本次规则原文'), ruleCopy);
     const preview = element('div', '', 'supplier-preview');
-    const submit = element('button', '让 Agent 生成补件单', 'button primary');
+    const submit = element('button', '生成中英补拍话术', 'button primary');
     const sourceStatus = element('div');
     const find = element('input');
     find.type = 'search';
-    find.placeholder = '搜索规则或审核单元';
+    find.placeholder = '搜索规则或待审商品';
     let sources = [],
       request = 0,
       artifact = '';
@@ -102,7 +112,7 @@ export function installSupplier({ sourceImage, button, panel }) {
       ruleCopy.textContent = '';
       sourceStatus.replaceChildren();
       if (!unit.value) {
-        sourceStatus.textContent = '没有匹配的单元，请调整搜索。';
+        sourceStatus.textContent = '未找到匹配商品，请换个关键词。';
         return;
       }
       try {
@@ -122,7 +132,7 @@ export function installSupplier({ sourceImage, button, panel }) {
           (m) => m.material_id === params.get('material') && String(m.page_index) === params.get('page'),
         );
         if (index >= 0) material.selectedIndex = index;
-        if (!sources.length) sourceStatus.textContent = '该单元没有可引用的源页，请选择有材料的单元。';
+        if (!sources.length) sourceStatus.textContent = '该商品暂无关联原图，请先补充材料或切换其他商品。';
         paintSource();
       } catch (error) {
         if (seq === request && expected === visit) errorView(sourceStatus, error, { retry: load });
@@ -136,30 +146,30 @@ export function installSupplier({ sourceImage, button, panel }) {
       );
       options(
         unit,
-        available.map((t) => [t.rule_id + '@' + t.rule_version + ' · ' + t.audit_unit_id, t.audit_unit_id]),
+        available.map((t) => [ruleVersionLabel(t.rule_id, t.rule_version) + ' · ' + t.audit_unit_id, t.audit_unit_id]),
       );
       if (available.some((t) => t.audit_unit_id === params.get('unit'))) unit.value = params.get('unit');
       void load();
     }
     options(issue, [
-      ['字段不可读', 'blurred'],
-      ['页面不完整', 'cropped'],
-      ['型号关联待确认', 'mismatch'],
+      ['文字模糊看不清', 'blurred'],
+      ['画面被裁切不完整', 'cropped'],
+      ['无法对应到具体商品', 'mismatch'],
     ]);
-    note.placeholder = '例如：请补拍 B 组件型号末位，同时保留包装上的商品编号';
+    note.placeholder = '例如：请拍清 B 组件型号的最后一位和包装上的商品编号';
     find.oninput = filter;
     unit.onchange = load;
     material.onchange = paintSource;
     form.append(
-      element('h2', '开具补件要求'),
+      element('h2', '填写补拍要求'),
       field('查找商品', find),
-      field('审核单元', unit),
+      field('待审商品', unit),
       rule,
-      field('需要补证的原页', material),
+      field('要重拍哪一页', material),
       sourceStatus,
       preview,
-      field('补件原因', issue),
-      field('待核字段及位置', note),
+      field('拍不清的原因', issue),
+      field('给供应商的补充说明', note),
       submit,
     );
     form.onsubmit = (e) => {
@@ -199,43 +209,101 @@ export function installSupplier({ sourceImage, button, panel }) {
 
   function display(row, expected) {
     const b = row.brief;
+    const problem = issues[b.issue] || b.issue;
+    const instructions = readableRuleReferences(b.letter);
     const summary = element('div', '', 'case-heading');
     summary.append(
-      element('span', states[row.state], 'case-state'),
+      statusBadge(row.state),
       element('h2', b.note),
-      element('p', b.rule + ' @ ' + b.version + ' · ' + b.issue + ' · 第 ' + b.page + ' 页'),
+      element('p', ruleVersionLabel(b.rule, b.version) + ' · ' + problem + ' · 第 ' + b.page + ' 页'),
     );
     const letter = element('details', '', 'supplier-rule');
     letter.open = row.state === 'waiting';
-    letter.append(element('summary', '中英补件要求'), element('pre', b.letter));
+    letter.append(element('summary', '中英补拍话术'), element('pre', instructions));
     const original = element('details', '', 'supplier-rule');
     original.append(
-      element('summary', '查看原页和建单时的规则'),
+      element('summary', '查看原页与适用规则'),
       element('p', b.ruleTitle + ' · ' + b.ruleText),
     );
     original.ontoggle = () => {
       if (original.open && !original.querySelector('figure'))
         original.append(
-          sourceImage(b.unit, b.material, b.issue + ' · 第 ' + b.page + ' 页', undefined, true, b.page),
+          sourceImage(b.unit, b.material, problem + ' · 第 ' + b.page + ' 页', undefined, true, b.page),
         );
     };
     const download = button(
-      '下载中英补件单',
+      '下载补拍话术',
       () => {
-        const url = URL.createObjectURL(new Blob([b.letter], { type: 'text/plain;charset=utf-8' }));
+        const url = URL.createObjectURL(new Blob([instructions], { type: 'text/plain;charset=utf-8' }));
         const a = link('', url);
-        a.download = '补件单-' + b.rule + '-' + row.id.slice(0, 8) + '.txt';
+        a.download = '供应商补拍-' + b.rule + '-' + row.id.slice(0, 8) + '.txt';
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 2000);
       },
       'button small',
     );
+    let copied;
+    const copy = button('一键复制要求', async () => {
+      try {
+        await navigator.clipboard.writeText(instructions);
+        clearTimeout(copied);
+        copy.textContent = '已复制';
+        notify('已复制中英补拍话术。');
+        copied = setTimeout(() => { copy.textContent = '一键复制要求'; }, 2500);
+      } catch {
+        letter.open = true;
+        notify('复制未完成，可选中补拍要求后复制。', 'error');
+      }
+    }, 'button small');
+    const letterGroup = element('div', '', 'supplier-letter-group');
     const actions = element('div', '', 'actions');
-    actions.append(link('打开关联 Agent 会话', '#chat?session=' + row.id, 'button primary'), download);
-    content.replaceChildren(summary, actions, letter, original);
-    if (row.review_note) content.append(element('p', '复核意见 · ' + row.review_note, 'case-note'));
-    if (row.receipt)
-      content.append(link('查看回件 · ' + row.receipt.name, '/api/chat/files/' + row.receipt.id, 'case-file'));
+    actions.append(link('打开关联会话', '#chat?session=' + row.id, 'button primary'));
+    const letterActions = element('div', '', 'actions supplier-letter-actions');
+    letterActions.append(copy, download);
+    letterGroup.append(letter, letterActions);
+    content.replaceChildren(summary, actions, letterGroup, original);
+    if (row.review_note) content.append(element('p', '核验意见 · ' + row.review_note, 'case-note'));
+    if (row.receipt) {
+      const href = '/api/chat/files/' + encodeURIComponent(row.receipt.id);
+      if (row.state === 'review' && imageTypes.has(row.receipt.media_type)) {
+        const comparison = element('section', '', 'receipt-comparison');
+        comparison.setAttribute('aria-label', '原图与供应商新图对照');
+        const source = element('div', '', 'receipt-compare-item');
+        source.append(element('h3', '原图'), sourceImage(b.unit, b.material, '第 ' + b.page + ' 页', undefined, true, b.page));
+        const receipt = element('div', '', 'receipt-compare-item');
+        const figure = element('figure', '', 'figure');
+        const previewUrl = href + '?preview=1';
+        const image = element('img', '', 'receipt-preview-image');
+        image.src = previewUrl;
+        image.alt = row.receipt.name;
+        image.loading = 'lazy';
+        const expand = button('', () => {
+          const full = element('figure');
+          const original = link('查看原图', previewUrl, 'text-link');
+          original.target = '_blank';
+          original.rel = 'noopener';
+          const caption = element('figcaption', row.receipt.name + ' · ');
+          caption.append(original);
+          const frame = element('div', '', 'image-frame');
+          frame.dataset.image = 'ready';
+          const enlarged = element('img', '', 'evidence-img');
+          enlarged.src = previewUrl;
+          enlarged.alt = row.receipt.name;
+          frame.append(enlarged);
+          full.append(caption, frame);
+          openEvidenceViewer(full, '供应商新图');
+        }, 'receipt-image-open');
+        expand.setAttribute('aria-label', '放大供应商新图 ' + row.receipt.name);
+        expand.append(image);
+        image.addEventListener('error', () => {
+          expand.replaceWith(element('p', '新图暂时无法预览，可下载查看。', 'muted'));
+        }, { once: true });
+        figure.append(link('下载新图', href, 'button small'), expand, element('figcaption', row.receipt.name));
+        receipt.append(element('h3', '供应商新图'), figure);
+        comparison.append(source, receipt);
+        content.append(comparison);
+      } else content.append(link('查看新图 · ' + row.receipt.name, href, 'case-file'));
+    }
     if (row.state === 'closed') return;
     const form = element('form', '', 'supplier-form receipt-form');
     if (row.state === 'waiting') {
@@ -243,8 +311,8 @@ export function installSupplier({ sourceImage, button, panel }) {
       input.type = 'file';
       input.required = true;
       input.accept = '.pdf,.png,.jpg,.jpeg,.webp,.bmp,.docx,.xlsx,.txt,.md,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml';
-      const submit = element('button', '登记回件', 'button primary');
-      form.append(field('供应商回件（单个文件，最多 8 MB）', input), submit);
+      const submit = element('button', '上传供应商新图', 'button primary');
+      form.append(field('选择供应商新图', input), submit);
       form.onsubmit = (e) => {
         e.preventDefault();
         const file = input.files[0];
@@ -265,10 +333,10 @@ export function installSupplier({ sourceImage, button, panel }) {
       };
     } else {
       const note = remark();
-      note.placeholder = '写明回件中可确认的字段、页码，或仍需补交的内容';
-      const accept = element('button', '确认回件并结单', 'button primary'),
-        retry = element('button', '要求重补', 'button');
-      form.append(field('员工复核意见', note), accept, retry);
+      note.placeholder = '记录核验结果（如：B 组件型号已经拍清楚；或需重拍正面条码）';
+      const accept = element('button', '核验通过，结束沟通', 'button primary'),
+        retry = element('button', '仍不清楚，退回重拍', 'button');
+      form.append(field('核验意见', note), accept, retry);
       form.onsubmit = (e) => {
         e.preventDefault();
         const args = { accept: e.submitter === accept, note: note.value };
@@ -301,17 +369,17 @@ export function installSupplier({ sourceImage, button, panel }) {
         for (const row of rows) {
           const a = link('', '#supplier?id=' + row.id, 'case-row');
           a.append(
-            element('span', states[row.state]),
+            statusBadge(row.state),
             element('strong', row.brief.note),
-            element('small', row.brief.rule + ' @ ' + row.brief.version + ' · ' + row.brief.issue),
+            element('small', ruleVersionLabel(row.brief.rule, row.brief.version) + ' · ' + row.brief.issue),
           );
           if (row.id === selected) a.setAttribute('aria-current', 'page');
           list.append(a);
         }
         if (!rows.length)
           stateView(list, 'empty', {
-            title: '还没有补证单',
-            detail: '开单后，回件状态会显示在这里。',
+            title: '还没有补拍记录',
+            detail: '发起补拍后，可以在这里跟进新照片。',
             compact: true,
           });
         if (selected) {
@@ -328,8 +396,8 @@ export function installSupplier({ sourceImage, button, panel }) {
             void loadDetail();
           } else
             stateView(content, 'missing', {
-              title: '该补证单不存在',
-              actions: [{ label: '回到我的补证单', href: '#supplier' }],
+              title: '找不到这条补拍记录',
+              actions: [{ label: '回到补拍记录', href: '#supplier' }],
             });
         } else {
           const load = async () => {
@@ -348,7 +416,7 @@ export function installSupplier({ sourceImage, button, panel }) {
   return enter;
 }
 
-export async function profileWork({ operator, panel, runDetail, button, time }) {
+export async function profileWork({ operator, panel, runDetail, button, time, renderStats }) {
   const target = $('profile-work-data');
   const previousCounts = new Map([...target.querySelectorAll('.work-stat')].map(stat => [
     stat.querySelector('strong').textContent, stat.querySelector('b').textContent,
@@ -356,11 +424,13 @@ export async function profileWork({ operator, panel, runDetail, button, time }) 
   await panel(
     'profile-work-data',
     async () =>
-      Promise.all([api('/api/runs?mine=1'), operator ? [] : api(root), operator ? [] : api('/api/chat')]),
-    ([runs, cases, chats]) => {
+      Promise.all([api('/api/runs?mine=1'), operator ? [] : api(root), operator ? [] : api('/api/chat'),
+        operator ? null : api('/api/runs/summary').catch(() => null)]),
+    ([runs, cases, chats, stats]) => {
       const review = cases.filter(item => item.state === 'review');
       const waiting = cases.filter(item => item.state === 'waiting');
       const active = chats.filter(item => !item.archived_at);
+      if (!operator) renderStats(stats, review.length + waiting.length, active.length);
       const failed = runs.filter(item => item.state === 'error');
       const caseHref = item => '#supplier?id=' + encodeURIComponent(item.id);
       const chatHref = item => '#chat?session=' + encodeURIComponent(item.id);
@@ -373,25 +443,25 @@ export async function profileWork({ operator, panel, runDetail, button, time }) 
       let title, detail, action;
       if (review.length || waiting.length) {
         const item = review[0] || waiting[0];
-        title = review.length ? '复核供应商回件' : '跟进供应商补证';
-        detail = item.brief.rule + ' @ ' + item.brief.version + ' · ' + item.brief.note;
-        action = primary(review.length ? '打开待复核回件' : '查看补件要求', caseHref(item));
+        title = review.length ? '核验供应商新图' : '跟进供应商补拍';
+        detail = ruleVersionLabel(item.brief.rule, item.brief.version) + ' · ' + item.brief.note;
+        action = primary(review.length ? '查看待核验新图' : '查看补拍要求', caseHref(item));
       } else if (operator && failed.length) {
         title = '查看最近的执行错误';
-        detail = failed[0].rule_id + ' @ ' + failed[0].rule_version + ' · ' + time(failed[0].created_at);
+        detail = ruleVersionLabel(failed[0].rule_id, failed[0].rule_version) + ' · ' + time(failed[0].created_at);
         action = runAction(failed[0], '查看错误详情', 'work-action');
       } else if (active.length) {
         title = '继续最近的会话';
         detail = active[0].title;
-        action = primary('回到 Agent 会话', chatHref(active[0]));
+        action = primary('继续会话', chatHref(active[0]));
       } else if (runs.length) {
         title = '回看最近一次审核';
-        detail = runs[0].rule_id + ' @ ' + runs[0].rule_version + ' · ' + time(runs[0].created_at);
+        detail = ruleVersionLabel(runs[0].rule_id, runs[0].rule_version) + ' · ' + time(runs[0].created_at);
         action = runAction(runs[0], '打开审核记录', 'work-action');
       } else {
-        title = '开始第一件商品审核';
-        detail = '先选定商品和规则版本，再展开原始材料。';
-        action = primary('选择审核单元', operator ? '#audit?area=operations' : '#audit');
+        title = '开始第一次智能审单';
+        detail = '选择待审商品或开启新对话，即刻开始合规核验。';
+        action = primary(operator ? '选择待审商品' : '新建审单', operator ? '#audit?area=operations' : '#chat?new=1');
       }
       const arrow = () => {
         const icon = element('span', '↗', 'work-arrow');
@@ -400,13 +470,13 @@ export async function profileWork({ operator, panel, runDetail, button, time }) 
       };
       action.append(arrow());
       focus.append(element('h2', '工作摘要'), element('h3', title), element('p', detail), action);
-      queue.append(element('h3', operator ? '我的运行' : '我的队列'));
+      queue.append(element('h3', operator ? '审单概览' : '待办事项'));
       const groups = operator ? [
-        ['最近运行', runs, '#history', '最近 100 条内'],
-        ['执行错误', failed, '#history', '最近 100 条内'],
+        [ '最近审单', runs, '#history', '近期审单'],
+        ['执行错误', failed, '#history', '近期审单'],
       ] : [
-        ['待供应商回件', waiting, waiting.length ? caseHref(waiting[0]) : '#supplier', '补证单'],
-        ['待人工复核', review, review.length ? caseHref(review[0]) : '#supplier', '回件'],
+        ['等供应商重传', waiting, waiting.length ? caseHref(waiting[0]) : '#supplier', '补拍'],
+        ['待核验新图', review, review.length ? caseHref(review[0]) : '#supplier', '新图'],
         ['当前会话', active, '#chat', '未归档'],
       ];
       for (const [label, items, href, caption] of groups) {
@@ -418,9 +488,9 @@ export async function profileWork({ operator, panel, runDetail, button, time }) 
       }
       const events = [
         ...cases.map(item => ({ kind: states[item.state], title: item.brief.note, at: item.updated_at, href: caseHref(item) })),
-        ...active.map(item => ({ kind: 'Agent 会话', title: item.title, at: item.updated_at, href: chatHref(item) })),
-        ...runs.map(item => ({ kind: '商品审核', title: item.rule_id + ' @ ' + item.rule_version, at: item.created_at, run: item })),
-      ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 3);
+        ...active.map(item => ({ kind: '智能审单', title: item.title, at: item.updated_at, href: chatHref(item) })),
+        ...runs.map(item => ({ kind: '商品审核', title: ruleVersionLabel(item.rule_id, item.rule_version), at: item.created_at, run: item })),
+      ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, operator ? 3 : 6);
       feed.append(element('h3', '最近动态'));
       if (events.length) {
         const list = element('ul');
@@ -435,7 +505,7 @@ export async function profileWork({ operator, panel, runDetail, button, time }) 
         }
         feed.append(list);
       } else {
-        feed.append(element('p', operator ? '执行一次商品审核后，可在这里重新打开记录。' : '开始审核、会话或补证后，可在这里接着处理。'));
+        feed.append(element('p', operator ? '暂无审单动态。' : '暂无工作动态。'));
       }
       target.replaceChildren(focus, queue, feed);
       const values = queue.querySelectorAll('.work-stat b');

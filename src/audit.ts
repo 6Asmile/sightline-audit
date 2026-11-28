@@ -106,7 +106,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
     if (!verdict) {
       modelId = policy.models.vision;
       policyChecks = policy.review;
-      if (task.materials.length > 12) throw new AuditError('too_many_materials', '单个审核单元超过当前模型的材料数量限制');
+      if (task.materials.length > 12) throw new AuditError('too_many_materials', '一件商品最多可审核 12 份材料，请减少本次提交的材料。');
       const images: ImageContent[] = [];
       for (const material of task.materials) images.push(tracking?.image ? await tracking.image(material) : readImage(inputRoot, material));
       const modelCfg = { ...cfg, model: { ...cfg.model, ...policy.models } };

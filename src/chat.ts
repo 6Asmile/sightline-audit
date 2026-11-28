@@ -72,8 +72,8 @@ export class EmployeeChat {
   private readonly active = new Map<string, Active>();
   private preparing = 0;
 
-  private step(run: Active, kind: string, tool?: string, ok?: boolean, detail?: string) {
-    if (run.turn.steps.length < 160) run.turn.steps.push({ kind, tool, ok, detail, at: new Date().toISOString() });
+  private step(run: Active, kind: string, tool?: string, ok?: boolean, detail?: string, cancelled?: true) {
+    if (run.turn.steps.length < 160) run.turn.steps.push({ kind, tool, ok, detail, cancelled, at: new Date().toISOString() });
   }
 
   private async permission(run: Active, id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal) {
@@ -82,11 +82,11 @@ export class EmployeeChat {
     if (run.turn.mode === 'full' || (run.turn.mode === 'llm' && !external)) return true;
     this.step(run, 'approval_wait', tool, undefined, detail);
     return new Promise<boolean>((resolve) => {
-      const stop = () => settle(false);
-      const settle = (allow: boolean) => {
+      const stop = () => settle(false, true);
+      const settle = (allow: boolean, cancelled?: true) => {
         runSignal.removeEventListener('abort', stop);
         run.pending.delete(id);
-        this.step(run, 'approval_decision', tool, allow, detail);
+        this.step(run, 'approval_decision', tool, allow, detail, cancelled);
         resolve(allow);
       };
       run.pending.set(id, { id, tool, detail, settle });
@@ -127,7 +127,10 @@ export class EmployeeChat {
         execute: async (id,args,signal) => {
           const selected = (args.files ?? []).map(f => ({ id: String(f.id), role: String(f.role), page: f.page as number | undefined }));
           if (!Array.isArray(selected) || selected.some(f => !files.has(f.id))) throw new AuditError('chat_file_missing','应从当前会话已发送的附件中选择。');
-          const detail = selected.map(f => files.get(f.id)!.name + (f.page ? ' p.' + f.page : '')).join('、');
+          const detail = selected.map(f => {
+            const file = files.get(f.id)!;
+            return file.name + (f.page ? ' · 第 ' + f.page + ' 页' : file.media_type === 'application/pdf' ? ' · 全部页' : '');
+          }).join('、');
           if (!await approve(id,'审核上传商品',String(args.rule) + '@' + args.version + ' · ' + detail,true,signal)) return denied();
           return recordAudit(await sources.uploaded(cfg,run.owner,String(args.rule),String(args.version),String(args.artifact),args.metadata as Body,selected,signal));
         },
@@ -160,7 +163,9 @@ export class EmployeeChat {
         execute:async(id,args,signal) => {
           const row = await caseRow(args.case_id);
           const changes = Object.keys(args.metadata ?? {}).join('、');
-          if (!await approve(id,'用回件重审',row.brief.rule + ' · ' + (row.receipt?.name || '待回件') + (changes ? ' · 补充字段：' + changes : ''),true,signal)) return denied();
+          const source = row.receipt?.name || '待上传新图';
+          const pages = args.page ? ' · 第 ' + args.page + ' 页' : row.receipt?.media_type === 'application/pdf' ? ' · 全部页' : '';
+          if (!await approve(id,'用回件重审',row.brief.rule + ' · ' + source + pages + (changes ? ' · 补充字段：' + changes : ''),true,signal)) return denied();
           return recordAudit(await sources.recheck(cfg,run.owner,row,args.page as number | undefined,args.metadata as Body | undefined,signal));
         },
       }),
@@ -222,7 +227,7 @@ export class EmployeeChat {
           required:['unit','artifact_version','material','page','issue','note'], additionalProperties:false },
         execute: async (id, args, signal) => {
           const brief = await sources.brief(args, run.owner);
-          if (!await approve(id,'建立供应商补证单',brief.rule + ' · ' + brief.note,true,signal)) return denied();
+          if (!await approve(id,'建立供应商补证单',brief.rule + ' · 第 ' + brief.page + ' 页 · ' + brief.note,true,signal)) return denied();
           const created = await this.store.openSupplierCase(run.owner,turn.id + ':' + id,brief);
           this.step(run,'supplier_case','open_supplier_case',true,created.id);
           return toolResult({ id:created.id, state:created.state, letter:created.brief.letter });

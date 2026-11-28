@@ -3,17 +3,17 @@ import type { Task } from './protocol.ts';
 
 const issues = {
   blurred: [
-    '字段不可读',
+    '文字模糊看不清',
     '请提供对焦清楚、无反光的近照，完整显示待核字段和商品标识。',
     'Please send an in-focus, glare-free close-up showing the field and the product identifier together.',
   ],
   cropped: [
-    '页面不完整',
+    '画面被裁切不完整',
     '请补交包括四角、页码及型号的完整原页。多页文件请保留原页序。',
     'Please provide the full page with all corners, page number and model visible. Keep multi-page documents in their original order.',
   ],
   mismatch: [
-    '型号关联待确认',
+    '无法对应到具体商品',
     '请提供能将该型号与申报商品对应起来的标签或证明，并指出对应行。',
     'Please provide a label or document linking this model to the declared product and identify the relevant row.',
   ],
@@ -53,7 +53,7 @@ export function supplierBrief(
   const [issue, cn, en] = issues[args.issue as keyof typeof issues];
   const note = args.note.trim();
   const letter = [
-    '供应商补件要求 / Request for supporting material',
+    '供应商补拍要求 / Request for supporting material',
     '',
     '商品审核单元 / Item reference: ' + task.audit_unit_id,
     '规则 / Rule: ' + task.rule_id + ' @ ' + task.rule_version,

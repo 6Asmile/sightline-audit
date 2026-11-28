@@ -14,13 +14,44 @@ export function storedPalette() {
   return Object.hasOwn(paletteNames, remembered) ? remembered : 'cobalt';
 }
 
+export function createThemeTransition() {
+  const root = document.documentElement;
+  let transition;
+  let selection = 0;
+  return (control, update) => {
+    const request = ++selection;
+    transition?.skipTransition();
+    const apply = () => { if (request === selection) update(); };
+    if (motionReduced() || !document.startViewTransition || !CSS.supports('selector(::view-transition-new(root))')) {
+      apply();
+      return;
+    }
+    const { x, y, width, height } = control.getBoundingClientRect();
+    const centerX = x + width / 2;
+    const centerY = y + height / 2;
+    const radius = Math.hypot(Math.max(centerX, innerWidth - centerX), Math.max(centerY, innerHeight - centerY));
+    root.dataset.paletteTransition = '';
+    const current = transitionView(apply);
+    transition = current;
+    current.ready.then(() => {
+      root.animate({ clipPath: [`circle(0 at ${centerX}px ${centerY}px)`, `circle(${radius}px at ${centerX}px ${centerY}px)`] }, {
+        duration: 400, easing: 'cubic-bezier(.22,.75,.26,1)', pseudoElement: '::view-transition-new(root)',
+      });
+    }).catch(() => {});
+    current.finished.finally(() => {
+      if (current !== transition) return;
+      delete root.dataset.paletteTransition;
+      transition = undefined;
+    }).catch(() => {});
+  };
+}
+
 export function installThemes(afterChange) {
   const picker = document.querySelector('#theme-picker');
   const toggles = [...document.querySelectorAll('[popovertarget="theme-picker"]')];
   const choices = [...picker.querySelectorAll('input[type=radio]')];
   const root = document.documentElement;
-  let transition;
-  let selection = 0;
+  const reveal = createThemeTransition();
   const apply = (value) => {
     root.dataset.theme = value;
     for (const choice of choices) choice.checked = choice.value === value;
@@ -35,30 +66,7 @@ export function installThemes(afterChange) {
   picker.addEventListener('change', (event) => {
     const value = event.target.value;
     if (!Object.hasOwn(paletteNames, value)) return;
-    const request = ++selection;
     try { localStorage.setItem(storageKey, value); } catch { /* preference applies for this page */ }
-    transition?.skipTransition();
-    const applySelection = () => { if (request === selection) apply(value); };
-    if (motionReduced() || !document.startViewTransition || !CSS.supports('selector(::view-transition-new(root))')) {
-      applySelection();
-      return;
-    }
-    const origin = event.target.closest('label').getBoundingClientRect();
-    const x = origin.x + origin.width / 2;
-    const y = origin.y + origin.height / 2;
-    const radius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
-    root.dataset.paletteTransition = '';
-    transition = transitionView(applySelection);
-    transition.ready.then(() => {
-      root.animate({ clipPath: [`circle(0 at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] }, {
-        duration: 400, easing: 'cubic-bezier(.22,.75,.26,1)', pseudoElement: '::view-transition-new(root)',
-      });
-    }).catch(() => {});
-    const current = transition;
-    current.finished.finally(() => {
-      if (current !== transition) return;
-      delete root.dataset.paletteTransition;
-      transition = undefined;
-    }).catch(() => {});
+    reveal(event.target.closest('label'), () => apply(value));
   });
 }

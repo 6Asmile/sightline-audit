@@ -54,7 +54,7 @@ function encode(key: string, value: string) {
     const parsed = parseEnv(line);
     if (Object.keys(parsed).length === 1 && parsed[key] === value) return line;
   }
-  throw new AuditError('bad_request', `${key} 含有 .env 无法保存的引号组合`);
+  throw new AuditError('bad_request', `${key} 含有 无法保存的引号组合`);
 }
 
 function displayValue(key: string, value: string) {
@@ -78,7 +78,7 @@ function updateSource(source: string, changes: Record<string, string>) {
   const expected = { ...parseEnv(source), ...changes };
   const actual = parseEnv(next);
   if (Object.keys(expected).length !== Object.keys(actual).length || Object.entries(expected).some(([key, value]) => actual[key] !== value)) {
-    throw new AuditError('settings_file_invalid', '这份 .env 包含需要手动编辑的多行配置');
+    throw new AuditError('settings_file_invalid', '配置项含多行内容，请检查格式。');
   }
   return next;
 }
@@ -93,7 +93,7 @@ export class WorkbenchSettings {
   private source() {
     const stat = lstatSync(this.path, { throwIfNoEntry: false });
     if (!stat) return '';
-    if (!stat.isFile() || stat.size > 128 * 1024) throw new AuditError('settings_file_invalid', '.env 必须是常规配置文件');
+    if (!stat.isFile() || stat.size > 128 * 1024) throw new AuditError('settings_file_invalid', '无法读取服务配置。');
     return readFileSync(this.path, 'utf8');
   }
 

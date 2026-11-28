@@ -132,6 +132,22 @@ test('employee conversations preserve history, branches, private uploads, and en
       }
       throw new Error('No terminal chat state');
     }
+    const staffRoute = '/api/admin/employees';
+    const access = { cookie:admin };
+    const managedStaff = { username:'ops-fixture-employee', display_name:'新员工', password:'first-fixture-password', password_confirm:'first-fixture-password' };
+    assert.equal((await call(staffRoute,managedStaff,access)).status,201);
+    assert.equal((await call(staffRoute,{ username:managedStaff.username, display_name:'修改员工', enabled:false },access,'PATCH')).status,200);
+    const staffList = await (await call(staffRoute + '?state=disabled', undefined, access)).json();
+    assert.equal(staffList[0].display_name,'修改员工');
+    assert.equal((await call(staffRoute,{ username:managedStaff.username, enabled:true },access,'PATCH')).status,200);
+    assert.equal((await call(staffRoute + '/' + managedStaff.username,undefined,access)).status,200);
+    const replacement = 'replacement-fixture-password';
+    assert.equal((await call(staffRoute,{ username:managedStaff.username, password:replacement, password_confirm:replacement },access,'PATCH')).status,200);
+    assert.equal((await call('/api/auth/login', managedStaff)).status,401);
+    const managedCookie = await signIn({ ...managedStaff, password:replacement });
+    assert.equal((await call(staffRoute,{username:managedStaff.username},access,'DELETE')).status,200);
+    assert.equal((await (await call('/api/auth/status', undefined, {cookie:managedCookie})).json()).user,null);
+    assert.equal((await call(staffRoute,managedStaff,access)).status,409);
     assert.equal((await call('/api/chat/' + legacyChatId, undefined, { cookie: other })).status, 200);
     assert.equal((await call('/api/chat/' + legacyChatId)).status, 404);
     assert.equal((await call('/api/runs/' + legacyAdminRun)).status, 404);
@@ -139,8 +155,40 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(adminHistory.status, 200);
     assert.equal((await adminHistory.json())[0].run_id, legacyAdminRun);
     assert.equal(await readFile(ownerPath, 'utf8'), ownerRecord);
-    assert.equal((await call('/api/drafts')).status,403);
-    assert.ok((await value('/api/memory?q=R001@3.0')).some((rule: {rule_id:string}) => rule.rule_id === 'R001'));
+    assert.deepEqual(await value('/api/drafts'), []);
+    const draftInput = { rule_code: 'R001', title: '员工草稿', body: '核对标签和商品是否对应。', status: 'draft' };
+    const employeeDraft = await value('/api/drafts', draftInput);
+    const draftPath = '/api/drafts/' + employeeDraft.id;
+    assert.deepEqual((await value('/api/drafts')).map((row: { id: string }) => row.id), [employeeDraft.id]);
+    for (const [scope, authCookie] of [['/api', other], ['/api/admin', admin]]) {
+      const headers = { cookie: authCookie };
+      assert.equal((await call(scope + '/drafts/' + employeeDraft.id, undefined, headers)).status, 404);
+      assert.equal((await call(scope + '/drafts/' + employeeDraft.id + '/history', undefined, headers)).status, 404);
+      assert.equal((await call(scope + '/drafts/' + employeeDraft.id, { revision: employeeDraft.revision }, headers, 'DELETE')).status, 409);
+    }
+    const edited = await value(draftPath, { ...draftInput, revision: employeeDraft.revision, title: '员工草稿修订' }, 'PATCH');
+    await value(draftPath, { revision: edited.revision }, 'DELETE');
+    assert.deepEqual(await value('/api/drafts'), []);
+    const [deleted] = await value('/api/drafts?deleted=1');
+    assert.equal(deleted.id, employeeDraft.id);
+    assert.equal((await value(draftPath + '/history')).length, 3);
+    await value(draftPath + '/restore', { revision: deleted.revision });
+    assert.equal((await value(draftPath)).title, '员工草稿修订');
+    assert.deepEqual(await value('/api/runs/summary'), { products: 0, pass: 0, reject: 0, ambiguous: 0 });
+    const ruleForFeedback = (await value('/api/memory?q=R001@3.0')).find((rule: {rule_id:string}) => rule.rule_id === 'R001');
+    assert.ok(ruleForFeedback);
+    const feedback = { ...ruleForFeedback, id: randomUUID(), note: '外箱与可拆吊牌都拍到了，哪张能作为依据？' };
+    assert.equal((await call('/api/rule-feedback')).status, 403);
+    assert.equal((await call('/api/rule-feedback', feedback)).status, 201);
+    assert.equal((await call('/api/rule-feedback', feedback)).status, 201);
+    assert.equal((await call('/api/rule-feedback', feedback, { cookie: other })).status, 409);
+    assert.equal((await call('/api/rule-feedback', { ...feedback, id: randomUUID(), note: ' ' })).status, 400);
+    const inboxReply = await call('/api/admin/rule-feedback', undefined, { cookie: admin });
+    assert.equal(inboxReply.status, 200);
+    const inboxItems = await inboxReply.json();
+    assert.equal(inboxItems.length, 1);
+    assert.equal(inboxItems[0].note, feedback.note);
+    assert.equal(inboxItems[0].artifact_version, ruleForFeedback.artifact_version);
     const conversation = await value('/api/chat', {});
     const route = '/api/chat/' + conversation.id;
     assert.equal((await call(route, undefined, { cookie: other })).status, 404);
@@ -225,6 +273,17 @@ test('employee conversations preserve history, branches, private uploads, and en
     const unit = units.find((u: {rule_id:string}) => u.rule_id === 'B001');
     const taskDetails = await value('/api/task?unit='+unit.audit_unit_id);
     const source = taskDetails.materials[0];
+    const approvalPath = '/api/audit-approvals';
+    const decision = { id: randomUUID(), unit: unit.audit_unit_id, decision: 'skipped' };
+    const skipped = await value(approvalPath, decision);
+    assert.equal(skipped.decision, 'skipped');
+    assert.deepEqual(skipped.materials[0], { role: source.role, page_index: source.page_index });
+    assert.equal((await value(approvalPath, decision)).id, skipped.id);
+    assert.equal((await call(approvalPath, { ...decision, decision: 'allowed' })).status, 409);
+    const approvalList = approvalPath + '?unit=' + encodeURIComponent(unit.audit_unit_id);
+    assert.deepEqual((await value(approvalList)).map((row: { id: string }) => row.id), [skipped.id]);
+    assert.deepEqual(await (await call(approvalList, undefined, { cookie: other })).json(), []);
+    assert.equal((await call('/api/runs', { run_id: decision.id, audit_unit_id: decision.unit, confirmed: true })).status, 409);
     supplierArgs = {unit:unit.audit_unit_id,artifact_version:taskDetails.version,material:source.material_id,page:source.page_index,issue:'blurred',note:'外箱标签型号末位'};
     await send('开补证夹具','llm');
     const opening = await wait(route,r=>r.approvals.length===1);
@@ -331,6 +390,13 @@ test('employee conversations preserve history, branches, private uploads, and en
     const packet = calls.at(-1) as { tools?: unknown[]; messages: unknown[] };
     assert.equal(packet.tools?.length ?? 0, 0);
     assert.ok(!JSON.stringify(packet.messages.at(-1)).includes(label.id));
+    const permitted = await value(approvalPath, { id: randomUUID(), unit: unit.audit_unit_id, decision: 'allowed' });
+    const auditedAfterApproval = await value('/api/runs', { run_id: permitted.id, audit_unit_id: unit.audit_unit_id, confirmed: true });
+    assert.equal(auditedAfterApproval.prediction.execution_status, 'completed');
+    assert.equal(auditedAfterApproval.approval.id, permitted.id);
+    const persisted = await value('/api/runs/' + permitted.id);
+    assert.deepEqual(persisted.approval, auditedAfterApproval.approval);
+    assert.equal((await call('/api/runs/' + permitted.id, undefined, { cookie: other })).status, 404);
   } finally {
     if (app) { app.close(); await app.closed; }
     fixture.closeAllConnections();

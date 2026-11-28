@@ -313,9 +313,11 @@ html:has(.case-view[open]) { overflow: hidden; }
 @media (prefers-reduced-motion:no-preference) {
   :root[data-motion=full]:has(.product-page) { scroll-behavior: smooth; }
   :root[data-motion=full] .demo-studio>.chapter:not([hidden]) { animation: product-appear 240ms var(--product-ease); }
+  :root[data-motion=full][data-reveal-ready] .product-page [data-reveal]:not(.is-visible):not(:focus-within) { opacity: 0; }
   :root[data-motion=full] .product-page [data-reveal].is-visible {
     animation: product-reveal 420ms var(--product-ease) var(--entrance-delay,0ms) backwards;
   }
+  :root[data-motion=full] .product-page [data-reveal].is-visible.reveal-quiet { animation: none; }
 }
 @media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
   :root[data-motion=full] .opening-photo { transform: perspective(900px) rotateX(calc(var(--tilt-x,0deg)*2.5)) rotateY(calc(var(--tilt-y,0deg)*2.5)); transition: transform 300ms var(--product-ease); }
