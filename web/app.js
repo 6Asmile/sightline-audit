@@ -56,7 +56,7 @@ function notify(text, tone = 'info', undo) {
   toast.dataset.tone = tone;
   if (undo) toast.append(button('撤销', () => { toast.remove(); undo(); }, 'toast-action'));
   $('toasts').replaceChildren(toast);
-  toastTimer = setTimeout(() => toast.remove(), undo ? 7000 : 3800);
+  toastTimer = setTimeout(() => toast.remove(), undo ? 5000 : tone === 'error' ? 5000 : 2500);
 }
 function busy(control, active) {
   if (active) control.setAttribute('aria-busy', 'true');
@@ -1311,6 +1311,7 @@ function navigate(event) {
   if (operator && ['chat','supplier'].includes(page)) page = 'audit';
   if (previousPage === 'chat' && page !== 'chat') chat.leave();
   document.body.dataset.page = page;
+  $('workspace-role').textContent = operator ? '管理端' : '员工端';
   if (page !== 'profile' || wantsSettings) area = operator && wantsOperations ? 'operations' : 'agent';
   document.body.dataset.area = area;
   for (const group of document.querySelectorAll('[data-view-area]')) group.hidden = group.dataset.viewArea !== area;

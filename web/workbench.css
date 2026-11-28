@@ -1,0 +1,115 @@
+/* Shared role surfaces and interaction states for the installed workbench. */
+:root {
+  --control-spring: cubic-bezier(.2,.85,.28,1.12);
+  --workspace-paper: color-mix(in srgb,var(--blue) 3%,#fbfcfe);
+  --workspace-border: color-mix(in srgb,var(--blue) 10%,#e0e5eb);
+  --workspace-selected: color-mix(in srgb,var(--blue) 9%,#fbfcfe);
+  --workspace-text-link: color-mix(in srgb,var(--blue) 74%,#131f35);
+}
+@media (min-width: 1020px) {
+  body[data-role]:not(.nav-collapsed) { --nav: 256px; }
+}
+body[data-role] .workspace-role {
+  padding: 4px 8px; border: 1px solid #e0edff4a; border-radius: 99px;
+  color: #eff5ff; font-size: 11px; font-weight: 650; white-space: nowrap;
+}
+body[data-role=operator] .workspace-role { background: color-mix(in srgb,var(--palette-accent) 14%,transparent); }
+body[data-role][data-page=chat] .workspace-role {display: none;}
+body[data-role]:not([data-page=chat]) > main {
+  background: linear-gradient(135deg,var(--workspace-paper),#fff 62%,color-mix(in srgb,var(--stage-foot) 28%,white));
+}
+body[data-role] :is(main,.view,.profile-layout,.surface,.trace-layout,.release-card,.audit-grid) {min-width: 0;}
+body[data-role] .view:not(.chat-layout) > .page-heading {
+  align-items: end; gap: 16px; margin-block-end: 20px; padding: 7px 0 17px;
+  border-bottom: 1px solid var(--workspace-border);
+}
+body[data-role] .view:not(.chat-layout) > .page-heading h1 {font-size: clamp(30px,4vw,49px); letter-spacing: -.04em;}
+body[data-role] .page-heading p {margin: 8px 0 0; max-width: 44em; font-size: 14px; line-height: 1.55; color: var(--muted);}
+body[data-role] .view:not(.chat-layout) :is(.surface,.metric-strip,.profile-sidebar) {
+  border-radius: 18px; border-color: var(--workspace-border); box-shadow: 0 14px 32px -29px #11284565;
+}
+body[data-role] .view:not(.chat-layout) .surface-heading {border-bottom-color: var(--workspace-border);}
+body[data-role] .view:not(.chat-layout) .section-heading {margin-block: 14px 10px;}
+body[data-role] .view:not(.chat-layout) :is(.button,.segmented,.segmented button,.filters input,.filters select,.trace-presets,.trace-presets button,.trace-presets::before) {border-radius: 999px;}
+body[data-role] .view:not(.chat-layout) :is(.button,.segmented button,.profile-sidebar a) {
+  transition: background-color var(--motion-feedback) var(--ease-out),border-color var(--motion-feedback),box-shadow var(--motion-detail) var(--ease-out),translate var(--motion-detail) var(--control-spring);
+}
+body[data-role] .view:not(.chat-layout) :is(.filters input,.filters select,.memory-toolbar input,.trace-index input) {max-width: 100%;}
+body[data-role] .table-wrap {scrollbar-color: var(--workspace-border) transparent; overscroll-behavior-inline: contain;}
+body[data-role] .table-wrap th {background: var(--workspace-paper); color: #42526b; white-space: nowrap;}
+body[data-role] .table-wrap :is(th,td) {border-color: var(--workspace-border);}
+body[data-role] .table-wrap :is(tr:hover,tr:focus-within) td {background: var(--workspace-selected);}
+body[data-role] .metric-strip strong,body[data-role] :is(.status-list,.trace-index-title,.audit-path) {font-variant-numeric: tabular-nums;}
+body[data-role] .sidebar .nav-items a {
+  border-radius: 999px; min-height: 42px; padding-inline: 13px;
+  transition: box-shadow var(--motion-detail) var(--ease-out),background-color var(--motion-feedback),color var(--motion-feedback),translate var(--motion-detail) var(--control-spring);
+}
+body[data-role] .sidebar .nav-items a[aria-current=page] {
+  border: 1px solid #f8faff88; background: #f2f6fe; color: var(--sidebar-mid);
+  box-shadow: 0 5px 14px #020c2333;
+}
+body[data-role] .sidebar .nav-items a[aria-current=page] > b {color: var(--workspace-text-link);}
+body[data-role] .sidebar summary {border-radius: 999px;}
+body[data-role] .sidebar .nav-items a:focus-visible {outline-offset: 0;}
+body[data-role] :is(.topbar,.sidebar,.chat-rail,main) :focus-visible,.auth-screen :focus-visible {
+  outline: 2px solid var(--blue); outline-offset: 2px; box-shadow: 0 0 0 2px #fff;
+}
+body[data-role] :is(.topbar,.sidebar,.chat-rail) :focus-visible,.auth-screen .auth-story :focus-visible {outline-color: #f3f5ff; box-shadow: 0 0 0 2px #15213d;}
+body[data-role] .sidebar .nav-items a[aria-current=page]:focus-visible {outline-color: var(--cyan);}
+body[data-role] .profile-sidebar :is(a,[role=tab]) {border-radius: 999px;}
+.auth-panel {box-shadow: 0 26px 70px #13152238, inset 0 1px #fff;}
+.auth-panel :is(.auth-submit,.auth-input > button) {border-radius: 999px;}
+.auth-panel .auth-submit {transition: background-color var(--motion-feedback),box-shadow var(--motion-detail),scale var(--motion-detail) var(--control-spring);}
+.auth-panel .auth-submit:active {scale: .97;}
+.auth-panel input:focus {border-color: var(--blue);}
+body[data-role=operator] .ops-intro::before {
+  background-image: linear-gradient(90deg,var(--sidebar-mid) 5%,color-mix(in srgb,var(--sidebar-mid) 87%,transparent) 41%,#050a171f),url('/dimension-check.webp');
+}
+body[data-role] .photo-heading {border: 1px solid #ffffff40;}
+body[data-role] .photo-heading h1 {letter-spacing: -.042em;}
+.chat-input-shell::after {
+  inset: -31px;
+  background:
+    radial-gradient(145px 78px at calc(31px + var(--light-x,50%)) calc(31px + var(--light-y,50%)),color-mix(in srgb,var(--chat-warm) 56%,transparent),transparent 100%),
+    radial-gradient(215px 104px at calc(31px + var(--trail-x,50%)) calc(31px + var(--trail-y,50%)),color-mix(in srgb,var(--orbit-cool) 53%,transparent),transparent 100%);
+  transition: opacity 420ms var(--ease-out);
+}
+.chat-input-shell[data-pointer=inside]::after {opacity: .95; transition-duration: 180ms;}
+.chat-composer:focus-within {box-shadow: 0 0 0 1px var(--chat-surface),0 0 0 4px color-mix(in srgb,var(--chat-cool) 55%,white),0 12px 28px var(--chat-shadow);}
+.chat-picker button {min-height: 46px; border-radius: 19px;}
+.chat-picker :is(button[aria-checked=true],button:hover) {translate: 0 -1px;}
+.chat-picker button {transition: translate var(--motion-detail) var(--control-spring),background-color var(--motion-feedback);}
+.chat-picker button:active {scale: .968;}
+.chat-starters button {border-radius: 19px;}
+@media (hover:hover) and (prefers-reduced-motion:no-preference) {
+  :root[data-motion=full] body[data-role] :is(.sidebar .nav-items a,.profile-sidebar a,.view:not(.chat-layout) .button):hover {translate: 0 -2px;}
+}
+@media (min-width: 761px) {
+  body[data-role].nav-collapsed .sidebar .nav-items a {padding-inline: 0;}
+}
+@media (max-width: 760px) {
+  body[data-role] .workspace-role {display: none;}
+  body[data-role] > main {transition: none;}
+  body[data-role] .view:not(.chat-layout) > .page-heading {align-items: flex-start; margin-block-end: 14px;}
+  body[data-role] .page-heading p {font-size: 13px;}
+}
+@media (max-width: 510px) {
+  .chat-picker button {min-height: 44px;}
+  .chat-compose-bar .chat-choice {padding-inline: 8px;}
+}
+:root[data-motion=reduced] :is(.chat-picker button:hover,.auth-panel .auth-submit:active) {translate: none; scale: none;}
+
+/* The digest puts recent work and the next action ahead of account details. */
+#profile-work-data {gap: 16px;}
+#profile-work-data .work-focus {min-height: 243px; border: 1px solid #ffffff30;}
+#profile-work-data .work-focus::before {
+  inset: 0 0 0 38%; width: auto; height: auto; transform: none;
+  background: linear-gradient(90deg,var(--sidebar-mid),#09192c16),url('/merchant-desk.jpg') 58% 50% / cover;
+  box-shadow: none; border: 0; border-radius: 0; opacity: .38;
+}
+#profile-work-data .work-focus::after {display: none;}
+#profile-work-data .work-queue {padding: 17px; border-color: var(--workspace-border);}
+#profile-work-data .work-stat {border-radius: 14px; min-height: 48px;}
+#profile-work-data .work-stat + .work-stat {border-top: 1px solid var(--workspace-border);}
+#profile-work-data .work-feed {border-color: var(--workspace-border);}
+#profile-work-data .work-event small {border-radius: 99px;}

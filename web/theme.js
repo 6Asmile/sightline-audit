@@ -1,4 +1,4 @@
-import { transitionView } from './motion.js';
+import { motionReduced, transitionView } from './motion.js';
 import { adminPortal } from './states.js';
 
 const paletteNames = { sky: '天蓝 · 白 · 热粉', midnight: '午夜黑 · 电蓝 · 橙', cobalt: '深蓝 · 白 · 粉',
@@ -19,6 +19,7 @@ export function installThemes(afterChange) {
   const toggles = [...document.querySelectorAll('[popovertarget="theme-picker"]')];
   const choices = [...picker.querySelectorAll('input[type=radio]')];
   const root = document.documentElement;
+  let transition;
   let selection = 0;
   const apply = (value) => {
     root.dataset.theme = value;
@@ -36,6 +37,28 @@ export function installThemes(afterChange) {
     if (!Object.hasOwn(paletteNames, value)) return;
     const request = ++selection;
     try { localStorage.setItem(storageKey, value); } catch { /* preference applies for this page */ }
-    transitionView(() => { if (request === selection) apply(value); });
+    transition?.skipTransition();
+    const applySelection = () => { if (request === selection) apply(value); };
+    if (motionReduced() || !document.startViewTransition || !CSS.supports('selector(::view-transition-new(root))')) {
+      applySelection();
+      return;
+    }
+    const origin = event.target.closest('label').getBoundingClientRect();
+    const x = origin.x + origin.width / 2;
+    const y = origin.y + origin.height / 2;
+    const radius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
+    root.dataset.paletteTransition = '';
+    transition = transitionView(applySelection);
+    transition.ready.then(() => {
+      root.animate({ clipPath: [`circle(0 at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] }, {
+        duration: 400, easing: 'cubic-bezier(.22,.75,.26,1)', pseudoElement: '::view-transition-new(root)',
+      });
+    }).catch(() => {});
+    const current = transition;
+    current.finished.finally(() => {
+      if (current !== transition) return;
+      delete root.dataset.paletteTransition;
+      transition = undefined;
+    }).catch(() => {});
   });
 }

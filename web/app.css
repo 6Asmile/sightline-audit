@@ -226,7 +226,12 @@ main {
 .chart-frame { position: relative; height: 195px; padding: 9px 17px 11px; }
 .chart-frame canvas { display: block; width: 100%; height: 100%; }
 .chart-frame #chart-empty { position: absolute; inset: 9px 17px 25px 40px; display: grid; align-content: center; justify-items: center; }
-.chart-frame .view-state { width: max-content; max-width: 100%; background: #fbfdfff6; box-shadow: 0 4px 16px #15345518; }
+.chart-frame :root[data-palette-transition] body .topbar { view-transition-name: none; }
+:root[data-palette-transition]::view-transition-group(root) { animation-duration: 400ms; }
+:root[data-palette-transition]::view-transition-old(root),
+:root[data-palette-transition]::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+:root[data-palette-transition]::view-transition-new(root) { z-index: 1; }
+.view-state { width: max-content; max-width: 100%; background: #fbfdfff6; box-shadow: 0 4px 16px #15345518; }
 .legend { display: flex; gap: 13px; flex-wrap: wrap; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .legend span, .signal { display: inline-flex; align-items: center; gap: 7px; }
 .legend i, .signal::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--chart-ok); }

@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/admin.css">
+  <link rel="stylesheet" href="/workbench.css">
   <script src="/app.js" type="module"></script>
 </head>
 <body class="locked">
@@ -91,7 +92,7 @@
   <header class="topbar">
     <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><span></span><span></span></button>
     <button type="button" class="icon-button chat-rail-toggle" id="chat-rail-toggle" aria-label="切换会话列表" title="切换会话列表" aria-controls="chat-rail" aria-expanded="false"><i class="chat-icon" data-glyph="sidebar" aria-hidden="true"></i></button>
-    <a href="#audit" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a>
+    <a href="#audit" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a><span class="workspace-role" id="workspace-role"></span>
     <div class="top-right"><a class="workbench-product-link" href="/product" data-product-link>产品介绍</a><div id="area-switch" class="area-switch" role="group" aria-label="切换界面" hidden><a href="#audit" data-switch="agent">Agent</a><a href="#overview" data-switch="operations">运营管理</a></div><span id="overall-status" class="signal" data-tone="quiet">连接中</span><button id="theme-toggle" class="theme-toggle" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-expanded="false" aria-label="切换配色"><span></span></button><button id="refresh" class="button small" type="button">刷新</button><a id="profile-link" class="profile-link" href="#profile" aria-label="个人中心" title="个人中心"><span id="avatar-initial" aria-hidden="true"></span></a></div>
   </header>
   <div id="theme-picker" class="theme-picker" popover="auto">
@@ -111,37 +112,37 @@
       <details data-nav-group="agent" data-view-area="agent" open>
         <summary title="审核助手"><b data-icon="review-group" aria-hidden="true"></b><span>审核助手</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
-          <a href="#chat" id="employee-chat-nav" hidden><b aria-hidden="true" data-icon="analysis"></b><span>Agent 会话</span></a>
-          <a href="#audit"><b aria-hidden="true" data-icon="audit"></b><span>商品审核</span></a>
-          <a href="#analysis"><b aria-hidden="true" data-icon="analysis"></b><span>规则问答</span></a>
-          <a id="employee-supplier-nav" href="#supplier" hidden><b data-icon="rules" aria-hidden="true"></b><span>供应商补证</span></a>
-          <a href="#memory" id="employee-memory-nav" hidden><b aria-hidden="true" data-icon="rules"></b><span>项目记忆</span></a>
-          <a href="#history"><b aria-hidden="true" data-icon="history"></b><span>我的记录</span></a>
+          <a href="#chat" title="Agent 会话" id="employee-chat-nav" hidden><b aria-hidden="true" data-icon="analysis"></b><span>Agent 会话</span></a>
+          <a href="#audit" title="商品审核"><b aria-hidden="true" data-icon="audit"></b><span>商品审核</span></a>
+          <a href="#analysis" title="规则问答"><b aria-hidden="true" data-icon="analysis"></b><span>规则问答</span></a>
+          <a id="employee-supplier-nav" title="供应商补证" href="#supplier" hidden><b data-icon="rules" aria-hidden="true"></b><span>供应商补证</span></a>
+          <a href="#memory" title="项目记忆" id="employee-memory-nav" hidden><b aria-hidden="true" data-icon="rules"></b><span>项目记忆</span></a>
+          <a href="#history" title="我的记录"><b aria-hidden="true" data-icon="history"></b><span>我的记录</span></a>
         </div>
       </details>
       <details data-nav-group="review" data-view-area="operations" open>
         <summary title="审核运营"><b data-icon="review-group" aria-hidden="true"></b><span>审核运营</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
-          <a href="#overview"><b aria-hidden="true" data-icon="overview"></b><span>运营总览</span></a>
-          <a href="#audit?area=operations"><b aria-hidden="true" data-icon="audit"></b><span>审核与预检</span></a>
-          <a href="#employees"><b aria-hidden="true" data-icon="employees"></b><span>员工管理</span></a>
+          <a href="#overview" title="运营总览"><b aria-hidden="true" data-icon="overview"></b><span>运营总览</span></a>
+          <a href="#audit?area=operations" title="审核与预检"><b aria-hidden="true" data-icon="audit"></b><span>审核与预检</span></a>
+          <a href="#employees" title="员工管理"><b aria-hidden="true" data-icon="employees"></b><span>员工管理</span></a>
         </div>
       </details>
       <details data-nav-group="competition" data-view-area="operations" open>
         <summary title="构建与发布"><b data-icon="competition-group" aria-hidden="true"></b><span>构建与发布</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
-          <a href="#memory"><b aria-hidden="true" data-icon="rules"></b><span>项目记忆</span></a>
-          <a href="#workflow"><b aria-hidden="true" data-icon="workflow"></b><span>规则构建</span></a>
-          <a href="#releases"><b aria-hidden="true" data-icon="versions"></b><span>回归与发布</span></a>
+          <a href="#memory" title="项目记忆"><b aria-hidden="true" data-icon="rules"></b><span>项目记忆</span></a>
+          <a href="#workflow" title="规则构建"><b aria-hidden="true" data-icon="workflow"></b><span>规则构建</span></a>
+          <a href="#releases" title="回归与发布"><b aria-hidden="true" data-icon="versions"></b><span>回归与发布</span></a>
         </div>
       </details>
       <details data-nav-group="observability" data-view-area="operations" open>
         <summary title="运行观测"><b data-icon="observability-group" aria-hidden="true"></b><span>运行观测</span><i aria-hidden="true"></i></summary>
         <div class="nav-items">
-          <a href="#history?area=operations"><b aria-hidden="true" data-icon="history"></b><span>运行历史</span></a>
-          <a href="#traces"><b aria-hidden="true" data-icon="trace"></b><span>运行链路</span></a>
-          <a href="#logs"><b aria-hidden="true" data-icon="logs"></b><span>后台日志</span></a>
-          <a href="#profile?tab=settings"><b aria-hidden="true" data-icon="settings"></b><span>服务配置</span></a>
+          <a href="#history?area=operations" title="运行历史"><b aria-hidden="true" data-icon="history"></b><span>运行历史</span></a>
+          <a href="#traces" title="运行链路"><b aria-hidden="true" data-icon="trace"></b><span>运行链路</span></a>
+          <a href="#logs" title="后台日志"><b aria-hidden="true" data-icon="logs"></b><span>后台日志</span></a>
+          <a href="#profile?tab=settings" title="服务配置"><b aria-hidden="true" data-icon="settings"></b><span>服务配置</span></a>
         </div>
       </details>
     </nav>
@@ -184,9 +185,9 @@
           <div class="chat-empty" id="chat-empty" hidden>
             <h2>想从哪一步开始？</h2>
             <p class="chat-empty-help">拖入商品材料包，告诉我商品信息和审核要求。我可以按规则审核、发起补件并用回件复核。</p>
-            <div class="chat-starters" aria-label="开始对话">
+            <div class="chat-starters" aria-label="审核入口">
               <button type="button" data-chat-start="我想审核一件商品，请帮我匹配规则，并告诉我需要申报哪些字段和上传哪些材料。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>开始商品审核</strong><small>在会话里匹配规则和材料</small></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查取证要求</strong><small>从一条问题开始</small></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查取证要求</strong><small>确认本次需核对的文件和字段</small></span><b aria-hidden="true">↗</b></button>
               <button type="button" id="chat-start-upload"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>添加商品材料</strong><small>支持图片、PDF、表格和压缩包</small></span><b aria-hidden="true">↗</b></button>
             </div>
             <a class="photo-credit chat-photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">摄影 · Ron Lach / Pexels</a>
@@ -204,7 +205,7 @@
               <div id="chat-add-menu" class="chat-picker" popover aria-label="添加到会话">
                 <button type="button" data-pick="chat-file"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>导入材料<small>图片、文档和压缩包</small></span></button>
                 <button type="button" data-pick="chat-folder"><i class="chat-icon" data-glyph="folder" aria-hidden="true"></i><span>整目录导入<small>选取文件夹中的材料</small></span></button>
-                <button type="button" id="chat-paste"><i class="chat-icon" data-glyph="clipboard" aria-hidden="true"></i><span>粘贴剪贴板图片<small>导入刚截取或复制的图片</small></span></button>
+                <button type="button" id="chat-paste"><i class="chat-icon" data-glyph="clipboard" aria-hidden="true"></i><span>粘贴图片<small>从剪贴板添加截图或源图</small></span></button>
               </div>
               <div id="chat-files" class="chat-files" hidden></div>
               <label for="chat-prompt" class="sr-only">输入消息</label>
@@ -275,7 +276,7 @@
     </section>
 
     <section id="view-workflow" class="view" hidden>
-      <div class="page-heading"><h1>规则构建</h1><div class="actions">
+      <div class="page-heading"><div><h1>规则构建</h1><p>导入规则文件，跟踪构建状态并准备候选产物。</p></div><div class="actions">
         <button id="import-public" class="button primary" type="button">导入 60 条规则</button>
         <button id="import-file" class="button" type="button">导入 JSONL</button>
         <input id="rule-import-file" type="file" accept=".jsonl,.ndjson" multiple hidden>
@@ -291,7 +292,7 @@
     </section>
 
     <section id="view-releases" class="view" hidden>
-      <div class="page-heading"><h1>回归与发布</h1></div>
+      <div class="page-heading"><div><h1>回归与发布</h1><p>先比较候选与基线，再按回归结果激活或回滚。</p></div></div>
       <div class="release-tabs segmented" role="group" aria-label="版本与评估分类">
         <button type="button" data-release-tab="versions" aria-pressed="true" aria-controls="release-versions">版本</button>
         <button type="button" data-release-tab="compare" aria-pressed="false" aria-controls="release-compare">版本对比</button>
@@ -334,8 +335,8 @@
 
     <section id="view-audit" class="view" hidden>
       <div class="agent-banner photo-heading" data-reactive>
-        <img class="work-photo packing-scene" src="/order-packing.jpg" width="1500" height="1000" alt="" loading="lazy">
-        <div><h1>商品审核 Agent</h1><p class="agent-description">核对每一份材料，追溯每一个结论。</p></div>
+        <img class="work-photo packing-scene" src="/dimension-check.webp" width="1440" height="960" alt="" loading="lazy">
+        <div><h1>商品审核 Agent</h1><p class="agent-description">选择商品和规则版本，审核后从结论打开原始证据页。</p></div>
         <a class="button glass" href="#analysis">规则问答</a>
       </div>
       <ol class="audit-path" aria-label="审核操作流程">
@@ -398,7 +399,7 @@
     </section>
 
     <section id="view-traces" class="view" hidden>
-      <div class="page-heading"><h1>运行链路</h1><a class="button" href="#logs">后台日志</a></div>
+      <div class="page-heading"><div><h1>运行链路</h1><p>从一次任务追踪工具请求、返回和错误位置。</p></div><a class="button" href="#logs">后台日志</a></div>
       <div class="trace-layout" id="trace-layout">
         <aside class="surface trace-index" aria-label="运行记录">
           <header class="trace-index-head">
@@ -428,19 +429,19 @@
     </section>
 
     <section id="view-logs" class="view" hidden>
-      <div class="page-heading"><div><h1>后台日志</h1></div></div>
+      <div class="page-heading"><div><h1>后台日志</h1><p>按级别、错误码或运行编号定位后台异常。</p></div></div>
       <section class="surface"><div class="surface-heading filters"><input id="log-filter" type="search" placeholder="搜索操作、错误码或 Trace ID" aria-label="搜索日志"><select id="log-level" aria-label="日志等级"><option value="">全部级别</option><option value="info">信息</option><option value="warn">告警</option><option value="error">错误</option></select></div><div id="logs-data"></div></section>
     </section>
 
     <section id="view-analysis" class="view" hidden>
-      <div class="page-heading"><div><h1>规则问答</h1></div></div>
+      <div class="page-heading"><div><h1>规则问答</h1><p>输入条款或审核问题，在同一个会话中继续核对。</p></div></div>
       <section class="surface analysis-surface"><div class="surface-heading"><h2>分析会话</h2><button id="new-session" class="button small" type="button">新会话</button></div>
         <div class="section-body"><p id="session" class="mono muted"></p><form id="analysis" class="form-stack"><label for="question">分析问题</label><textarea id="question" rows="5" required maxlength="32768" placeholder="输入规则条款或待分析的问题"></textarea><div class="actions"><button type="submit" id="send" class="button primary">发送分析</button></div></form><div id="answer" class="response" role="status"></div></div>
       </section>
     </section>
 
     <section id="view-employees" class="view" hidden>
-      <div class="page-heading"><h1>员工管理</h1></div>
+      <div class="page-heading"><div><h1>员工管理</h1><p>查找员工账号，查看当前账号状态。</p></div></div>
       <section class="surface">
         <div class="surface-heading filters">
           <label class="sr-only" for="employee-filter">搜索员工</label><input type="search" id="employee-filter" maxlength="128" placeholder="搜索账号或显示名称">

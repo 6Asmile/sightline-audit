@@ -88,7 +88,7 @@ function watchLocalFrontend() {
   });
 }
 
-export function installMotion() {
+export function installMotion({ revealThreshold } = {}) {
   watchLocalFrontend();
   const root = document.documentElement;
   for (const [name, duration] of Object.entries(motionTiming)) root.style.setProperty(`--motion-${name}`, `${duration}ms`);
@@ -117,9 +117,10 @@ export function installMotion() {
 
   for (const hero of reactive) {
     const tilts = hero.hasAttribute('data-tilt');
+    const hasTrail = hero.classList.contains('chat-input-shell');
     let frame = 0;
     let last = 0;
-    let x, y, targetX, targetY, width, height;
+    let x, y, trailX, trailY, targetX, targetY, width, height;
     function reset() {
       cancelAnimationFrame(frame);
       frame = 0;
@@ -130,18 +131,28 @@ export function installMotion() {
     }
     function follow(now) {
       frame = 0;
-      if (motionReduced() || !pointer.matches || !hero.getClientRects().length) { reset(); return; }
+      if (motionReduced() || !pointer.matches || hero.closest('[hidden]')) { reset(); return; }
       // Follow the latest pointer position with the same response at different refresh rates.
-      const blend = 1 - Math.exp(-Math.max(1, now - last) / 95);
+      const elapsed = Math.max(1, now - last);
+      const blend = 1 - Math.exp(-elapsed / 85);
       last = now;
       x += (targetX - x) * blend;
       y += (targetY - y) * blend;
-      const settled = Math.hypot(targetX - x, targetY - y) < .5;
-      if (settled) { x = targetX; y = targetY; }
+      if (hasTrail) {
+        const trailBlend = 1 - Math.exp(-elapsed / 160);
+        trailX += (targetX - trailX) * trailBlend;
+        trailY += (targetY - trailY) * trailBlend;
+      }
+      const settled = Math.hypot(targetX - (hasTrail ? trailX : x), targetY - (hasTrail ? trailY : y)) < 1;
+      if (settled) { x = trailX = targetX; y = trailY = targetY; }
       const horizontal = x / width - .5;
       const vertical = y / height - .5;
       hero.style.setProperty('--light-x', x + 'px');
       hero.style.setProperty('--light-y', y + 'px');
+      if (hasTrail) {
+        hero.style.setProperty('--trail-x', trailX + 'px');
+        hero.style.setProperty('--trail-y', trailY + 'px');
+      }
       if (tilts) {
         hero.style.setProperty('--tilt-x', (vertical * -5) + 'deg');
         hero.style.setProperty('--tilt-y', (horizontal * 5) + 'deg');
@@ -160,7 +171,7 @@ export function installMotion() {
       if (!width || !height) return;
       targetX = event.clientX - bounds.left;
       targetY = event.clientY - bounds.top;
-      if (x === undefined || !hero.dataset.pointer && !frame) { x = targetX; y = targetY; }
+      if (x === undefined) { x = trailX = targetX; y = trailY = targetY; }
       if (!frame) { last = performance.now(); frame = requestAnimationFrame(follow); }
     }, { passive: true });
     hero.addEventListener('pointerleave', reset);
@@ -174,7 +185,7 @@ export function installMotion() {
     if (!control || control.matches(':disabled') || typeof control.animate !== 'function') return;
     const surface = navigation?.closest('.chat-thread-line') || control;
     const frames = navigation ? [
-      { scale: '.975', boxShadow: 'inset 0 0 0 1.5px var(--cyan)' },
+      { scale: '.966', boxShadow: 'inset 0 0 0 1.5px var(--cyan)' },
       { scale: '1.008', offset: .68 },
       { scale: '1', boxShadow: getComputedStyle(surface).boxShadow },
     ] : [{ translate: '0 1px', filter: 'brightness(.9)' }, { translate: '0 0', filter: 'brightness(1)' }];
@@ -201,12 +212,12 @@ export function installMotion() {
 
   if (typeof IntersectionObserver === 'function') {
     const observer = new IntersectionObserver((entries) => {
-      for (const { target, isIntersecting } of entries) {
-        if (!isIntersecting) continue;
+      for (const { target, isIntersecting, intersectionRatio } of entries) {
+        if (!isIntersecting || intersectionRatio < (revealThreshold ?? 0)) continue;
         if (!motionReduced()) target.classList.add('is-visible');
         observer.unobserve(target);
       }
-    }, { threshold: .12 });
+    }, { threshold: revealThreshold ?? .12 });
     for (const item of document.querySelectorAll('[data-reveal]')) observer.observe(item);
     const story = document.querySelector('.auth-story');
     if (story) {
