@@ -201,81 +201,87 @@ function installPanels() {
       next.focus();
     });
   }
-  if (!revealPanel(location.hash.slice(1))) revealPanel(choices[0].dataset.panel);
+  if (!revealPanel(location.hash.slice(1))) revealPanel('evidence');
   window.addEventListener('hashchange', () => {
     if (revealPanel(location.hash.slice(1))) studio.scrollIntoView({ behavior: 'instant' });
   });
 }
-function installLight() {
-  const spot = document.querySelector('.studio-spot');
-  const horizontal = document.querySelector('.edge-horizontal');
-  const vertical = document.querySelector('.edge-vertical');
-  const [mainLight, sideLight] = document.querySelectorAll('.studio-light i');
+let productEdge;
+function syncProductEdge() {
+  const next = document.querySelector('.studio-opening[data-edge-visible]')
+    || document.querySelector('.folio-row[data-expanded] .case-cover[data-edge-visible]')
+    || document.querySelector('.in-scene[data-edge-visible]')
+    || document.querySelector('.studio-finish[data-edge-visible]');
+  if (next === productEdge) return;
+  productEdge?.removeAttribute('data-edge-active');
+  next?.setAttribute('data-edge-active', '');
+  productEdge = next;
+}
+function installAtmosphere() {
+  const fine = matchMedia('(hover: hover) and (pointer: fine)');
+  const atmosphere = document.querySelector('.product-atmosphere');
+  const core = atmosphere.querySelector('.product-pointer-core');
+  const wake = atmosphere.querySelector('.product-pointer-wake');
   const reader = document.getElementById('case-view');
-  const fine = matchMedia('(hover:hover) and (pointer:fine)');
-  const rim = document.createElement('span');
-  const reflection = document.createElement('i');
-  rim.className = 'pointer-rim';
-  rim.setAttribute('aria-hidden', 'true');
-  rim.append(reflection);
-  let surface, picture;
-  let x = innerWidth * .55, y = innerHeight * .35;
-  let targetX = x, targetY = y;
-  let frame = 0, previousTime = 0;
+  let targetX = 0;
+  let targetY = 0;
+  let x = 0;
+  let y = 0;
+  let last = 0;
+  let frame = 0;
+
+  function clear() {
+    delete atmosphere.dataset.tracking;
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
 
   function follow(now) {
     frame = 0;
-    if (motionReduced() || document.hidden || reader.open) return;
-    const blend = 1 - Math.exp(-Math.min(150, now - previousTime) / 95);
-    previousTime = now;
+    if (document.hidden || motionReduced() || reader.open || !fine.matches) {
+      clear();
+      return;
+    }
+    const blend = 1 - Math.exp(-Math.min(64, Math.max(1, now - last)) / 180);
+    last = now;
     x += (targetX - x) * blend;
     y += (targetY - y) * blend;
-    if (surface) {
-      const box = surface.getBoundingClientRect();
-      const localX = x - box.left, localY = y - box.top;
-      reflection.style.translate = localX + 'px ' + localY + 'px';
-      if (picture && box.width && box.height) {
-        picture.style.translate = ((localX / box.width - .5) * 13) + 'px ' + ((localY / box.height - .5) * 6) + 'px';
-      }
-    }
-    // Move cached light textures. Updating inherited properties on <html>
-    // used to invalidate the entire catalogue at every pointer position.
-    spot.style.translate = x + 'px ' + y + 'px';
-    horizontal.style.translate = x + 'px 0';
-    vertical.style.translate = '0 ' + y + 'px';
-    if (Math.abs(targetX - x) + Math.abs(targetY - y) > .5) frame = requestAnimationFrame(follow);
+    const moving = Math.hypot(targetX - x, targetY - y) > .6;
+    if (!moving) { x = targetX; y = targetY; }
+    wake.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+    if (moving) frame = requestAnimationFrame(follow);
   }
+
   document.addEventListener('pointermove', event => {
-    if (!fine.matches || event.pointerType === 'touch' || motionReduced() || reader.open) return;
-    const card = event.target.closest('.workflow-steps li,.demo-studio>.chapter,.product-faq details,.case-cover,.studio-finish');
-    const next = card?.matches('details:not([open])') ? card.querySelector('summary') : card;
-    if (next !== surface) {
-      picture?.style.removeProperty('translate');
-      surface = next;
-      picture = next?.matches('.case-cover') ? next.querySelector('img') : undefined;
-      if (next) next.append(rim);
-      else rim.remove();
-    }
+    if (event.pointerType === 'touch' || motionReduced() || reader.open || !fine.matches) return;
     targetX = event.clientX;
     targetY = event.clientY;
+    if (!atmosphere.hasAttribute('data-tracking')) {
+      x = targetX;
+      y = targetY;
+      wake.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+      atmosphere.dataset.tracking = '';
+    }
+    core.style.transform = `translate3d(${targetX}px, ${targetY}px, 0) translate(-50%, -50%)`;
     if (!frame) {
-      previousTime = performance.now();
+      last = performance.now();
       frame = requestAnimationFrame(follow);
     }
-  }, { passive:true });
+  }, { passive: true });
+  document.documentElement.addEventListener('pointerleave', clear);
+  window.addEventListener('blur', clear);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) clear(); });
+  new MutationObserver(clear).observe(reader, { attributes: true, attributeFilter: ['open'] });
+  new MutationObserver(clear).observe(document.documentElement, { attributes: true, attributeFilter: ['data-motion'] });
+  fine.addEventListener('change', clear);
 
-  let scrollFrame = 0;
-  function moveBackground() {
-    scrollFrame = 0;
-    const phase = scrollY / Math.max(1, innerHeight);
-    mainLight.style.translate = '0 ' + (Math.sin(phase * .7) * 6).toFixed(2) + 'vh';
-    sideLight.style.translate = (Math.sin(phase * .8) * 8).toFixed(2) + 'vw 0';
-  }
-  window.addEventListener('scroll', () => {
-    if (!scrollFrame && !motionReduced()) scrollFrame = requestAnimationFrame(moveBackground);
-  }, { passive:true });
-  if (!motionReduced()) moveBackground();
+  const visible = new IntersectionObserver(entries => {
+    for (const entry of entries) entry.target.toggleAttribute('data-edge-visible', entry.intersectionRatio >= .25);
+    syncProductEdge();
+  }, { threshold: .25 });
+  for (const edge of document.querySelectorAll('[data-light-edge]')) visible.observe(edge);
 }
+
 function installEmblem() {
   const control = document.getElementById('emblem'),
     canvas = control.querySelector('canvas');
@@ -288,12 +294,11 @@ function installEmblem() {
     }
     control.classList.toggle('has-metal', Boolean(render));
   }
-  setup();
   let x = -0.39,
     y = 0.17,
     tx = x,
     ty = y,
-    travel = 0,
+    release,
     finish = 0,
     frame = 0,
     last = 0,
@@ -312,18 +317,22 @@ function installEmblem() {
   function draw(now) {
     frame = 0;
     if (!visible || document.hidden) return;
-    const blend = motionReduced() ? 1 : 1 - Math.exp(-Math.min(150, Math.max(1, now - last)) / 65);
+    const quiet = motionReduced();
+    const elapsed = Math.min(80, Math.max(1, now - last));
     last = now;
-    const goal = tx + (motionReduced() ? 0 : travel * 0.94);
-    x += (goal - x) * blend;
-    y += (ty - y) * blend;
+    x += (tx - x) * (quiet || tracking ? 1 : 1 - Math.exp(-elapsed / (release ? 220 : 78)));
+    if (release && !quiet) {
+      const progress = Math.min(1, Math.max(0, (now - release.time) / 380));
+      y = .17 + (release.y - .17) * (1 - progress) ** 3;
+    } else y = ty;
     if (render) render(x, y, finish, colors);
     else {
       control.style.setProperty('--rotate-x', y + 'rad');
       control.style.setProperty('--rotate-y', x + 'rad');
       control.dataset.finish = String(finish);
     }
-    if (Math.abs(x - goal) + Math.abs(y - ty) > 0.0008) schedule();
+    if (Math.abs(x - tx) + Math.abs(y - ty) > .002) schedule();
+    else { release = undefined; last = 0; }
   }
   function schedule() {
     if (!frame && visible && !document.hidden) {
@@ -351,20 +360,13 @@ function installEmblem() {
     schedule();
   });
   document.addEventListener('visibilitychange', schedule);
-  window.addEventListener(
-    'scroll',
-    () => {
-      if (visible) {
-        travel = Math.min(1, Math.max(0, scrollY / innerHeight));
-        schedule();
-      }
-    },
-    { passive: true },
-  );
   control.addEventListener('pointerdown', (e) => {
     if (!e.isPrimary || e.button !== 0) return;
     dragged = false;
-    tracking = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x: tx, y: ty };
+    release = undefined;
+    tx = x;
+    ty = y;
+    tracking = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x, y, samples: [{ x: e.clientX, time: e.timeStamp }] };
     control.setPointerCapture(e.pointerId);
   });
   control.addEventListener('pointermove', (e) => {
@@ -373,8 +375,26 @@ function installEmblem() {
       dy = e.clientY - tracking.sy;
     if (!dragged && Math.abs(dx) < 5 && Math.abs(dy) < 5) return;
     dragged = true;
-    tx = tracking.x + dx * 0.011;
-    ty = Math.max(-0.92, Math.min(0.92, tracking.y + dy * 0.007));
+    tracking.samples = tracking.samples.filter(sample => e.timeStamp - sample.time <= 80);
+    tracking.samples.push({ x: e.clientX, time: e.timeStamp });
+    tx = tracking.x + dx * .011;
+    const pitch = tracking.y + dy * .007;
+    const limit = Math.min(.65, Math.max(-.65, pitch));
+    ty = Math.min(.96, Math.max(-.96, limit + (pitch - limit) * .35));
+    schedule();
+  });
+  control.addEventListener('pointerup', e => {
+    if (tracking?.id !== e.pointerId) return;
+    if (dragged) {
+      const recent = tracking.samples.find(sample => e.timeStamp - sample.time <= 80);
+      if (recent && !motionReduced()) {
+        const speed = (e.clientX - recent.x) / Math.max(12, e.timeStamp - recent.time);
+        tx += Math.max(-1.1, Math.min(1.1, speed * .8));
+      }
+      release = { time: performance.now(), y: ty };
+      ty = .17;
+    }
+    tracking = undefined;
     schedule();
   });
   control.addEventListener('lostpointercapture', () => {
@@ -390,167 +410,218 @@ function installEmblem() {
   control.addEventListener('keydown', (e) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(e.key)) return;
     e.preventDefault();
+    release = undefined;
     tx = e.key === 'Home' ? -0.39 : tx + (e.key === 'ArrowRight' ? 0.22 : -0.22);
     ty = 0.17;
     schedule();
   });
   palette();
+  const enhance = () => {
+    setup();
+    schedule();
+  };
+  if ('requestIdleCallback' in window) window.requestIdleCallback(enhance);
+  else setTimeout(enhance, 0);
 }
 function installHome() {
   installPanels();
-  installLight();
+  installAtmosphere();
   installEmblem();
+  installInspection();
+}
+
+function installInspection() {
   const slider = document.getElementById('inspection-range');
-  slider.addEventListener('input', () => {
-    slider.parentElement.style.setProperty('--divide', slider.value + '%');
+  const image = slider.parentElement;
+  let drag;
+  let jumpFrame = 0;
+  const apply = () => {
+    image.style.setProperty('--divide', slider.value + '%');
     slider.setAttribute('aria-valuetext', '全景占 ' + slider.value + '%');
+  };
+  function setPosition(clientX) {
+    const rect = image.getBoundingClientRect();
+    slider.value = Math.min(100, Math.max(0, 100 * (clientX - rect.left) / rect.width));
+    apply();
+  }
+  slider.addEventListener('input', () => {
+    cancelAnimationFrame(jumpFrame);
+    delete image.dataset.inspectionJump;
+    apply();
   });
+  slider.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    event.preventDefault();
+    cancelAnimationFrame(jumpFrame);
+    slider.focus({ preventScroll: true });
+    slider.setPointerCapture(event.pointerId);
+    delete image.dataset.inspectionJump;
+    image.dataset.inspectionPress = '';
+    drag = { id: event.pointerId, start: event.clientX, moved: false };
+  });
+  slider.addEventListener('pointermove', event => {
+    if (drag?.id !== event.pointerId || !drag.moved && Math.abs(event.clientX - drag.start) < 3) return;
+    drag.moved = true;
+    setPosition(event.clientX);
+  });
+  slider.addEventListener('pointerup', event => {
+    if (drag?.id !== event.pointerId) return;
+    const { moved } = drag;
+    const { clientX } = event;
+    drag = undefined;
+    delete image.dataset.inspectionPress;
+    if (!moved && !motionReduced()) {
+      image.dataset.inspectionJump = '';
+      // Commit the transition before setting the target percentage on the next frame.
+      getComputedStyle(image).getPropertyValue('--divide');
+      jumpFrame = requestAnimationFrame(() => setPosition(clientX));
+    } else setPosition(clientX);
+  });
+  slider.addEventListener('lostpointercapture', () => {
+    drag = undefined;
+    delete image.dataset.inspectionPress;
+  });
+  apply();
 }
 
 document.documentElement.dataset.theme = storedPalette();
-installMotion();
+installMotion({ revealThreshold: .15 });
 installHome();
 installThemes(() => {});
 
 const picker = document.querySelector('.material-picker');
 const scale = document.getElementById('sample-scale');
-const sampleImages = [...document.querySelectorAll('.sample-window img')];
-const notes = [
-  '可以看清纹理和褶皱。纤维成分需要标签或证明文件佐证。',
-  '先辨认商品和外包装，再核对照片是否拍到了规则要求的标识位置。',
-  '记录保留了清点过程。复核时仍要确认它与商品、日期及所需证明相对应。',
-];
-function showSample(index) {
-  const button = picker.children[index];
-  for (const item of picker.children) item.setAttribute('aria-pressed', String(item === button));
-  sampleImages.forEach((image, n) => { image.hidden = n !== index; });
-  scale.value = index;
-  scale.setAttribute('aria-valuetext', button.textContent);
-  document.getElementById('sample-title').textContent = button.textContent;
-  document.getElementById('sample-note').textContent = notes[index];
-  document.getElementById('sample-count').textContent = '0' + (index + 1) + ' / 03';
+const sampleWindow = document.querySelector('.sample-window');
+const sampleCount = document.getElementById('sample-count');
+const sampleButtons = [...picker.querySelectorAll('[data-sample]')];
+function showSample(value) {
+  scale.value = value;
+  const zoom = scale.valueAsNumber;
+  sampleWindow.style.setProperty('--sample-zoom', zoom);
+  scale.setAttribute('aria-valuetext', zoom.toFixed(2) + ' 倍');
+  sampleCount.textContent = zoom.toFixed(2) + '×';
+  const nearest = sampleButtons.reduce((closest, button) =>
+    Math.abs(Number(button.dataset.sample) - zoom) < Math.abs(Number(closest.dataset.sample) - zoom) ? button : closest);
+  selectButton(picker, nearest);
 }
 picker.addEventListener('click', event => {
   const button = event.target.closest('[data-sample]');
-  if (button) showSample(Number(button.dataset.sample));
-});
-scale.addEventListener('input', () => showSample(scale.valueAsNumber));
-
-const mode = document.getElementById('permission-mode');
-const decision = document.getElementById('decision-actions');
-const reset = document.getElementById('decision-reset');
-const outcome = document.getElementById('permission-state');
-const descriptions = {
-  full: '当前 Agent 可以自动使用审核与材料工具。',
-  llm: '模型选择工具，读取材料或执行审核前请你确认。',
-  manual: '每一次工具调用都会等待你的决定。',
-};
-function startDecision() {
-  const automatic = mode.value === 'full';
-  document.getElementById('mode-description').textContent = descriptions[mode.value];
-  outcome.textContent = automatic ? '当前模式下，这次读取会自动执行。' : '等待你的决定。';
-  decision.hidden = automatic;
-  reset.hidden = true;
-}
-mode.addEventListener('change', startDecision);
-decision.addEventListener('click', event => {
-  const button = event.target.closest('[data-decision]');
   if (!button) return;
-  outcome.textContent = button.dataset.decision === 'allow' ? '已允许本次示例读取。' : '已跳过，本次示例读取结束。';
-  decision.hidden = true;
-  reset.hidden = false;
-  reset.focus({ preventScroll: true });
+  delete sampleWindow.dataset.directZoom;
+  showSample(Number(button.dataset.sample));
 });
-reset.addEventListener('click', () => {
-  startDecision();
-  decision.querySelector('button').focus({ preventScroll: true });
+scale.addEventListener('input', () => {
+  sampleWindow.dataset.directZoom = '';
+  showSample(scale.valueAsNumber);
 });
 
-const proofCases = {
-  match: { reading: 'X-2', caption: '材料完整，两行型号均可辨认。', verdict: 'pass',
-    reason: '证明第 1 页列出 A / X-1 和 B / X-2，与申报逐项一致。这份完整证明支持通过。' },
-  obscured: { reading: '不可辨认', caption: 'B 的型号栏被墨迹遮挡，组件编号仍然可读。', verdict: 'ambiguous',
-    reason: '可以确认有组件 B，但型号被遮挡。证据不足以证实一致或错配，需要一份能读清 B 型号的证明。' },
-  changed: { reading: 'X-7', caption: 'B 的型号栏完整可读，末位数字为 7。', verdict: 'reject',
-    reason: '申报的 B 型号为 X-2，证明第 1 页第 2 行明确写作 X-7。已确认的错配可以作为驳回依据。' },
-};
-const verdictLabels = { pass: '通过', reject: '驳回', ambiguous: '不确定' };
-const proof = document.querySelector('.proof-desk');
-let proofKey = 'match';
+const capabilities = document.querySelector('.product-capabilities');
+const counts = [...capabilities.querySelectorAll('[data-product-number]')].map(node => ({
+  node, value: Number(node.textContent), precision: node.textContent.includes('.') ? 1 : 0,
+}));
+const countObserver = new IntersectionObserver(([entry]) => {
+  if (entry.intersectionRatio < .15) return;
+  countObserver.disconnect();
+  if (motionReduced()) return;
+  const clock = new Animation(new KeyframeEffect(null, [], {
+    duration: 1200, easing: 'cubic-bezier(.22,1,.36,1)', fill: 'both',
+  }), document.timeline);
+  clock.play();
+  function count() {
+    const progress = motionReduced() ? 1 : (clock.effect.getComputedTiming().progress ?? 0);
+    for (const { node, value, precision } of counts) node.textContent = (value * progress).toFixed(precision);
+    if (progress < 1) requestAnimationFrame(count);
+    else clock.cancel();
+  }
+  requestAnimationFrame(count);
+}, { threshold: .15 });
+countObserver.observe(capabilities);
+
 function selectButton(group, selected) {
   for (const button of group.querySelectorAll('button')) button.setAttribute('aria-pressed', String(button === selected));
 }
-proof.addEventListener('click', event => {
-  const button = event.target.closest('button');
+const recordControls = document.querySelector('.record-controls');
+const recordSource = document.getElementById('record-open');
+const recordImage = document.getElementById('record-image');
+const recordPageLabel = document.getElementById('record-page-label');
+const recordPageNumber = document.getElementById('record-page-number');
+let recordAnimation;
+recordControls.addEventListener('click', event => {
+  const button = event.target.closest('[data-record-page]');
   if (!button) return;
-  if (button.dataset.proof) {
-    proofKey = button.dataset.proof;
-    const sample = proofCases[proofKey];
-    selectButton(button.closest('fieldset'), button);
-    selectButton(proof.querySelector('.verdict-choices'), null);
-    proof.dataset.sample = proofKey;
-    document.getElementById('proof-reading').textContent = sample.reading;
-    document.getElementById('proof-caption').textContent = sample.caption;
-    document.getElementById('proof-result').textContent = '等待判读';
-    document.getElementById('proof-reason').textContent = '选一个结论，查看它与这份证明的对应关系。';
-  } else if (button.dataset.verdict) {
-    selectButton(button.closest('fieldset'), button);
-    const sample = proofCases[proofKey];
-    const chosen = button.dataset.verdict;
-    document.getElementById('proof-result').textContent = (chosen === sample.verdict ? '判断一致 · ' : '再看第 2 行 · 参考结论为') + verdictLabels[sample.verdict];
-    document.getElementById('proof-reason').textContent = sample.reason;
+  selectButton(recordControls, button);
+  recordSource.href = button.dataset.recordPage;
+  recordImage.src = button.dataset.recordPage;
+  recordImage.alt = button.dataset.alt;
+  recordPageLabel.textContent = button.firstElementChild.textContent;
+  recordPageNumber.textContent = button.dataset.pageNumber + ' / 02';
+  if (!motionReduced()) {
+    recordAnimation?.cancel();
+    recordAnimation = recordImage.animate([{ opacity: .5 }, { opacity: 1 }], 160);
   }
 });
 
 const replayEvents = {
-  request: { who: '模型 · 工具请求', code: 'tool_start', title: '请求读取包装证明',
-    body: '员工询问包装上的型号。模型选择读取这一轮的附件，工具请求指向证明文件的第 1 页。',
-    where: '员工会话 → 展开本轮工具记录', check: '核对附件名称和目标页码。请求发出后，还要查看授权和工具是否成功返回。' },
-  approval: { who: '员工 · 授权决定', code: 'approval_decision', title: '确认这次读取的范围',
-    body: '在「关键操作确认」下，这次附件读取会等待员工决定。允许后才开始读取；选择跳过则结束这次工具请求。',
-    where: '员工会话 → 待授权工具', check: '确认请求读取的是本次讨论的包装证明。可以在上一节试试允许和跳过两种结果。' },
-  ocr: { who: 'OCR 工具 · 取证', code: 'tool_end', title: '返回指定页的识别结果',
-    body: '图片或 PDF 的目标页送入 OCR。工具记录分别显示调用和返回状态，可展开查看本次处理的附件。',
-    where: '员工会话 → 工具记录 → OCR', check: '读取成功说明工具有结果。遇到模糊文字，回到附件预览比对原图，再决定是否补拍。' },
-  reply: { who: 'Agent · 本轮完成', code: 'finish', title: '带着原图复查回复',
-    body: 'Agent 用本轮取得的信息回答问题。可以回到附件查看原页，也可以从这一轮创建分支，继续追问无法确认的细节。',
-    where: '员工会话 → 本轮回复与附件预览', check: '这一轮演示只读取了证明。需要正式审核结论时，在商品审核中选择单元并执行审核。' },
+  request: { title: '找到尺寸核对规则', body: '先定位本次要用的宽度核对规则，再去原页找申报值和实测值。' },
+  read: { title: '查阅申报与检测文件', body: '第 1 页是商品申报，第 2 页是检测结果。' },
+  ocr: { title: '读出两页的宽度', body: '商品申报为 48.0 mm，检测记录为 63.0 mm。' },
+  reply: { title: '标出尺寸差异', body: '同一件样品，申报 48.0 mm，实测 63.0 mm。差值 15.0 mm，按尺寸不符驳回。' },
 };
 const stops = document.querySelector('.replay-stops');
-stops.addEventListener('click', event => {
-  const button = event.target.closest('[data-event]');
-  if (!button) return;
+const replayButtons = [...stops.querySelectorAll('button')];
+const replaySection = document.getElementById('replay');
+const replayToggle = document.getElementById('replay-autoplay');
+const eventStage = document.querySelector('.event-stage');
+let replayAnimation;
+let replayTimer;
+let replayIndex = 0;
+function showReplayStep(index) {
+  replayIndex = index;
+  const button = replayButtons[index];
   selectButton(stops, button);
+  stops.style.setProperty('--replay-step', index);
+  if (!motionReduced()) {
+    replayAnimation?.cancel();
+    replayAnimation = eventStage.animate([{ opacity: .5 }, { opacity: 1 }], 160);
+  }
   for (const [field, value] of Object.entries(replayEvents[button.dataset.event])) {
     document.getElementById('event-' + field).textContent = value;
   }
+}
+function stopReplay() {
+  if (!replayTimer) return;
+  clearInterval(replayTimer);
+  replayTimer = undefined;
+  replayToggle.textContent = '自动播放';
+  replayToggle.setAttribute('aria-label','自动播放回放');
+  replayToggle.setAttribute('aria-pressed','false');
+}
+replayToggle.addEventListener('click', () => {
+  if (replayTimer) { stopReplay(); return; }
+  if (replayIndex === replayButtons.length - 1) showReplayStep(0);
+  replayToggle.textContent = '暂停';
+  replayToggle.setAttribute('aria-label','暂停回放');
+  replayToggle.setAttribute('aria-pressed','true');
+  replayTimer = setInterval(() => {
+    if (replaySection.hidden || document.hidden) { stopReplay(); return; }
+    showReplayStep(replayIndex + 1);
+    if (replayIndex === replayButtons.length - 1) stopReplay();
+  }, 1600);
 });
+stops.addEventListener('click', event => {
+  const button = event.target.closest('[data-event]');
+  if (!button) return;
+  stopReplay();
+  showReplayStep(replayButtons.indexOf(button));
+});
+new IntersectionObserver(([entry]) => {
+  if (!entry.isIntersecting) stopReplay();
+}).observe(replaySection);
+new MutationObserver(() => { if (replaySection.hidden) stopReplay(); })
+  .observe(replaySection, { attributes: true, attributeFilter: ['hidden'] });
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopReplay(); });
+window.addEventListener('pagehide', stopReplay);
 
-const branchPicker = document.querySelector('.branch-picker');
-branchPicker.addEventListener('click', event => {
-  const choice = event.target.closest('[data-branch]');
-  if (!choice) return;
-  for (const item of branchPicker.children) item.setAttribute('aria-pressed', String(item === choice));
-  document.getElementById('branch-question').textContent = choice.dataset.branch === 'main'
-    ? '先看这件商品的外包装，哪张照片能定位到标识？'
-    : '沿用原始材料，补一张标签近景，再核对成分文字是否清晰。';
-});
-
-const dispatchTabs = document.querySelector('.dispatch-tabs');
-dispatchTabs.addEventListener('click', event => {
-  const tab = event.target.closest('[data-dispatch]');
-  if (!tab) return;
-  selectButton(dispatchTabs,tab);
-  for (const leaf of document.querySelectorAll('[data-leaf]')) leaf.hidden = leaf.dataset.leaf !== tab.dataset.dispatch;
-});
-document.querySelector('.dispatch-verdict').addEventListener('click',event=>{
-  const answer=event.target.closest('[data-response]');
-  if(!answer)return;
-  selectButton(answer.parentElement,answer);
-  document.getElementById('dispatch-response').textContent = answer.dataset.response==='retry'
-    ? '对。请补交同框全景，标出原包装和该型号的对应关系。'
-    : '末位已经可读，但来源仍无法关联。先补一张包含包装标识的全景。';
-});
 const faqIndex=document.querySelector('.faq-index');
 faqIndex.addEventListener('click',event=>{
   const choice=event.target.closest('[data-faq]');
@@ -595,6 +666,10 @@ setMenu(false);
 const chapters = chapterLinks.map(link => document.querySelector(link.hash));
 const steps = [...document.querySelectorAll('[data-scene]')];
 const scenes = [...document.querySelectorAll('.workflow-image img')];
+const runway = document.querySelector('.emblem-runway');
+const heroPhoto = runway.querySelector('.opening-photo');
+const pinHero = matchMedia('(min-width: 981px) and (min-height: 690px)');
+let heroProgress = -1;
 let chapterIndex = -1;
 let sceneIndex = -1;
 let frame = 0;
@@ -615,13 +690,28 @@ function trackScroll() {
       else link.removeAttribute('aria-current');
     });
   }
-  const scene = Math.max(0, activeAt(steps, innerHeight * .49));
+  if (pinHero.matches && !motionReduced()) {
+    const length = Math.max(1, runway.offsetHeight - innerHeight + 98);
+    const progress = Math.max(0, Math.min(1, (72 - runway.getBoundingClientRect().top) / length));
+    const value = Math.round(progress * 500) / 500;
+    if (value !== heroProgress) {
+      heroProgress = value;
+      heroPhoto.style.setProperty('--opening-travel', value);
+    }
+  }
+  const scene = Math.max(0, activeAt(steps, innerHeight * .51));
   if (scene !== sceneIndex) {
     sceneIndex = scene;
     steps.forEach((step, i) => step.classList.toggle('in-scene', i === scene));
-    scenes.forEach((image, i) => { image.hidden = i !== scene; });
-    document.getElementById('flow-counter').textContent = '0' + (scene + 1) + ' / 03';
-    document.getElementById('flow-caption').textContent = steps[scene].dataset.scene;
+    syncProductEdge();
+    const next = scenes[scene];
+    // Decode the next scene while the current one remains on screen.
+    next.loading = 'eager';
+    const show = () => {
+      if (sceneIndex === scene) scenes.forEach((image, i) => { image.hidden = i !== scene; });
+    };
+    if (next.complete && next.naturalWidth) show();
+    else next.decode().then(show).catch(() => {});
   }
 }
 function queueScroll() { if (!frame) frame = requestAnimationFrame(trackScroll); }
@@ -635,78 +725,40 @@ const caseList = document.querySelector('.case-list');
 const caseRows = [...caseList.querySelectorAll('.folio-row')];
 const caseView = document.getElementById('case-view');
 const caseStory = document.getElementById('case-story');
-const finePointer = matchMedia('(hover: hover) and (pointer: fine)');
-let expandedRow;
+const folioPointer = matchMedia('(min-width: 981px) and (hover: hover) and (pointer: fine)');
+let expandedCase = caseRows[0];
+function expandCase(row = caseRows[0]) {
+  if (expandedCase === row) return;
+  expandedCase?.removeAttribute('data-expanded');
+  row?.setAttribute('data-expanded', '');
+  expandedCase = row;
+  syncProductEdge();
+}
+caseList.addEventListener('pointermove', event => {
+  if (folioPointer.matches && event.pointerType !== 'touch' && !caseView.open && !motionReduced()) {
+    expandCase(event.target.closest('.folio-row'));
+  }
+}, { passive: true });
+caseList.addEventListener('pointerleave', () => {
+  if (!caseView.open) expandCase(caseList.querySelector(':focus-visible')?.closest('.folio-row'));
+});
+caseList.addEventListener('focusin', event => {
+  if (folioPointer.matches && !motionReduced() && event.target.matches(':focus-visible')) {
+    expandCase(event.target.closest('.folio-row'));
+  }
+});
+caseList.addEventListener('focusout', event => {
+  if (!caseView.open && !caseList.contains(event.relatedTarget)) expandCase();
+});
+folioPointer.addEventListener('change', () => expandCase());
 let currentCase;
 let returnLink;
 let entrance;
 let closing = false;
 for (const row of caseRows) row.querySelector('.case-cover').href = '#case-' + row.dataset.case;
-function cardClip(card) {
-  const rect = card.getBoundingClientRect();
-  const inset = [rect.top, innerWidth - rect.right, innerHeight - rect.bottom, rect.left];
-  return 'inset(' + inset.map(value => Math.max(0, Math.round(value)) + 'px').join(' ') + ' round 24px)';
-}
-
-let caseAudio;
-let soundOn = false;
-const soundButtons = [...document.querySelectorAll('.case-sound')];
-function playCaseTone(frequency) {
-  if (!soundOn || caseAudio?.state !== 'running') return;
-  const tone = caseAudio.createOscillator();
-  const volume = caseAudio.createGain();
-  const now = caseAudio.currentTime;
-  tone.frequency.setValueAtTime(frequency, now);
-  tone.frequency.exponentialRampToValueAtTime(frequency * .8, now + .1);
-  volume.gain.setValueAtTime(.0001, now);
-  volume.gain.exponentialRampToValueAtTime(.028, now + .012);
-  volume.gain.exponentialRampToValueAtTime(.0001, now + .12);
-  tone.connect(volume).connect(caseAudio.destination);
-  tone.onended = () => { tone.disconnect(); volume.disconnect(); };
-  tone.start(now);
-  tone.stop(now + .13);
-}
-for (const toggle of soundButtons) {
-  toggle.hidden = !window.AudioContext;
-  toggle.addEventListener('click', async () => {
-    soundOn = !soundOn;
-    if (soundOn) {
-      try {
-        caseAudio ||= new AudioContext();
-        await caseAudio.resume();
-        playCaseTone(460);
-      } catch { soundOn = false; }
-    }
-    for (const control of soundButtons) {
-      control.setAttribute('aria-pressed',String(soundOn));
-      control.lastElementChild.textContent = soundOn ? '音效开' : '音效关';
-    }
-  });
-}
-function expandRow(row) {
-  if (expandedRow === row) return;
-  expandedRow?.removeAttribute('data-expanded');
-  row?.setAttribute('data-expanded', '');
-  expandedRow = row;
-  if (row) playCaseTone(350);
-}
-caseList.addEventListener('pointermove', event => {
-  if (finePointer.matches && event.pointerType !== 'touch') expandRow(event.target.closest('.folio-row'));
-}, { passive: true });
-caseList.addEventListener('pointerleave', () => {
-  if (!caseView.open) expandRow(caseList.querySelector(':focus-visible')?.closest('.folio-row'));
-});
-caseList.addEventListener('focusin', event => {
-  if (event.target.matches(':focus-visible')) expandRow(event.target.closest('.folio-row'));
-});
-caseList.addEventListener('focusout', event => {
-  if (!caseList.contains(event.relatedTarget) && !caseView.open) expandRow(null);
-});
-
-function showCase(row, from) {
+function showCase(row) {
   if (row !== currentCase || !caseView.open) {
     currentCase = row;
-    playCaseTone(530);
     caseStory.replaceChildren(row.querySelector('template').content.cloneNode(true));
     const figure = caseStory.querySelector('figure');
     const img = figure.querySelector('img');
@@ -716,24 +768,27 @@ function showCase(row, from) {
     lens.setAttribute('aria-label','放大样张，放大后可用方向键移动');
     lens.setAttribute('aria-pressed','false');
     const hint = document.createElement('span');
-    hint.textContent = '放大样张 ＋';
+    hint.textContent = '放大图片';
+    hint.className = 'case-lens-hint';
+    const shift = document.createElement('span');
+    shift.className = 'case-lens-shift';
     img.replaceWith(lens);
-    lens.append(img,hint);
+    shift.append(img);
+    lens.append(shift,hint);
     const original = document.createElement('a');
     original.href = img.src;
-    original.textContent = '打开原图 ↗';
+    original.className = 'case-original';
+    original.textContent = '查看原图';
     original.target = '_blank';
     original.rel = 'noopener';
-    figure.querySelector('figcaption').append(original);
-    document.getElementById('case-position').textContent =
-      String(caseRows.indexOf(row) + 1).padStart(2,'0') + ' / ' + String(caseRows.length).padStart(2,'0');
+    figure.append(original);
   }
   if (!caseView.open) {
     caseView.showModal();
     caseView.querySelector('.case-back').focus({ preventScroll: true });
-    if (from && !motionReduced()) {
-      entrance = caseView.animate([{ clipPath: cardClip(from) }, { clipPath: 'inset(0 round 0px)' }],
-        { duration: 220, easing: 'cubic-bezier(.22,.7,.19,1)' });
+    if (!motionReduced()) {
+      entrance = caseView.animate([{ opacity: 0, transform: 'translateY(16px) scale(.97)' }, { opacity: 1, transform: 'none' }],
+        { duration: 280, easing: 'cubic-bezier(.22,1,.36,1)' });
     }
   }
   caseView.scrollTop = 0;
@@ -765,7 +820,7 @@ caseList.addEventListener('click', event => {
   returnLink = cover;
   const row = cover.closest('.folio-row');
   history.pushState({ o2CaseEntry: true }, '', '#case-' + row.dataset.case);
-  showCase(row, cover);
+  showCase(row);
 });
 async function backToCases() {
   if (closing) return;
@@ -773,8 +828,8 @@ async function backToCases() {
   const originalHash = location.hash;
   if (returnLink && !motionReduced() && history.state?.o2CaseEntry) {
     entrance?.cancel();
-    const exit = caseView.animate([{ clipPath: 'inset(0 round 0px)' }, { clipPath: cardClip(returnLink) }],
-      { duration: 220, easing: 'cubic-bezier(.22,.7,.19,1)', fill: 'forwards' });
+    const exit = caseView.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(10px) scale(.98)' }],
+      { duration: 180, easing: 'ease-in', fill: 'forwards' });
     try { await exit.finished; } finally { exit.cancel(); }
   }
   closing = false;
@@ -814,241 +869,79 @@ function updateReadingProgress() {
 }
 caseView.addEventListener('scroll', updateReadingProgress, { passive:true });
 window.addEventListener('resize', () => { if (caseView.open) updateReadingProgress(); });
+let lensFrame = 0;
+let lensTarget;
+let lensZoomTimer;
+let lensX = 50;
+let lensY = 50;
+let lensTime = 0;
+caseView.addEventListener('close', () => {
+  cancelAnimationFrame(lensFrame);
+  clearTimeout(lensZoomTimer);
+  lensFrame = 0;
+  lensTarget = undefined;
+});
+const clampLens = value => Math.min(100, Math.max(0, value));
+function applyLensPosition(lens, x, y) {
+  lensX = clampLens(x);
+  lensY = clampLens(y);
+  lens.style.setProperty('--lens-pan-x', (-1.1 * lensX) + '%');
+  lens.style.setProperty('--lens-pan-y', (-1.1 * lensY) + '%');
+}
+function followLens(now) {
+  lensFrame = 0;
+  if (!lensTarget?.lens.isConnected || lensTarget.lens.getAttribute('aria-pressed') !== 'true') return;
+  const { lens, x, y } = lensTarget;
+  const blend = motionReduced() ? 1 : 1 - Math.exp(-Math.max(1, now - lensTime) / 60);
+  lensTime = now;
+  const moving = Math.hypot(x - lensX, y - lensY) > .15;
+  applyLensPosition(lens, moving ? lensX + (x - lensX) * blend : x, moving ? lensY + (y - lensY) * blend : y);
+  if (moving) lensFrame = requestAnimationFrame(followLens);
+}
+function lensPoint(lens, event) {
+  const rect = lens.getBoundingClientRect();
+  return {
+    x: clampLens((event.clientX - rect.left) / rect.width * 100),
+    y: clampLens((event.clientY - rect.top) / rect.height * 100),
+  };
+}
 caseStory.addEventListener('click', event => {
   const lens = event.target.closest('.case-lens');
   if (!lens) return;
   const zoom = lens.getAttribute('aria-pressed') !== 'true';
+  const { x, y } = event.detail ? lensPoint(lens, event) : { x: 50, y: 50 };
+  cancelAnimationFrame(lensFrame);
+  clearTimeout(lensZoomTimer);
+  lensFrame = 0;
+  lensTarget = undefined;
+  if (!motionReduced()) {
+    lens.dataset.zooming = '';
+    lensZoomTimer = setTimeout(() => { delete lens.dataset.zooming; }, 320);
+  }
+  if (zoom) applyLensPosition(lens, x, y);
   lens.setAttribute('aria-pressed', String(zoom));
-  lens.lastElementChild.textContent = zoom ? '收起放大 −' : '放大样张 ＋';
+  lens.lastElementChild.textContent = zoom ? '还原图片' : '放大图片';
   lens.setAttribute('aria-label', zoom ? '收起放大，方向键移动观察位置' : '放大样张，放大后可用方向键移动');
-  if (event.detail) setLensOrigin(lens, event);
 });
-function setLensOrigin(lens, event) {
-  const box = lens.getBoundingClientRect();
-  lens.style.setProperty('--lens-x', (event.clientX-box.left)/box.width*100+'%');
-  lens.style.setProperty('--lens-y', (event.clientY-box.top)/box.height*100+'%');
-}
 caseStory.addEventListener('pointermove', event => {
   const lens = event.target.closest('.case-lens[aria-pressed=true]');
-  if (lens && event.pointerType === 'mouse') setLensOrigin(lens, event);
-}, { passive:true });
+  if (!lens || event.pointerType !== 'mouse' || lens.hasAttribute('data-zooming')) return;
+  lensTarget = { lens, ...lensPoint(lens, event) };
+  if (!lensFrame) {
+    lensTime = performance.now();
+    lensFrame = requestAnimationFrame(followLens);
+  }
+}, { passive: true });
 caseStory.addEventListener('keydown', event => {
   const lens = event.target.closest('.case-lens[aria-pressed=true]');
-  const step = { ArrowLeft:['--lens-x',-10], ArrowRight:['--lens-x',10], ArrowUp:['--lens-y',-10], ArrowDown:['--lens-y',10] }[event.key];
+  const step = { ArrowLeft:[-10,0], ArrowRight:[10,0], ArrowUp:[0,-10], ArrowDown:[0,10] }[event.key];
   if (!lens || !step) return;
   event.preventDefault();
-  const previous = parseFloat(lens.style.getPropertyValue(step[0]));
-  lens.style.setProperty(step[0], Math.min(100,Math.max(0,(Number.isFinite(previous) ? previous : 50)+step[1]))+'%');
+  cancelAnimationFrame(lensFrame);
+  lensFrame = 0;
+  lensTarget = undefined;
+  applyLensPosition(lens, lensX + step[0], lensY + step[1]);
 });
 window.addEventListener('hashchange', syncCase);
 window.addEventListener('popstate', syncCase);
 syncCase();
-
-
-
-// Smooth discrete wheel notches while keeping the original travel distance.
-// Trackpads, touch, zoom gestures and nested controls retain their native scrolling.
-let wheelFrame = 0;
-let wheelTarget;
-let wheelGoal = 0;
-let wheelStart = 0;
-let wheelFrom = 0;
-function stopGlide() {
-  cancelAnimationFrame(wheelFrame);
-  wheelFrame = 0;
-}
-function glide(now) {
-  const time = Math.min(1, (now - wheelStart) / 220);
-  wheelTarget.scrollTo({ top: wheelFrom + (wheelGoal-wheelFrom)*(1-(1-time)**3), behavior: 'instant' });
-  wheelFrame = time < 1 && !motionReduced() ? requestAnimationFrame(glide) : 0;
-}
-window.addEventListener('wheel', event => {
-  if (event.defaultPrevented || event.ctrlKey || event.shiftKey || event.metaKey || event.altKey ||
-      !finePointer.matches || motionReduced() || Math.abs(event.deltaX) > 0 ||
-      (!event.deltaMode && (Math.abs(event.deltaY) < 80 || !Number.isInteger(event.deltaY))) ||
-      event.target.closest('input,textarea,select,pre,[contenteditable=true]')) {
-    stopGlide();
-    return;
-  }
-  const target = caseView.open ? caseView : document.scrollingElement;
-  for (let node = event.target; node && node !== target; node = node.parentElement) {
-    if (node.scrollHeight > node.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(node).overflowY)) {
-      stopGlide();
-      return;
-    }
-  }
-  const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? target.clientHeight : 1);
-  const base = wheelFrame && wheelTarget === target && Math.sign(delta) === Math.sign(wheelGoal-target.scrollTop)
-    ? wheelGoal : target.scrollTop;
-  const end = Math.max(0, Math.min(target.scrollHeight-target.clientHeight, base+delta));
-  if (!event.cancelable || end === target.scrollTop) { stopGlide(); return; }
-  event.preventDefault();
-  stopGlide();
-  wheelTarget = target;
-  wheelFrom = target.scrollTop;
-  wheelGoal = end;
-  wheelStart = performance.now();
-  wheelFrame = requestAnimationFrame(glide);
-}, { passive: false });
-for (const type of ['pointerdown','keydown','popstate','hashchange','pagehide']) window.addEventListener(type, stopGlide, { capture:true });
-
-// Reuse the trail layers. Only their transform and opacity change on movement.
-const wakes = Array.from({ length: 4 }, () => {
-  const node = document.createElement('i');
-  node.className = 'case-wake';
-  node.setAttribute('aria-hidden', 'true');
-  return node;
-});
-let wakeIndex = 0, lastWake = 0, lastPoint;
-document.addEventListener('pointermove', event => {
-  if (event.pointerType !== 'mouse' || !finePointer.matches || motionReduced() ||
-      !event.target.closest('.case-gallery,.case-view')) { lastPoint = undefined; return; }
-  const now = performance.now();
-  if (now - lastWake < 72) return;
-  const previous = lastPoint;
-  lastPoint = { x:event.clientX, y:event.clientY };
-  lastWake = now;
-  if (!previous) return;
-  const dx = previous.x - event.clientX, dy = previous.y - event.clientY;
-  if (Math.hypot(dx,dy) < 4) return;
-  const wake = wakes[wakeIndex];
-  wakeIndex = (wakeIndex + 1) % wakes.length;
-  const surface = caseView.open ? caseView : document.body;
-  if (wake.parentNode !== surface) surface.append(wake);
-  wake.style.translate = event.clientX + 'px ' + event.clientY + 'px';
-  wake.animate([
-    { opacity:0, transform:'translate(-50%,-50%) scale(.55)' },
-    { opacity:.28, offset:.22 },
-    { opacity:0, transform:'translate(calc(-50% + ' + Math.max(-36,Math.min(dx,36)) + 'px),calc(-50% + ' +
-      Math.max(-28,Math.min(dy,28)) + 'px)) scale(1.35)' },
-  ], { duration:270, easing:'ease-out' });
-}, { passive:true });
-
-const casePointer = document.createElement('span');
-casePointer.className = 'case-pointer';
-casePointer.setAttribute('aria-hidden','true');
-casePointer.hidden = true;
-document.body.append(casePointer);
-function resetPointer() {
-  casePointer.hidden = true;
-  delete caseList.dataset.customPointer;
-}
-caseList.addEventListener('pointermove', event => {
-  if (!finePointer.matches || motionReduced() || event.pointerType !== 'mouse' || !event.target.closest('.case-cover')) {
-    resetPointer();
-    return;
-  }
-  if (!caseList.hasAttribute('data-custom-pointer')) caseList.dataset.customPointer = '';
-  casePointer.hidden = false;
-  casePointer.style.translate = event.clientX + 'px ' + event.clientY + 'px';
-}, { passive:true });
-for (const type of ['pointerleave','pointercancel','click','keydown']) caseList.addEventListener(type, resetPointer);
-window.addEventListener('blur', resetPointer);
-window.addEventListener('scroll', resetPointer, { passive:true });
-
-
-// Advect two light dyes through a coarse velocity field. The real material
-// texture remains underneath. At rest the field dissipates and rendering stops.
-function installLiquidLight() {
-  const canvas = document.querySelector('.studio-light canvas');
-  const context = canvas.getContext('2d', { alpha: true });
-  if (!context) return;
-  const grid = 96,
-    height = 64,
-    cells = grid * height;
-  canvas.width = grid;
-  canvas.height = height;
-  const image = context.createImageData(grid, height);
-  const field = () => Array.from({ length: 4 }, () => new Float32Array(cells));
-  let a = field(),
-    b = field(),
-    frame = 0,
-    previousTime = 0,
-    lastInput = 0,
-    lastPoint,
-    colors;
-  function updatePalette() {
-    const style = getComputedStyle(document.documentElement);
-    colors = ['--palette-secondary', '--palette-accent'].map((name) => {
-      const hex = style.getPropertyValue(name).trim().slice(1);
-      return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
-    });
-  }
-  updatePalette();
-  new MutationObserver(updatePalette).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['data-theme'],
-  });
-  function draw(now) {
-    if (document.hidden || caseView.open || motionReduced() || now - lastInput > 2400) {
-      context.clearRect(0, 0, grid, height);
-      a.forEach((channel) => channel.fill(0));
-      frame = 0;
-      lastPoint = undefined;
-      return;
-    }
-    frame = requestAnimationFrame(draw);
-    if (now - previousTime < 32) return;
-    previousTime = now;
-    for (let y = 1; y < height - 1; y++)
-      for (let x = 1; x < grid - 1; x++) {
-        const i = y * grid + x;
-        const px = Math.max(0.01, Math.min(grid - 1.01, x - a[0][i])),
-          py = Math.max(0.01, Math.min(height - 1.01, y - a[1][i]));
-        const left = Math.floor(px),
-          top = Math.floor(py),
-          fx = px - left,
-          fy = py - top,
-          n = top * grid + left;
-        for (let c = 0; c < 4; c++) {
-          const f = a[c],
-            upper = f[n] + (f[n + 1] - f[n]) * fx,
-            lower = f[n + grid] + (f[n + grid + 1] - f[n + grid]) * fx;
-          b[c][i] = (upper + (lower - upper) * fy) * (c < 2 ? 0.92 : 0.951);
-        }
-        const warm = b[2][i],
-          cold = b[3][i],
-          density = warm + cold,
-          weight = warm / Math.max(0.0001, density);
-        for (let c = 0; c < 3; c++) image.data[i * 4 + c] = colors[0][c] + (colors[1][c] - colors[0][c]) * weight;
-        image.data[i * 4 + 3] = Math.min(115, density * 86);
-      }
-    [a, b] = [b, a];
-    context.putImageData(image, 0, 0);
-  }
-  window.addEventListener(
-    'pointermove',
-    (event) => {
-      if (event.pointerType !== 'mouse' || motionReduced() || caseView.open || document.hidden) return;
-      const x = (event.clientX / innerWidth) * grid,
-        y = (event.clientY / innerHeight) * height,
-        now = performance.now();
-      if (!lastPoint || now - lastInput > 280) {
-        lastPoint = [x, y];
-        lastInput = now;
-        return;
-      }
-      const dx = x - lastPoint[0],
-        dy = y - lastPoint[1],
-        distance = Math.hypot(dx, dy);
-      if (distance < 0.3) return;
-      lastPoint = [x, y];
-      lastInput = now;
-      const strength = Math.min(distance, 4) * 0.28;
-      for (let iy = Math.max(1, Math.floor(y - 8)); iy < Math.min(height - 1, y + 8); iy++)
-        for (let ix = Math.max(1, Math.floor(x - 8)); ix < Math.min(grid - 1, x + 8); ix++) {
-          const rx = ix - x,
-            ry = iy - y,
-            impulse = Math.exp(-(rx * rx + ry * ry) / 17) * strength,
-            i = iy * grid + ix;
-          a[0][i] += impulse * (dx / distance - ry * 0.23);
-          a[1][i] += impulse * (dy / distance + rx * 0.23);
-          a[2][i] = Math.min(2, a[2][i] + impulse * (0.52 + 0.38 * Math.sin(now * 0.002)));
-          a[3][i] = Math.min(2, a[3][i] + impulse * (0.55 + 0.33 * Math.cos(now * 0.002)));
-        }
-      if (!frame) frame = requestAnimationFrame(draw);
-    },
-    { passive: true },
-  );
-}
-installLiquidLight();

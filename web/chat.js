@@ -1,19 +1,31 @@
-import { api, element, refreshSession } from './states.js';
-import { dismissDialog, motionReduced, updateMetricValue } from './motion.js';
+import { api, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
+import { auditActivity, dismissDialog, motionReduced, updateMetricValue } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const day = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
 const modes = {
-  full: ['自主执行', '允许 Agent 自行读取材料、执行审核和处理补证'],
-  llm: ['关键步骤确认', '可自行查规则，读附件、审核或变更工单前向你确认'],
-  manual: ['逐步授权', '每次调用工具都先征求你的同意'],
-  dialogue: ['仅对话', '围绕当前对话交流，停用工具调用'],
+  full: ['全自动审单', '自动查规则、读材料和审单'],
+  llm: ['关键操作先确认', '读材料、审单或提交补拍前问你'],
+  manual: ['每一步都确认', '查规则、读材料和审单都由你确认'],
+  dialogue: ['只讨论，不审单', '回答问题和梳理思路'],
 };
 const modelChoices = { vision: ['多模态审核', '适合图片、PDF 和商品材料'], rule: ['规则解读', '适合条款问答和文字分析'] };
-const toolNames = { find_audit_rules: "查询项目记忆", audit_uploaded_product: "审核上传商品", recheck_supplier_receipt: "用回件重审", read_audit_records: "回查审核记录", read_supplier_case:'读取补证档案', open_supplier_case: '生成补证单', register_supplier_receipt: '登记回件', review_supplier_receipt: '员工复核', find_audit_units: '查找审核单元', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件' };
+const toolNames = {
+  find_audit_rules: '查询合规规则', audit_uploaded_product: '审核上传商品', read_audit_records: '查看审单记录',
+  recheck_supplier_receipt: '用新图重新审单', read_supplier_case: '查看补拍记录', open_supplier_case: '生成中英补拍话术',
+  register_supplier_receipt: '关联供应商新图', review_supplier_receipt: '记录补拍核验结果',
+  find_audit_units: '查找待审商品', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件',
+};
+const approvalTools = {
+  匹配审核规则: 'find_audit_rules', 审核上传商品: 'audit_uploaded_product', 回查审核记录: 'read_audit_records',
+  登记供应商回件: 'register_supplier_receipt', 用回件重审: 'recheck_supplier_receipt', 提交补件复核: 'review_supplier_receipt',
+  查找审核单元: 'find_audit_units', 读取指定规则: 'read_audit_rule', 查询补件单: 'read_supplier_case', 读取补证档案: 'read_supplier_case',
+  建立供应商补证单: 'open_supplier_case', 执行商品审核: 'run_product_audit', 读取会话附件: 'read_chat_attachment',
+};
+const toolName = tool => toolNames[approvalTools[tool] || tool];
 const eventNames = { model_start: '模型请求', model_end: '模型响应', tool_start: '调用工具', tool_end: '工具返回',
-  approval_wait: '等待授权', approval_decision: '权限决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补证单' };
+  approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补拍记录' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '不确定' };
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/bmp']);
 const fileUrl = (id) => '/api/chat/files/' + encodeURIComponent(id);
@@ -31,7 +43,8 @@ const button = (label, run, name = 'chat-action') => {
   item.addEventListener('click', run);
   return item;
 };
-function replyText(text) {
+function replyText(answer) {
+  const text = readableRuleReferences(answer);
   const paragraph = element('p');
   const inline = /\*\*([^*\n]+)\*\*|`([^`\n]+)`/g;
   let start = 0;
@@ -43,7 +56,7 @@ function replyText(text) {
   return paragraph;
 }
 
-export function installChat() {
+export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   const layout = $('view-chat');
   const prompt = $('chat-prompt');
   const mode = { value: 'llm' };
@@ -53,10 +66,9 @@ export function installChat() {
   const chooseModel = $('chat-model-trigger');
   const scroll = $('chat-scroll');
   const loadStatus = $('chat-load-status');
-  const conversation = layout.querySelector('.chat-conversation');
+  const rail = $('chat-rail');
   const menu = $('chat-thread-menu');
-  const railToggle = $('chat-rail-toggle');
-  const railScrim = $('chat-rail-scrim');
+  const navToggle = $('menu');
   const palette = $('theme-picker');
   const jump = $('chat-jump');
   const search = $('chat-search');
@@ -90,9 +102,9 @@ export function installChat() {
   };
   const endpoint = (id = selected?.id) => '/api/chat/' + id;
   const running = () => turns.at(-1)?.state === 'running';
-  const mobile = matchMedia('(max-width: 780px)');
+  const mobile = matchMedia('(max-width: 760px)');
   const sessionKey = 'o2-active-chat';
-  let desktopRailOpen = localStorage.getItem('o2-chat-rail') !== 'compact';
+  let visit = 0;
 
   function message(text = '', tone = 'plain') {
     const target = $('chat-feedback');
@@ -217,6 +229,7 @@ export function installChat() {
   }
 
   function renderRail(opening) {
+    onSessions(sessions);
     const list = $('chat-threads');
     const today = new Date().toDateString();
     const term = search.value.trim().toLocaleLowerCase();
@@ -291,7 +304,7 @@ export function installChat() {
     if (!matching.length) {
       const state = element('div', '', 'chat-thread-empty');
       state.append(element('strong', term ? '没有匹配的会话' : archiveView ? '暂无归档' : '还没有会话'),
-        element('p', term ? '换个关键词或清除筛选。' : archiveView ? '归档的会话可以随时恢复。' : '新建会话，或者从下方打开审核工具。'));
+        element('p', term ? '换个关键词或清除筛选。' : archiveView ? '归档的会话可以随时恢复。' : '从新会话开始核对商品。'));
       if (term) state.append(button('清除搜索', () => { search.value = ''; renderRail(); search.focus(); }));
       list.replaceChildren(state);
       return;
@@ -351,14 +364,14 @@ export function installChat() {
       if (selected?.id === updated.id) selected = updated;
       if (selected?.id === updated.id && patch.archived === false) archiveView = false;
       renderRail();
-      if (document.activeElement === document.body && layout.dataset.rail === 'open') search.focus({ preventScroll: true });
+      if (document.activeElement === document.body && !rail.hidden && !rail.inert) search.focus({ preventScroll: true });
       const notice = patch.archived === true ? '已归档，可在「已归档」中找到。' : patch.archived === false ? '已恢复到当前会话。'
         : patch.pinned ? '已置顶。' : '已取消置顶。';
       railNotice(notice);
-      if (layout.dataset.rail === 'compact') message(notice);
+      if (rail.hidden || rail.inert) message(notice);
     } catch (error) {
       railNotice(error.message, 'error');
-      if (layout.dataset.rail === 'compact') message(error.message, 'error');
+      if (rail.hidden || rail.inert) message(error.message, 'error');
     } finally {
       organizing.delete(session.id);
       controls();
@@ -384,16 +397,8 @@ export function installChat() {
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      railNotice('已导出会话文字（附件为文件名）。');
+      railNotice('会话已导出');
     } catch (error) { railNotice(error.message, 'error'); }
-  }
-
-  function setRail(open) {
-    layout.dataset.rail = open ? 'open' : 'compact';
-    railToggle.setAttribute('aria-expanded', String(open));
-    railScrim.hidden = !mobile.matches || !open;
-    conversation.inert = !railScrim.hidden;
-    if (!open && menu.matches(':popover-open')) menu.hidePopover();
   }
 
   function updateJump() {
@@ -404,12 +409,12 @@ export function installChat() {
     const row = element('li', '', 'chat-event');
     const top = element('div', '', 'chat-event-meta');
     const event = eventNames[step.kind];
-    top.append(element('strong', step.tool ? (toolNames[step.tool] || step.tool) : event), element('time', stamp(step.at)));
+    top.append(element('strong', step.tool ? (toolName(step.tool) || event || '审单操作') : event), element('time', stamp(step.at)));
     row.append(top);
-    if (step.tool) row.append(element('span', step.kind === 'approval_decision' ? (step.ok ? '已批准' : '已跳过') : event));
+    if (step.tool) row.append(element('span', step.kind === 'approval_decision' ? (step.cancelled ? '随会话停止' : step.ok ? '已允许' : '已跳过') : event));
     if (step.ok === false) row.dataset.outcome = 'warning';
     if (step.kind === 'supplier_case') {
-      const link = element('a','查看供应商补证单','chat-action');
+      const link = element('a','查看补拍记录','chat-action');
       link.href = '#supplier?id=' + encodeURIComponent(step.detail);
       row.append(link);
     } else if (step.kind === 'audit_result') {
@@ -420,16 +425,18 @@ export function installChat() {
           row.append(button(proof.fact || '查看原图', () => showProof(result.id, proof), 'chat-evidence-link'));
         }
       } catch { /* an unavailable result has no evidence links */ }
-    } else if (step.detail && !step.detail.startsWith('model_')) row.append(element('span', step.detail, 'chat-event-detail'));
+    } else if (step.detail && !step.detail.startsWith('model_')) row.append(element('span', readableRuleReferences(step.detail), 'chat-event-detail'));
     return row;
   }
 
   function syncTrace(nodes) {
-    const { turn, trace, requestTrace, responseTrace, requestSlot, responseSlot } = nodes;
-    const position = tracePositions.get(turn.id);
-    const slot = position === 'request' ? requestSlot : responseSlot;
+    const { turn, trace, requestTrace, responseTrace, requestSlot, responseSlot, activity } = nodes;
+    const openActivity = !activity.region.hidden && activity.region.open && turn.state !== 'running';
+    const position = tracePositions.get(turn.id) ?? (openActivity ? 'activity' : undefined);
+    const slot = position === 'request' ? requestSlot : position === 'activity' ? activity.body : responseSlot;
     trace.hidden = !position;
     if (position && trace.parentElement !== slot) slot.append(trace);
+    responseTrace.hidden = !activity.region.hidden;
     requestTrace.setAttribute('aria-expanded', String(position === 'request'));
     responseTrace.setAttribute('aria-expanded', String(position === 'response'));
     if (!position) return;
@@ -438,19 +445,77 @@ export function installChat() {
     if (eventKey !== nodes.traceKey) {
       nodes.traceKey = eventKey;
       trace.replaceChildren(...events.map(traceEvent));
-      if (!events.length) trace.append(element('li', '暂无运行记录', 'chat-muted'));
+      if (!events.length) trace.append(element('li', '暂无执行详情', 'chat-muted'));
     }
   }
 
   function updateClock() {
     const latest = turns.at(-1);
     const timer = $('chat-runtime');
-    timer.hidden = !latest || latest.state !== 'running';
-    if (timer.hidden) return;
-    const duration = elapsed(latest.started_at);
-    updateMetricValue(timer, '运行中 · ' + duration);
+    timer.hidden = true;
+    if (latest?.state !== 'running') return;
     const nodes = turnNodes.get(latest.id);
-    if (nodes) updateMetricValue(nodes.duration, duration);
+    if (!nodes) return;
+    nodes.activity.time('已用 ' + elapsed(latest.started_at));
+    if (nodes.stepTime) updateMetricValue(nodes.stepTime, '本步 ' + elapsed(nodes.stepAt));
+  }
+
+  function stageFor(tool = '') {
+    if (/find_audit_rules|read_audit_rule|find_audit_units|查找.*(?:商品|规则)|读取.*规则/.test(tool)) return 0;
+    if (/read_chat_attachment|read_supplier_case|OCR|读取.*(?:原件|附件|档案)/.test(tool)) return 1;
+    if (/audit_uploaded|run_product_audit|recheck_supplier|执行.*审核|重审/.test(tool)) return 2;
+    return undefined;
+  }
+
+  function updateActivity(nodes, turn) {
+    const { activity } = nodes;
+    let phase = 0;
+    const visited = new Set();
+    let verdict = false;
+    let current;
+    const readFiles = new Set();
+    for (const step of turn.steps) {
+      if (['tool_start', 'tool_end', 'approval_wait', 'approval_decision'].includes(step.kind)) {
+        const stage = stageFor(step.tool);
+        if (stage !== undefined) {
+          visited.add(stage);
+          phase = Math.max(phase, stage);
+          if (step.kind === 'tool_end' && step.ok && step.tool === 'OCR' && step.detail) readFiles.add(step.detail);
+        }
+      }
+      if (step.kind === 'audit_result') { verdict = true; visited.add(3); phase = 3; }
+      if (step.kind !== 'finish') current = step;
+    }
+    const audited = visited.size > 0;
+    activity.region.hidden = turn.mode === 'dialogue' || turn.state !== 'running' && !audited;
+    if (activity.region.hidden) return;
+    const pending = turn === turns.at(-1) ? approvals[0] : undefined;
+    const running = turn.state === 'running';
+    const waiting = current?.kind === 'tool_start';
+    const modelReply = audited && !waiting && current?.kind === 'model_start' && phase >= 1;
+    const visiblePhase = modelReply ? 3 : phase;
+    const title = running ? pending ? '等待你确认' : '正在审单'
+      : turn.state === 'error' ? '审单中断' : turn.state === 'cancelled' ? '审单已停止'
+      : '已完成' + (readFiles.size ? ' · 查阅 ' + readFiles.size + ' 份材料' : '');
+    const file = waiting && current.tool === 'OCR' ? current.detail : '';
+    const action = pending ? toolName(pending.tool) || '核验资料'
+      : waiting ? toolNames[current.tool] || (current.tool === 'OCR' ? '识别原件文字' : '核对资料')
+      : modelReply ? '整理核验说明' : '核对审单要求';
+    activity.update(!running && turn.state === 'completed' ? 4 : visiblePhase,
+      running ? 'running' : turn.state, running ? [action, file].filter(Boolean).join(' · ') : '本轮执行详情', title,
+      running || verdict ? undefined : visited);
+    if (running && current?.at) {
+      nodes.stepAt = current.at;
+      if (!nodes.stepTime) {
+        nodes.stepTime = element('time', '', 'activity-step-clock');
+        activity.body.append(nodes.stepTime);
+      }
+      nodes.stepTime.hidden = false;
+    } else if (nodes.stepTime) nodes.stepTime.hidden = true;
+    if (!running) {
+      const seconds = (+new Date(turn.finished_at || Date.now()) - +new Date(turn.started_at)) / 1000;
+      activity.time('用时 ' + Math.max(0, seconds).toFixed(1) + ' 秒');
+    }
   }
 
   function showImage(file) {
@@ -500,13 +565,65 @@ export function installChat() {
     dialog.showModal();
   }
 
+  function connection(text, retry = false) {
+    const target = $('chat-connection');
+    if (target.dataset.message === text) return;
+    target.dataset.message = text;
+    target.hidden = !text;
+    target.replaceChildren(element('span', text));
+    if (retry) target.append(button('立即重连', poll, 'text-link'));
+  }
+
   async function decide(id, allow, control) {
-    control.disabled = true;
+    const actions = [...control.parentElement.querySelectorAll('button')];
+    actions.forEach(action => { action.disabled = true; });
     try {
       await api(endpoint() + '/approval', { id, allow });
       await poll();
     } catch (error) { message(error.message, 'error'); }
-    finally { control.disabled = false; }
+    finally { actions.forEach(action => { action.disabled = false; }); }
+  }
+
+  function approvalImpact(tool) {
+    tool = approvalTools[tool] || tool;
+    if (tool === 'open_supplier_case') return '生成中英补拍话术，保存补拍记录。';
+    if (tool === 'register_supplier_receipt') return '将指定附件关联到补拍记录，转为待核验。';
+    if (tool === 'review_supplier_receipt') return '记录核验决定，更新补拍状态。';
+    if (['audit_uploaded_product', 'run_product_audit', 'recheck_supplier_receipt'].includes(tool)) return '运行核验并保存本次结论和证据。';
+    if (tool === 'read_chat_attachment') return '读取指定附件内容，供本轮核验使用。';
+    return '把查询结果带入本轮会话。';
+  }
+  function renderApprovals(turn, pending, decision) {
+    const items = turn.steps.filter(step => step.kind === 'approval_decision' || step.kind === 'approval_wait');
+    if (!items.length && !pending.length) return null;
+    const section = element('section', '', 'chat-approval');
+    section.append(element('h3', pending.length ? '待确认操作' : '审批记录'));
+    for (const request of pending) {
+      const row = element('div', '', 'chat-approval-row');
+      const actions = element('div', '', 'actions');
+      actions.append(button('跳过', event => void decision(request.id, false, event.currentTarget)),
+        button('允许执行', event => void decision(request.id, true, event.currentTarget), 'chat-action chat-save'));
+      row.append(element('strong', toolName(request.tool) || '核验操作'),
+        element('p', [request.detail && readableRuleReferences(request.detail), approvalImpact(request.tool)].filter(Boolean).join(' · ')), actions);
+      section.append(row);
+    }
+    const decided = items.filter(item => item.kind === 'approval_decision');
+    if (decided.length) {
+      const history = element('details');
+      history.open = !pending.length;
+      history.append(element('summary', '已处理 ' + decided.length + ' 项'));
+      const list = element('ul', '', 'chat-approval-history');
+      for (const item of decided) {
+        const row = element('li');
+        row.append(element('strong', toolName(item.tool) || '核验操作'),
+          element('span', [item.detail && readableRuleReferences(item.detail), approvalImpact(item.tool)].filter(Boolean).join(' · ')), element('time', stamp(item.at)),
+          element('span', item.cancelled ? '随会话停止' : item.ok ? '已允许' : '已跳过'));
+        list.append(row);
+      }
+      history.append(list);
+      section.append(history);
+    }
+    return section;
   }
 
   function createTurn(turn) {
@@ -527,7 +644,7 @@ export function installChat() {
     const trace = element('ol', '', 'chat-inline-trace');
     trace.id = 'chat-trace-' + turn.id;
     trace.hidden = true;
-    trace.setAttribute('aria-label', '本轮工具链路');
+    trace.setAttribute('aria-label', '本轮执行详情');
     responseSlot.append(trace);
     const toggle = (position) => {
       const control = button('', () => {
@@ -540,11 +657,11 @@ export function installChat() {
         }
         updateJump();
       }, 'chat-action chat-trace-toggle');
-      control.append(element('span', '工具链路'));
+      control.append(element('span', '执行详情'));
       const chevron = element('span', '⌄', 'chat-trace-chevron');
       chevron.setAttribute('aria-hidden', 'true');
       control.append(chevron);
-      control.setAttribute('aria-label', (position === 'request' ? '请求' : '回复') + '工具链路');
+      control.setAttribute('aria-label', (position === 'request' ? '请求' : '回复') + '执行详情');
       control.setAttribute('aria-controls', trace.id);
       return control;
     };
@@ -561,9 +678,14 @@ export function installChat() {
     const answer = element('div', '', 'chat-bubble');
     const responseMeta = element('div', '', 'chat-msg-meta chat-response-meta');
     responseMeta.append(responseTrace);
-    assistant.append(assistantMeta, answer, responseMeta, responseSlot);
+    const activity = auditActivity();
+    assistant.append(assistantMeta, activity.region, answer, responseMeta, responseSlot);
     block.append(user, assistant);
-    const nodes = { block, edit, fork, requestTrace, responseTrace, duration, finishTime, requestSlot, responseSlot, trace, answer, turn };
+    const nodes = { block, edit, fork, requestTrace, responseTrace, duration, finishTime, requestSlot, responseSlot, trace, answer, activity, turn };
+    activity.region.addEventListener('toggle', () => {
+      if (activity.region.open && nodes.turn.state !== 'running') tracePositions.delete(nodes.turn.id);
+      syncTrace(nodes);
+    });
     return nodes;
   }
 
@@ -581,43 +703,52 @@ export function installChat() {
         turnNodes.set(turn.id, nodes);
         target.append(nodes.block);
       }
-      const previous = nodes.turn;
-      const lastStep = turn.steps.at(-1);
-      const previousStep = previous.steps.at(-1);
-      if (!motionReduced() && previous !== turn && previous.state === 'running' &&
-          (turn.state !== 'running' || (lastStep && (lastStep.at !== previousStep?.at || lastStep.kind !== previousStep?.kind) &&
-            ['tool_start', 'approval_wait', 'audit_result'].includes(lastStep.kind)))) {
-        nodes.answer.classList.remove('chat-stage-pulse');
-        void nodes.answer.offsetWidth;
-        nodes.answer.classList.add('chat-stage-pulse');
-      }
       nodes.turn = turn;
       nodes.block.dataset.state = turn.state;
+      updateActivity(nodes, turn);
       nodes.edit.disabled = nodes.fork.disabled = running();
       nodes.finishTime.hidden = !turn.finished_at;
       nodes.finishTime.textContent = stamp(turn.finished_at);
       if (turn.state !== 'running') nodes.duration.textContent = elapsed(turn.started_at, turn.finished_at ?? Date.now());
       const pending = turn === turns.at(-1) && turn.state === 'running' ? approvals : [];
-      const key = JSON.stringify([turn.answer, turn.error, turn.state, pending]);
+      const decisions = turn.steps.filter(step => step.kind === 'approval_decision');
+      const key = JSON.stringify([turn.answer, turn.error, turn.state, pending, decisions]);
       if (nodes.answerKey !== key) {
         nodes.answerKey = key;
         const pieces = [];
         if (turn.answer) pieces.push(replyText(turn.answer));
-        if (turn.error) pieces.push(element('div', turn.error, 'chat-problem'));
+        if (turn.error || turn.state === 'error' || turn.state === 'cancelled') {
+          const problem = element('div', '', 'chat-problem');
+          const retry = button('重试', async event => {
+            const control = event.currentTarget;
+            control.disabled = true;
+            try {
+              if (await branch(selected, turn, true)) await send();
+            } finally { control.disabled = false; }
+          });
+          problem.append(element('strong', turn.state === 'cancelled' ? '这轮审单已停止' : '这轮审单中断'));
+          if (turn.error) {
+            const detail = /model.*(?:key|auth)|missing.*key/i.test(turn.error) ? '暂时连不上审单服务，请稍后再试。' : turn.error;
+            problem.append(element('p', detail));
+          }
+          problem.append(retry);
+          pieces.push(problem);
+        }
         if (!pieces.length && !pending.length) {
-          const label = turn.state === 'running' ? '正在运行' : '本轮已结束';
-          const status = element('span', label, turn.state === 'running' ? 'chat-working' : 'chat-muted');
-          status.setAttribute('role', 'status');
-          pieces.push(status);
+          if (turn.state === 'running') {
+            const skeleton = element('div', '', 'chat-answer-pending');
+            const lines = element('div', '', 'chat-skeleton');
+            lines.setAttribute('aria-hidden', 'true');
+            for (let index = 0; index < 3; index++) lines.append(element('i'));
+            const note = element('p', turn.mode === 'dialogue' ? '正在组织回复…' : '正在定位证据坐标并生成核验说明…');
+            note.setAttribute('role', 'status');
+            skeleton.append(lines, note);
+            pieces.push(skeleton);
+          } else pieces.push(element('span', '这轮已结束', 'chat-muted'));
         }
-        for (const request of pending) {
-          const row = element('div', '', 'chat-approval');
-          const buttons = element('div');
-          buttons.append(button('跳过', (event) => void decide(request.id, false, event.currentTarget)),
-            button('允许', (event) => void decide(request.id, true, event.currentTarget), 'chat-action chat-save'));
-          row.append(element('strong', request.tool), element('p', request.detail), buttons);
-          pieces.push(row);
-        }
+        const approval = renderApprovals(turn, pending, decide);
+        if (approval) pieces.push(approval);
+        nodes.answer.toggleAttribute('data-answer-ready', Boolean(turn.answer));
         nodes.answer.replaceChildren(...pieces);
       }
       syncTrace(nodes);
@@ -633,10 +764,14 @@ export function installChat() {
     const detail = await api(endpoint(id));
     if (expected !== ticket || request !== detailRequest || selected?.id !== id || !shown) return;
     const changed = selected.title !== detail.session.title || selected.updated_at !== detail.session.updated_at;
+    const prior = turns.at(-1);
+    const latest = detail.turns.at(-1);
+    if (prior?.id === latest?.id && prior?.state === 'running' && latest.state === 'completed' && latest.answer) onReply();
     loadStatus.hidden = true;
     selected = detail.session;
     turns = detail.turns;
     approvals = detail.approvals;
+    connection(turns.at(-1)?.state === 'running' ? '正在审单…' : '');
     if (changed) void loadList().catch(() => {});
     render();
   }
@@ -651,7 +786,8 @@ export function installChat() {
       if (shown && same === ticket) {
         loadStatus.hidden = true;
         controls();
-        message(error.message, 'error');
+        if (running()) connection('连接中断，正在重新连接审单。', true);
+        else message(error.message, 'error');
       }
     }
     finally {
@@ -682,11 +818,11 @@ export function installChat() {
     model.value = next.model;
     prompt.value = draft().text;
     message();
-    if (mobile.matches) setRail(false);
+    if (mobile.matches) closeNavigation();
     composerFiles();
     const nextRow = document.getElementById('chat-row-' + id);
     if (nextRow) {
-      const previous = layout.querySelector('.chat-thread-line[data-active=true]');
+      const previous = rail.querySelector('.chat-thread-line[data-active=true]');
       if (previous) {
         previous.dataset.active = 'false';
         previous.querySelector('.chat-thread').removeAttribute('aria-current');
@@ -696,7 +832,7 @@ export function installChat() {
     } else renderRail();
     render();
     if (focusedRow) {
-      const focusTarget = mobile.matches ? railToggle : layout.querySelector('.chat-thread[aria-current]');
+      const focusTarget = mobile.matches ? navToggle : rail.querySelector('.chat-thread[aria-current]');
       focusTarget?.focus({ preventScroll: true });
     }
     await poll();
@@ -722,18 +858,26 @@ export function installChat() {
     return creating;
   }
 
-  async function newChat() {
+  function defaults(approval) {
+    const saved = preferences();
+    return {
+      model: Object.hasOwn(modelChoices, saved.model) ? saved.model : 'vision',
+      mode: Object.hasOwn(modes, approval) ? approval : Object.hasOwn(modes, saved.mode) ? saved.mode : 'llm',
+    };
+  }
+  async function newChat({ approval } = {}) {
     const control = $('chat-new');
     if (control.disabled) return;
     control.disabled = true;
     message();
     try {
-      const next = await api('/api/chat', { mode: mode.value, model: model.value });
+      const next = await api('/api/chat', defaults(approval));
       sessions = [next, ...sessions];
       archiveView = false;
       search.value = '';
       await select(next.id);
       prompt.focus();
+      return selected?.id === next.id && shown;
     } catch (error) {
       message(error.message, 'error');
       railNotice(error.message, 'error');
@@ -752,6 +896,7 @@ export function installChat() {
       if (edit) drafts.set(next.id, { text: turn.prompt, files: [...turn.files] });
       await select(next.id);
       prompt.focus();
+      return selected?.id === next.id && shown;
     } catch (error) { message(error.message, 'error'); }
     finally { forkInFlight = false; }
   }
@@ -773,9 +918,7 @@ export function installChat() {
     const candidates = items.filter(file => {
       const ext = file.name.match(/\.[^.]+$/)?.[0]?.toLowerCase() || '';
       if (accepted.has(ext)) return true;
-      problems.push(file.name + '：' + (/^\.(exe|msi|bat|cmd|ps1|dll|com|scr)$/i.test(ext)
-        ? '可执行文件无法作为审核材料，请改传截图、PDF 或原始文件。'
-        : '格式暂不支持，请上传图片、PDF、文档或常用压缩包。'));
+      problems.push(file.name + '：请上传商品图片、PDF、文档或常用压缩包。');
       return false;
     });
     if (problems.length) uploadNotice(currentDraft, problems.slice(0,3).join('  ') + (problems.length > 3 ? ' 等 ' + problems.length + ' 个文件' : ''));
@@ -865,26 +1008,11 @@ export function installChat() {
   $('chat-restore').addEventListener('click', () => void organize(selected, { archived: false }));
   $('chat-parent').addEventListener('click', () => { if (selected?.fork_id) void select(selected.fork_id); });
   $('chat-proof-close').addEventListener('click', () => dismissDialog($('chat-proof-dialog'), 'chat-dialog-out'));
-  railToggle.addEventListener('click', () => {
-    const open = layout.dataset.rail !== 'open';
-    setRail(open);
-    if (mobile.matches && open) $('chat-new').focus({ preventScroll: true });
-    if (!mobile.matches) {
-      desktopRailOpen = open;
-      localStorage.setItem('o2-chat-rail', open ? 'open' : 'compact');
+  function closeNavigation() {
+    if (mobile.matches && document.body.classList.contains('nav-mobile-open')) {
+      layout.dispatchEvent(new Event('employee-close-navigation'));
     }
-  });
-  const closeDrawer = () => {
-    setRail(false);
-    railToggle.focus({ preventScroll: true });
-  };
-  railScrim.addEventListener('click', closeDrawer);
-  layout.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || !mobile.matches || layout.dataset.rail !== 'open'
-      || menu.matches(':popover-open') || palette.matches(':popover-open') || layout.querySelector('dialog[open]')) return;
-    closeDrawer();
-  });
-  mobile.addEventListener('change', () => setRail(!mobile.matches && desktopRailOpen));
+  }
   scroll.addEventListener('scroll', updateJump, { passive: true });
   jump.addEventListener('click', () => {
     scroll.scrollTo({ top: scroll.scrollHeight, behavior: motionReduced() ? 'instant' : 'smooth' });
@@ -1040,51 +1168,92 @@ export function installChat() {
     } catch (error) { dialog.close(); message(error.message, 'error'); }
     finally { save.disabled = false; }
   });
-  setRail(!mobile.matches && desktopRailOpen);
 
-  return {
+  return { newChat,
     async enter() {
       shown = true;
+      const expected = ++visit;
       clearInterval(clock);
       clock = setInterval(updateClock, 1000);
       try {
         const { models, configured } = await api('/api/chat/models');
-        if (!shown) return;
+        if (!shown || expected !== visit) return;
         modelIds = Object.fromEntries(models.map(entry => [entry.id, entry.label]));
         populateModelMenu();
         controls();
-        const modelStatus = $('chat-model-status');
-        modelStatus.hidden = false;
-        modelStatus.dataset.ready = String(configured);
-        modelStatus.textContent = configured ? '模型已配置' : '模型待配置';
         await loadList();
-        if (!shown) return;
+        if (!shown || expected !== visit) return;
         const currentSessions = sessions.filter((session) => !session.archived_at);
         const last = currentSessions.find(({ id }) => id === sessionStorage.getItem(sessionKey)) ?? currentSessions[0];
         const params = new URLSearchParams(location.hash.split('?')[1]);
         const requested = params.get('session');
-        if (requested && sessions.some(item => item.id === requested)) await select(requested);
-        else if (requested) { message('该会话不存在或不属于当前账号。','error'); return; }
+        const unit = params.get('unit');
+        if (params.has('new') || unit) {
+          const fresh = await newChat({ approval: params.get('approval') });
+          if (!fresh || !shown || expected !== visit) return;
+          if (unit) {
+            const run = params.get('run') || '';
+            const [rule, record] = await Promise.all([
+              api('/api/task?' + new URLSearchParams({ unit })).catch(() => null),
+              /^[0-9a-f-]{36}$/i.test(run) ? api('/api/runs/' + run).catch(() => null) : null,
+            ]);
+            if (!shown || expected !== visit) return;
+            const previous = record?.prediction?.audit_unit_id === unit ? record.prediction : null;
+            const context = ['商品 ' + unit, rule?.title && '适用规则《' + rule.title + '》',
+              previous?.reason && '上次结论：' + previous.reason].filter(Boolean).join('\n');
+            prompt.value = context + '\n\n想继续核对：' + prompt.value;
+            prompt.dispatchEvent(new Event('input'));
+            message(previous ? '已带入商品和上次结论。' : '已带入商品编号。');
+          }
+          const template = getTemplate(params.get('template'));
+          if (template) {
+            prompt.value = template;
+            prompt.dispatchEvent(new Event('input'));
+          }
+          params.delete('new');
+          params.delete('unit');
+          params.delete('run');
+          params.delete('template');
+          params.delete('approval');
+          history.replaceState(history.state, '', '#chat' + (params.size ? '?' + params : ''));
+          prompt.focus({ preventScroll: true });
+        } else if (requested && sessions.some(item => item.id === requested)) await select(requested);
+        else if (requested) { message('找不到该会话。','error'); return; }
         else if (selected) await poll();
         else if (last && !draft().text && !uploads && !sending) await select(last.id);
-        else render();
-        const rule = params.get('rule');
-        if (rule && /^[A-Z][A-Z0-9]{0,31}@\d+(\.\d+)*$/.test(rule)) {
-          prompt.value = [draft().text, '请按项目记忆中的 ' + rule + ' 审核商品，并告知需要哪些材料和申报字段。'].filter(Boolean).join('\n');
+        else {
+          if (!draft().text && !uploads && !sending) {
+            const saved = defaults();
+            model.value = saved.model;
+            mode.value = saved.mode;
+          }
+          render();
+        }
+        const [rule, legacyVersion] = (params.get('rule') ?? '').split('@');
+        const version = params.get('version') ?? legacyVersion;
+        if (/^[A-Z][A-Z0-9-]{0,31}$/.test(rule) && /^\d+(\.\d+)*$/.test(version ?? '')) {
+          prompt.value = [draft().text, '请用 ' + ruleVersionLabel(rule, version) + ' 审核这件商品，先告诉我需要准备哪些材料。'].filter(Boolean).join('\n');
           prompt.dispatchEvent(new Event('input'));
           params.delete('rule');
+          params.delete('version');
           history.replaceState(history.state, '', '#chat' + (params.size ? '?' + params : ''));
           prompt.focus({ preventScroll: true });
         }
-        if (!configured) message('可以先添加材料。管理员配置模型密钥后，即可在会话里开始审核。');
+        if (params.get('mode') === 'rule') {
+          model.value = 'rule';
+          controls();
+        }
+        if (!configured) message('暂时连不上审单服务，请稍后再试。');
       } catch (error) { if (shown) message(error.message, 'error'); }
     },
     leave() {
       shown = false;
+      visit += 1;
       ticket += 1;
+      connection('');
       clearTimeout(refresh);
       clearInterval(clock);
-      if (mobile.matches) setRail(false);
+      if (menu.matches(':popover-open')) menu.hidePopover();
       if (palette.matches(':popover-open')) palette.hidePopover();
     },
   };

@@ -51,19 +51,19 @@ export class Telemetry {
     });
   }
 
-  logs(level?: string, query = '', limit = 100) {
+  logs(level?: string, query = '', limit = 100, trace?: string) {
     const needle = query.toLowerCase();
-    return this.read().filter((entry) => (!level || level === entry.level) &&
+    return this.read().filter((entry) => (!level || level === entry.level) && (!trace || trace === entry.trace_id) &&
       (!needle || [entry.action, entry.message, entry.code, entry.trace_id, entry.unit_id].some((field) => field?.toLowerCase().includes(needle))))
       .reverse().slice(0, limit);
   }
 
-  traces() {
+  traces(limit = 100) {
     const groups = Map.groupBy(this.read().filter((entry) => entry.trace_id), (entry) => entry.trace_id!);
-    return [...groups.values()].reverse().slice(0, 100).map((group) => {
+    return [...groups.values()].reverse().slice(0, limit).map((group) => {
       const start = group[0];
       const finish = group.findLast((event) => event.state);
-      return { trace_id: start.trace_id, unit_id: start.unit_id, action: start.action, time: start.time,
+      return { trace_id: start.trace_id, unit_id: start.unit_id, action: start.action, time: start.time, message: start.message,
         duration_ms: finish?.duration_ms, state: finish?.state ?? 'running', count: group.length };
     });
   }

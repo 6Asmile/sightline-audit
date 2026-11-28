@@ -21,6 +21,7 @@ export function installAccount(onReady) {
   const otherPortal = $('auth-portal');
   const invite = $('admin-invite');
   const entry = adminPortal ? '/admin' : '';
+  document.documentElement.toggleAttribute('data-admin-portal', adminPortal);
   for (const link of document.querySelectorAll('[data-product-link]')) link.href = entry + '/product';
   const recoveryUsername = adminPortal ? 'o2-admin-recovery-username' : 'o2-employee-recovery-username';
   const profileFeedback = $('profile-feedback');
@@ -47,6 +48,12 @@ export function installAccount(onReady) {
   $('forgot-link').addEventListener('click', () => sessionStorage.setItem(recoveryUsername, $('login-user').value));
   invite.required = adminPortal;
   invite.closest('.auth-field').hidden = !adminPortal;
+  if (adminPortal) {
+    $('story-title').replaceChildren('从规则制定，', document.createElement('br'), '到全链路审单。');
+    Array.from(screen.querySelectorAll('.auth-highlights li')).forEach((item, index) => {
+      item.textContent = ['修订合规规则', '校验版本效果', '追踪运行链路'][index];
+    });
+  }
   otherPortal.href = adminPortal ? '/login' : '/admin/login';
   otherPortal.textContent = adminPortal ? '员工登录' : '管理员登录';
 
@@ -55,17 +62,19 @@ export function installAccount(onReady) {
     $('profile-name').value = user.display_name;
     const initial = Array.from(user.display_name)[0]?.toUpperCase() ?? 'O';
     $('avatar-initial').textContent = initial;
+    $('employee-menu-name').textContent = user.display_name;
+    $('employee-menu-username').textContent = user.username;
     $('profile-avatar').textContent = initial;
     $('profile-display').textContent = user.display_name;
+    $('profile-short-name').textContent = user.display_name;
     $('profile-role').textContent = user.role === 'operator' ? '运营账号' : '员工账号';
     $('profile-mail-state').textContent = user.recovery_email || '未绑定';
     $('profile-recovery-state').textContent = user.recovery_email ? '已绑定，可用于找回密码。' : '未绑定。';
     $('profile-side-mail').textContent = user.recovery_email ? '已绑定' : '未绑定';
     $('profile-side-mail').closest('a').dataset.bound = String(Boolean(user.recovery_email));
-    $('profile-back-chat').hidden = user.role === 'operator';
     $('profile-mail').value ||= user.recovery_email ?? '';
-    $('profile-mail-send').disabled = !recoveryConfigured;
-    if (!recoveryConfigured) notice($('profile-mail-feedback'), '邮箱验证码服务尚未配置。');
+    mailRequest.hidden = !recoveryConfigured;
+    $('profile-mail-feedback').replaceChildren();
   }
 
   function syncControls() {
@@ -134,8 +143,8 @@ export function installAccount(onReady) {
 
   function showForm(register) {
     title.textContent = `${adminPortal ? '管理员' : '员工'}${register ? '注册' : '登录'}`;
-    intro.textContent = register ? '两个入口可分别注册同名账号，密码和恢复邮箱独立设置。'
-      : adminPortal ? '使用管理员账号进入运营工作台。' : '使用员工账号进入 Agent 会话和商品审核。';
+    intro.textContent = register ? adminPortal ? '使用邀请码创建运营账号。' : '注册后开始审单。'
+      : adminPortal ? '登录后查看审核运营与规则发布。' : '打开会话、规则库与供应商补拍记录。';
     loginForm.hidden = register;
     registerForm.hidden = !register;
     switcher.querySelector('span').textContent = register ? '已有账号？' : '没有账号？';
@@ -153,25 +162,28 @@ export function installAccount(onReady) {
     title.textContent = '找回密码';
     intro.textContent = `通过已绑定的邮箱重置${adminPortal ? '管理员' : '员工'}账号密码。`;
     resetConfirm.hidden = true;
-    resetRequest.hidden = false;
+    resetRequest.hidden = !recoveryConfigured;
     $('reset-user').value ||= sessionStorage.getItem(recoveryUsername) || '';
     $('reset-send').disabled = !recoveryConfigured;
     switcher.querySelector('span').textContent = '';
     switchLink.textContent = '返回登录';
     switchLink.href = entry + '/login';
     switcher.hidden = false;
-    if (!recoveryConfigured) notice(feedback, '邮箱验证码服务尚未配置。');
+    if (!recoveryConfigured) {
+      intro.textContent = '请联系工作台维护人员协助重置密码。';
+    }
   }
 
   function check() {
     if (checking) return checking;
     checking = (async () => {
       loginForm.hidden = registerForm.hidden = resetRequest.hidden = resetConfirm.hidden = switcher.hidden = true;
-      stateView(feedback, 'loading', { compact: true, title: '正在连接 Agent' });
+      stateView(feedback, 'loading', { compact: true, title: '正在打开工作台' });
       try {
         const status = await api('/api/auth/status');
         policy = status.registration_password;
         recoveryConfigured = status.recovery_mail;
+        $('forgot-link').hidden = !recoveryConfigured;
         for (const field of ['reset-password', 'reset-repeat', 'profile-new-password', 'profile-password-repeat']) {
           $(field).maxLength = policy.max * 2;
         }
@@ -231,6 +243,24 @@ export function installAccount(onReady) {
     repeat.addEventListener('input', () => repeat.setCustomValidity(''));
   }
 
+  function markInvalid(fields) {
+    for (const field of fields) {
+      field.setAttribute('aria-invalid', 'true');
+      field.removeAttribute('data-shake');
+      if (field.authShake) cancelAnimationFrame(field.authShake);
+      field.authShake = requestAnimationFrame(() => {
+        field.authShake = requestAnimationFrame(() => field.setAttribute('data-shake', ''));
+      });
+    }
+  }
+  for (const form of [loginForm, registerForm, resetRequest, resetConfirm]) {
+    form.addEventListener('invalid', event => markInvalid([event.target]), true);
+    form.addEventListener('input', event => {
+      event.target.removeAttribute('aria-invalid');
+      event.target.removeAttribute('data-shake');
+    });
+  }
+
   async function submit(event) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -240,7 +270,8 @@ export function installAccount(onReady) {
     const extra = register ? registerFields() : {};
     if (!extra) return;
     const password = form.elements.namedItem('password');
-    const username = form.elements.namedItem('username').value;
+    const usernameField = form.elements.namedItem('username');
+    const username = usernameField.value;
     submitting = true;
     syncControls();
     button.setAttribute('aria-busy', 'true');
@@ -253,20 +284,21 @@ export function installAccount(onReady) {
     } catch (error) {
       if (!register && error.code === 'invalid_credentials') {
         password.value = '';
-        stateView(feedback, 'error', { title: error.message, compact: true,
-          detail: `请核对输入，并确认正在使用${adminPortal ? '管理员' : '员工'}账号。`,
+        markInvalid([usernameField, password]);
+        stateView(feedback, 'error', { title: '账号或密码有误，请检查后重试。', compact: true,
           actions: recoveryConfigured ? [{ label: '找回密码', href: entry + '/forgot-password' }] : [] });
         password.focus();
       } else {
         if (register && error.code === 'account_exists') {
-          stateView(feedback, 'error', { title: `${adminPortal ? '管理员' : '员工'}账号已存在`, compact: true,
-            detail: '请在当前入口登录或找回密码。',
-            actions: [{ label: '返回当前入口登录', href: entry + '/login' }] });
+          markInvalid([usernameField]);
+          stateView(feedback, 'error', { title: '该账号已注册，可直接登录或找回密码。', compact: true,
+            actions: [{ label: '去登录', href: entry + '/login' },
+              ...(recoveryConfigured ? [{ label: '找回密码', href: entry + '/forgot-password' }] : [])] });
         } else {
           authError(error);
         }
         if (register) {
-          if (error.code === 'captcha_expired' || error.code === 'captcha_incorrect') code.focus();
+          if (error.code === 'captcha_expired' || error.code === 'captcha_incorrect') { markInvalid([code]); code.focus(); }
           await refreshChallenge();
         }
       }
@@ -298,7 +330,7 @@ export function installAccount(onReady) {
     resetConfirm.hidden = false;
     $('reset-code').value = '';
     $('reset-code').focus();
-    notice(feedback, '账号与绑定邮箱匹配时会收到验证码。');
+    notice(feedback, '请查收绑定邮箱中的验证码。');
     clearInterval(resendTimer);
     const until = Date.now() + resetTicket.retry_after * 1000;
     const resend = $('reset-resend');
@@ -391,13 +423,19 @@ export function installAccount(onReady) {
     } catch (error) { errorView(profileFeedback, error, { compact: true }); }
     finally { button.disabled = false; }
   });
-  $('profile-theme').addEventListener('click', () => $('theme-toggle').click());
-  $('sign-out').addEventListener('click', async () => {
-    const button = $('sign-out');
-    button.disabled = true;
+  for (const control of [$('sign-out'), $('employee-sign-out')]) control.addEventListener('click', async () => {
+    control.disabled = true;
     try { await api('/api/auth/logout', {}); location.replace(entry + '/login'); }
-    catch (error) { errorView(profileFeedback, error, { compact: true }); }
-    finally { button.disabled = false; }
+    catch (error) {
+      if (control.id === 'employee-sign-out') {
+        const menu = $('employee-account');
+        const feedback = menu.querySelector('.account-notice') || menu.appendChild(document.createElement('div'));
+        feedback.className = 'account-notice';
+        feedback.setAttribute('role', 'alert');
+        feedback.textContent = error.message;
+      } else errorView(profileFeedback, error, { compact: true });
+    }
+    finally { control.disabled = false; }
   });
   window.addEventListener('workbench:sign-in-required', () => {
     if (document.body.classList.contains('locked')) return;

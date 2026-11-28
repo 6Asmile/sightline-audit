@@ -50,7 +50,7 @@ export class RecoveryCodes {
   get configured() { return Boolean(this.mail); }
 
   async issue(claim: Claim | undefined, purpose: Purpose) {
-    if (!this.mail) throw new AuditError('mail_unconfigured', '邮箱验证码服务尚未配置。');
+    if (!this.mail) throw new AuditError('mail_unconfigured', '请联系工作台维护人员协助重置密码。');
     const now = Date.now();
     for (const [id, code] of this.codes) if (code.expires <= now) this.codes.delete(id);
     for (const [key, recent] of this.recent) if (recent.until + lifetime <= now) this.recent.delete(key);

@@ -1,12 +1,47 @@
-import { api, apiPath, element, errorView, stateView } from './states.js';
+import { api, apiPath, element, errorView, ruleVersionLabel, stateView } from './states.js';
+import { pageControls, pageQuery } from './pagination.js';
 import { installFileDrop, installSwipeDismiss } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
 const pluginLabels = { quality: '结论质量', evidence: '证据依据' };
 const tabs = ['versions', 'compare', 'plugins'];
-const statusLabel = { accept: '采纳', reject: '拒绝', defer: '待澄清' };
+const pluginMetricLabels = {
+  all: '测试商品数', correct: '判定正确数', label_only_correct: '结论正确数', applicability_correct: '规则适用判断正确数',
+  binary_correct: '通过或驳回判定正确数', binary_truth: '标注为通过或驳回的商品数',
+  pass: '通过', reject: '驳回', ambiguous: '待确认', error: '执行异常', invalid: '结果格式有误', missing: '缺少结果',
+  extraneous: '清单外结果', unidentified_invalid_records: '无法匹配商品的结果',
+  accuracy: '审单准确率', label_only_accuracy: '结论准确率', applicability_accuracy: '规则适用判断准确率',
+  machine_review_rate: '可自动判定比例', machine_accuracy: '自动判定准确率', correct_decisive_coverage: '正确判定覆盖率', quality: '结论质量得分',
+  valid_structure_count: '结果格式通过数', completed_structure_count: '已完成的审核数', structural_issue_rows: '格式问题数',
+  claims: '证据条数', boxed_claims: '带坐标的证据数', judged: '已核验证据数', supported: '证据支持条数', unsupported: '证据不足条数',
+  unverified: '未能核验条数', grounded_rate: '证据支持率', judged_grounded_rate: '已核验证据支持率',
+  model_calls: '模型调用次数', format_retries: '格式重试次数',
+};
+const ratioMetrics = new Set(['accuracy', 'label_only_accuracy', 'applicability_accuracy', 'machine_review_rate', 'machine_accuracy',
+  'correct_decisive_coverage', 'quality', 'grounded_rate', 'judged_grounded_rate']);
+const metricNumber = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—';
+const issueText = (code) => ({
+  plugin_timeout: '评估超时，请重新测试', plugin_input_unreadable: '评估材料无法读取', plugin_input_changed: '评估材料在测试时更新',
+  plugin_exit: '评估服务意外退出', plugin_failed: '评估未完成，请重新测试', plugin_invalid_output: '评估结果格式有误',
+  cancelled: '评估已取消', model_rate_limited: '模型请求太频繁，请稍后重试', model_timeout: '模型响应超时',
+  model_key_missing: '请先设置模型密钥', model_access_denied: '模型暂未授权', model_json_invalid: '模型结果格式有误',
+  evidence_response_invalid: '证据核验结果格式有误', evidence_evaluation_failed: '证据核验未完成',
+  duplicate_output: '商品有重复结果', unknown_audit_unit: '结果无法对应商品', rule_artifact_not_built: '找不到对应的规则版本',
+}[code] ?? (/429|rate_limit/.test(code) ? '模型服务请求受限，请稍后重试' : '该项未完成核验'));
+const statusLabel = { accept: '已采纳', reject: '已拒绝', defer: '待补充' };
+const decisionTone = { accept: 'completed', reject: 'reject', defer: 'review' };
+const changeLabels = { fixed: '新版本判对（原版本判错）', error: '新版本判错（需注意）', unchanged: '结论一致', changed: '两次判定不同' };
+const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+const versionTitle = version => version.source?.title || (version.correction && version.feedback_id)
+  || (version.changes.length ? '规则修订 · ' + version.changes.map(change => change.rule_id).join('、') : '商品规则纠偏');
+const outcomes = { pass: ['通过', 'pass'], reject: ['驳回', 'reject'], ambiguous: ['待确认', 'review'],
+  error: ['异常', 'error'], invalid: ['结果格式有误', 'error'], missing: ['缺少结果', 'warn'] };
+function outcomePill(value) {
+  const [text, tone] = outcomes[value] ?? ['异常', 'error'];
+  return element('span', text, 'pill ' + tone);
+}
 const ratio = (metric) => Number.isFinite(metric) ? `${(metric * 100).toFixed(1)}%` : '—';
-const short = (id) => id.slice(0, 12);
+const taskName = row => row.product_name || row.sku || '商品 ' + row.audit_unit_id.slice(-8).toUpperCase();
 const link = (label, href, className = 'button') => {
   const item = element('a', label, className);
   item.href = apiPath(href);
@@ -19,6 +54,10 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
   const activeView = () => new URLSearchParams(location.hash.split('?')[1]).get('tab');
   const reportLink = (reportId) => `#releases?tab=compare&report=${encodeURIComponent(reportId)}`;
   let cachedState;
+  let lastCandidateLink;
+  let loadedReportQuery;
+  let comparisonSearch = '';
+  let comparisonState = '';
   let poll;
   let request = 0;
   let reportId = '';
@@ -30,23 +69,40 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
 
   const confirm = $('release-confirm');
   const slider = $('confirm-range');
+  const acknowledgement = $('confirm-integrity');
+  const confirmButton = $('confirm-publish');
   function sliderFill() { slider.style.setProperty('--confirm-progress', slider.value + '%'); }
+  function acknowledged() { return $('confirm-integrity-ack').hidden || acknowledgement.checked; }
+  acknowledgement.addEventListener('change', () => { confirmButton.disabled = !acknowledged(); });
   slider.addEventListener('input', sliderFill);
-  slider.addEventListener('change', () => { if (Number(slider.value) === 100) confirm.close('confirmed'); });
+  slider.addEventListener('change', () => { if (Number(slider.value) === 100 && acknowledged()) confirm.close('confirmed'); });
   slider.addEventListener('pointercancel', () => { slider.value = '0'; sliderFill(); });
   confirm.addEventListener('click', (event) => { if (event.target === confirm) confirm.close('cancel'); });
-  function confirmRelease(title, version) {
+  function confirmRelease(title, version, integrity) {
     if (confirm.open) return Promise.resolve(false);
     $('confirm-title').textContent = title;
-    const current = cachedState?.candidates.find((item) => item.id === cachedState.active);
-    const previous = current ? `候选 ${short(current.id)}` : '基线';
-    $('confirm-versions').replaceChildren(element('span', previous), element('span', '→'), element('strong', version));
+    $('confirm-versions').replaceChildren(element('span', cachedState?.currentRelease.title || '初始上线版本'),
+      element('span', '→'), element('strong', version));
     confirm.returnValue = 'cancel';
     slider.value = '0';
+    acknowledgement.checked = false;
+    $('confirm-integrity-ack').hidden = !integrity;
+    confirmButton.disabled = !acknowledged();
+    $('confirm-notify').checked = false;
     sliderFill();
     return new Promise((resolve) => {
-      confirm.addEventListener('close', () => resolve(confirm.returnValue === 'confirmed'), { once: true });
+      confirm.addEventListener('close', () => resolve(confirm.returnValue === 'confirmed' && acknowledged()), { once: true });
       confirm.showModal();
+    });
+  }
+
+  async function publish(control, id, name, label, integrity, message) {
+    if (!(await confirmRelease(label, name, integrity))) return;
+    await act(control, async () => {
+      await api('/api/releases/active', { id, notify: $('confirm-notify').checked,
+        ...(integrity && { confirm_integrity: integrity.id }) }, 'PATCH');
+      notify(message);
+      await load();
     });
   }
 
@@ -56,177 +112,347 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     busy(control, true);
     feedback.replaceChildren();
     try { await task(); }
-    catch (error) { errorView(feedback, error, { compact: true }); }
+    catch (error) {
+      errorView(feedback, error, { compact: true });
+      notify(error.message, 'error');
+    }
     finally { actionActive = false; busy(control, false); }
   }
 
   async function detail(version) {
-    if (version.source) {
-      const show = drawer('变更来源 · ' + version.source.title);
-      show(target => {
-        const origin = version.source.kind === 'draft' ? '规则草稿 · 修订 ' + version.source.revision : '规则构建产物';
-        target.replaceChildren(element('p', origin), element('code', version.source.id, 'mono'), element('p', '对照版本摘要'),
-          element('code', version.parent, 'mono'));
-        for (const change of version.changes) {
+    if (version.action === 'changed') {
+      const show = drawer('对比规则变更');
+      try {
+        const rows = await api('/api/releases/candidate/' + version.id + '/diff');
+        show(target => {
+          target.replaceChildren();
+          if (version.source?.kind === 'draft') target.append(link('打开来源草稿', '#rules?draft=' + version.source.id, 'button small'));
+          if (version.source?.kind === 'build') target.append(link('打开规则解析任务', '#workflow?rule=' + encodeURIComponent(rows[0]?.rule_id ?? ''), 'button small'));
+          for (const change of rows) {
           const section = element('section', '', 'release-decision');
-          section.append(element('h3', change.rule_id + '@' + change.rule_version),
-            element('p', '此前产物 ' + (change.before_sha256 || '新增规则')),
-            element('p', '候选产物 ' + change.after_sha256));
-          const view = button('读取候选原文', async () => {
-            try {
-              const q = new URLSearchParams({ id:change.rule_id, version:change.rule_version, artifact:'pi-' + change.after_sha256.slice(0,20) });
-              const result = await api('/api/rule?' + q);
-              section.append(element('pre',result.body));
-              view.remove();
-            } catch (error) { errorView(section,error,{compact:true}); }
-          });
-          section.append(view);
+          section.append(element('h3', ruleVersionLabel(change.rule_id, change.rule_version)));
+          const columns = element('div', '', 'operator-rule-compare');
+          for (const [label, title, body] of [['上一版本',change.before_title,change.before], ['待发布版本',change.title,change.after]]) {
+            const column = element('div');
+            column.append(element('h4', label), element('p', title), element('p', body || '新增规则', 'operator-feedback-note'));
+            columns.append(column);
+          }
+          section.append(columns);
           target.append(section);
-        }
-      });
+          }
+          if (!version.source || version.correction) target.append(button('查看纠偏记录', () => feedbackDetail(version), 'button small'));
+        });
+      } catch (error) { show(target => errorView(target,error,{retry:()=>detail(version)})); }
       return;
     }
-    const show = drawer('教师反馈 · ' + version.feedback_id);
+    return feedbackDetail(version);
+  }
+  async function feedbackDetail(version) {
+    const show = drawer('纠偏记录');
     try {
-      const result = await api(`/api/releases/feedback/${version.id}`);
+      const records = await api(`/api/releases/corrections/${version.id}`);
       show((target) => {
-        target.replaceChildren(element('code', result.base_artifact_sha256, 'mono'));
-        for (const item of result.decisions) {
+        const fragment = document.createDocumentFragment();
+        for (const item of records) {
           const section = element('section', '', 'release-decision');
-          section.append(element('h3', `${statusLabel[item.decision]} · ${item.packet_id}`),
-            element('p', item.teacher_proposal), element('p', item.reason));
-          for (const quote of item.rule_citations) section.append(element('blockquote', quote));
-          target.append(section);
+          section.append(element('h3', item.product), element('span', statusLabel[item.status], 'pill ' + decisionTone[item.status]),
+            element('p', [item.rule_title, item.rule_id && ruleVersionLabel(item.rule_id, item.rule_version)].filter(Boolean).join(' · '), 'muted'),
+            element('p', item.description), element('p', item.reason));
+          if (item.quotations.length) {
+            section.append(element('h4', '规则依据'));
+            for (const quote of item.quotations) section.append(element('blockquote', quote));
+          }
+          section.append(element('small', '提出人 · ' + item.author, 'muted'));
+          fragment.append(section);
         }
-        target.append(link('导出反馈记录', `/api/releases/feedback/${version.id}?download=1`));
+        target.replaceChildren(fragment);
       });
-    } catch (error) { show((target) => errorView(target, error)); }
+    } catch (error) { show(target => errorView(target, error, { retry: () => feedbackDetail(version) })); }
   }
 
-  const scopeLabel = (scope) => scope === 'full' ? '公开全量' : '公开对照组';
+  function manageCandidate(version, discard = false) {
+    const show = drawer(discard ? '废弃待发布版本' : '编辑版本备注');
+    show(target => {
+      const form = element('form', '', 'form-stack');
+      const note = element('textarea');
+      note.id = 'candidate-note'; note.maxLength = 1000; note.value = version.note || '';
+      const label = element('label', '版本备注'); label.htmlFor = note.id;
+      const save = element('button', discard ? '确认废弃' : '保存备注', discard ? 'button danger' : 'button primary');
+      save.type = 'submit';
+      if (discard) form.append(element('p', '废弃「' + versionTitle(version) + '」？'));
+      else form.append(label, note);
+      const message = element('p', '', 'response'); message.setAttribute('role','alert');
+      form.append(save, message);
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (save.disabled) return;
+        busy(save,true);
+        try {
+          await api('/api/releases/candidate/' + version.id, discard ? {} : {note:note.value}, discard ? 'DELETE' : 'PATCH');
+          $('close-drawer').click();
+          notify(discard ? '版本已废弃' : '备注已保存');
+          await load();
+        } catch (error) { message.textContent = error.message; }
+        finally { busy(save,false); }
+      });
+      target.replaceChildren(form);
+    });
+  }
+
+  const scopeLabel = (scope) => scope === 'full' ? '全部已标注商品' : '改动规则及其他规则抽检';
   function renderState(state) {
-    const current = state.candidates.find((item) => item.id === state.active);
-    $('active-release').replaceChildren(element('strong', current ? `候选 · ${short(current.id)}` : '基线'),
-      element('code', current?.digest ?? state.baseline, 'mono'));
+    const current = state.currentRelease;
+    const facts = element('dl', '', 'release-live-facts');
+    for (const [label, value] of [['生效时间', current.since ? dateTime.format(new Date(current.since)) : '工作台初始化时'],
+      ['生效规则', `${current.ruleCount} 条`]]) {
+      const fact = element('div');
+      fact.append(element('dt', label), element('dd', value));
+      facts.append(fact);
+    }
+    $('active-release').replaceChildren(element('strong', current.title), facts);
     const checking = state.job?.state === 'running';
-    $('rollback-release').disabled = !current || checking;
+    $('rollback-release').disabled = state.active === 'baseline' || checking;
+    $('rollback-previous').disabled = !state.rollback || checking;
     for (const control of controls) control.checked = state.plugins[control.dataset.plugin];
     const job = $('release-job');
     job.replaceChildren();
-    if (checking) stateView(job, 'loading', { title: '正在运行公开回归', compact: true });
-    else if (state.job?.state === 'error') stateView(job, 'error', { title: '回归未完成', detail: state.job.message, code: state.job.code, compact: true });
-    else if (state.job?.state === 'done') job.append(link('最近回归结果', reportLink(state.job.id), 'text-link'));
+    if (checking) stateView(job, 'loading', { title: '正在测试已标注商品', compact: true });
+    else if (state.job?.state === 'error') stateView(job, 'error', { title: '本次测试未完成', detail: state.job.message, compact: true });
+    else if (state.job?.state === 'done') job.append(link('查看最近测试结果', reportLink(state.job.id), 'text-link'));
     const candidates = $('candidate-data');
-    if (!state.candidates.length) { stateView(candidates, 'empty', { title: '暂无候选版本', compact: true }); return; }
     const cards = element('div', '', 'release-cards');
     const selectedCandidate = new URLSearchParams(location.hash.split('?')[1]).get('candidate');
-    for (const version of state.candidates.slice().reverse()) {
+    for (const version of state.candidates.items) {
       const card = element('article', '', 'release-card');
       const active = version.id === state.active;
+      const title = versionTitle(version);
+      const canPublish = version.check?.eligible || version.integrity;
       card.toggleAttribute('data-active', active);
       card.toggleAttribute('data-selected', version.id === selectedCandidate);
       const head = element('div', '', 'release-card-head');
-      head.append(element('h3', version.feedback_id));
-      if (active) head.append(element('span', '活动', 'pill completed'));
-      const sha = element('code', short(version.digest), 'mono');
-      sha.title = version.digest;
-      const identity = element('div', '', 'release-card-identity');
-      identity.append(element('span', short(version.id), 'mono'), sha);
+      head.append(element('h3', title));
+      if (active) head.append(element('span', '线上生效', 'pill completed'));
       const actions = element('footer', '', 'actions');
-      actions.append(button(version.source ? '查看变更' : '反馈记录', () => detail(version)));
-      const status = version.check ? `${version.check.eligible ? '通过' : '未通过'} · ${scopeLabel(version.check.scope)}` : '待校验';
-      if (version.action === 'changed') {
-        const start = button('回归校验', (event) => act(event.currentTarget, async () => {
-          await api('/api/releases/check', { id: version.id, scope: $('regression-scope').value });
+      actions.append(button(version.action === 'changed' ? '查看规则改动' : '纠偏记录', () => detail(version), 'button small'));
+      const more = element('details', '', 'candidate-options');
+      more.append(element('summary', '更多操作'), button('编辑备注', () => manageCandidate(version), 'button small'));
+      if (version.removable) more.append(button('废弃版本', () => manageCandidate(version, true), 'button small'));
+      const accuracy = Number.isFinite(version.check?.accuracy) ? ' · 准确率 ' + ratio(version.check.accuracy) : '';
+      const status = version.check ? (version.check.eligible ? '已通过测试' : '测试未通过') + accuracy
+        : version.integrity ? '完整性检查通过 · ' + (active ? '已人工确认上线' : version.historical ? '曾上线' : '待人工确认')
+        : version.action === 'changed' ? '未测试' : '本次纠偏未改动规则';
+      if (version.action === 'changed' && !active) {
+        const start = button(version.check || version.integrity ? '重新测试' : '发布前测试', event => act(event.currentTarget, async () => {
+          const result = await api('/api/releases/verify', { id: version.id, scope: $('regression-scope').value });
+          if (result.method === 'integrity') notify('完整性检查通过，请阅读结果后确认');
           await load();
-        }));
+        }), canPublish ? 'button small' : 'button small primary');
         start.disabled = checking;
         actions.append(start);
       }
-      if (version.check?.eligible && version.id !== state.active) {
-        const activate = button('激活候选', async (event) => {
-          const control = event.currentTarget;
-          if (await confirmRelease('激活候选', `候选 ${short(version.id)}`)) await act(control, async () => {
-            await api('/api/releases/active', { id: version.id }, 'PATCH');
-            notify('候选已激活');
-            await load();
-          });
-        }, 'button small');
+      if (canPublish && !active) {
+        const label = version.historical ? '回滚到此版本' : '确认上线';
+        const activate = button(label, event => publish(event.currentTarget, version.id, title, label,
+          version.integrity, version.historical ? '已回滚' : '版本已上线'), 'button small primary');
         activate.disabled = checking;
         actions.append(activate);
       }
       const summary = element('div', '', 'release-card-status');
-      summary.append(version.check ? link(status, reportLink(version.check.id), 'text-link') : element('span', status),
-        element('span', version.changes.length ? `${version.changes.length} 条规则` : '无变更'));
-      card.append(head, identity, summary, actions);
+      const report = version.check?.id ?? version.integrity?.id;
+      summary.append(report ? link(status, reportLink(report), 'text-link') : element('span', status));
+      if (version.created_at) summary.append(element('time', dateTime.format(new Date(version.created_at)), 'release-submitted'));
+      const changes = version.changes.map(change => ruleVersionLabel(change.rule_id, change.rule_version));
+      if (changes.length) card.append(head, element('p', '改动规则 · ' + changes.join('、'), 'release-change-rules'), summary);
+      else card.append(head, summary);
+      if (version.note) card.append(element('p', version.note, 'release-note'));
+      actions.append(more);
+      card.append(actions);
       cards.append(card);
     }
     candidates.setAttribute('aria-busy', 'false');
-    candidates.replaceChildren(cards);
+    if (state.candidates.items.length) candidates.replaceChildren(cards);
+    else stateView(candidates, 'empty', { title: '没有符合条件的版本', compact: true });
+    pageControls(candidates, state.candidates, load);
+  }
+
+  function renderIntegrity(report) {
+    const section = element('section', '', 'section-body integrity-result');
+    section.append(element('h3', '规则完整性检查通过'),
+      element('p', report.coverage === 'unavailable' ? '当前商品没有可用于测试的历史标注。'
+        : '已标注商品不足以完成这次效果对比。'),
+      element('p', `已检查 ${report.checked_rules} 条待上线规则，其中 ${report.changed_rules} 条有改动。规则正文、核验步骤和版本文件均可读取。`),
+      link('返回待发布版本', '#releases?candidate=' + encodeURIComponent(report.version_id)));
+    $('comparison-data').replaceChildren(section);
+    $('download-comparison').hidden = true;
+    $('comparison-plugin-link').hidden = true;
   }
 
   function renderComparison(report) {
     const data = $('comparison-data');
     const compare = report.comparison;
     const strip = element('div', '', 'comparison-strip');
-    for (const [name, ids] of [['修复', compare.fixed_ids], ['新增错误', compare.new_error_ids], ['未变化', compare.unchanged_ids]]) {
+    for (const [code, name] of Object.entries(changeLabels)) {
+      if (code === 'changed' && !compare.counts.changed) continue;
       const metric = element('div');
-      metric.append(element('span', name), element('strong', String(ids.length)));
+      metric.append(element('span', name), element('strong', String(compare.counts[code] ?? 0)));
       strip.append(metric);
     }
     const meta = element('div', '', 'comparison-meta');
     if (report.samples) {
-      meta.append(element('span', scopeLabel(report.scope)), element('span', `反馈 ${report.samples.repair}`),
-        element('span', `保护 ${report.samples.protected}`), element('strong', compare.gate?.promotion_eligible ? '回归通过' : '回归未通过'));
-      const hashes = element('details');
-      hashes.append(element('summary', '产物摘要'), element('code', `基线 ${report.baseline}\n候选 ${report.candidate}`, 'mono'));
-      meta.append(hashes);
-    } else meta.append(element('span', `公开开发集 · ${compare.baseline.all} 个单元`));
+      meta.append(element('span', scopeLabel(report.scope)),
+        element('span', `本次改动规则涉及商品 ${report.samples.repair} 件`),
+        element('span', `其他未改动规则抽检商品 ${report.samples.protected} 件`),
+        element('strong', compare.gate?.promotion_eligible ? '发布前测试通过' : '发布前测试未通过'));
+    } else meta.append(element('span', `本次比较 ${compare.baseline.all} 件已标注商品`));
     const counts = element('div', '', 'comparison-metrics');
-    table(counts, ['指标', '基线', '候选'], [
+    table(counts, ['指标', '当前版本', '待发布版本'], [
       ['准确率', ratio(compare.baseline.accuracy), ratio(compare.candidate.accuracy)],
-      ['质量 Q', ratio(compare.baseline.quality), ratio(compare.candidate.quality)],
-      ...[['执行错误', 'error'], ['无效', 'invalid'], ['缺失', 'missing'], ['额外', 'extraneous']].map(([label, key]) =>
+      ['结论质量', ratio(compare.baseline.quality), ratio(compare.candidate.quality)],
+      ...[['执行错误', 'error'], ['格式异常', 'invalid'], ['漏判', 'missing'], ['清单外结果', 'extraneous']].map(([label, key]) =>
         [label, String(compare.baseline[key]), String(compare.candidate[key])]),
     ]);
-    const changes = element('details', '', 'section-body');
-    changes.append(element('summary', '单元比对'));
-    const results = element('div');
-    const labels = { fixed_ids: '修复', new_error_ids: '新增错误', unchanged_ids: '未变化' };
-    table(results, ['审核单元', '变化', '基线', '候选'], Object.entries(labels).flatMap(([key, name]) => compare[key].map((id) =>
-      [id, name, compare.baseline.outcomes[id], compare.candidate.outcomes[id]])));
-    changes.append(results);
+    if (reportId !== report.id || !$('comparison-results')) {
+      const changes = element('section', '', 'section-body comparison-results-region');
+      const filters = element('div', '', 'filters');
+      const search = element('input');
+      search.type = 'search';
+      search.placeholder = '查找商品或规则';
+      search.setAttribute('aria-label','查找对比商品');
+      search.value = comparisonSearch;
+      const state = element('select');
+      state.setAttribute('aria-label','商品对比结果');
+      state.append(new Option('全部结果', ''), ...Object.entries(changeLabels).map(([value, label]) => new Option(label, value)));
+      state.value = comparisonState;
+      search.addEventListener('input', () => { comparisonSearch = search.value; queueLoad(); });
+      state.addEventListener('change', () => { comparisonState = state.value; void load(); });
+      filters.append(element('h3', '商品结果对比'), search, state);
+      const results = element('div');
+      results.id = 'comparison-results';
+      changes.append(filters, results);
+      data.replaceChildren(strip, meta, counts, changes);
+    }
+    const results = $('comparison-results');
+    table(results, ['商品', '规则', '变化', '当前版本', '待发布版本'], report.results.items.map((row, index) =>
+      [row.product_label || '商品 ' + ((report.results.page - 1) * report.results.pageSize + index + 1), row.rule_id,
+        changeLabels[row.change], outcomePill(row.baseline), outcomePill(row.candidate)]), { title: '没有匹配的商品' });
+    pageControls(results, report.results, load);
     data.setAttribute('aria-busy', 'false');
-    data.replaceChildren(strip, meta, counts, changes);
     const download = $('download-comparison');
     download.href = apiPath(`/api/releases/report/${report.id}?download=1`);
     download.hidden = false;
+    const indicators = $('comparison-plugin-link');
+    indicators.hidden = !report.plugins?.length;
+    if (!indicators.hidden) indicators.href = '#releases?tab=plugins&report=' + encodeURIComponent(report.id);
+  }
+
+  function renderPluginReport(target, report) {
+    if (!report.plugins.length) {
+      stateView(target, 'empty', { title: '该次检查没有生成评估指标', detail: '完成一次历史商品测试后，即可查看评分。' });
+      return;
+    }
+    const reports = report.plugins.map(entry => {
+      const section = element('section', '', 'plugin-report');
+      const body = entry.report;
+      const heading = element('header', '', 'plugin-report-heading');
+      heading.append(element('h3', pluginLabels[entry.id]),
+        element('span', !entry.enabled ? '本次关闭' : body?.errors.length ? '部分结果待核验' : '评估完成',
+          'pill ' + (!entry.enabled ? 'history' : body?.errors.length ? 'warn' : 'completed')));
+      section.append(heading);
+      if (!entry.enabled || !body) return section;
+      const metrics = body.metrics;
+      const featured = entry.id === 'quality'
+        ? [['结论质量得分', ratio(metrics.quality)], ['审单准确率', ratio(metrics.accuracy)], ['可自动判定比例', ratio(metrics.machine_review_rate)]]
+        : [['证据支持率', ratio(metrics.grounded_rate)], ['证据坐标覆盖率', ratio(metrics.claims ? metrics.boxed_claims / metrics.claims : null)],
+          ['已核验的证据', metricNumber(metrics.judged)]];
+      if (Object.keys(metrics).length) {
+        const cards = element('dl', '', 'plugin-metric-cards');
+        for (const [label, value] of featured) {
+          const card = element('div');
+          card.append(element('dt', label), element('dd', value));
+          cards.append(card);
+        }
+        section.append(cards);
+        const details = element('details', '', 'plugin-breakdown');
+        details.append(element('summary', '查看全部指标'));
+        const list = element('dl', '', 'plugin-metric-list');
+        for (const [key, label] of Object.entries(pluginMetricLabels)) {
+          if (!Object.hasOwn(metrics, key)) continue;
+          const row = element('div');
+          row.append(element('dt', label), element('dd', ratioMetrics.has(key) ? ratio(metrics[key]) : metricNumber(metrics[key])));
+          list.append(row);
+        }
+        details.append(list);
+        section.append(details);
+      }
+      const rows = [...(body.diagnostics ?? []), ...(body.errors ?? [])];
+      for (const [id, issues] of Object.entries(metrics.issues ?? {})) rows.push({ audit_unit_id: id, issues });
+      if (entry.id === 'quality' && Array.isArray(metrics.correct_ids)) {
+        const correct = new Set(metrics.correct_ids);
+        for (const [id, status] of Object.entries(metrics.outcomes ?? {})) {
+          if (!correct.has(id) && !Object.hasOwn(metrics.issues ?? {}, id)) rows.push({
+            audit_unit_id: id, reason: ['error', 'missing'].includes(status) ? outcomes[status][0] : '判定或规则适用情况与标注不一致',
+          });
+        }
+      }
+      if (rows.length) {
+        const details = element('details', '', 'plugin-breakdown');
+        details.open = true;
+        details.append(element('summary', `查看 ${rows.length} 条核验明细`));
+        const list = element('div');
+        table(list, ['商品 / 规则', '位置', '核验结果'], rows.map(item => {
+          const product = report.products[item.audit_unit_id];
+          const location = element('div');
+          if (item.page_index != null) location.append(element('span', `第 ${item.page_index} 页`));
+          if (item.material_id && item.audit_unit_id && item.page_index != null) {
+            const original = link('查看原页', '/api/material?' + new URLSearchParams({unit: item.audit_unit_id, id: item.material_id, page: item.page_index}), 'text-link');
+            original.target = '_blank';
+            original.rel = 'noopener';
+            location.append(' ', original);
+          }
+          const message = item.code ? [issueText(item.code)] : (item.issues ?? []).map(issueText);
+          if (item.reason) message.push(item.reason);
+          if (typeof item.grounded === 'boolean') message.unshift(item.grounded ? '证据支持' : '证据不足');
+          return [[product?.name, product?.rule].filter(Boolean).join(' · ') || '本次评估',
+            location.childElementCount ? location : '—', [...new Set(message)].join(' · ') || '核验未完成'];
+        }));
+        details.append(list);
+        section.append(details);
+      }
+      return section;
+    });
+    target.replaceChildren(...reports);
   }
 
   async function loadReport(id, tabsName, ticket) {
     const comparison = $('comparison-data');
     const plugins = $('plugin-results');
     if (tabsName === 'compare') {
-      if (!id) { $('download-comparison').hidden = true; stateView(comparison, 'empty', { title: '暂无对比报告' }); return; }
-      if (reportId === id && $('download-comparison').hidden === false) return;
-      stateView(comparison, 'loading', { compact: true });
+      if (!id) { $('download-comparison').hidden = true; $('comparison-plugin-link').hidden = true; stateView(comparison, 'empty', { title: '暂无对比报告' }); return; }
+      if (reportId !== id) { comparisonSearch = ''; comparisonState = ''; }
+      const query = pageQuery('comparison-results', { id, q: comparisonSearch.trim(), state: comparisonState }).toString();
+      if (reportId === id && loadedReportQuery === query && ($('comparison-results') || comparison.querySelector('.integrity-result'))) return;
+      if (reportId !== id) stateView(comparison, 'loading', { compact: true });
+      const results = $('comparison-results');
+      results?.setAttribute('aria-busy', 'true');
       try {
-        const report = await api(`/api/releases/report/${id}`);
+        const report = await api(`/api/releases/report/${id}?${query}`);
         if (ticket !== request) return;
-        renderComparison(report);
+        if (report.source === 'rule_integrity') renderIntegrity(report);
+        else renderComparison(report);
         reportId = id;
-      } catch (error) { if (ticket === request) errorView(comparison, error, { retry: load }); }
+        loadedReportQuery = query;
+      } catch (error) {
+        if (ticket === request) errorView(results ?? comparison, error, { retry: load });
+      } finally { if (ticket === request) results?.setAttribute('aria-busy', 'false'); }
     } else if (tabsName === 'plugins') {
       if (!id) { stateView(plugins, 'empty', { title: '暂无插件报告' }); return; }
       if (lastPluginReport === id) return;
       stateView(plugins, 'loading', { compact: true });
       try {
-        const report = await api(`/api/releases/report/${id}`);
+        const report = await api(`/api/releases/report/${id}?view=plugins`);
         if (ticket !== request) return;
         plugins.setAttribute('aria-busy', 'false');
-        table(plugins, ['插件', '状态', '版本', '错误'], (report.plugins ?? []).map((entry) => [pluginLabels[entry.id],
-          !entry.enabled ? '已停用' : entry.report.errors.length ? '执行失败' : '已完成', entry.report?.plugin_version ?? '—',
-          entry.report?.errors.map((item) => item.code).join(' · ') || '—']), { title: '暂无插件报告' });
+        renderPluginReport(plugins, report);
         lastPluginReport = id;
       } catch (error) { if (ticket === request) errorView(plugins, error, { retry: load }); }
     }
@@ -240,19 +466,47 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     for (const button of document.querySelectorAll('[data-release-tab]')) button.setAttribute('aria-pressed', String(button.dataset.releaseTab === tab));
     for (const name of tabs) $(`release-${name}`).hidden = name !== tab;
     if (!cachedState) loading = setTimeout(() => stateView($('active-release'), 'loading', { compact: true }), 120);
+    $('candidate-data').setAttribute('aria-busy', 'true');
     try {
-      const state = await api('/api/releases');
+      const params = new URLSearchParams(location.hash.split('?')[1]);
+      const candidate = params.get('candidate') || '';
+      const query = pageQuery('candidate-data', { key: candidate, q: $('candidate-filter').value.trim(), state: $('candidate-state').value });
+      if (candidate && candidate !== lastCandidateLink) query.set('candidate', candidate);
+      const state = await api('/api/releases?' + query);
       if (ticket !== request || !isVisible()) return;
+      lastCandidateLink = candidate;
       $('active-release').setAttribute('aria-busy', 'false');
       if (JSON.stringify(cachedState) !== JSON.stringify(state)) renderState(state);
       cachedState = state;
       const requested = new URLSearchParams(location.hash.split('?')[1]).get('report');
-      await loadReport(tab === 'plugins' ? state.candidates.filter((item) => item.check).at(-1)?.check.id : requested ?? state.last_comparison, tab, ticket);
+      await loadReport(tab === 'plugins' ? requested ?? state.recentPluginReport : requested ?? state.last_comparison, tab, ticket);
       if (state.job?.state === 'running') poll = setTimeout(() => { if (isVisible()) void load(); }, 1400);
     } catch (error) { if (ticket === request) errorView(feedback, error, { retry: load, compact: true }); }
-    finally { if (ticket === request) clearTimeout(loading); }
+    finally {
+      if (ticket === request) {
+        clearTimeout(loading);
+        $('candidate-data').setAttribute('aria-busy', 'false');
+      }
+    }
   }
 
+  let filterTimer;
+  function queueLoad() { clearTimeout(filterTimer); filterTimer = setTimeout(load, 160); }
+  $('candidate-filter').addEventListener('input', queueLoad);
+  $('candidate-state').addEventListener('change', () => {
+    if (new URLSearchParams(location.hash.split('?')[1]).has('state')) {
+      const params = new URLSearchParams(location.hash.split('?')[1]);
+      params.delete('state');
+      history.replaceState(history.state, '', '#releases?' + params);
+    }
+    void load();
+  });
+  function routeLoad() {
+    const params = new URLSearchParams(location.hash.split('?')[1]);
+    $('candidate-state').value = params.get('state') || '';
+    if (params.has('candidate') && params.get('candidate') !== lastCandidateLink) $('candidate-filter').value = '';
+    return load();
+  }
   for (const item of document.querySelectorAll('[data-release-tab]')) item.addEventListener('click', () => { feedback.replaceChildren(); location.hash = `releases?tab=${item.dataset.releaseTab}`; });
   const draft = $('feedback-draft');
   function showDraft(next) {
@@ -266,11 +520,11 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     const remove = () => {
       if (actionActive || pendingFeedback !== next) return;
       showDraft(undefined);
-      notify('已移除反馈草稿', 'info', () => { if (!pendingFeedback) showDraft(next); });
+      notify('已清除预览', 'info', () => { if (!pendingFeedback) showDraft(next); });
       $('upload-feedback').focus();
     };
     const controls = element('div', '', 'actions');
-    controls.append(button('移除', remove, 'button small'), button('完成反馈', (event) => void finishFeedback(event.currentTarget, next), 'button small primary'));
+    controls.append(button('移除', remove, 'button small'), button('生成修订版本', (event) => void finishFeedback(event.currentTarget, next), 'button small primary'));
     card.append(info, controls);
     const preview = element('details', '', 'feedback-preview');
     preview.append(element('summary', '查看内容'));
@@ -280,12 +534,25 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     draft.append(card, preview);
     installSwipeDismiss(card, remove);
   }
+  function correctionComplete(version) {
+    const changed = version.action === 'changed';
+    const status = $('correction-status');
+    status.hidden = false;
+    status.replaceChildren(element('span', changed ? '修订已提交到待发布列表。' : '已核对纠偏说明，规则正文和核验要求保持原状。'),
+      button('查看纠偏记录', () => feedbackDetail(version), 'text-link'));
+    if (changed) {
+      $('candidate-state').value = '';
+      $('candidate-filter').value = '';
+      location.hash = '#releases?candidate=' + encodeURIComponent(version.id);
+    }
+    return load();
+  }
+
   async function finishFeedback(control, next) {
     await act(control, async () => {
-      const created = await api('/api/releases/candidate', { feedback: next.payload });
+      const created = await api('/api/releases/corrections', { feedback: next.payload });
       if (pendingFeedback === next) showDraft(undefined);
-      notify(created.action === 'changed' ? '反馈已发布，候选已生成' : '反馈已发布，规则产物无变更');
-      await load();
+      await correctionComplete(created);
     });
   }
   const showFileError = (error) => errorView(feedback, error, { compact: true });
@@ -293,12 +560,12 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     if (actionActive) return;
     const ticket = ++feedbackRead;
     try {
-      if (files.length !== 1) throw new Error('请选择一份反馈 JSON。');
+      if (files.length !== 1) throw new Error('请选择一份纠偏文件。');
       const file = files[0];
-      if (file.size > 96 * 1024) throw new Error('反馈文件超过 96 KB');
+      if (file.size > 96 * 1024) throw new Error('纠偏文件须小于 96 KB。');
       let payload;
-      try { payload = JSON.parse(await file.text()); } catch { throw new Error('反馈 JSON 格式错误'); }
-      if (!Array.isArray(payload?.items) || !payload.items.length) throw new Error('反馈文件没有可用条目。');
+      try { payload = JSON.parse(await file.text()); } catch { throw new Error('纠偏文件格式有误，请使用下载的模板。'); }
+      if (!Array.isArray(payload?.items) || !payload.items.length) throw new Error('纠偏文件中至少需要一条说明。');
       if (ticket !== feedbackRead || actionActive) return;
       feedback.replaceChildren();
       showDraft({ name: file.name, payload });
@@ -321,11 +588,12 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     busy(compose, true);
     try {
       const units = await api('/api/tasks');
-      if (!units.length) throw new Error('没有可选的审核单元。');
+      if (!units.length) throw new Error('没有可选的商品样本。');
       if (!isVisible()) return;
       const current = unit.value;
-      unit.replaceChildren(...units.map((item) => new Option(`${item.rule_id}@${item.rule_version} · ${short(item.audit_unit_id)}`, item.audit_unit_id)));
+      unit.replaceChildren(...units.map(item => new Option(taskName(item) + ' · ' + ruleVersionLabel(item.rule_id, item.rule_version), item.audit_unit_id)));
       if (units.some((item) => item.audit_unit_id === current)) unit.value = current;
+      $('feedback-source').value ||= $('employee-menu-name').textContent;
       feedbackForm.hidden = false;
       compose.setAttribute('aria-expanded', 'true');
       unit.focus();
@@ -335,40 +603,29 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
   feedbackForm.addEventListener('submit', (event) => {
     event.preventDefault();
     if (actionActive) return;
-    const teacher_proposal = $('feedback-proposal').value.trim();
-    const teacher_source = $('feedback-source').value.trim();
-    if (!cachedState?.baseline || !teacher_proposal || !teacher_source || !unit.value) {
-      showFileError(new Error('请填写反馈来源和内容，并选择审核单元。'));
-      return;
-    }
-    feedbackRead++;
-    const id = crypto.randomUUID();
-    showDraft({ name: teacher_source, payload: {
-      schema_version: '1.3.1', feedback_id: `${teacher_source} · ${id.slice(0, 8)}`, base_artifact_sha256: cachedState.baseline,
-      items: [{ packet_id: id, audit_unit_id: unit.value, teacher_proposal, teacher_source }],
-    } });
-    feedback.replaceChildren();
-    feedbackForm.reset();
-    closeForm();
-    draft.querySelector('summary')?.focus();
+    void act($('stage-feedback'), async () => {
+      const version = await api('/api/releases/corrections', { unit: unit.value,
+        author: $('feedback-source').value, description: $('feedback-proposal').value });
+      feedbackForm.reset();
+      closeForm();
+      await correctionComplete(version);
+    });
   });
   $('compare-form').addEventListener('submit', (event) => {
     event.preventDefault();
     void act($('compare-submit'), async () => {
       const files = [$('baseline-file').files[0], $('prediction-file').files[0]];
-      if (files.some((file) => file.size > 750 * 1024)) throw new Error('每份预测文件最多 750 KB');
+      if (files.some((file) => file.size > 750 * 1024)) throw new Error('每份结果文件最多 750 KB');
       const [baseline, candidate] = await Promise.all(files.map((file) => file.text()));
       const result = await api('/api/releases/compare', { baseline, candidate });
       location.hash = reportLink(result.id);
     });
   });
-  $('rollback-release').addEventListener('click', async (event) => {
-    const control = event.currentTarget;
-    if (await confirmRelease('回滚至基线', '基线')) await act(control, async () => {
-      await api('/api/releases/active', { id: 'baseline' }, 'PATCH');
-      notify('已回滚至基线');
-      await load();
-    });
+  $('rollback-release').addEventListener('click', event =>
+    publish(event.currentTarget, 'baseline', '初始上线版本', '回滚到初始版本', undefined, '已回滚到初始版本'));
+  $('rollback-previous').addEventListener('click', event => {
+    const previous = cachedState?.rollback;
+    if (previous) return publish(event.currentTarget, previous.id, previous.title, '回滚到上一版本', previous.integrity, '已回滚到上一版本');
   });
   for (const control of controls) control.addEventListener('change', async () => {
     if (actionActive) { if (cachedState) control.checked = cachedState.plugins[control.dataset.plugin]; return; }
@@ -382,5 +639,5 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       if (cachedState) toggle.checked = cachedState.plugins[toggle.dataset.plugin];
     }
   });
-  return load;
+  return routeLoad;
 }

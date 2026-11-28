@@ -431,7 +431,11 @@ test('login uses credentials, registration verifies its code and password policy
   assert.equal(secondLogin.status, 200);
   const secondStaff = { cookie: secondLogin.headers.get('set-cookie')!.split(';')[0] };
   const employees = async (query = '') => (await client.fetch('/api/employees?q=' + encodeURIComponent(query))).json();
-  assert.deepEqual(await employees('运营员工'), [{ username: staffIdentity.username, display_name: staffIdentity.display_name, enabled: true }]);
+  const [listed] = await employees('运营员工');
+  assert.deepEqual({ username: listed.username, display_name: listed.display_name, enabled: listed.enabled },
+    { username: staffIdentity.username, display_name: staffIdentity.display_name, enabled: true });
+  assert.equal(typeof listed.runs, 'number');
+  assert.ok(listed.last_active);
   assert.deepEqual(await employees('missing'), []);
   const patch = (username: string, enabled: boolean, send = client.fetch) =>
     send('/api/employees', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, enabled }) });

@@ -2,7 +2,6 @@ import { adminPortal } from './states.js';
 
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const pointer = matchMedia('(hover: hover) and (pointer: fine)');
-const presses = new WeakMap();
 const metricTransitions = new WeakMap();
 export const motionTiming = Object.freeze({ feedback: 170, detail: 220, slide: 240, pulse: 550 });
 
@@ -88,9 +87,10 @@ function watchLocalFrontend() {
   });
 }
 
-export function installMotion() {
+export function installMotion({ revealThreshold } = {}) {
   watchLocalFrontend();
   const root = document.documentElement;
+  const hideBeforeReveal = revealThreshold !== undefined;
   for (const [name, duration] of Object.entries(motionTiming)) root.style.setProperty(`--motion-${name}`, `${duration}ms`);
   const controls = [...document.querySelectorAll('[data-motion-toggle]')];
   const reactive = [...document.querySelectorAll('[data-reactive], [data-tilt]')];
@@ -105,7 +105,12 @@ export function installMotion() {
       control.disabled = reduced.matches;
       control.title = reduced.matches ? '已遵循系统的减少动态效果设置' : '';
     }
-    if (quiet) for (const surface of reactive) delete surface.dataset.pointer;
+    if (quiet) {
+      for (const surface of reactive) delete surface.dataset.pointer;
+      if (hideBeforeReveal) {
+        for (const item of document.querySelectorAll('[data-reveal].is-visible')) item.classList.add('reveal-quiet');
+      }
+    }
   };
   for (const control of controls) control.addEventListener('change', () => {
     preference = control.checked;
@@ -130,13 +135,14 @@ export function installMotion() {
     }
     function follow(now) {
       frame = 0;
-      if (motionReduced() || !pointer.matches || !hero.getClientRects().length) { reset(); return; }
+      if (motionReduced() || !pointer.matches || hero.closest('[hidden]')) { reset(); return; }
       // Follow the latest pointer position with the same response at different refresh rates.
-      const blend = 1 - Math.exp(-Math.max(1, now - last) / 95);
+      const elapsed = Math.max(1, now - last);
+      const blend = 1 - Math.exp(-elapsed / 85);
       last = now;
       x += (targetX - x) * blend;
       y += (targetY - y) * blend;
-      const settled = Math.hypot(targetX - x, targetY - y) < .5;
+      const settled = Math.hypot(targetX - x, targetY - y) < 1;
       if (settled) { x = targetX; y = targetY; }
       const horizontal = x / width - .5;
       const vertical = y / height - .5;
@@ -160,28 +166,13 @@ export function installMotion() {
       if (!width || !height) return;
       targetX = event.clientX - bounds.left;
       targetY = event.clientY - bounds.top;
-      if (x === undefined || !hero.dataset.pointer && !frame) { x = targetX; y = targetY; }
+      if (x === undefined) { x = targetX; y = targetY; }
       if (!frame) { last = performance.now(); frame = requestAnimationFrame(follow); }
     }, { passive: true });
     hero.addEventListener('pointerleave', reset);
     hero.addEventListener('pointercancel', reset);
   }
 
-  document.addEventListener('click', (event) => {
-    if (motionReduced() || !(event.target instanceof Element)) return;
-    const navigation = event.target.closest('.sidebar summary,.sidebar .nav-items a,.profile-sidebar a,.chat-thread,.chat-rail-foot a');
-    const control = navigation || event.target.closest('.button, .icon-button, .profile-link, .theme-toggle, .settings-tabs button, .auth-submit, .chat-action, .chat-library-tabs button');
-    if (!control || control.matches(':disabled') || typeof control.animate !== 'function') return;
-    const surface = navigation?.closest('.chat-thread-line') || control;
-    const frames = navigation ? [
-      { scale: '.975', boxShadow: 'inset 0 0 0 1.5px var(--cyan)' },
-      { scale: '1.008', offset: .68 },
-      { scale: '1', boxShadow: getComputedStyle(surface).boxShadow },
-    ] : [{ translate: '0 1px', filter: 'brightness(.9)' }, { translate: '0 0', filter: 'brightness(1)' }];
-    presses.get(surface)?.cancel();
-    presses.set(surface, surface.animate(frames,
-      { duration: navigation ? motionTiming.detail : motionTiming.feedback, easing: 'cubic-bezier(.17,.82,.26,1)' }));
-  }, { capture: true });
 
   const progress = document.querySelector('.topbar');
   let scrollFrame = 0;
@@ -200,13 +191,16 @@ export function installMotion() {
   draw();
 
   if (typeof IntersectionObserver === 'function') {
+    if (hideBeforeReveal) root.dataset.revealReady = '';
     const observer = new IntersectionObserver((entries) => {
-      for (const { target, isIntersecting } of entries) {
-        if (!isIntersecting) continue;
-        if (!motionReduced()) target.classList.add('is-visible');
+      for (const { target, isIntersecting, intersectionRatio } of entries) {
+        if (!isIntersecting || intersectionRatio < (revealThreshold ?? 0)) continue;
+        const quiet = motionReduced();
+        if (hideBeforeReveal && (quiet || target.matches(':focus-within'))) target.classList.add('reveal-quiet');
+        if (hideBeforeReveal || !quiet) target.classList.add('is-visible');
         observer.unobserve(target);
       }
-    }, { threshold: .12 });
+    }, { threshold: revealThreshold ?? .12 });
     for (const item of document.querySelectorAll('[data-reveal]')) observer.observe(item);
     const story = document.querySelector('.auth-story');
     if (story) {
@@ -230,6 +224,29 @@ export function updateMetricValue(target, value) {
     [{ translate: '0 .36em', opacity: .35 }, { translate: '0 0', opacity: 1 }],
     { duration: motionTiming.slide, easing: 'cubic-bezier(.22,.7,.19,1)' },
   ));
+}
+
+export function installSegmentIndicators(groups) {
+  for (const group of groups) {
+    const marker = document.createElement('i');
+    marker.className = 'ops-segment-marker';
+    marker.setAttribute('aria-hidden', 'true');
+    group.classList.add('ops-segment-group');
+    group.prepend(marker);
+    const paint = () => {
+      const selected = group.querySelector('button[aria-pressed=true]');
+      marker.hidden = !selected?.offsetWidth;
+      if (marker.hidden) return;
+      marker.style.width = selected.offsetWidth + 'px';
+      marker.style.height = selected.offsetHeight + 'px';
+      marker.style.transform = `translate(${selected.offsetLeft}px,${selected.offsetTop}px)`;
+    };
+    const resize = new ResizeObserver(paint);
+    resize.observe(group);
+    const attributes = new MutationObserver(paint);
+    attributes.observe(group, { subtree: true, attributes: true, attributeFilter: ['aria-pressed'] });
+    paint();
+  }
 }
 
 export function dismissDialog(dialog, exitAnimation) {
@@ -321,4 +338,49 @@ export function installSwipeDismiss(card, dismiss) {
     card.style.setProperty('--swipe-x', `${Math.max(-145, Math.min(0, delta))}px`);
   });
   for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) card.addEventListener(name, release);
+}
+
+const auditPhases = ['匹配合规规则', '读取商品原件', '核对字段与细节', '汇总证据结论'];
+
+export function auditActivity() {
+  const region = document.createElement('details');
+  region.className = 'audit-activity';
+  const summary = document.createElement('summary');
+  const status = document.createElement('strong');
+  const clock = document.createElement('time');
+  clock.className = 'activity-clock';
+  summary.append(status, clock);
+  const body = document.createElement('div');
+  body.className = 'activity-body';
+  const stages = document.createElement('ol');
+  const detail = document.createElement('p');
+  detail.setAttribute('role', 'status');
+  const items = auditPhases.map((label, index) => {
+    const step = document.createElement('li');
+    const number = document.createElement('b');
+    number.textContent = '0' + (index + 1);
+    number.setAttribute('aria-hidden', 'true');
+    step.append(number, label);
+    stages.append(step);
+    return step;
+  });
+  body.append(stages, detail);
+  region.append(summary, body);
+  let previous;
+  function update(phase, state, note, title = '正在审单', visited) {
+    if (state !== previous) {
+      region.open = state === 'running';
+      previous = state;
+    }
+    region.dataset.state = state;
+    if (status.textContent !== title) status.textContent = title;
+    if (detail.textContent !== note) detail.textContent = note;
+    items.forEach((item, index) => {
+      const done = visited ? visited.has(index) : index < phase;
+      item.dataset.status = index === phase && state === 'running' ? 'active' : done ? 'done' : 'waiting';
+      if (index === phase && state === 'running') item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+    });
+  }
+  return { region, body, update, time: value => updateMetricValue(clock, value) };
 }

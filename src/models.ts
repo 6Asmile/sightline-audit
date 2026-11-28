@@ -6,7 +6,7 @@ export type ChatRole = 'vision' | 'rule';
 export type ModelUsage = { input: number | null; output: number | null };
 
 export function configuredKey(cfg: Config) {
-  if (!cfg.model.key) throw new AuditError('model_key_missing', '请配置 DASHSCOPE_API_KEY');
+  if (!cfg.model.key) throw new AuditError('model_key_missing', '请先在服务配置中保存模型密钥。');
   return cfg.model.key;
 }
 

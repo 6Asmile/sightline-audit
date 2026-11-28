@@ -25,6 +25,11 @@ export function refreshSession() {
   return pendingRefresh;
 }
 
+export function ruleVersionLabel(code, version) { return code + ' · ' + version + ' 版'; }
+export function readableRuleReferences(text) {
+  return text.replace(/\b([A-Z][A-Z0-9-]{0,31})\s*@\s*(\d+(?:\.\d+)*)\b/g, (_, code, version) => ruleVersionLabel(code, version));
+}
+
 export async function api(path, body, method = body ? 'POST' : 'GET', format = 'json', retry = true) {
   let response;
   const signal = method === 'GET' ? AbortSignal.timeout(12000) : undefined;
@@ -32,7 +37,7 @@ export async function api(path, body, method = body ? 'POST' : 'GET', format = '
     response = await fetch(apiPath(path), { method, signal, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
   } catch {
     if (signal?.aborted) throw Object.assign(new Error('读取超时，请重新加载。'), { code: 'request_timeout' });
-    throw Object.assign(new Error('无法连接 Agent，请检查本地服务。'), { code: 'network_unavailable' });
+    throw Object.assign(new Error('连接暂时断开，请检查网络或稍后重试。'), { code: 'network_unavailable' });
   }
   if (response.ok && format === 'blob') return response.blob();
   const data = await response.json().catch(() => undefined);
@@ -42,8 +47,11 @@ export async function api(path, body, method = body ? 'POST' : 'GET', format = '
   }
   if (data === undefined && signal?.aborted) throw Object.assign(new Error('读取超时，请重新加载。'), { code: 'request_timeout' });
   if (!response.ok || data === undefined) {
-    throw Object.assign(new Error(data?.message || (response.status === 404 ? '这条记录可能已移除，或从未创建。' : 'Agent 返回了无法读取的响应。')), {
-      status: response.status, code: data?.code ?? (response.ok ? 'invalid_response' : `HTTP ${response.status}`), traceId: data?.trace_id,
+    const code = data?.code ?? (response.ok ? 'invalid_response' : `HTTP ${response.status}`);
+    const message = response.status === 404 ? '找不到这条记录。'
+      : response.status >= 500 || data === undefined ? '服务响应异常，请稍后重试。' : data?.message || '暂时无法完成，请稍后重试。';
+    throw Object.assign(new Error(message), {
+      status: response.status, code, traceId: data?.trace_id,
     });
   }
   return data;
@@ -68,7 +76,11 @@ export function stateView(target, kind, { title = statusTitles[kind], detail = '
     const content = element('div', '', 'state-text');
     content.append(element('strong', title));
     if (detail) content.append(element('p', detail));
-    if (code) content.append(element('code', code, 'state-code'));
+    if (code && adminPortal) {
+      const details = element('details', '', 'state-diagnostics');
+      details.append(element('summary', '排查信息'), element('code', code, 'state-code'));
+      content.append(details);
+    }
     state.append(icon, content);
     if (actions.length) {
       const controls = element('div', '', 'state-actions');
@@ -87,11 +99,12 @@ export function stateView(target, kind, { title = statusTitles[kind], detail = '
 export function errorView(target, error, { retry, trace, compact = false, missingTitle } = {}) {
   const missing = error.status === 404;
   const actions = [];
-  if (error.traceId && trace) actions.push({ label: '查看 Trace', run: () => trace(error.traceId) });
+  if (adminPortal && error.traceId && trace) actions.push({ label: '查看运行详情', run: () => trace(error.traceId) });
   if (document.body.dataset.role === 'operator' && ['postgres_unavailable', 'model_key_missing', 'model_not_configured', 'model_not_found', 'model_access_denied'].includes(error.code)) {
-    actions.push({ label: '打开运行配置', href: '#profile?tab=settings' });
+    actions.push({ label: '打开服务配置', href: '#profile?tab=settings' });
   }
   if (!missing && retry) actions.push({ label: '重新加载', run: retry });
   stateView(target, missing ? 'missing' : 'error', { title: missing ? missingTitle || '未找到记录' : '操作未完成',
-    detail: error.message, code: error.code, compact, actions });
+    detail: error.message,
+    code: error.code, compact, actions });
 }

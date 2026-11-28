@@ -1,16 +1,18 @@
-import { dismissDialog, installFileDrop, installMotion, transitionView, updateMetricValue } from './motion.js';
-import { api, apiPath, element, errorView, refreshSession, stateView } from './states.js';
-import { installThemes } from './theme.js';
+import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, motionReduced, updateMetricValue } from './motion.js';
+import { adminPortal, api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
+import { createThemeTransition } from './theme.js';
+import { pageControls, pageQuery } from './pagination.js';
 import { installAccount } from './account.js';
 import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
 import { installReleases } from './releases.js';
+import { auditImportKey, matchAuditItem, parseAuditList } from './audit-list.js';
 
 const $ = (id) => document.getElementById(id);
-const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'employees', 'profile', 'not-found']);
-const chat = installChat();
-const supplierPage = installSupplier({ sourceImage, button, panel });
-const labels = { running: '运行中', completed: '已完成', error: '执行错误', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
+const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'employees', 'settings', 'profile', 'not-found']);
+const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onSessions: renderRecentSessions, onReply: playReplySound });
+const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, button, panel, notify });
+const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '材料预检', 'preflight.finish': '预检结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
 const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
@@ -27,8 +29,23 @@ let status;
 let metrics;
 let metricsRequest = 0;
 let ruleTab = 'published';
+let operatorRuleSelection;
 let auditBusy = false;
+let multiSelect = false;
+const selectedUnits = new Set();
+let selectedAudit;
+let taskRead = 0;
+let activeTaskId = '';
+let employeeSidebarOpen = true;
+let employeeScope;
+let historyVerdict = '';
+let selectedRule;
+let favoriteRulesOnly = false;
+let employeeRuleRequest = 0;
+let replyAudio;
+const employeePages = { chat:'智能审单', audit:'待审商品', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'个人中心', settings:'设置' };
 let lastAuditRun;
+let approvalRead = 0;
 let drawerRequest = 0;
 let toastTimer;
 const renderRequests = new Map();
@@ -40,7 +57,13 @@ function button(text, onClick, className = 'text-link') {
   node.addEventListener('click', onClick);
   return node;
 }
-function pill(kind) { return element('span', labels[kind] || kind || '—', ['pill', kind].filter(Boolean).join(' ')); }
+function pill(kind, label = labels[kind] || kind || '—') {
+  return element('span', label, ['pill', kind].filter(Boolean).join(' '));
+}
+function productName(row) {
+  const id = row.audit_unit_id || '';
+  return row.product_name || row.sku || (/^(?:u?[a-f0-9]{20,}|chat-[a-f0-9-]{20,}|[a-f0-9-]{36})$/i.test(id) ? '商品 ' + id.slice(-8).toUpperCase() : id) || '待审商品';
+}
 function time(value) { return value ? date.format(new Date(value)) : '—'; }
 function duration(value) {
   if (value == null || value === '') return '—';
@@ -49,14 +72,155 @@ function duration(value) {
 }
 function qs(values) { return new URLSearchParams(values).toString(); }
 function short(value) { return value?.slice(0, 12) || '—'; }
+function employeeStorage(name, fallback) {
+  try { return JSON.parse(localStorage.getItem('o2:' + employeeScope + ':' + name)) ?? fallback; }
+  catch { return fallback; }
+}
+function saveEmployeeStorage(name, value) {
+  localStorage.setItem('o2:' + employeeScope + ':' + name, JSON.stringify(value));
+}
+function employeePreferences() {
+  return { model: 'vision', mode: 'llm', dot: true, sound: false, ...employeeStorage('preferences', {}) };
+}
+
+function renderEmployeeSettings() {
+  const prefs = employeePreferences();
+  $('employee-default-model').value = prefs.model;
+  $('employee-default-approval').value = prefs.mode;
+  $('employee-notice-dot').checked = prefs.dot;
+  $('employee-notice-sound').checked = prefs.sound;
+}
+function prepareReplySound() {
+  if (!employeePreferences().sound || !window.AudioContext) return;
+  replyAudio ??= new AudioContext();
+  if (replyAudio.state === 'suspended') void replyAudio.resume().catch(() => {});
+}
+function playReplySound() {
+  if (!employeePreferences().sound || replyAudio?.state !== 'running') return;
+  const note = replyAudio.createOscillator();
+  const level = replyAudio.createGain();
+  const now = replyAudio.currentTime;
+  note.frequency.setValueAtTime(620, now);
+  note.frequency.setValueAtTime(800, now + .07);
+  level.gain.setValueAtTime(.0001, now);
+  level.gain.exponentialRampToValueAtTime(.042, now + .025);
+  level.gain.exponentialRampToValueAtTime(.0001, now + .20);
+  note.connect(level).connect(replyAudio.destination);
+  note.start(now);
+  note.stop(now + .21);
+}
+for (const [id, key] of Object.entries({
+  'employee-default-model': 'model', 'employee-default-approval': 'mode',
+  'employee-notice-dot': 'dot', 'employee-notice-sound': 'sound',
+})) {
+  $(id).addEventListener('change', ({ target }) => {
+    saveEmployeeStorage('preferences', { ...employeePreferences(), [key]: target.type === 'checkbox' ? target.checked : target.value });
+    if (key === 'dot') paintInbox();
+    if (key === 'sound') prepareReplySound();
+  });
+}
+$('chat-compose').addEventListener('submit', prepareReplySound, { capture: true });
+$('chat-prompt').addEventListener('keydown', event => { if (event.key === 'Enter') prepareReplySound(); });
+
+function renderRecentSessions(sessions) {
+  const latest = sessions.filter(item => !item.archived_at).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at)).slice(0, 4);
+  const target = $('employee-recent-list');
+  target.replaceChildren(...latest.map(item => {
+    const link = element('a', '', 'employee-recent-link');
+    link.href = '#chat?' + qs({ session: item.id });
+    link.title = item.title;
+    link.append(element('span', item.title), element('time', time(item.updated_at)));
+    return link;
+  }));
+  if (!latest.length) target.append(element('p', '暂无进行中的会话', 'muted'));
+}
+function employeeTemplate(id) {
+  return employeeStorage('templates', []).find(item => item.id === id)?.prompt || '';
+}
+function renderEmployeeTemplates() {
+  const items = employeeStorage('templates', []);
+  const target = $('employee-template-list');
+  target.replaceChildren();
+  if (!items.length) {
+    target.append(element('p', '收藏常用的核对要求，开启会话时直接带入。', 'muted'));
+    return;
+  }
+  for (const item of items) {
+    const row = element('div', '', 'employee-template');
+    const use = element('a', item.title, 'text-link');
+    use.href = '#chat?' + qs({ new: '1', template: item.id });
+    use.title = item.prompt;
+    const remove = button('移除', () => {
+      saveEmployeeStorage('templates', employeeStorage('templates', []).filter(value => value.id !== item.id));
+      renderEmployeeTemplates();
+      $('employee-template-add').focus();
+    });
+    remove.setAttribute('aria-label', '移除收藏 ' + item.title);
+    row.append(use, remove);
+    target.append(row);
+  }
+}
+$('employee-template-add').addEventListener('click', () => {
+  drawer('收藏审单指令')(target => {
+    const form = element('form', '', 'form-stack');
+    const title = field(form, '名称', 'template-title', 'text', '', 60);
+    const prompt = field(form, '核对要求', 'template-prompt', 'textarea', '', 2000);
+    prompt.rows = 4;
+    const save = element('button', '保存收藏', 'button primary');
+    save.type = 'submit';
+    form.append(save);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const items = employeeStorage('templates', []);
+      if (!title.value.trim() || !prompt.value.trim()) return;
+      if (items.length >= 30) { notify('最多收藏 30 条指令，可先移除不再使用的指令。', 'error'); return; }
+      saveEmployeeStorage('templates', [{ id: crypto.randomUUID(), title: title.value.trim(), prompt: prompt.value.trim() }, ...items]);
+      closeDrawer();
+      renderEmployeeTemplates();
+    });
+    target.replaceChildren(form);
+  });
+});
+function renderEmployeeStats(summary, pending, sessions) {
+  const target = $('employee-stats-body');
+  const grid = element('div', '', 'employee-stats-grid');
+  for (const [label, value] of [['累计初审商品', summary?.products], ['待处理补拍', pending], ['进行中会话', sessions]]) {
+    const stat = element('div');
+    stat.append(element('span', label), element('strong', value == null ? '—' : number.format(value)));
+    grid.append(stat);
+  }
+  target.replaceChildren(grid);
+  const total = (summary?.pass || 0) + (summary?.reject || 0) + (summary?.ambiguous || 0);
+  if (!total) return;
+  const verdicts = element('div', '', 'employee-verdict-breakdown');
+  for (const [key, label] of [['pass','通过'], ['reject','驳回'], ['ambiguous','待确认']]) {
+    const value = summary[key] || 0;
+    const item = element('div');
+    const bar = element('progress');
+    bar.max = total;
+    bar.value = value;
+    bar.setAttribute('aria-label', label + '占比');
+    item.dataset.verdict = key;
+    item.append(element('span', label + ' ' + new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 }).format(value / total)), bar);
+    verdicts.append(item);
+  }
+  target.append(verdicts);
+}
 
 function notify(text, tone = 'info', undo) {
   clearTimeout(toastTimer);
   const toast = element('div', text, 'toast');
   toast.dataset.tone = tone;
   if (undo) toast.append(button('撤销', () => { toast.remove(); undo(); }, 'toast-action'));
-  $('toasts').replaceChildren(toast);
-  toastTimer = setTimeout(() => toast.remove(), undo ? 7000 : 3800);
+  const surface = [...document.querySelectorAll('dialog:modal')].at(-1) || document.body;
+  const toasts = $('toasts');
+  if (toasts.parentElement !== surface) surface.append(toasts);
+  toasts.replaceChildren(toast);
+  toastTimer = setTimeout(() => {
+    if (motionReduced()) { toast.remove(); return; }
+    toast.animate([{ opacity: 1 }, { opacity: 0, translate: '0 4px' }], { duration: 150, easing: 'ease-out' })
+      .finished.then(() => toast.remove()).catch(() => {});
+  }, undo ? 5000 : 2500);
 }
 function busy(control, active) {
   if (active) control.setAttribute('aria-busy', 'true');
@@ -72,9 +236,9 @@ async function panel(id, load, render) {
   renderRequests.set(id, ticket);
   const target = $(id);
   target.setAttribute('aria-busy', 'true');
-  const loading = setTimeout(() => {
-    if (ticket === renderRequests.get(id)) stateView(target, 'loading');
-  }, 125);
+  const loading = !operator || !target.querySelector('table,.memory-list') ? setTimeout(() => {
+    if (ticket === renderRequests.get(id)) workbenchLoading(target);
+  }, 125) : undefined;
   try {
     const data = await load();
     if (ticket === renderRequests.get(id)) render(data);
@@ -85,6 +249,15 @@ async function panel(id, load, render) {
     if (ticket === renderRequests.get(id)) target.setAttribute('aria-busy', 'false');
   }
 }
+function workbenchLoading(target) {
+  const columns = { 'employees-data': 5, 'history-data': 8, 'workflow-data': 4, 'logs-data': 6, 'rules-data': 1 }[target.id];
+  if (!operator || !columns) { stateView(target, 'loading'); return; }
+  const skeleton = element('div', '', 'ops-grid-skeleton');
+  skeleton.style.setProperty('--grid-columns', columns);
+  skeleton.setAttribute('aria-hidden','true');
+  skeleton.append(...Array.from({ length: columns * 4 }, () => element('i')));
+  target.replaceChildren(skeleton);
+}
 function table(target, headings, rows, empty) {
   if (!rows.length) { stateView(target, 'empty', typeof empty === 'string' ? { detail: empty } : empty); return; }
   const grid = element('table');
@@ -93,8 +266,9 @@ function table(target, headings, rows, empty) {
   const body = grid.createTBody();
   for (const values of rows) {
     const row = body.insertRow();
-    for (const value of values) {
+    for (const [index, value] of values.entries()) {
       const cell = row.insertCell();
+      if (operator && target.id === 'employees-data') cell.dataset.label = headings[index];
       if (value instanceof Node) cell.append(value);
       else cell.textContent = value ?? '—';
     }
@@ -109,9 +283,10 @@ async function services() {
   try {
     status = await api('/api/status');
     const ready = status.postgres.reachable && status.modelReady;
-    indicator('overall-status', ready ? '服务就绪' : '依赖待配置', ready ? 'ok' : 'warn');
+    indicator('overall-status', ready ? '服务就绪' : '服务需检查', ready ? 'ok' : 'warn');
     indicator('database-status', status.postgres.reachable ? '已连接' : '未连接', status.postgres.reachable ? 'ok' : 'warn');
-    indicator('model-status', status.modelReady ? '密钥已配置' : '待填密钥', status.modelReady ? 'ok' : 'warn');
+    indicator('model-status', status.modelReady ? '已配置' : '未配置模型密钥', status.modelReady ? 'ok' : 'warn');
+    $('configure-model').hidden = status.modelReady;
     set('task-count', number.format(status.taskCount));
     set('rule-count', number.format(status.ruleCount));
     set('active-count', `${status.active} / ${status.concurrency}`);
@@ -142,9 +317,9 @@ function drawTrend() {
   context.textBaseline = 'middle';
   for (let line = 0; line <= 4; line++) {
     const y = top + (bottom - top) * line / 4;
-    context.strokeStyle = '#e9eef5';
+    context.strokeStyle = theme.getPropertyValue('--desk-edge').trim();
     context.beginPath(); context.moveTo(left, y); context.lineTo(right, y); context.stroke();
-    context.fillStyle = '#657285';
+    context.fillStyle = theme.getPropertyValue('--muted').trim();
     context.fillText(String(max * (4 - line) / 4), 3, y);
   }
   const slot = (right - left) / points.length;
@@ -156,7 +331,7 @@ function drawTrend() {
     context.fillStyle = theme.getPropertyValue('--chart-ok').trim(); context.fillRect(x, bottom - completed, size, completed);
     context.fillStyle = theme.getPropertyValue('--chart-fail').trim(); context.fillRect(x, bottom - completed - errors, size, errors);
     if (index % Math.max(1, Math.round(points.length / (width > 420 ? 6 : 4))) === 0) {
-      context.fillStyle = '#657285';
+      context.fillStyle = theme.getPropertyValue('--muted').trim();
       const stamp = new Date(point.time);
       context.fillText($('range').value === '7d' ? `${stamp.getMonth() + 1}/${stamp.getDate()}` : `${String(stamp.getHours()).padStart(2, '0')}:00`, left + slot * index, bottom + 13);
     }
@@ -166,6 +341,18 @@ new ResizeObserver(drawTrend).observe($('trend'));
 
 async function overview() {
   await Promise.all([
+    panel('ops-queue', () => api('/api/overview/queue'), ({ feedback, ready, failed }) => {
+      $('ops-queue').replaceChildren(...[
+        ['待处理员工反馈', feedback, '#rules?tab=feedback&state=pending'],
+        ['待确认上线', ready, '#releases?state=ready'],
+        ['近 24 小时异常审单', failed, '#history?state=error&range=24h'],
+      ].map(([label, count, href]) => {
+        const link = element('a');
+        link.href = href;
+        link.append(element('span', label), element('strong', number.format(count)));
+        return link;
+      }));
+    }),
     panel('recent-traces', () => api('/api/traces'), (rows) => renderTraces($('recent-traces'), rows.slice(0, 4))),
     loadMetrics(),
   ]);
@@ -190,7 +377,7 @@ async function loadMetrics() {
     updateMetricValue($('metric-p95'), duration(next.p95_ms));
     updateMetricValue($('metric-models'), number.format(next.model_calls));
     target.hidden = next.total > 0;
-    if (!next.total) stateView(target, 'empty', { title: '此时间范围暂无审核', compact: true });
+    if (!next.total) stateView(target, 'empty', { title: '暂无审单', compact: true });
     else target.setAttribute('aria-busy', 'false');
     const usage = $('trend-note');
     usage.hidden = next.usage.input === null && next.usage.output === null;
@@ -209,28 +396,80 @@ async function loadMetrics() {
 
 function setRunControls(busy = auditBusy) {
   auditBusy = busy;
-  const selected = Boolean($('task').value);
+  const selected = Boolean(activeTaskId);
   $('task-filter').disabled = busy;
-  $('task').disabled = busy;
   $('run').disabled = busy || !selected || (inOperations() && status?.postgres?.reachable === false);
   $('preflight').disabled = busy || !selected;
+  for (const choice of $('employee-task-list').querySelectorAll('button,input')) choice.disabled = busy;
+  for (const id of ['employee-import','employee-multi','employee-batch']) $(id).disabled = busy;
 }
 function resetFilters(ids, render) {
   for (const id of ids) $(id).value = '';
   void render();
 }
+function auditCatalog() {
+  if (operator) return tasks;
+  const combined = new Map(tasks.map(task => [task.audit_unit_id, task]));
+  for (const row of employeeStorage('audit-import', [])) {
+    const task = matchAuditItem(row, tasks);
+    if (task && row.product_name) combined.set(task.audit_unit_id, { ...task, product_name: row.product_name });
+  }
+  return [...combined.values()];
+}
+function batchButton() {
+  $('employee-multi').setAttribute('aria-pressed', String(multiSelect));
+  set('employee-multi', multiSelect ? '退出多选' : '多选');
+  set('employee-batch', '批量初审' + (selectedUnits.size ? ' · ' + selectedUnits.size : ''));
+}
 function populateTasks() {
   const query = $('task-filter').value.trim().toLowerCase();
-  const previous = $('task').value;
-  const filtered = tasks.filter((task) => `${task.rule_id} ${task.rule_version} ${task.audit_unit_id}`.toLowerCase().includes(query));
-  $('task').replaceChildren(...filtered.map((task) => new Option(`${task.rule_id}@${task.rule_version}  ·  ${task.audit_unit_id}`, task.audit_unit_id)));
-  $('task').value = filtered.some((task) => task.audit_unit_id === previous) ? previous : filtered[0]?.audit_unit_id || '';
+  const previous = activeTaskId;
+  const filtered = auditCatalog().filter(task => [productName(task), task.sku, task.rule_id, task.rule_version, task.audit_unit_id].join(' ').toLowerCase().includes(query));
+  activeTaskId = filtered.some((task) => task.audit_unit_id === previous) ? previous : filtered[0]?.audit_unit_id || '';
+  {
+    $('employee-task-list').replaceChildren(...filtered.map(task => {
+      const row = element('div', '', 'employee-task-line');
+      const choice = button('', () => {
+        activeTaskId = task.audit_unit_id;
+        void selectedTask();
+      }, 'employee-task');
+      choice.dataset.unit = task.audit_unit_id;
+      choice.setAttribute('aria-pressed', String(task.audit_unit_id === activeTaskId));
+      const sub = element('span', '', 'employee-task-meta');
+      sub.append(element('small', task.rule_id + ' · ' + task.rule_version));
+      if (task.material_pages != null) sub.append(element('span', task.material_pages + ' 页', 'pill info'));
+      choice.append(element('strong', productName(task)), sub);
+      if (!operator && multiSelect) {
+        const check = element('input');
+        check.type = 'checkbox';
+        check.checked = selectedUnits.has(task.audit_unit_id);
+        check.setAttribute('aria-label', '选择 ' + productName(task));
+        check.addEventListener('change', () => {
+          if (check.checked) selectedUnits.add(task.audit_unit_id);
+          else selectedUnits.delete(task.audit_unit_id);
+          batchButton();
+        });
+        row.append(check);
+      }
+      row.append(choice);
+      return row;
+    }));
+    const pendingRows = (operator ? [] : employeeStorage('audit-import', [])).filter(row => !matchAuditItem(row, tasks)
+      && [row.audit_unit_id, row.sku, row.product_name, row.rule_id].join(' ').toLowerCase().includes(query));
+    const pending = $('employee-import-pending');
+    pending.hidden = !pendingRows.length;
+    pending.replaceChildren(...pendingRows.map(row => {
+      const item = element('div', '', 'employee-import-pending-row');
+      item.append(element('strong', row.product_name || row.sku || row.audit_unit_id), pill('info', '待关联原件'));
+      return item;
+    }));
+  }
   setRunControls();
   if (filtered.length) { $('audit-status').replaceChildren(); $('audit-status').setAttribute('aria-busy', 'false'); }
-  else stateView($('audit-status'), 'empty', { title: '没有匹配的审核单元', compact: true,
+  else stateView($('audit-status'), 'empty', { title: '没有匹配的商品', compact: true,
     actions: query ? [{ label: '清除筛选', run: () => resetFilters(['task-filter'], () => { populateTasks(); return selectedTask(); }) }] : [] });
 }
-function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex) {
+function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex, thumbnail = false) {
   const figure = element('figure', '', 'figure');
   const frame = element('div', '', 'image-frame');
   const image = element('img', '', 'evidence-img');
@@ -254,8 +493,8 @@ function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex
         return;
       }
     }
-    errorView(frame, Object.assign(new Error(httpStatus === 404 ? '所选材料或源页不存在。' : '未能读取源图。'), { status: httpStatus }), {
-      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand, pageIndex)),
+    errorView(frame, Object.assign(new Error(httpStatus === 404 ? '所选材料或源页不存在。' : '图片加载失败。'), { status: httpStatus }), {
+      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand, pageIndex, thumbnail)),
     });
   });
   stateView(frame, 'loading', { title: '正在读取源图', compact: true });
@@ -272,52 +511,89 @@ function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex
   reference.title = materialId;
   heading.append(reference);
   if (canExpand) {
-    const expand = button('放大', () => {
-      const viewer = $('evidence-viewer');
-      $('viewer-body').replaceChildren(sourceImage(unit, materialId, caption, box, false, pageIndex));
-      viewer.showModal();
-    }, 'button small image-expand');
+    const expand = button(thumbnail ? '' : '放大', () => {
+      openEvidenceViewer(sourceImage(unit, materialId, caption, box, false, pageIndex));
+    }, thumbnail ? 'thumbnail-expand' : 'button small image-expand');
     expand.setAttribute('aria-label', `放大图片 ${caption}`);
-    heading.append(expand);
+    if (thumbnail) frame.append(expand);
+    else heading.append(expand);
   }
-  figure.append(heading, frame);
+  figure.append(...(thumbnail ? [frame, heading] : [heading, frame]));
   return figure;
 }
 const viewer = $('evidence-viewer');
+function openEvidenceViewer(content, title = '源材料') {
+  set('viewer-title', title);
+  $('viewer-body').replaceChildren(content);
+  if (!viewer.open) viewer.showModal();
+}
 const closeViewer = () => dismissDialog(viewer, 'viewer-out');
 $('viewer-close').addEventListener('click', closeViewer);
 viewer.addEventListener('cancel', (event) => { event.preventDefault(); closeViewer(); });
 viewer.addEventListener('click', (event) => { if (event.target === viewer) closeViewer(); });
 viewer.addEventListener('close', () => $('viewer-body').replaceChildren());
+function auditReady(detail) {
+  if (operator) {
+    stateView($('audit-result'), 'empty', { title: '尚未执行审核', compact: true });
+    return;
+  }
+  const summary = element('div', '', 'employee-audit-ready');
+  summary.append(element('h3', detail?.title || '选择一件待审商品'));
+  if (detail) {
+    summary.append(element('p', productName(detail.task) + ' · ' + detail.materials.length + ' 页原件'),
+      button('开始审单', () => $('audit').requestSubmit(), 'button primary'));
+  }
+  $('audit-result').setAttribute('aria-busy', 'false');
+  $('audit-result').replaceChildren(summary);
+}
 async function selectedTask() {
-  const unit = $('task').value;
+  const request = ++taskRead;
+  const unit = activeTaskId;
+  selectedAudit = undefined;
+  $('operator-audit-rule').disabled = true;
   $('audit-supplier').hidden = operator || !unit;
   $('audit-supplier').href = '#supplier?' + qs({new:'1',unit});
-  if (lastAuditRun && lastAuditRun.prediction?.audit_unit_id !== unit) {
-    lastAuditRun = undefined;
-    stateView($('audit-result'), 'empty', { title: '尚未执行审核', compact: true });
+  for (const choice of $('employee-task-list').querySelectorAll('button')) {
+    choice.setAttribute('aria-pressed', String(choice.dataset.unit === unit));
   }
+  if (lastAuditRun?.prediction?.audit_unit_id !== unit) lastAuditRun = undefined;
+  if (!lastAuditRun && !auditBusy) auditReady();
   $('task-detail').hidden = true;
+  $('task-rule-full').open = false;
+  $('employee-audit-source').hidden = true;
+  $('employee-audit-approvals').hidden = true;
   setRunControls();
   if (!unit) return;
   try {
     const detail = await api(`/api/task?${qs({ unit })}`);
-    if ($('task').value !== unit) return;
-    set('rule-text', `${detail.title} · ${detail.version}\n\n${detail.rule}`);
+    if (request !== taskRead) return;
+    selectedAudit = { ...detail, task: auditCatalog().find(task => task.audit_unit_id === unit) };
+    set('rule-text', detail.rule);
+    set('task-rule-summary', detail.title + ' · ' + ruleVersionLabel(selectedAudit.task.rule_id, selectedAudit.task.rule_version));
+    const excerpt = detail.rule.trim().replace(/\s+/g, ' ');
+    const letters = Array.from(excerpt);
+    set('task-rule-excerpt', letters.length <= 120 ? excerpt : letters.slice(0, 120).join('') + '…');
+    $('task-rule-full').hidden = letters.length <= 120;
+    $('operator-audit-rule').disabled = false;
+    $('task-materials-title').hidden = !detail.materials.length;
     $('materials').replaceChildren(...detail.materials.map((material) => {
       const item = element('li');
       const caption = `${materialNames[material.role] || material.role} · 第 ${material.page_index} 页`;
-      const card = element('details', '', 'material-card');
-      card.append(element('summary', caption));
-      card.addEventListener('toggle', () => {
-        if (card.open && !card.querySelector('figure')) card.append(sourceImage(unit, material.material_id, caption, undefined, true, material.page_index));
-      });
-      item.append(card);
+      item.append(sourceImage(unit, material.material_id, caption, undefined, true, material.page_index, true));
       return item;
     }));
     $('task-detail').hidden = false;
-  } catch (error) { if ($('task').value === unit) errorView($('audit-status'), error, { retry: selectedTask, compact: true, missingTitle: '未找到审核单元' }); }
+    $('employee-audit-source').hidden = false;
+    if (!operator) void refreshAuditApprovals(unit);
+    if (!operator && !auditBusy && !lastAuditRun) auditReady(selectedAudit);
+  } catch (error) {
+    if (request === taskRead) errorView($('audit-status'), error, { retry: selectedTask, compact: true, missingTitle: '未找到该商品' });
+  }
 }
+$('operator-audit-rule').addEventListener('click', () => {
+  if (!selectedAudit) return;
+  void ruleDetail({ ...selectedAudit.task, artifact_version: selectedAudit.version });
+});
 function renderRun(target, row) {
   const prediction = row?.prediction;
   if (!prediction) {
@@ -327,23 +603,52 @@ function renderRun(target, row) {
   const { label, reason, evidence, audit_unit_id: unit, rule_id, rule_version, artifact_version } = prediction;
   if (prediction.execution_status === 'error') {
     errorView(target, Object.assign(new Error(reason), { code: prediction.error_code, traceId: row.trace?.trace_id }), { trace: inOperations() ? traceDetail : undefined, compact: true });
+    if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
     return;
   }
   target.setAttribute('aria-busy', 'false');
-  const links = element('div', '', 'actions');
-  if (!operator && evidence.length) {
-    const link = element('a','由此开补证单','button small');
-    link.href = '#supplier?' + qs({new:'1',unit,material:evidence[0].material_id, page:evidence[0].page_index});
-    links.append(link);
-  }
-  links.append(button('查看应用规则', () => ruleDetail(prediction)));
+  const links = element('div', '', 'actions audit-result-primary');
   const inspect = inOperations();
-  if (inspect && row.trace?.trace_id) links.append(button('查看运行链路', () => traceDetail(row.trace.trace_id)));
-  target.replaceChildren(pill(label || 'error'), element('p', reason, 'response'), links);
-  if (inspect) {
-    target.append(element('div', `产物版本 ${artifact_version}`, 'mono'));
-    if (row.trace?.artifact_sha256) target.append(element('div', `SHA-256 ${row.trace.artifact_sha256}`, 'mono'));
+  const ruleLink = button('查看完整规则', () => ruleDetail(prediction));
+  const heading = element('div', '', 'audit-verdict-heading');
+  heading.append(pill(label || 'error'));
+  if (operator) {
+    links.append(ruleLink, button('导出审单报告', () => downloadAuditReport(row), 'button small'));
+    if (inspect && row.trace?.trace_id) links.append(button('查看运行链路', () => traceDetail(row.trace.trace_id)));
+    if (row.submitted_by) {
+      heading.append(element('span', '提交人 · ' + row.submitted_by, 'muted'));
+    }
+    if (row.test_run && row.run_id && row.state !== 'running') links.append(button('清理测试记录', () => confirmAction(links, '移除这条测试审单？', async () => {
+      await api('/api/runs/' + row.run_id, {}, 'DELETE');
+      closeDrawer(); notify('测试记录已移除');
+      if (page === 'history') await history();
+    }), 'button small'));
+  } else {
+    const follow = element('a', '转入对话追问');
+    follow.href = '#chat?' + qs({ unit, run: row.run_id ?? '' });
+    const supplement = element('a', '发起补拍');
+    const first = evidence[0];
+    supplement.href = '#supplier?' + qs({ new: '1', unit, ...(first ? { material: first.material_id, page: first.page_index } : {}) });
+    const needsSupplement = label === 'reject' || label === 'ambiguous' && !first;
+    const primary = needsSupplement ? supplement : follow;
+    const secondary = needsSupplement ? follow : supplement;
+    primary.className = 'button primary';
+    secondary.className = 'text-link';
+    follow.addEventListener('click', () => { if (drawerPanel.open) drawerPanel.close(); });
+    supplement.addEventListener('click', () => { if (drawerPanel.open) drawerPanel.close(); });
+    links.append(primary, secondary);
+    if (target.id === 'audit-result') {
+      links.append(button('重新审单', () => {
+        if (activeTaskId === unit) $('audit').requestSubmit();
+      }));
+    }
+    const more = element('div', '', 'actions audit-result-more');
+    more.append(ruleLink, button('导出 Markdown 报告', () => downloadAuditReport(row), 'text-link'),
+      ruleAction('反馈问题', 'feedback', () => showRuleFeedback(prediction)));
+    heading.append(more);
   }
+  target.replaceChildren(heading, element('p', reason, 'response'), links);
+  if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
   if (evidence.length) {
     const gallery = element('div', '', 'evidence-gallery');
     gallery.append(...evidence.map((item) => sourceImage(unit, item.material_id, `第 ${item.page_index} 页 · ${item.fact}`, item.bbox, true, item.page_index)));
@@ -351,45 +656,301 @@ function renderRun(target, row) {
   }
   if (inspect) {
     const raw = element('details');
-    raw.append(element('summary', '查看结构化输出'), element('pre', JSON.stringify(prediction, null, 2), 'mono'));
+    raw.append(element('summary', '技术详情'), element('div', `规则版本识别码 ${artifact_version}`, 'mono'));
+    if (row.trace?.artifact_sha256) raw.append(element('div', `SHA-256 ${row.trace.artifact_sha256}`, 'mono'));
+    raw.append(element('pre', JSON.stringify(prediction, null, 2), 'mono'));
     target.append(raw);
   }
 }
 async function auditPage() {
   if (auditBusy) return;
   setRunControls(true);
-  const wait = setTimeout(() => stateView($('audit-status'), 'loading', { title: '正在加载审核单元', compact: true }), 125);
+  const wait = setTimeout(() => stateView($('audit-status'), 'loading', { title: '正在读取待审商品', compact: true }), 125);
   try {
     tasks = await api('/api/tasks');
+    const loaded = new Set(tasks.map(task => task.audit_unit_id));
+    for (const unit of selectedUnits) if (!loaded.has(unit)) selectedUnits.delete(unit);
+    batchButton();
     populateTasks();
     void selectedTask();
   } catch (error) {
-    tasks = []; $('task').replaceChildren();
+    tasks = []; activeTaskId = ''; $('employee-task-list').replaceChildren();
     errorView($('audit-status'), error, { retry: auditPage, compact: true });
   } finally {
     clearTimeout(wait);
     setRunControls(false);
   }
 }
-$('task').addEventListener('change', selectedTask);
-$('task-filter').addEventListener('input', () => { populateTasks(); void selectedTask(); });
-$('audit').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  setRunControls(true); busy($('run'), true); set('audit-status', '正在审核…');
-  stateView($('audit-result'), 'loading', { title: '正在执行审核' });
-  lastAuditRun = undefined;
+function importAuditList() {
+  const scope = employeeScope;
+  drawer('批量导入商品')(target => {
+    const form = element('form', '', 'form-stack');
+    const drop = element('div', '', 'employee-import-drop');
+    const input = element('input');
+    input.id = 'employee-import-file';
+    input.type = 'file';
+    input.accept = '.csv,.jsonl,.txt';
+    const name = element('label', '拖入或选择 CSV、JSONL、TXT 清单');
+    name.htmlFor = input.id;
+    drop.append(name, input, element('small', '清单需包含 SKU 或商品编号，也可填写商品名称和规则编号。'));
+    const message = element('p', '', 'response');
+    message.setAttribute('aria-live', 'polite');
+    const preview = element('div', '', 'employee-import-preview');
+    const confirm = element('button', '确认导入', 'button primary');
+    confirm.type = 'submit';
+    confirm.disabled = true;
+    const actions = element('div', '', 'actions');
+    actions.append(confirm, button('取消', closeDrawer, 'button'));
+    let rows = [];
+    let request = 0;
+    function rejected(error) {
+      rows = [];
+      confirm.disabled = true;
+      preview.replaceChildren();
+      message.dataset.tone = 'error';
+      message.textContent = error.message;
+    }
+    async function read(files) {
+      const ticket = ++request;
+      confirm.disabled = true;
+      preview.replaceChildren();
+      delete message.dataset.tone;
+      if (!files.length) { message.textContent = ''; return; }
+      try {
+        if (files.length !== 1) throw new Error('请每次导入一份清单。');
+        const [file] = files;
+        if (file.size > 2 * 1024 * 1024) throw new Error('清单大小不能超过 2 MB。');
+        const contents = await file.text();
+        if (ticket !== request) return;
+        rows = parseAuditList(contents, file.name);
+        const matched = rows.map(row => matchAuditItem(row, tasks));
+        const count = matched.filter(Boolean).length;
+        message.textContent = rows.length + ' 件商品 · ' + count + ' 件可初审 · ' + (rows.length - count) + ' 件待关联原件';
+        table(preview, ['SKU / 商品编号', '商品名称', '匹配规则', '状态'], rows.map((row, index) => [
+          row.sku || row.audit_unit_id, row.product_name || (matched[index] && productName(matched[index])),
+          matched[index] ? matched[index].rule_id + ' · ' + matched[index].rule_version : row.rule_id || '—',
+          pill(matched[index] ? 'completed' : 'info', matched[index] ? '可初审' : '待关联原件'),
+        ]));
+        confirm.disabled = false;
+      } catch (error) { if (ticket === request) rejected(error); }
+    }
+    installFileDrop(drop, read, rejected);
+    input.addEventListener('change', () => void read([...input.files]));
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (!rows.length || confirm.disabled || scope !== employeeScope) return;
+      const merged = new Map(employeeStorage('audit-import', []).map(row => [auditImportKey(row), row]));
+      rows.forEach(row => merged.set(auditImportKey(row), row));
+      if (merged.size > 1500) { message.textContent = '待审清单最多可导入 1,500 件商品。'; return; }
+      saveEmployeeStorage('audit-import', [...merged.values()]);
+      closeDrawer();
+      populateTasks();
+      if (!lastAuditRun) void selectedTask();
+      notify('已导入 ' + rows.length + ' 件商品');
+    });
+    form.append(drop, message, preview, actions);
+    target.replaceChildren(form);
+  });
+}
+$('employee-import').addEventListener('click', importAuditList);
+function setMultiSelect(enabled) {
+  multiSelect = enabled;
+  if (!enabled) selectedUnits.clear();
+  batchButton();
+  populateTasks();
+}
+$('employee-multi').addEventListener('click', () => setMultiSelect(!multiSelect));
+$('employee-batch').addEventListener('click', async () => {
+  if (auditBusy) return;
+  if (!selectedUnits.size) {
+    setMultiSelect(true);
+    $('employee-task-list').querySelector('input[type=checkbox]')?.focus();
+    return;
+  }
+  const queue = auditCatalog().filter(task => selectedUnits.has(task.audit_unit_id));
+  if (!queue.length) return;
+  setRunControls(true);
+  $('employee-batch-panel').hidden = false;
+  set('employee-batch-progress', '0 / ' + queue.length);
+  const list = element('ol', '', 'employee-batch-list');
+  $('employee-batch-results').replaceChildren(list);
+  const lines = queue.map(task => {
+    const item = element('li');
+    const outcome = pill('info', '排队中');
+    item.append(element('strong', productName(task)), outcome, element('div', '', 'actions'));
+    list.append(item);
+    return { task, item, outcome };
+  });
   try {
-    const row = await api('/api/runs', { run_id: crypto.randomUUID(), audit_unit_id: $('task').value });
-    lastAuditRun = row;
-    renderRun($('audit-result'), row); set('audit-status', '');
-  } catch (error) { set('audit-status', ''); showFailure($('audit-result'), error); }
-  finally { busy($('run'), false); setRunControls(false); }
+    for (const [index, { task, item, outcome }] of lines.entries()) {
+      item.setAttribute('aria-busy', 'true');
+      outcome.replaceWith(pill('running', '审单中'));
+      const actions = item.querySelector('.actions');
+      try {
+        const result = await api('/api/runs', { run_id: crypto.randomUUID(), audit_unit_id: task.audit_unit_id });
+        const prediction = result.prediction;
+        const verdict = prediction?.execution_status === 'error' ? 'error' : prediction?.label;
+        item.querySelector('.pill').replaceWith(pill(verdict || 'info', verdict === 'error' ? '审单中断' : labels[verdict] || '等待结果'));
+        if (result.run_id) actions.append(button('查看结论', () => runDetail(result.run_id)));
+        if (prediction && verdict !== 'error') actions.append(button('导出报告', () => downloadAuditReport(result)));
+      } catch (error) {
+        item.querySelector('.pill').replaceWith(pill('error', '提交失败'));
+        actions.append(element('span', error.message, 'muted'));
+      } finally {
+        item.setAttribute('aria-busy', 'false');
+        set('employee-batch-progress', (index + 1) + ' / ' + queue.length);
+      }
+    }
+  } finally { setRunControls(false); }
 });
+
+function downloadAuditReport(row) {
+  const prediction = row.prediction;
+  const title = productName(auditCatalog().find(item => item.audit_unit_id === prediction.audit_unit_id) || { ...prediction, ...row });
+  const literal = value => String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/[\\`*_\[\]<>]/g, '\\$&');
+  const evidence = (prediction.evidence || []).map(proof => {
+    const source = new URL('/api/material?' + qs({ unit: prediction.audit_unit_id, id: proof.material_id, page: proof.page_index }), location.origin);
+    return '- 第 ' + proof.page_index + ' 页 · ' + literal(proof.fact) + ' · [查看原件](' + source.href + ')';
+  });
+  const report = [
+    '# 商品审单报告', '', '- 商品：' + literal(title), '- 规则：' + literal(ruleVersionLabel(prediction.rule_id, prediction.rule_version)),
+    '- 结论：' + literal(labels[prediction.label] || '待确认'), ...(row.created_at ? ['- 审核时间：' + time(row.created_at)] : []),
+    '', '## 审核依据', '', literal(prediction.reason), '', '## 原页证据', '', ...(evidence.length ? evidence : ['暂无原页引用。']), '',
+  ].join('\n');
+  const url = URL.createObjectURL(new Blob([report], { type: 'text/markdown;charset=utf-8' }));
+  const link = element('a');
+  link.href = url;
+  link.download = '审单报告-' + title.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').slice(0, 60) + '.md';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+$('task-filter').addEventListener('input', () => { populateTasks(); void selectedTask(); });
+function approvalMaterials(materials) {
+  const groups = new Map();
+  for (const { role, page_index } of materials) {
+    if (!groups.has(role)) groups.set(role, []);
+    groups.get(role).push(page_index);
+  }
+  return [...groups.entries()].map(([role, pages]) => (materialNames[role] || '原件') + ' · 第 ' + [...new Set(pages)].join('、') + ' 页');
+}
+function auditApprovalEntry(approval) {
+  const item = element('div', '', 'audit-approval-entry');
+  const head = element('div', '', 'audit-approval-heading');
+  head.append(element('strong', '执行商品初审'), pill(approval.decision === 'allowed' ? 'completed' : 'info', approval.decision === 'allowed' ? '已允许' : '已跳过'),
+    element('time', time(approval.created_at)));
+  item.append(head);
+  const pages = approvalMaterials(approval.materials);
+  if (pages.length) item.append(element('p', pages.join('；'), 'muted'));
+  return item;
+}
+async function refreshAuditApprovals(unit) {
+  const ticket = ++approvalRead;
+  const target = $('employee-audit-approval-list');
+  const valid = () => ticket === approvalRead && activeTaskId === unit;
+  try {
+    const approvals = await api('/api/audit-approvals?' + qs({ unit }));
+    if (!valid()) return;
+    $('employee-audit-approvals').hidden = !approvals.length;
+    target.replaceChildren(...approvals.map(auditApprovalEntry));
+  } catch {
+    if (!valid()) return;
+    $('employee-audit-approvals').hidden = false;
+    target.replaceChildren(button('重试读取审批记录', () => refreshAuditApprovals(unit)));
+  }
+}
+function requestAuditApproval(unit) {
+  const details = selectedAudit;
+  if (details?.task?.audit_unit_id !== unit) return;
+  const id = crypto.randomUUID();
+  drawer('确认商品初审')(target => {
+    const pages = element('ul', '', 'audit-approval-pages');
+    pages.append(...approvalMaterials(details.materials).map(page => element('li', page)));
+    const message = element('p', '', 'response');
+    message.setAttribute('role', 'alert');
+    const actions = element('div', '', 'actions');
+    async function decide(decision) {
+      if (auditBusy) return;
+      allow.disabled = skip.disabled = true;
+      setRunControls(true);
+      try {
+        const approval = await api('/api/audit-approvals', { id, unit, decision });
+        closeDrawer();
+        void refreshAuditApprovals(unit);
+        if (decision === 'allowed') { await executeAudit(unit, id, approval); return; }
+      } catch (error) {
+        message.textContent = error.message;
+        allow.disabled = skip.disabled = false;
+      } finally { setRunControls(false); }
+    }
+    const skip = button('跳过', () => decide('skipped'), 'button');
+    const allow = button('允许并开始', () => decide('allowed'), 'button primary');
+    actions.append(skip, allow);
+    target.replaceChildren(element('h3', productName(details.task)), element('p', ruleVersionLabel(details.task.rule_id, details.task.rule_version), 'muted'),
+      element('p', '核对以下材料，生成审单结论。'), pages, actions, message);
+  });
+}
+$('audit').addEventListener('submit', event => {
+  event.preventDefault();
+  const unit = activeTaskId;
+  if (auditBusy || !unit) return;
+  if (operator) void executeAudit(unit, crypto.randomUUID());
+  else requestAuditApproval(unit);
+});
+async function executeAudit(unit, id, approval) {
+  setRunControls(true); busy($('run'), true);
+  const result = $('audit-result');
+  const started = Date.now();
+  const activity = operator ? null : auditActivity();
+  const clock = activity ? setInterval(() => activity.time(duration(Date.now() - started)), 1000) : null;
+  if (activity) {
+    const source = selectedAudit;
+    activity.update(2, 'running', source ? source.materials.length + ' 页材料 · 正在核对原件' : '正在读取规则与原件');
+    activity.time(duration(0));
+    const authorization = element('p', '已允许执行商品初审', 'audit-approval-note');
+    const inChat = element('a', '在会话中逐步审单', 'text-link');
+    inChat.href = '#chat?' + qs({ unit, approval: 'manual' });
+    activity.body.append(authorization, inChat);
+    result.setAttribute('aria-busy', 'true');
+    result.replaceChildren(activity.region);
+  } else {
+    set('audit-status', '正在审核…');
+    stateView(result, 'loading', { title: '正在执行审核' });
+  }
+  lastAuditRun = undefined;
+  const retry = () => $('audit').requestSubmit();
+  try {
+    const row = await api('/api/runs', { run_id: id, audit_unit_id: unit, ...(approval ? { confirmed: true } : {}),
+      ...(operator && { test_run: $('operator-test-run').checked }) });
+    lastAuditRun = row;
+    renderRun(result, row);
+    if (activity) {
+      const failed = row.prediction?.execution_status === 'error';
+      activity.update(failed ? 2 : 4, failed ? 'error' : 'done',
+        failed ? '可以重新提交这件商品。' : '从下方结论打开原页证据。', failed ? '审单中断' : '审单完成');
+      activity.time(duration(Date.now() - started));
+      result.prepend(activity.region);
+      if (failed) result.append(button('重试审单', retry, 'button'));
+    }
+    set('audit-status', '');
+  } catch (error) {
+    set('audit-status', '');
+    if (operator) showFailure(result, error);
+    else {
+      errorView(result, error, { title: '审单中断', retry, compact: true });
+      activity.update(2, 'error', '', '审单中断');
+      result.prepend(activity.region);
+    }
+  } finally {
+    clearInterval(clock);
+    busy($('run'), false);
+    setRunControls(false);
+  }
+}
 $('preflight').addEventListener('click', async () => {
   setRunControls(true); busy($('preflight'), true); set('audit-status', '正在核对源材料和依赖…');
   try {
-    const result = await api('/api/preflight', { audit_unit_id: $('task').value });
-    set('audit-status', `已核对 ${result.materials} 份材料。PostgreSQL ${result.postgres ? '已连接' : '未连接'}，百炼 ${result.modelConfigured ? '已配置' : '待填密钥'}。`);
+    const result = await api('/api/preflight', { audit_unit_id: activeTaskId });
+    set('audit-status', `已核对 ${result.materials} 份材料。PostgreSQL ${result.postgres ? '已连接' : '未连接'}，百炼 ${result.modelConfigured ? '已配置' : '未配置模型密钥'}。`);
     $('audit-status').append(' ', button('查看预检链路', () => traceDetail(result.trace_id)));
     notify('预检完成，已记录执行链路');
   } catch (error) { showFailure($('audit-status'), error); }
@@ -411,7 +972,7 @@ drawerPanel.addEventListener('click', (event) => { if (event.target === drawerPa
 const traceStateButtons = [...document.querySelectorAll('[data-trace-state]')];
 const traceHref = (id) => `#traces?${qs({ trace: id })}`;
 const traceName = (action) => actionNames[action] || ({
-  'agent.failure': 'Agent 执行失败', 'build.start': '规则构建', 'build.finish': '构建结果',
+  'agent.failure': 'Agent 执行失败', 'build.start': '解析规则', 'build.finish': '解析结果',
   'release.check': '回归校验', 'release.activate': '激活版本',
 })[action] || action;
 let traceRows;
@@ -422,13 +983,34 @@ let traceRead = 0;
 let traceListRead = 0;
 let tracePoll;
 let traceSnapshot;
+let traceEvents = [];
+let traceFailures = 0;
+let logsTimer;
+let logsRead = 0;
+let logFailures = 0;
+let logFingerprint;
 let traceGroupState = new Map();
 
 function traceDetail(id) { location.hash = traceHref(id); }
+function connectionNotice(id, text, retry) {
+  const target = $(id);
+  target.hidden = !text;
+  target.replaceChildren(...(text ? [element('span', text), button('立即重试', retry, 'button small')] : []));
+}
+function downloadJson(name, value) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
+  const link = element('a');
+  link.href = url; link.download = name + '.json'; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function copyValue(text, message) {
+  try { await navigator.clipboard.writeText(text); notify(message); }
+  catch { notify('复制失败，请重试', 'error'); }
+}
 function renderTraces(target, rows) {
-  table(target, ['开始时间', '操作', '状态', '耗时', 'Trace'], rows.map((row) => [
+  table(target, ['开始时间', '操作', '状态', '耗时', '链路编号'], rows.map((row) => [
     time(row.time), traceName(row.action), pill(row.state), duration(row.duration_ms), button(short(row.trace_id), () => traceDetail(row.trace_id)),
-  ]), { title: '暂无链路', actions: [{ label: '进入审核单元', href: '#audit' }] });
+  ]), { title: '暂无链路', actions: [{ label: '查看待审商品', href: '#audit' }] });
 }
 
 function traceEvent(row, began) {
@@ -451,17 +1033,13 @@ function renderTraceThread(events, id) {
   const start = events[0];
   const finish = events.findLast((row) => row.state && row.state !== 'running');
   const status = finish?.state ?? 'running';
-  if (!finish) tracePoll = setTimeout(() => {
-    tracePoll = undefined;
-    if (page === 'traces' && traceSelected === id && !document.hidden) void showTrace(id, false);
-  }, 2500);
   const previous = traceSnapshot?.id === id ? traceSnapshot : undefined;
   const last = events.at(-1).id;
   if (previous && previous.first === start.id && previous.last === last && previous.count === events.length) return;
   const began = Date.parse(start.time);
   const steps = events.filter((row) => row !== start && row !== finish);
   const usage = events.filter((row) => row.input_tokens != null || row.output_tokens != null);
-  const group = (row) => ({ model: '模型调用', ocr: 'OCR 取证', artifact: '规则与材料', material: '规则与材料', agent: 'Agent 运行' })[row.action.split('.')[0]] ?? '执行事件';
+  const group = (row) => ({ model: '模型核验', ocr: '提取材料文字', artifact: '匹配规则', material: '读取材料', agent: '审核步骤' })[row.action.split('.')[0]] ?? '执行事件';
   const bands = [];
   for (const row of steps) {
     const label = group(row);
@@ -515,9 +1093,19 @@ function renderTraceThread(events, id) {
   result.dataset.state = status;
   result.toggleAttribute('data-trace-pulse', Boolean(finish) && previous?.status === 'running');
   result.append(pill(status), element('strong', finish?.message || '执行中'));
-  if (finish?.code) result.append(element('code', finish.code));
+  if (finish?.code) {
+    const diagnostic = element('details');
+    diagnostic.append(element('summary', '排查信息'), element('code', finish.code));
+    result.append(diagnostic);
+  }
+  const related = element('div', '', 'actions ops-related');
+  const link = (title, href) => Object.assign(element('a', title, 'button small'), { href });
+  related.append(link('查看相关日志', '#logs?' + qs({ trace: id })));
+  if (start.action.startsWith('audit.')) related.append(link('打开审单记录', '#history?' + qs({ run: id })));
+  if (start.action.startsWith('build.')) related.append(link('打开解析任务', '#workflow?' + qs({ rule: start.unit_id || '' })));
+  if (start.action.startsWith('release.')) related.append(link('打开版本发布', '#releases'));
   target.setAttribute('aria-busy', 'false');
-  target.replaceChildren(header, summary, flow, result);
+  target.replaceChildren(header, related, summary, flow, result);
   restoreFocus?.focus({ preventScroll: true });
   updateTraceExpand();
   if (finish) {
@@ -544,6 +1132,18 @@ $('trace-copy').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(new URL(traceHref(traceSelected), location.href).href); notify('链路链接已复制'); }
   catch { notify('未能复制链接', 'error'); }
 });
+$('trace-id-copy').addEventListener('click', () => { if (traceSelected) void copyValue(traceSelected, '链路编号已复制'); });
+$('trace-export').addEventListener('click', () => { if (traceSelected && traceEvents.length) downloadJson('运行链路-' + traceSelected, traceEvents); });
+
+function scheduleTrace(id) {
+  if (!id || page !== 'traces' || document.hidden || !$('trace-live').checked) return;
+  tracePoll = setTimeout(() => { tracePoll = undefined; void showTrace(id, false); },
+    traceFailures ? Math.min(30_000, 2000 * 2 ** traceFailures) : traceSnapshot?.status === 'running' ? 2300 : 6000);
+}
+$('trace-live').addEventListener('change', () => {
+  clearTimeout(tracePoll); tracePoll = undefined;
+  if ($('trace-live').checked && traceSelected) void showTrace(traceSelected, false);
+});
 
 async function showTrace(id, loading = true) {
   const ticket = ++traceRead;
@@ -552,6 +1152,9 @@ async function showTrace(id, loading = true) {
   const target = $('trace-detail');
   if (loading) {
     traceSnapshot = undefined;
+    traceEvents = [];
+    traceFailures = 0;
+    connectionNotice('trace-connection','');
     set('trace-title', '执行详情');
     $('trace-tools').hidden = true;
     if (id) stateView(target, 'loading', { title: '正在读取链路' });
@@ -559,11 +1162,19 @@ async function showTrace(id, loading = true) {
   if (!id) { stateView(target, 'empty', { title: '选择一条运行记录' }); return; }
   try {
     const events = await api(`/api/traces/${encodeURIComponent(id)}`);
-    if (ticket === traceRead && page === 'traces') renderTraceThread(events, id);
+    if (ticket === traceRead && page === 'traces') {
+      traceEvents = events;
+      traceFailures = 0;
+      connectionNotice('trace-connection','');
+      renderTraceThread(events, id);
+      scheduleTrace(id);
+    }
   } catch (error) {
     if (ticket === traceRead && page === 'traces') {
-      traceSnapshot = undefined;
-      errorView(target, error, { retry: () => showTrace(id), missingTitle: '链路不存在' });
+      traceFailures++;
+      connectionNotice('trace-connection','链路连接中断，正在准备重连。', () => showTrace(id, false));
+      if (!traceEvents.length) errorView(target, error, { retry: () => showTrace(id, false), missingTitle: '链路不存在' });
+      if (error.status !== 404) scheduleTrace(id);
     }
   }
 }
@@ -581,34 +1192,26 @@ function selectTrace(force = false) {
     if (id !== traceSelected) traceGroupState = new Map();
     traceSelected = id;
     void showTrace(id);
-  } else if (!tracePoll && traceSnapshot?.status === 'running') {
+  } else if (!tracePoll && $('trace-live').checked) {
     void showTrace(id, false);
   }
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && page === 'traces' && traceSelected && !tracePoll && traceSnapshot?.status === 'running') {
+  if (document.hidden) { clearTimeout(tracePoll); tracePoll = undefined; clearTimeout(logsTimer); return; }
+  if (page === 'traces' && traceSelected && !tracePoll && $('trace-live').checked) {
     void showTrace(traceSelected, false);
   }
+  if (page === 'logs' && $('log-live').checked) void logs(true);
 });
-function renderTraceList(force = false, followFilter = false) {
-  const query = $('trace-filter').value.trim().toLowerCase();
+function renderTraceList(force = false) {
+  const query = $('trace-filter').value.trim();
   const kind = $('trace-kind').value;
-  const order = $('trace-order').value;
-  matchingTraces = (traceRows ?? []).filter((row) => (!traceState || row.state === traceState) &&
-    (!kind || row.action.startsWith(kind + '.')) &&
-    (!query || `${row.trace_id} ${row.unit_id ?? ''} ${row.action} ${traceName(row.action)}`.toLowerCase().includes(query)));
-  if (order === 'oldest') matchingTraces.sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
-  if (order === 'duration') matchingTraces.sort((a, b) => (b.duration_ms ?? -1) - (a.duration_ms ?? -1));
-  const requested = requestedTrace();
-  if (followFilter && requested && !matchingTraces.some((row) => row.trace_id === requested)) {
-    window.history.replaceState(window.history.state, '', '#traces');
-  }
-  set('trace-count', number.format(matchingTraces.length));
+  matchingTraces = traceRows ?? [];
   const list = $('traces-data');
   if (!matchingTraces.length) {
     const filtered = Boolean(traceState || kind || query);
     stateView(list, 'empty', { title: filtered ? '没有匹配的链路' : '暂无链路', compact: true,
-      actions: filtered ? [{ label: '清除筛选', run: resetTraceFilters }] : [{ label: '进入审核单元', href: '#audit' }] });
+      actions: filtered ? [{ label: '清除筛选', run: resetTraceFilters }] : [{ label: '查看待审商品', href: '#audit' }] });
   } else {
     const cards = matchingTraces.map((row) => {
       const card = element('a', '', 'trace-card');
@@ -642,68 +1245,266 @@ function setTraceState(state) {
   traceStateButtons[0].parentElement.style.setProperty('--trace-preset', traceStateButtons.findIndex((control) => control.dataset.traceState === state));
   filterTraces();
 }
-function filterTraces() { renderTraceList(false, true); }
+function filterTraces() {
+  if (page !== 'traces') return;
+  if (requestedTrace()) window.history.replaceState(window.history.state, '', '#traces');
+  void traces(true);
+}
 async function traces(force = false) {
   if (traceRows && !force) { selectTrace(); return; }
   const ticket = ++traceListRead;
   const list = $('traces-data');
   if (!traceRows) stateView(list, 'loading');
   try {
-    const rows = await api('/api/traces');
+    const query = pageQuery('traces-data', { q: $('trace-filter').value.trim(), state: traceState, kind: $('trace-kind').value, order: $('trace-order').value });
+    list.setAttribute('aria-busy','true');
+    const result = await api('/api/traces?' + query);
     if (ticket !== traceListRead || page !== 'traces') return;
-    traceRows = rows;
-    renderTraceList(force || !traceSelected);
+    traceRows = result.items;
+    set('trace-count', number.format(result.total));
+    renderTraceList(!traceSelected);
+    pageControls(list, result, filterTraces);
+    connectionNotice('trace-connection', '');
   } catch (error) {
-    if (ticket === traceListRead && page === 'traces') errorView(list, error, { retry: () => traces(true), compact: true });
-  }
+    if (ticket === traceListRead && page === 'traces') {
+      if (!traceRows) errorView(list, error, { retry: () => traces(true), compact: true });
+      else connectionNotice('trace-connection','链路列表未能更新。', () => traces(true));
+    }
+  } finally { if (ticket === traceListRead) list.setAttribute('aria-busy','false'); }
 }
 async function runDetail(id) {
-  const show = drawer('审核执行详情');
+  const show = drawer(inOperations() ? '审核执行详情' : '审单详情');
   try { const run = await api(`/api/runs/${id}`); show((target) => renderRun(target, run)); }
   catch (error) { show((target) => errorView(target, error, { retry: () => runDetail(id), missingTitle: '审核记录不存在' })); }
 }
 async function history() {
   const inspect = inOperations();
-  set('history-title', inspect ? '运行历史' : '我的记录');
-  const filtered = Boolean($('history-filter').value || $('history-state').value);
-  const query = qs({ q: $('history-filter').value, state: $('history-state').value, mine: inspect ? '0' : '1' });
-  await panel('history-data', () => api(`/api/runs?${query}`), (rows) => table($('history-data'),
-    ['创建时间', '规则版本', '单元', '状态', '审核结果', ...(inspect ? ['耗时'] : []), '详情'], rows.map((row) => [
-      time(row.created_at), `${row.rule_id}@${row.rule_version}`, element('span', short(row.audit_unit_id), 'mono'),
-      pill(row.state), row.label ? labels[row.label] : '—', ...(inspect ? [duration(row.latency_ms)] : []),
-      button('查看', () => runDetail(row.run_id)),
-    ]), filtered ? { title: '没有匹配的运行记录', actions: [{ label: '清除筛选', run: () => resetFilters(['history-filter', 'history-state'], history) }] }
-      : { title: '暂无运行记录', actions: [{ label: '进入审核单元', href: '#audit' }] }));
+  set('history-title', '审单记录');
+  const verdict = historyVerdict;
+  const filtered = Boolean($('history-filter').value || $('history-state').value || verdict || $('history-employee').value || $('history-rule').value);
+  const params = new URLSearchParams(location.hash.split('?')[1]);
+  const filters = { q: $('history-filter').value, state: $('history-state').value, mine: inspect ? '0' : '1', label: verdict,
+    ...(inspect && { employee: $('history-employee').value.trim().toLowerCase(),
+      rule: $('history-rule').value.trim().toUpperCase(), range: params.get('range') || '' }) };
+  const query = inspect ? pageQuery('history-data', filters) : qs(filters);
+  if (inspect) for (const format of ['csv','jsonl']) $('export-history-' + format).href = apiPath('/api/runs?' + qs({ ...filters, format }));
+  await panel('history-data', () => api(`/api/runs?${query}`), result => {
+    const rows = inspect ? result.items : result;
+    const target = $('history-data');
+    table(target,
+      ['审单时间', '规则版本', '商品', '状态', '审核结果', ...(inspect ? ['提交人','耗时'] : []), '详情'],
+      rows.map(row => {
+        const name = element('span', productName(row));
+        if (inspect && row.test_run) name.append(' ',pill('info','测试'));
+        name.title = row.audit_unit_id;
+        return [
+          time(row.created_at), ruleVersionLabel(row.rule_id, row.rule_version), name,
+          pill(row.state, { running: '进行中', completed: '已完成', error: '执行失败' }[row.state] || '—'),
+          row.label ? operator ? labels[row.label] : pill(row.label) : '—',
+          ...(inspect ? [row.submitted_by ?? '—', duration(row.latency_ms)] : []), (() => {
+            const actions = element('div', '', 'actions');
+            actions.append(button('查看', () => runDetail(row.run_id)));
+            if (inspect && row.test_run && row.state !== 'running') actions.append(button('清理', () => confirmAction(actions, '移除这条测试审单？', async () => {
+              await api('/api/runs/' + row.run_id, {}, 'DELETE');
+              notify('测试记录已移除'); await history();
+            })));
+            return actions;
+          })(),
+        ];
+      }),
+      filtered ? { title: '没有匹配的审单记录', actions: [{ label: '清除筛选', run: () => {
+        selectHistoryVerdict('');
+        resetFilters(['history-filter', 'history-state', 'history-employee', 'history-rule'], () => {
+          if (location.hash !== '#history') location.hash = '#history';
+          else return history();
+        });
+      } }] } : { title: '暂无审单记录', actions: [{ label: '去待审商品', href: '#audit' }] });
+    if (inspect) pageControls(target, result, history);
+    if (!operator) [...target.querySelectorAll('tbody tr')].forEach((line, index) => {
+      line.classList.add('history-row');
+      line.addEventListener('click', event => {
+        if (!event.target.closest('button,a') && !window.getSelection()?.toString()) void runDetail(rows[index].run_id);
+      });
+    });
+  });
 }
-async function logs() {
-  const filtered = Boolean($('log-filter').value || $('log-level').value);
-  const query = qs({ q: $('log-filter').value, level: $('log-level').value });
-  await panel('logs-data', () => api(`/api/logs?${query}`), (rows) => table($('logs-data'), ['时间', '级别', '操作', '事件', 'Trace'],
-    rows.map((row) => [time(row.time), pill(row.level), element('span', row.action, 'mono'), [row.message, row.code].filter(Boolean).join(' · '),
-      row.trace_id ? button(short(row.trace_id), () => traceDetail(row.trace_id)) : '—']), filtered
-    ? { title: '没有符合筛选条件的日志', actions: [{ label: '清除筛选', run: () => resetFilters(['log-filter', 'log-level'], logs) }] }
-    : { title: '暂无后台日志' }));
+function selectHistoryVerdict(verdict) {
+  historyVerdict = verdict;
+  for (const choice of $('history-verdicts').querySelectorAll('button')) {
+    choice.setAttribute('aria-pressed', String(choice.dataset.verdict === verdict));
+  }
 }
-
-async function setEmployeeEnabled(control, row) {
-  busy(control, true);
+$('history-verdicts').addEventListener('click', event => {
+  const choice = event.target.closest('button[data-verdict]');
+  if (!choice || choice.dataset.verdict === historyVerdict) return;
+  selectHistoryVerdict(choice.dataset.verdict);
+  void history();
+});
+function logDetail(row) {
+  const show = drawer(traceName(row.action));
+  show(target => {
+    const meta = element('p', time(row.time), 'muted');
+    const actions = element('div', '', 'actions');
+    actions.append(button('复制事件', () => copyValue(JSON.stringify(row, null, 2), '事件已复制')));
+    if (row.trace_id) actions.append(button('查看运行链路', () => { closeDrawer(); traceDetail(row.trace_id); }));
+    const technical = element('details');
+    technical.append(element('summary', '完整事件'), element('pre', JSON.stringify(row, null, 2)));
+    target.replaceChildren(meta, pill(row.level), element('p', row.message || '—'), actions, technical);
+  });
+}
+async function logs(refreshing = false) {
+  clearTimeout(logsTimer);
+  const ticket = ++logsRead;
+  const filter = $('log-filter').value.trim();
+  const level = $('log-level').value;
+  const target = $('logs-data');
+  const trace = new URLSearchParams(location.hash.split('?')[1]).get('trace') || '';
+  $('clear-log-trace').hidden = !trace;
+  if (!refreshing && !target.querySelector('table')) stateView(target, 'loading');
+  if (!refreshing) target.setAttribute('aria-busy','true');
   try {
-    const updated = await api('/api/employees', { username: row.username, enabled: !row.enabled }, 'PATCH');
-    notify(updated.enabled ? '员工账号已恢复' : '员工账号已停用');
-    if (page === 'employees') await employees();
-  } catch (error) { notify(error.message, 'error'); }
-  finally { busy(control, false); }
+    const result = await api('/api/logs?' + pageQuery('logs-data', { q: filter, level, trace }));
+    const rows = result.items;
+    if (ticket !== logsRead || page !== 'logs') return;
+    logFailures = 0;
+    connectionNotice('logs-connection', '');
+    const fingerprint = JSON.stringify([filter,level,trace,result]);
+    if (refreshing && fingerprint === logFingerprint && target.querySelector('table')) return;
+    logFingerprint = fingerprint;
+    table(target, ['时间', '级别', '操作', '事件', '链路编号', '操作'], rows.map(row => [
+      time(row.time), pill(row.level), traceName(row.action), row.message || '—',
+      row.trace_id ? button(short(row.trace_id), () => traceDetail(row.trace_id)) : '—',
+      button('查看详情', () => logDetail(row)),
+     ]), { title: filter || level || trace ? '没有匹配的日志' : '暂无系统日志' });
+    pageControls(target, result, logs);
+  } catch (error) {
+    if (ticket !== logsRead || page !== 'logs') return;
+    logFailures++;
+    connectionNotice('logs-connection', '日志未能更新。', () => logs(true));
+    if (!target.querySelector('table')) errorView(target, error, { retry: () => logs(true), compact: true });
+  } finally {
+    if (ticket === logsRead) target.setAttribute('aria-busy','false');
+    if (ticket === logsRead && page === 'logs' && $('log-live').checked && !document.hidden)
+      logsTimer = setTimeout(() => void logs(true), logFailures ? Math.min(30_000, 2000 * 2 ** logFailures) : 4000);
+  }
+}
+$('log-live').addEventListener('change', () => {
+  clearTimeout(logsTimer);
+  if ($('log-live').checked) void logs(true);
+});
+window.addEventListener('online', () => {
+  if (page === 'traces' && $('trace-live').checked && traceSelected) void showTrace(traceSelected, false);
+  if (page === 'logs' && $('log-live').checked) void logs(true);
+});
+
+
+let staffState = '';
+function staffDetail(row) {
+  const show = drawer(row.display_name);
+  void api('/api/employees/' + encodeURIComponent(row.username)).then(detail => show(target => {
+    const tools = element('div', '', 'actions');
+    const historyLink = element('a', '查看全部审单', 'button');
+    historyLink.href = '#history?' + qs({ employee: row.username });
+    tools.append(button('编辑资料', () => staffForm(detail), 'button primary'), historyLink,
+      button(detail.enabled ? '停用账号' : '恢复账号', async event => {
+        const control = event.currentTarget;
+        busy(control, true);
+        try {
+          await api('/api/employees', { username: row.username, enabled: !detail.enabled }, 'PATCH');
+          notify(detail.enabled ? '账号已停用' : '账号已恢复');
+          void employees();
+          staffDetail(row);
+        } catch (error) { notify(error.message, 'error'); }
+        finally { busy(control, false); }
+      }, 'button'));
+    const runs = element('div');
+    table(runs, ['商品', '规则', '结论', '审单时间'], detail.runs.map(run => [
+      button(productName(run), () => runDetail(run.run_id)), ruleVersionLabel(run.rule_id, run.rule_version), run.label ? pill(run.label) : pill(run.state), time(run.created_at),
+    ]), { title: '暂无审单记录', compact: true });
+    const notes = element('ul', '', 'operator-feedback-list');
+    for (const item of detail.feedback) {
+      const note = element('li');
+      const link = element('a', ruleVersionLabel(item.rule_id, item.rule_version), 'text-link');
+      link.href = '#rules?' + qs({ tab: 'feedback', feedback: item.id, state: item.status });
+      note.append(link, element('p', item.note));
+      notes.append(note);
+    }
+    target.replaceChildren(element('p', detail.username + ' · ' + (detail.enabled ? '正常' : '已停用'), 'muted'), tools,
+      element('h3', '最近审单'), runs, element('h3', '规则反馈'), notes.childElementCount ? notes : element('p', '暂无规则反馈', 'muted'));
+    const removal = element('div', '', 'actions');
+    removal.append(button('删除员工账号', () => {
+      const confirm = button('确认删除', async () => {
+        busy(confirm, true);
+        try {
+          await api('/api/employees', { username: row.username }, 'DELETE');
+          closeDrawer();
+          notify('账号已删除');
+          await employees();
+        } catch (error) { notify(error.message, 'error'); busy(confirm, false); }
+      }, 'button danger');
+      removal.replaceChildren(element('span', '删除账号 ' + row.username + '？'), button('取消', () => staffDetail(row), 'button'), confirm);
+      confirm.focus();
+    }, 'button danger'));
+    target.append(removal);
+  })).catch(error => show(target => errorView(target, error, { retry: () => staffDetail(row) })));
+}
+function staffForm(row) {
+  drawer(row ? '编辑员工' : '新增员工')(target => {
+    const form = element('form', '', 'form-stack');
+    const username = field(form, '员工账号', 'staff-name', 'text', row?.username ?? '', 32);
+    username.readOnly = Boolean(row);
+    username.pattern = String.raw`[A-Za-z0-9][A-Za-z0-9_.\-]{2,31}`;
+    username.autocomplete = 'off';
+    const name = field(form, '显示名称', 'staff-display', 'text', row?.display_name ?? '', 40);
+    const password = field(form, row ? '新密码（选填）' : '初始密码', 'staff-password', 'password', '', 64);
+    const confirmation = field(form, '确认密码', 'staff-confirm', 'password', '', 64);
+    for (const input of [password, confirmation]) { input.type = 'password'; input.autocomplete = 'new-password'; input.minLength = 8; input.required = !row; }
+    password.addEventListener('input', () => { confirmation.required = Boolean(password.value) || !row; });
+    const save = element('button', row ? '保存修改' : '创建员工', 'button primary');
+    save.type = 'submit';
+    const message = element('p', '', 'response');
+    message.setAttribute('role', 'alert');
+    form.append(save, message);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (save.disabled) return;
+      busy(save, true);
+      try {
+        const employee = await api('/api/employees', { username: username.value, display_name: name.value,
+          ...(password.value && { password: password.value, password_confirm: confirmation.value }) }, row ? 'PATCH' : 'POST');
+        notify(row ? '员工资料已更新' : '员工账号已创建');
+        void employees();
+        staffDetail(employee);
+      } catch (error) { message.textContent = error.message; }
+      finally { busy(save, false); }
+    });
+    target.replaceChildren(form);
+  });
 }
 async function employees() {
   const query = $('employee-filter').value.trim();
-  await panel('employees-data', () => api(`/api/employees?${qs({ q: query })}`), (rows) => table($('employees-data'),
-    ['账号', '显示名称', '状态', '操作'], rows.map((row) => [
-      row.username, row.display_name,
-      element('span', row.enabled ? '正常' : '已停用', `pill ${row.enabled ? 'completed' : 'warn'}`),
-      button(row.enabled ? '停用' : '恢复', (event) => void setEmployeeEnabled(event.currentTarget, row), 'button small'),
-    ]), query ? { title: '没有匹配的员工', actions: [{ label: '清除搜索', run: () => resetFilters(['employee-filter'], employees) }] }
-      : { title: '暂无员工账号' }));
+  const target = $('employees-data');
+  await panel('employees-data', () => api('/api/employees?' + pageQuery('employees-data', { q: query, state: staffState })), result => {
+    table(target,
+    ['员工', '账号', '状态', '累计审单', '最近活跃'], result.items.map(row => [
+      button(row.display_name, () => staffDetail(row)), row.username,
+      pill(row.enabled ? 'completed' : 'warn', row.enabled ? '正常' : '已停用'), number.format(row.runs ?? 0), time(row.last_active),
+    ]), query || staffState ? { title: '没有匹配的员工' } : { title: '暂无员工账号' });
+    pageControls(target, result, employees);
+  });
+  for (const row of $('employees-data').querySelectorAll('tbody tr')) row.addEventListener('click', event => {
+    if (!event.target.closest('button,a')) row.querySelector('button')?.click();
+  });
 }
+$('add-employee').addEventListener('click', () => staffForm());
+$('employee-states').addEventListener('click', event => {
+  const control = event.target.closest('[data-staff-state]');
+  if (!control) return;
+  staffState = control.dataset.staffState;
+  for (const choice of $('employee-states').querySelectorAll('button')) choice.setAttribute('aria-pressed', String(choice === control));
+  void employees();
+});
+
 
 function field(form, label, name, type, value, max) {
   const id = `draft-${name}`;
@@ -715,75 +1516,130 @@ function field(form, label, name, type, value, max) {
   form.append(title, input);
   return input;
 }
+function confirmAction(target, prompt, task) {
+  if (target.querySelector('.inline-confirm')) return;
+  const actions = element('div', '', 'inline-confirm actions');
+  const confirm = button('确认', async () => {
+    busy(confirm, true);
+    try { await task(); actions.remove(); }
+    catch (error) { notify(error.message, 'error'); busy(confirm, false); }
+  }, 'button danger');
+  actions.append(element('span', prompt), button('取消', () => actions.remove(), 'button small'), confirm);
+  target.append(actions);
+  confirm.focus();
+}
 function draftForm(target, entry = {}) {
+  const inline = target.id === 'employee-rule-detail';
+  const returnToList = async (saved) => {
+    if (inline) {
+      operatorRuleSelection = saved?.id ?? undefined;
+      ruleTab = 'draft';
+    } else closeDrawer();
+    $('rule-filter').value = '';
+    await rulesPage();
+  };
   const form = element('form', '', 'form-stack');
   const code = field(form, '规则编号', 'rule-code', 'text', entry.rule_code || '', 32);
   code.readOnly = Boolean(entry.source);
   code.pattern = String.raw`[A-Za-z][A-Za-z0-9\-]{0,31}`;
   const title = field(form, '标题', 'title', 'text', entry.title || '', 100);
   const body = field(form, '规则正文', 'body', 'textarea', entry.body || '', 20000);
-  const label = element('label', '状态'); label.htmlFor = 'draft-status';
-  const state = element('select'); state.id = 'draft-status';
-  state.append(new Option('草稿', 'draft'), new Option('待审', 'review'));
-  state.value = entry.status || 'draft';
   const feedback = element('p', '', 'response'); feedback.setAttribute('role', 'status');
   const actions = element('div', '', 'actions');
-  const save = element('button', '保存草稿', 'button primary'); save.type = 'submit';
-  actions.append(save);
+  const save = element('button', '暂存草稿', 'button');
+  save.type = 'submit';
+  save.dataset.saveStatus = 'draft';
+  const review = element('button', entry.status === 'review' ? '保存修改并提交待审' : '保存并提交待审', entry.status === 'review' ? 'button' : 'button primary');
+  review.type = 'submit';
+  review.dataset.saveStatus = 'review';
+  actions.append(review, save);
   const remove = entry.id ? button('删除草稿', () => {
     const confirm = button('确认删除', async () => {
       confirm.disabled = true; cancel.disabled = true;
       try {
         await api(`/api/drafts/${entry.id}`, { revision: entry.revision }, 'DELETE');
-        closeDrawer();
         notify('草稿已删除');
-        await rulesPage();
+        await returnToList();
       } catch (error) {
-        feedback.textContent = error.message;
+        feedback.textContent = draftError(error);
         confirm.disabled = false; cancel.disabled = false;
       }
     }, 'button danger');
-    const cancel = button('取消', () => { actions.replaceChildren(save, remove); remove.focus(); }, 'button');
+    const cancel = button('取消', () => { actions.replaceChildren(...previous); remove.focus(); }, 'button');
+    const previous = [...actions.childNodes];
     actions.replaceChildren(cancel, confirm);
     cancel.focus();
-  }, 'button danger') : null;
-  if (remove) actions.append(remove, button('草稿历史', () => draftHistory(entry)));
-  const source = entry.source ? element('p', '来源版本 ' + entry.source.version + ' · ' + entry.source.artifact, 'muted') : null;
+  }, 'text-link draft-remove') : null;
+  if (remove) actions.append(button('草稿历史', () => draftHistory(entry)), remove);
+  if (entry.status === 'review') {
+    const candidate = button('提交到待发布', event => stageCandidate(event.currentTarget, 'draft', entry), 'button primary');
+    actions.prepend(candidate);
+    form.addEventListener('input', () => { candidate.disabled = true; });
+  }
+  const source = entry.source ? element('p', '来源规则 ' + ruleVersionLabel(entry.rule_code, entry.source.version), 'muted') : null;
   if (source) form.prepend(source);
-  form.append(label, state, actions, feedback);
+  if (entry.feedback_note) {
+    const note = element('aside', '', 'employee-rule-checks');
+    note.append(element('strong', '员工反馈'), element('p', entry.feedback_note, 'operator-feedback-note'));
+    form.prepend(note);
+  }
+  form.append(actions, feedback);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (!save.isConnected || save.disabled) return;
-    save.disabled = true; if (remove) remove.disabled = true;
+    const status = event.submitter?.dataset.saveStatus ?? 'review';
+    save.disabled = review.disabled = true; if (remove) remove.disabled = true;
     try {
-      await api(entry.id ? `/api/drafts/${entry.id}` : '/api/drafts', {
-        rule_code: code.value, title: title.value, body: body.value, status: state.value, revision: entry.revision, ...(!entry.id && entry.source ? { source: entry.source } : {}),
+      const saved = await api(entry.id ? `/api/drafts/${entry.id}` : '/api/drafts', {
+        rule_code: code.value, title: title.value, body: body.value, status, revision: entry.revision, ...(!entry.id && entry.source ? { source: entry.source } : {}),
       }, entry.id ? 'PATCH' : 'POST');
-      ruleTab = 'draft'; $('rule-filter').value = ''; closeDrawer(); notify('已保存更新草稿'); await rulesPage();
-    } catch (error) { feedback.textContent = error.message; }
-    finally { save.disabled = false; if (remove) remove.disabled = false; }
+      ruleTab = 'draft';
+      notify(status === 'review' ? '已提交待审' : '草稿已保存');
+      await returnToList(saved);
+    } catch (error) { feedback.textContent = draftError(error); }
+    finally { save.disabled = review.disabled = false; if (remove) remove.disabled = false; }
   });
-  target.replaceChildren(form);
+  target.replaceChildren(...(inline ? [element('h2', entry.id ? '编辑规则草稿' : '新建规则草稿'), form] : [form]));
+}
+function draftError(error) {
+  return error.message;
+}
+function ruleKey(rule) { return [rule.rule_id, rule.rule_version, rule.artifact_version].join(':'); }
+function ruleAction(label, icon, run) {
+  const control = button('', run, 'button rule-action');
+  const glyph = element('span', '', 'rule-action-icon');
+  glyph.dataset.icon = icon;
+  glyph.setAttribute('aria-hidden', 'true');
+  control.append(glyph, element('span', label));
+  return control;
+}
+function ruleFavorite(rule) {
+  const control = ruleAction('收藏', 'favorite', () => {
+    const saved = new Set(employeeStorage('favorite-rules', []));
+    if (saved.has(rule.rule_id)) saved.delete(rule.rule_id);
+    else saved.add(rule.rule_id);
+    saveEmployeeStorage('favorite-rules', [...saved]);
+    paint(saved.has(rule.rule_id));
+    if (favoriteRulesOnly && page === 'rules' && !saved.has(rule.rule_id)) {
+      $('favorite-rules-tab').focus();
+      void rulesPage();
+    }
+  });
+  function paint(saved) {
+    control.setAttribute('aria-pressed', String(saved));
+    control.lastElementChild.textContent = saved ? '已收藏' : '收藏';
+  }
+  paint(employeeStorage('favorite-rules', []).includes(rule.rule_id));
+  return control;
 }
 async function stageCandidate(control, kind, source) {
   busy(control, true);
   try {
     const result = await api('/api/releases/' + kind + '-candidate', { id: source.id, revision: source.revision });
-    notify('已生成候选版本，进入回归评估');
+    notify('已提交到待发布，可开始测试');
     location.hash = '#releases?candidate=' + encodeURIComponent(result.id);
   } catch (error) { notify(error.message, 'error'); }
   finally { busy(control, false); }
-}
-
-function draftRowActions(entry) {
-  const actions = element('div', '', 'actions');
-  actions.append(button('编辑', async () => {
-    const show = drawer('编辑规则草稿');
-    try { const draft = await api('/api/drafts/' + entry.id); show(target => draftForm(target, draft)); }
-    catch (error) { show(target => errorView(target, error, { missingTitle: '规则草稿不存在' })); }
-  }));
-  if (entry.status === 'review') actions.append(button('生成候选', event => stageCandidate(event.currentTarget, 'draft', entry), 'button small'));
-  return actions;
 }
 
 function draftTrashActions(entry, restore) {
@@ -816,8 +1672,127 @@ async function draftHistory(entry) {
   } catch (error) { show(target => errorView(target, error, { retry: () => draftHistory(entry) })); }
 }
 
-async function ruleDetail(rule) {
-  const show = drawer(rule.rule_id + ' · 版本 ' + rule.rule_version);
+const ruleOutcomes = { pass: '通过', reject: '驳回', ambiguous: '待确认' };
+const readableRuleText = text => text.replace(/\b(pass|reject|ambiguous)\b/g, outcome => ruleOutcomes[outcome])
+  .replace(/(?<=\p{Script=Han}) +(?=通过|驳回|待确认)/gu, '')
+  .replace(/(通过|驳回|待确认) +(?=[\p{Script=Han}，。；、：])/gu, '$1');
+
+function ruleBody(body) {
+  const section = element('section', '', 'employee-rule-body');
+  section.append(element('h3', '规则细则'));
+  let list;
+  for (const line of body.split(/\r?\n/).map(line => line.trim()).filter(Boolean)) {
+    const numbered = /^(\d{1,2})(?:[、．]|\.(?!\d))\s*(.+)$/.exec(line);
+    if (!numbered) {
+      list = undefined;
+      section.append(element('p', readableRuleText(line)));
+      continue;
+    }
+    if (!list) {
+      list = element('ol');
+      list.start = Number(numbered[1]);
+      section.append(list);
+    }
+    const clause = element('li', readableRuleText(numbered[2]));
+    clause.value = Number(numbered[1]);
+    list.append(clause);
+  }
+  return section;
+}
+
+function employeeRuleView(rule, item, versions, current, openHistory, openVersion) {
+  const content = element('article', '', 'employee-rule-content');
+  const head = element('header', '', 'employee-rule-head');
+  const title = element('h2', item.title, 'employee-rule-title');
+  title.title = item.title;
+  const identity = element('div', '', 'employee-rule-identity');
+  const meta = element('div', '', 'employee-rule-meta');
+  meta.append(element('span', ruleVersionLabel(rule.rule_id, rule.rule_version), 'employee-rule-id'),
+    pill(current ? 'completed' : 'history', current ? '当前生效' : '历史归档'));
+  identity.append(title, meta);
+  head.append(identity);
+  if (operator && current) {
+    head.append(button('起草更新', () => {
+      const entry = { rule_code: rule.rule_id, title: item.title, body: item.body, source: { version: rule.rule_version, artifact: item.artifactVersion } };
+      if (page === 'rules' && !drawerPanel.open) draftForm($('employee-rule-detail'), entry);
+      else drawer('起草更新')(target => draftForm(target, entry));
+    }, 'button primary'));
+  } else if (current) {
+    const inChat = element('a', '用此规则审单', 'button primary employee-rule-start');
+    inChat.href = '#chat?' + qs({ new: '1', rule: rule.rule_id, version: rule.rule_version });
+    head.append(inChat);
+  }
+  const actions = element('div', '', 'employee-rule-actions');
+  if (!operator) actions.append(ruleFavorite(rule), ruleAction('反馈问题', 'feedback', () => showRuleFeedback({ ...rule, artifact_version: item.artifactVersion })));
+  content.append(head);
+  if (!operator) content.append(actions);
+  if (item.checks?.length) {
+    const checks = element('section', '', 'employee-rule-checks');
+    const list = element('ul');
+    for (const check of item.checks) list.append(element('li', readableRuleText(check.text)));
+    checks.append(element('h3', '审核核对要点'), list);
+    content.append(checks);
+  }
+  content.append(ruleBody(item.body));
+  if (versions.length > 1) {
+    const history = element('details', '', 'employee-rule-versions');
+    history.open = openHistory;
+    history.append(element('summary', '历史版本（' + (versions.length - 1) + '）'));
+    const list = element('ul');
+    for (const version of versions) {
+      const row = element('li');
+      const isSelected = version.artifact_version === item.artifactVersion;
+      const text = element('div', '', 'employee-version-name');
+      text.append(element('strong', version.rule_version + ' 版'), pill(version.active ? 'completed' : 'history', version.active ? '当前生效' : '历史归档'));
+      if (version.applied_at) {
+        const published = element('time', time(version.applied_at));
+        published.dateTime = version.applied_at;
+        text.append(published);
+      }
+      row.append(text, isSelected ? pill('info', '当前查看') : button('查看', () => openVersion(version), 'button small'));
+      list.append(row);
+    }
+    history.append(list);
+    if (operator) {
+      const alternatives = versions.filter(version => version.artifact_version !== item.artifactVersion);
+      const picker = element('select');
+      picker.setAttribute('aria-label', '选择对比版本');
+      picker.append(...alternatives.map((version, index) => new Option(
+        `${version.rule_version} 版 · ${version.active ? '当前生效' : version.applied_at ? time(version.applied_at) : '初始规则'}`, String(index))));
+      const controls = element('div', '', 'actions');
+      controls.append(picker, button('对比版本', async event => {
+        const alternate = alternatives[Number(picker.value)];
+        const control = event.currentTarget;
+        busy(control, true);
+        try {
+          const comparison = await api('/api/rule?' + qs({ id: alternate.rule_id, version: alternate.rule_version, artifact: alternate.artifact_version }));
+          const box = element('div', '', 'operator-rule-compare');
+          for (const [version, body] of [[alternate.rule_version, comparison.body], [rule.rule_version, item.body]]) {
+            const column = element('section');
+            column.append(element('h3', version + ' 版'), ruleBody(body));
+            box.append(column);
+          }
+          history.querySelector('.operator-rule-compare')?.remove();
+          history.append(box);
+        } catch (error) { notify(error.message, 'error'); }
+        finally { busy(control, false); }
+      }, 'button small'));
+      history.append(controls);
+    }
+    content.append(history);
+  }
+  return content;
+}
+
+async function ruleDetail(rule, inline = false, openHistory = false) {
+  const detail = $('employee-rule-detail');
+  const ticket = inline ? ++employeeRuleRequest : 0;
+  const show = inline ? render => {
+    if (ticket !== employeeRuleRequest || page !== 'rules') return;
+    detail.setAttribute('aria-busy', 'false');
+    render(detail);
+  } : drawer(ruleVersionLabel(rule.rule_id, rule.rule_version));
+  if (inline) stateView(detail, 'loading');
   try {
     const [item, versions] = await Promise.all([
       api('/api/rule?' + qs({ id: rule.rule_id, version: rule.rule_version, artifact: rule.artifact_version })),
@@ -826,18 +1801,15 @@ async function ruleDetail(rule) {
     show(target => {
       const selected = versions.find(version => version.artifact_version === item.artifactVersion);
       const current = selected?.active ?? true;
-      const actions = element('div', '', 'actions');
-      if (operator) {
-        actions.append(button('起草更新', () => {
-          const edit = drawer('起草规则更新');
-          edit(body => draftForm(body, { rule_code: rule.rule_id, title: item.title, body: item.body,
-            source: { version: rule.rule_version, artifact: item.artifactVersion } }));
-        }, 'button primary'));
-      } else if (current) {
-        const inChat = element('a', '在会话中使用', 'button primary');
-        inChat.href = '#chat?' + qs({ rule: rule.rule_id + '@' + rule.rule_version });
-        actions.append(inChat);
+      if (!operator || inline || page === 'audit') {
+        target.replaceChildren(employeeRuleView(rule, item, versions, current, openHistory, version => ruleDetail(version, inline, true)));
+        if (openHistory) target.querySelector('.employee-rule-versions summary')?.focus({ preventScroll: true });
+        return;
       }
+      const actions = element('div', '', 'actions');
+      actions.append(button('起草更新', () => drawer('起草规则更新')(body => draftForm(body, {
+        rule_code: rule.rule_id, title: item.title, body: item.body, source: { version: rule.rule_version, artifact: item.artifactVersion },
+      })), 'button primary'));
       target.replaceChildren(element('h2', item.title), element('p', item.artifactVersion + (current ? ' · 生效' : ' · 历史版本'), 'mono muted'),
         actions, element('pre', item.body));
       if (item.checks?.length) {
@@ -849,73 +1821,239 @@ async function ruleDetail(rule) {
         const list = element('div', '', 'memory-history');
         for (const version of versions) {
           const row = element('div', '', 'memory-version');
-          const name = version.rule_id + '@' + version.rule_version;
-          const currentVersion = version.artifact_version === item.artifactVersion;
-          const caption = element('small', version.artifact_version +
-            (version.applied_at ? ' · ' + time(version.applied_at) : ' · 基线'), 'muted');
           const summary = element('span');
-          summary.append(element('strong', name + (version.active ? ' · 生效' : ' · 历史')), caption);
+          summary.append(element('strong', ruleVersionLabel(version.rule_id, version.rule_version) + (version.active ? ' · 生效' : ' · 历史')),
+            element('small', version.artifact_version + ' · ' + (version.applied_at ? time(version.applied_at) : '初始版本'), 'muted'));
           if (version.feedback_id) summary.append(element('small', '反馈来源 ' + version.feedback_id, 'muted'));
-          row.append(summary, currentVersion ? element('span', '正在查看', 'muted') : button('查看版本', () => ruleDetail(version)));
+          row.append(summary, version.artifact_version === item.artifactVersion ? element('span', '当前查看', 'muted') :
+            button('查看版本', () => ruleDetail(version)));
           list.append(row);
         }
         target.append(element('h3', '规则版本记录'), list);
       }
     });
-  } catch (error) { show(target => errorView(target, error, { retry: () => ruleDetail(rule), missingTitle: '规则版本不存在' })); }
+  } catch (error) { show(target => errorView(target, error, { retry: () => ruleDetail(rule, inline, openHistory), missingTitle: '找不到这版规则' })); }
+}
+
+
+const feedbackStates = { pending: '待处理', accepted: '已采纳', resolved: '已处理', ignored: '已忽略' };
+function changeRuleTab(tab, selection) {
+  ruleTab = tab;
+  operatorRuleSelection = selection;
+  if (operator && page === 'rules') window.history.replaceState(window.history.state, '', '#rules?' + qs({ tab, ...(selection && selection !== ':new' && tab === 'draft' && { draft: selection }) }));
+  $('rule-filter').value = '';
+  void rulesPage();
+}
+function operatorFeedbackDetail(target, item) {
+  const main = element('article', '', 'employee-rule-content');
+  main.append(element('h2', item.title), element('p', ruleVersionLabel(item.rule_id, item.rule_version) + ' · ' + item.author + ' · ' + time(item.created_at), 'muted'),
+    pill(item.status === 'pending' ? 'info' : 'completed', feedbackStates[item.status]), element('p', item.note, 'operator-feedback-note'));
+  if (item.resolution) main.append(element('p', item.resolution));
+  if (item.draft_id) main.append(button('打开关联草稿', () => changeRuleTab('draft', item.draft_id), 'button primary'));
+  if (item.status === 'pending') {
+    const actions = element('div', '', 'actions');
+    async function submit(control, action, note = '') {
+      busy(control, true);
+      try {
+        const result = await api('/api/rule-feedback/' + item.id, { action, note }, 'PATCH');
+        if (result.draft) {
+          changeRuleTab('draft', result.draft.id);
+          notify('反馈已采纳，草稿已创建');
+        } else {
+          notify(action === 'ignored' ? '反馈已忽略' : '反馈已处理');
+          await rulesPage();
+        }
+      } catch (error) { notify(error.message, 'error'); }
+      finally { busy(control, false); }
+    }
+    actions.append(button('采纳并起草新版本', event => submit(event.currentTarget, 'accept'), 'button primary'),
+      button('标记已处理', event => submit(event.currentTarget, 'resolved'), 'button'),
+      button('忽略反馈', () => {
+        const form = element('form', '', 'form-stack');
+        const note = field(form, '忽略原因', 'feedback-resolution', 'textarea', '', 1200);
+        note.rows = 3;
+        const save = element('button', '确认忽略', 'button danger');
+        save.type = 'submit';
+        form.append(save, button('取消', () => form.remove(), 'button'));
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          if (!save.disabled && note.value.trim()) void submit(save, 'ignored', note.value);
+        });
+        main.querySelector('form')?.remove();
+        main.append(form);
+        note.focus();
+      }, 'button'));
+    main.append(actions);
+  }
+  target.replaceChildren(main);
+}
+
+function batchDraftControls(entries, list) {
+  const selected = new Map();
+  const tools = element('div', '', 'actions operator-draft-batch');
+  async function apply(control, archive) {
+    busy(control,true);
+    const items = [...selected.values()];
+    const outcomes = await Promise.allSettled(items.map(async row => {
+      const path = '/api/drafts/' + row.id;
+      if (archive) return api(path, {revision:row.revision},'DELETE');
+      const draft = await api(path);
+      return api(path,{...draft,status:'review',revision:row.revision},'PATCH');
+    }));
+    const success = outcomes.filter(outcome => outcome.status === 'fulfilled').length;
+    notify('已处理 ' + success + ' 条' + (success < items.length ? '，' + (items.length-success) + ' 条需重试' : ''), success < items.length ? 'error' : 'info');
+    await rulesPage();
+  }
+  const submit = button('批量提交待审', event => apply(event.currentTarget,false),'button small');
+  const remove = button('批量移入回收站', () => confirmAction(tools, '移入所选草稿？', () => apply(remove,true)), 'button small');
+  const count = element('output');
+  function paint() {
+    submit.disabled = !selected.size || [...selected.values()].every(row => row.status === 'review');
+    remove.disabled = !selected.size;
+    count.textContent = selected.size ? '已选 ' + selected.size + ' 条' : '';
+  }
+  for (const [index,item] of [...list.children].entries()) {
+    const row = entries[index];
+    const check = element('input');
+    check.type = 'checkbox';
+    check.setAttribute('aria-label','选择草稿 ' + row.title);
+    check.addEventListener('change', () => {
+      if (check.checked) selected.set(row.id,row); else selected.delete(row.id);
+      paint();
+    });
+    item.classList.add('operator-draft-row');
+    item.prepend(check);
+  }
+  paint();
+  tools.append(submit,remove,count);
+  return tools;
+}
+
+async function operatorRulesPage() {
+  const tab = ruleTab;
+  const view = $('employee-rule-detail');
+  const q = $('rule-filter').value.trim();
+  $('employee-rule-panel').hidden = false;
+  $('operator-feedback-state').hidden = tab !== 'feedback';
+  for (const [key,id] of [['published','published-tab'],['draft','draft-tab'],['deleted','deleted-tab'],['feedback','operator-rule-feedback']])
+    $(id).setAttribute('aria-pressed', String(tab === key));
+  void api('/api/rule-feedback?summary=1').then(({ pending }) => {
+    $('rule-feedback-count').hidden = !pending;
+    set('rule-feedback-count', pending ?? '');
+  }).catch(() => {});
+  const query = pageQuery('rules-data', { q, tab, ...(tab === 'feedback' ? { status: $('operator-feedback-state').value } : { deleted: tab === 'deleted' ? 1 : 0 }) });
+  const endpoint = { published: '/api/memory', feedback: '/api/rule-feedback' }[tab] || '/api/drafts';
+  await panel('rules-data', () => api(endpoint + '?' + query), result => {
+    const rows = result.items;
+    if (page !== 'rules' || ruleTab !== tab) return;
+    const key = row => tab === 'published' ? ruleKey(row) : row.id;
+    const first = rows.find(row => key(row) === operatorRuleSelection) ?? rows[0];
+    const list = element('ul', '', 'memory-list');
+    const editNew = tab === 'draft' && operatorRuleSelection === ':new';
+    function show(row) {
+      ++employeeRuleRequest;
+      if (tab === 'published') { void ruleDetail(row, true); return; }
+      if (tab === 'feedback') { operatorFeedbackDetail(view, row); return; }
+      if (tab === 'deleted') {
+        view.replaceChildren(element('h2', row.title), element('p', row.rule_code, 'muted'), draftTrashActions(row, async event => {
+          const control = event.currentTarget;
+          busy(control, true);
+          try {
+            await api('/api/drafts/' + row.id + '/restore', { revision: row.revision });
+            notify('草稿已恢复');
+            changeRuleTab('draft', row.id);
+          } catch (error) { notify(error.message, 'error'); }
+          finally { busy(control, false); }
+        }));
+        return;
+      }
+      const request = employeeRuleRequest;
+      stateView(view, 'loading', { title: '正在读取草稿' });
+      void api('/api/drafts/' + row.id).then(draft => {
+        if (request === employeeRuleRequest && page === 'rules' && ruleTab === tab) draftForm(view, draft);
+      }).catch(error => { if (request === employeeRuleRequest) errorView(view,error,{retry:()=>show(row)}); });
+    }
+    for (const row of rows) {
+      const item = element('li');
+      const control = button('', () => {
+        operatorRuleSelection = key(row);
+        for (const choice of list.querySelectorAll('button')) choice.setAttribute('aria-pressed', String(choice === control));
+        show(row);
+        if (matchMedia('(max-width: 820px)').matches) $('employee-rule-panel').scrollIntoView({ block: 'start' });
+      }, 'memory-rule');
+      control.setAttribute('aria-pressed', String(row === first && !editNew));
+      const text = element('span');
+      text.append(element('strong', row.title), element('small', tab === 'draft' || tab === 'deleted' ?
+        row.rule_code + ' · ' + (row.status === 'review' ? '待审' : '草稿') : ruleVersionLabel(row.rule_id, row.rule_version), 'muted'));
+      if (tab === 'feedback') text.append(element('small', row.author + ' · ' + feedbackStates[row.status], 'muted'));
+      control.append(text);
+      item.append(control);
+      list.append(item);
+    }
+    set('memory-count', result.total + ' 条');
+    if (rows.length) $('rules-data').replaceChildren(...(tab === 'draft' ? [batchDraftControls(rows,list),list] : [list]));
+    else stateView($('rules-data'), 'empty', { title: q ? '没有匹配的内容' : '暂无记录', compact: true });
+    pageControls($('rules-data'), result, operatorRulesPage);
+    if (editNew) draftForm(view);
+    else if (first) { operatorRuleSelection = key(first); show(first); }
+    else stateView(view, 'empty', { title: tab === 'feedback' ? '暂无符合条件的反馈' : '选择一条规则', compact: true });
+  });
 }
 
 async function rulesPage() {
-  const published = !operator || ruleTab === 'published';
-  const deleted = ruleTab === 'deleted';
-  $('published-tab').setAttribute('aria-pressed', String(published));
-  $('draft-tab').setAttribute('aria-pressed', String(ruleTab === 'draft'));
-  $('deleted-tab').setAttribute('aria-pressed', String(deleted));
+  if (operator) return operatorRulesPage();
   const q = $('rule-filter').value.trim();
-  $('memory-count').textContent = '';
-  await panel('rules-data', () => published ? api('/api/memory?' + qs({ q })) : api('/api/drafts?' + qs({ q, deleted: deleted ? 1 : 0 })), (entries) => {
-    $('memory-count').textContent = entries.length + ' 条';
-    if (published) {
-      const target = $('rules-data');
-      if (!entries.length) {
-        stateView(target, 'empty', q ? { title: '没有匹配的规则', actions: [{ label: '清除搜索', run: () => resetFilters(['rule-filter'], rulesPage) }] }
-          : { title: '暂无生效规则', detail: '规则工作区加载后，Pi 可在此查询规则。' });
-        return;
-      }
-      const list = element('ul', '', 'memory-list');
-      for (const rule of entries) {
-        const row = element('li');
-        const link = button('', () => ruleDetail(rule), 'memory-rule');
-        const catalog = element('span');
-        catalog.append(element('strong', rule.title), element('small', rule.rule_id + ' · 版本 ' + rule.rule_version, 'muted'));
-        link.append(catalog, element('span', '查看原文 ›', 'memory-open'));
-        row.append(link);
-        list.append(row);
-      }
-      target.replaceChildren(list);
-    } else {
-      table($('rules-data'), ['规则编号', '标题', '状态', '更新时间', '管理'], entries.map((entry) => [
-        entry.rule_code, entry.title, deleted ? '已删除' : pill(entry.status), time(entry.updated_at), deleted ? draftTrashActions(entry, async (event) => {
-          const control = event.currentTarget;
-          control.disabled = true;
-          try {
-            await api(`/api/drafts/${entry.id}/restore`, { revision: entry.revision });
-            notify('草稿已恢复');
-            await rulesPage();
-          } catch (error) { notify(error.message, 'error'); }
-          finally { control.disabled = false; }
-        }) : draftRowActions(entry),
-      ]), q ? { title: '没有匹配的规则草稿', actions: [{ label: '清除筛选', run: () => resetFilters(['rule-filter'], rulesPage) }] }
-        : deleted ? { title: '暂无已删除草稿' } : { title: '暂无规则草稿', actions: [{ label: '新建草稿', run: () => $('new-draft').click() }] });
+  $('all-rules-tab').setAttribute('aria-pressed', String(!favoriteRulesOnly));
+  $('favorite-rules-tab').setAttribute('aria-pressed', String(favoriteRulesOnly));
+  const saved = favoriteRulesOnly ? employeeStorage('favorite-rules', []).join(',') : undefined;
+  const query = pageQuery('rules-data', { q, latest: 1, ...(saved !== undefined && { favorites: saved }) });
+  await panel('rules-data', () => api('/api/memory?' + query), result => {
+    const entries = result.items;
+    set('memory-count', result.total + ' 条');
+    const target = $('rules-data'), detail = $('employee-rule-detail');
+    if (!entries.length) {
+      employeeRuleRequest++;
+      selectedRule = undefined;
+      stateView(detail, 'empty', { title: '选择一条规则查看详情', compact: true });
+      stateView(target, 'empty', q ? { title: '没有匹配的规则', actions: [{ label: '清除搜索', run: () => resetFilters(['rule-filter'],rulesPage) }] } :
+        favoriteRulesOnly ? { title:'还没有收藏的规则', actions:[{ label: '查看全部规则', run: () => $('all-rules-tab').click() }] } : { title: '暂无生效规则' });
+      pageControls(target, result, rulesPage);
+      return;
     }
+    const list = element('ul','', 'memory-list');
+    const first = entries.find(rule => ruleKey(rule) === selectedRule) ?? entries[0];
+    for (const rule of entries) {
+      const item = element('li');
+      const control = button('', () => {
+        selectedRule = ruleKey(rule);
+        for (const choice of list.querySelectorAll('button')) choice.setAttribute('aria-pressed', String(choice === control));
+        void ruleDetail(rule,true);
+        if (matchMedia('(max-width: 820px)').matches) $('employee-rule-panel').scrollIntoView({ block: 'start' });
+      }, 'memory-rule');
+      control.setAttribute('aria-pressed', String(rule === first));
+      const text = element('span');
+      text.append(element('strong',rule.title),element('small',ruleVersionLabel(rule.rule_id,rule.rule_version),'muted'));
+      control.append(text);
+      item.append(control);
+      list.append(item);
+    }
+    target.replaceChildren(list);
+    pageControls(target, result, rulesPage);
+    if (page === 'rules') { selectedRule = ruleKey(first); void ruleDetail(first,true); }
   });
 }
-$('new-draft').addEventListener('click', () => drawer('新建规则草稿')((target) => draftForm(target)));
-$('published-tab').addEventListener('click', () => { ruleTab = 'published'; void rulesPage(); });
-$('draft-tab').addEventListener('click', () => { ruleTab = 'draft'; void rulesPage(); });
-$('deleted-tab').addEventListener('click', () => { ruleTab = 'deleted'; void rulesPage(); });
+$('new-draft').addEventListener('click', () => changeRuleTab('draft', ':new'));
+for (const [id, only] of [['all-rules-tab', false], ['favorite-rules-tab', true]]) {
+  $(id).addEventListener('click', () => { favoriteRulesOnly = only; void rulesPage(); });
+}
+for (const [id, tab] of [['published-tab','published'],['draft-tab','draft'],['deleted-tab','deleted'],['operator-rule-feedback','feedback']])
+  $(id).addEventListener('click', () => changeRuleTab(tab));
+$('operator-feedback-state').addEventListener('change', () => { operatorRuleSelection = undefined; void rulesPage(); });
 
-const buildStates = { not_built: '未构建', queued: '等待中', running: '构建中', built: '已构建', error: '构建失败' };
+
+const parsedCheckNames = { primary_model:'主型号对照', batch_date:'批次编号和日期', weight_tolerance:'重量差核对',
+  withdrawal:'有效期与撤回日期', component_pairs:'组件和型号匹配', language_phrase:'包装声明文字', threshold_carrier:'包装与附签对照' };
+const buildStates = { not_built: '待解析', queued: '等待解析', running: '解析中', built: '已就绪（可发布）', error: '解析失败' };
 let buildPoll;
 let lastBuildRows = '';
 let workflowRequest = 0;
@@ -924,8 +2062,29 @@ async function workflowSource(row) {
   try {
     const source = await api(`/api/workflow/source?${qs({ id: row.rule_id })}`);
     show((target) => {
-      target.replaceChildren(element('h2', source.title), element('pre', source.rule_text));
-      if (row.result) target.append(element('p', row.result.artifact_version, 'mono'), element('code', row.result.sha256, 'mono'));
+      const form = element('form', '', 'form-stack');
+      const version = field(form, '规则版本', 'build-version', 'text', source.version, 32);
+      const title = field(form, '规则标题', 'build-title', 'text', source.title, 100);
+      const body = field(form, '规则正文', 'build-body', 'textarea', source.rule_text, 20000);
+      const save = element('button', '保存规则', 'button primary');
+      const tools = element('div', '', 'actions');
+      save.type = 'submit';
+      tools.append(save, button('移除规则', () => confirmAction(tools, '移除这条导入的规则？', async () => {
+        await api('/api/workflow/source', { id: row.rule_id }, 'DELETE');
+        closeDrawer(); notify('规则已移除'); await workflowPage(true);
+      }), 'button'));
+      form.append(tools);
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (save.disabled) return;
+        busy(save,true);
+        try {
+          await api('/api/workflow/source', { id: row.rule_id, expected: source.signature, version: version.value, title: title.value, body: body.value }, 'PATCH');
+          closeDrawer(); notify('规则已保存'); await workflowPage(true);
+        } catch (error) { notify(error.message,'error'); }
+        finally { busy(save,false); }
+      });
+      target.replaceChildren(form);
     });
   } catch (error) { show((target) => errorView(target, error)); }
 }
@@ -935,60 +2094,111 @@ async function workflowAction(control, action) {
   feedback.replaceChildren();
   try { await action(feedback); }
   catch (error) { errorView(feedback, error, { compact: true }); }
-  finally { busy(control, false); }
+  finally { busy(control, false); paintBuildSelection(); }
 }
 function queueRules(control, ruleId) {
   return workflowAction(control, async () => {
     const result = await api('/api/workflow/build', ruleId ? { rule_id: ruleId } : {});
-    notify(result.queued ? `已加入 ${result.queued} 项构建` : '已有对应构建任务');
+    notify(result.queued ? `已安排 ${result.queued} 条规则解析` : '这些规则已在解析列表中');
     await workflowPage(true);
   });
 }
+const buildSelection = new Map();
+function paintBuildSelection() {
+  $('build-selected').disabled = $('build-selected').hasAttribute('aria-busy') || ![...buildSelection.values()].some(row => !row.state || row.state === 'error');
+  $('clear-selected-builds').disabled = ![...buildSelection.values()].some(row => ['error','built'].includes(row.state));
+}
+$('build-selected').addEventListener('click', (event) => workflowAction(event.currentTarget, async () => {
+  const ids = [...buildSelection.values()].filter(row => !row.state || row.state === 'error').map(row => row.rule_id);
+  const result = await api('/api/workflow/build', { rule_ids: ids });
+  buildSelection.clear();
+  paintBuildSelection();
+  notify(result.queued ? `已安排 ${result.queued} 条规则解析` : '所选规则已在解析列表中');
+  await workflowPage(true);
+}));
+$('clear-selected-builds').addEventListener('click', () => {
+  const selected = [...buildSelection.values()].filter(row => ['error','built'].includes(row.state));
+  confirmAction($('workflow-feedback'), `删除 ${selected.length} 项已结束的解析任务？`, async () => {
+    const result = await Promise.allSettled(selected.map(row => api('/api/workflow/build', { id: row.id }, 'DELETE')));
+    result.forEach((item, index) => { if (item.status === 'fulfilled') buildSelection.delete(selected[index].rule_id); });
+    const done = result.filter(item => item.status === 'fulfilled').length;
+    notify(`已清理 ${done} 项` + (done < selected.length ? `，${selected.length - done} 项需重试` : ''), done < selected.length ? 'error' : 'info');
+    await workflowPage(true);
+  });
+});
+
 async function workflowPage(force = false) {
   clearTimeout(buildPoll);
   const ticket = ++workflowRequest;
   const target = $('workflow-data');
-  const loading = lastBuildRows ? undefined : setTimeout(() => stateView(target, 'loading'), 125);
+  const loading = lastBuildRows ? undefined : setTimeout(() => workbenchLoading(target), 125);
   try {
     const state = $('build-state').value;
-    const [rows, imports] = await Promise.all([api('/api/workflow'), state === 'import_error' ? api('/api/workflow/imports') : null]);
+    const filter = $('build-filter').value.trim().toLowerCase();
+    target.setAttribute('aria-busy', 'true');
+    const query = pageQuery('workflow-data', {q: filter, state});
+    const result = await api('/api/workflow?' + query);
+    const rows = result.items;
     if (ticket !== workflowRequest || page !== 'workflow') return;
     target.setAttribute('aria-busy', 'false');
-    const fingerprint = JSON.stringify([state, rows, imports]);
-    $('build-all').disabled = !rows.length;
+    const fingerprint = JSON.stringify([state, filter, result]);
+    const total = Object.values(result.counts).reduce((sum, count) => sum + count, 0);
+    $('build-all').disabled = !total;
+    if (state !== 'import_error') for (const row of rows) {
+      const selection = buildSelection.get(row.rule_id);
+      if (selection && (selection.id !== row.id || selection.state !== row.state)) buildSelection.delete(row.rule_id);
+    }
+    paintBuildSelection();
     if (fingerprint !== lastBuildRows || force) {
       lastBuildRows = fingerprint;
-      const counts = { not_built: 0, queued: 0, running: 0, built: 0, error: 0 };
-      for (const row of rows) counts[row.state ?? 'not_built'] += 1;
-      $('workflow-counts').replaceChildren(...(rows.length ? [
-        element('span', `全部 ${rows.length}`),
-        ...Object.entries(counts).map(([key, count]) => element('span', `${buildStates[key]} ${count}`)),
+      $('workflow-counts').replaceChildren(...(total ? [
+        element('span', `全部 ${total}`),
+        ...Object.entries(result.counts).map(([key, count]) => element('span', `${buildStates[key]} ${count}`)),
       ] : []));
       if (state === 'import_error') {
-        table(target, ['行号', '规则', '错误码', '原因'], (imports?.report.errors ?? []).map((issue) => [
-          issue.line, issue.rule_id ?? '—', issue.code, issue.message,
-        ]), { title: '最近导入无异常' });
-      } else table(target, ['规则', '版本', '状态', '任务', '操作'], rows.filter((row) => !state || (row.state ?? 'not_built') === state).map((row) => {
+        table(target, ['行号', '规则', '原因'], rows.map(issue => [issue.line, issue.rule_id ?? '—', issue.message]), { title: '没有匹配的导入问题' });
+      } else table(target, ['选择', '规则', '状态', '运行链路', '操作'], rows.map((row) => {
+        const selection = element('input');
+        selection.type = 'checkbox';
+        selection.checked = buildSelection.has(row.rule_id);
+        selection.disabled = ![undefined, null, 'error', 'built'].includes(row.state);
+        selection.setAttribute('aria-label', '选择 ' + row.title);
+        selection.addEventListener('change', () => {
+          if (selection.checked) buildSelection.set(row.rule_id, row);
+          else buildSelection.delete(row.rule_id);
+          paintBuildSelection();
+        });
         const actions = element('div', '', 'actions');
-        actions.append(button('查看原文', () => workflowSource(row)));
-        if (!row.state || row.state === 'error') actions.append(button(row.state === 'error' ? '重试' : '构建', (event) => queueRules(event.currentTarget, row.rule_id)));
-        if (row.state === 'built') actions.append(button('纳入候选', event => stageCandidate(event.currentTarget, 'build', row), 'button small'));
+        if (!row.state || row.state === 'error') actions.append(button(row.state === 'error' ? '重新解析' : '开始解析', (event) => queueRules(event.currentTarget, row.rule_id)));
+        if (row.state === 'built') actions.append(button('提交到待发布', event => stageCandidate(event.currentTarget, 'build', row), 'button small'));
+        actions.append(button('编辑规则', () => workflowSource(row), 'text-link'));
+        if (row.id && row.state !== 'running') actions.append(button(row.state === 'queued' ? '取消排队' : '删除任务', () => confirmAction(actions, '删除这条解析任务？', async () => {
+          await api('/api/workflow/build', { id: row.id }, 'DELETE');
+          notify('解析任务已删除'); await workflowPage(true);
+        }), 'text-link'));
         const stateCell = element('div', row.resumed && ['queued', 'running'].includes(row.state) ? '恢复中' : buildStates[row.state ?? 'not_built']);
-        if (row.error_code) stateCell.append(element('div', `${row.error_code} · ${row.error_message}`));
+        if (row.error_message) stateCell.append(element('div', row.error_message, 'muted'));
+        if (row.state === 'built' && row.result?.summary) {
+          const parsed = row.result.summary;
+          const dimensions = [parsedCheckNames[parsed.structured_check], parsed.has_steps && '分步核验',
+            parsed.guidance_count && `已提取 ${parsed.guidance_count} 项核验要点`, parsed.has_visual_model && '已准备视觉核验'].filter(Boolean);
+          if (dimensions.length) stateCell.append(element('small', dimensions.join(' · '), 'muted build-dimensions'));
+        } else if (row.result?.summary_unavailable) stateCell.append(element('small','解析详情暂时无法读取', 'muted'));
         const attempts = element('div', '', 'actions');
-        if (row.id) attempts.append(button(short(row.id), () => traceDetail(row.id)));
+        if (row.id) attempts.append(button('查看链路', () => traceDetail(row.id), 'text-link'));
         if (row.retry_of) attempts.append(button('上次失败', () => traceDetail(row.retry_of)));
-        return [`${row.rule_id} · ${row.title}`, row.version, stateCell, attempts.childNodes.length ? attempts : '—', actions];
-      }), { title: rows.length ? '此状态下没有任务' : '尚未导入规则' });
+        return [selection, ruleVersionLabel(row.rule_id,row.version) + ' · ' + row.title, stateCell, attempts.childNodes.length ? attempts : '—', actions];
+      }), { title: total ? '当前筛选下没有解析任务' : '尚未导入规则' });
+      pageControls(target, result, () => workflowPage(true));
     }
-    if (rows.some((row) => row.state === 'running' || row.state === 'queued')) buildPoll = setTimeout(workflowPage, 1000);
+    if (!document.hidden && result.active) buildPoll = setTimeout(workflowPage, 1500);
   } catch (error) {
     if (ticket !== workflowRequest) return;
     lastBuildRows = '';
     $('workflow-counts').replaceChildren();
     $('build-all').disabled = true;
     errorView(target, error, { retry: workflowPage });
-  } finally { clearTimeout(loading); }
+  } finally { clearTimeout(loading); if (ticket === workflowRequest) target.setAttribute('aria-busy','false'); }
 }
 let importActive = false;
 function importRules(control, files, directory = false) {
@@ -1052,13 +2262,6 @@ installFileDrop($('rule-drop'), (files, directory) => importRules($('import-fold
   (error) => errorView($('workflow-feedback'), error, { compact: true }), { folders: true });
 $('build-all').addEventListener('click', (event) => void queueRules(event.currentTarget));
 $('build-state').addEventListener('change', () => void workflowPage(true));
-$('export-predictions').addEventListener('click', (event) => void workflowAction(event.currentTarget, async () => {
-  const blob = await api('/api/predictions/export', undefined, 'GET', 'blob');
-  const url = URL.createObjectURL(blob);
-  const link = element('a');
-  link.href = url; link.download = 'o2-predictions.jsonl'; link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}));
 
 function showSession() { $('session').hidden = !sessionId || !inOperations(); set('session', sessionId ? `会话 ${sessionId}` : ''); }
 $('new-session').addEventListener('click', () => {
@@ -1077,7 +2280,7 @@ $('analysis').addEventListener('submit', async (event) => {
   finally { busy($('send'), false); $('new-session').disabled = false; }
 });
 
-const settingsForm = $('env-settings');
+const settingsForm = $('service-settings');
 const settingInputs = [...settingsForm.querySelectorAll('input[name]')];
 const modelPickers = [...settingsForm.querySelectorAll('select[data-model]')];
 const modelRegion = $('model-region');
@@ -1107,7 +2310,7 @@ function updateSettingsControls() {
 }
 
 function settingsEdited() {
-  settingsMessage(updateSettingsControls() ? '有未保存的更改。' : savedSettings?.postgresRestartRequired ? '数据库连接参数将在下次启动时生效。' : '');
+  settingsMessage(updateSettingsControls() ? '有未保存的更改。' : savedSettings?.postgresRestartRequired ? '数据库配置已保存，重启服务后生效。' : '');
 }
 
 function syncRegion() {
@@ -1152,7 +2355,7 @@ function showSavedSettings(result, message) {
     const configured = result.configured[key];
     indicator(id, configured ? '已保存' : '待配置', configured ? 'ok' : 'warn');
   }
-  settingsMessage(message || (result.postgresRestartRequired ? '数据库连接参数将在下次启动时生效。' : ''));
+  settingsMessage(message || (result.postgresRestartRequired ? '数据库配置已保存，重启服务后生效。' : ''));
 }
 
 async function settingsPage(reload = false) {
@@ -1160,7 +2363,7 @@ async function settingsPage(reload = false) {
   readingSettings = true;
   updateSettingsControls();
   busy($('reload-settings'), true);
-  const loading = setTimeout(() => stateView($('settings-load'), 'loading', { title: '正在读取配置', compact: true }), 125);
+  const loading = setTimeout(() => stateView($('settings-load'), 'loading', { title: '加载配置', compact: true }), 125);
   try { showSavedSettings(await api('/api/settings')); }
   catch (error) {
     errorView($('settings-load'), error, { retry: () => settingsPage(true), compact: true });
@@ -1189,8 +2392,25 @@ for (const tab of settingsTabs) {
 }
 
 $('reload-settings').addEventListener('click', () => {
-  if (Object.keys(settingsChanges()).length && !window.confirm('放弃未保存的更改并重读文件？')) return;
-  void settingsPage(true);
+  const target = $('settings-reload-confirm');
+  if (Object.keys(settingsChanges()).length) {
+    confirmAction(target, '放弃未保存的修改并重新加载？', async () => { await settingsPage(true); target.replaceChildren(); });
+  } else void settingsPage(true);
+});
+for (const control of settingsForm.querySelectorAll('[data-test-service]')) control.addEventListener('click', async () => {
+  const service = control.dataset.testService;
+  const status = $(service + '-test-status');
+  busy(control, true);
+  status.textContent = '正在测试已生效的配置…';
+  status.removeAttribute('data-tone');
+  try {
+    const detail = await api('/api/settings/test', { service });
+    status.textContent = detail.message;
+    status.dataset.tone = detail.ok ? 'ok' : 'error';
+  } catch (error) {
+    status.textContent = error.message;
+    status.dataset.tone = 'error';
+  } finally { busy(control, false); }
 });
 settingsForm.addEventListener('input', (event) => {
   if (['OPENAI_BASE_URL', 'DASHSCOPE_BASE_URL'].includes(event.target.name)) syncRegion();
@@ -1213,7 +2433,7 @@ settingsForm.addEventListener('submit', async (event) => {
   settingsMessage('正在保存…');
   try {
     const result = await api('/api/settings', { revision: savedSettings.revision, values }, 'PATCH');
-    const message = result.postgresRestartRequired ? '已保存，数据库连接参数将在重启后生效。' : '已保存到 .env。';
+    const message = result.postgresRestartRequired ? '数据库配置已保存，重启服务后生效。' : '配置已生效。';
     showSavedSettings(result, message);
     notify(message);
     await services();
@@ -1231,38 +2451,60 @@ function profilePage() {
   const query = new URLSearchParams(location.hash.split('?')[1]);
   const requested = location.hash === '#settings' ? 'settings' : query.get('tab');
   const selected = requested === 'settings' && operator ? 'settings' : requested === 'security' ? 'security' : requested === 'info' ? 'info' : 'activity';
-  for (const [tab, content] of [['activity','profile-activity'], ['info', 'profile-info'], ['security', 'profile-security'], ['settings', 'env-settings']]) {
+  for (const [tab, content] of [['activity','profile-activity'], ['info', 'profile-info'], ['security', 'profile-security'], ['settings', 'service-settings']]) {
     $(content).hidden = tab !== selected;
     const link = $(`profile-${tab}-tab`);
     if (tab === selected) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   if (selected === 'security' && query.get('focus') === 'email') $('profile-recovery-detail').open = true;
-  if (selected === 'activity') return profileWork({operator, panel, runDetail, button, time});
+  if (selected === 'activity') {
+    if (!operator) renderEmployeeTemplates();
+    return profileWork({operator, panel, runDetail, button, time, renderStats: renderEmployeeStats});
+  }
   if (selected === 'settings') return settingsPage();
 }
-const handlers = { supplier: supplierPage, overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage,
+const handlers = { supplier: supplierPage, overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage, settings: renderEmployeeSettings,
   'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
 const mobile = matchMedia('(max-width: 760px)');
 function menuState(open) {
   if (mobile.matches) {
-    document.body.classList.toggle('nav-mobile-open', open); $('nav-scrim').hidden = false; $('navigation').inert = !open;
+    document.body.classList.toggle('nav-mobile-open', open);
+    $('nav-scrim').hidden = false;
+    $('navigation').inert = !open;
+    if (!operator) $('view-' + page).inert = open;
   } else {
-    document.body.classList.toggle('nav-collapsed', !open); $('nav-scrim').hidden = true; $('navigation').inert = false;
+    document.body.classList.toggle('nav-collapsed', !open);
+    $('view-' + page).inert = false;
+    $('nav-scrim').hidden = true;
+    $('navigation').inert = false;
   }
   $('menu').setAttribute('aria-expanded', String(open));
 }
-$('menu').addEventListener('click', () => menuState($('menu').getAttribute('aria-expanded') !== 'true'));
-$('nav-scrim').addEventListener('click', () => { menuState(false); $('menu').focus(); });
-document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && mobile.matches && document.body.classList.contains('nav-mobile-open')) { menuState(false); $('menu').focus(); } });
-mobile.addEventListener('change', () => { document.body.classList.remove('nav-mobile-open'); menuState(!mobile.matches); });
+$('menu').addEventListener('click', () => {
+  const open = $('menu').getAttribute('aria-expanded') !== 'true';
+  if (!mobile.matches && !operator) employeeSidebarOpen = open;
+  menuState(open);
+  if (open && mobile.matches) $('navigation').querySelector('nav:not([hidden]) a')?.focus();
+});
+const closeNavigation = () => { menuState(false); $('menu').focus({ preventScroll: true }); };
+$('nav-scrim').addEventListener('click', closeNavigation);
+$('view-chat').addEventListener('employee-close-navigation', closeNavigation);
+document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.key !== 'Escape' || !mobile.matches || !document.body.classList.contains('nav-mobile-open')) return;
+  if (document.querySelector('dialog[open], :popover-open')) return;
+  closeNavigation();
+});
+mobile.addEventListener('change', () => {
+  document.body.classList.remove('nav-mobile-open');
+  menuState(!mobile.matches && (operator || employeeSidebarOpen));
+});
 for (const link of document.querySelectorAll('.sidebar nav a')) {
   link.setAttribute('aria-label', link.textContent.trim());
   link.title = link.textContent.trim();
   link.addEventListener('click', (event) => {
     if (!mobile.matches || link.hash !== location.hash || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    menuState(false);
-    $('menu').focus();
+    closeNavigation();
   });
 }
 for (const group of document.querySelectorAll('[data-nav-group]')) {
@@ -1276,54 +2518,57 @@ function debounce(callback) {
   let queued;
   return () => { clearTimeout(queued); queued = setTimeout(callback, 170); };
 }
-for (const [id, callback] of [['log-filter', logs], ['trace-filter', filterTraces], ['history-filter', history], ['rule-filter', rulesPage], ['employee-filter', employees]]) {
+for (const [id, callback] of [['log-filter', logs], ['trace-filter', filterTraces], ['history-filter', history], ['history-employee', history], ['history-rule', history], ['rule-filter', rulesPage], ['employee-filter', employees], ['build-filter', () => workflowPage(true)]]) {
   $(id).addEventListener('input', debounce(callback));
 }
 for (const control of traceStateButtons) control.addEventListener('click', () => setTraceState(control.dataset.traceState));
-for (const [id, callback] of [['log-level', logs], ['trace-kind', filterTraces], ['trace-order', () => renderTraceList()], ['history-state', history], ['range', overview]]) $(id).addEventListener('change', callback);
+for (const [id, callback] of [['log-level', () => logs()], ['trace-kind', filterTraces], ['trace-order', filterTraces], ['history-state', history], ['range', overview]]) $(id).addEventListener('change', callback);
 async function refresh() {
   const connected = !inOperations() || await services();
   if (page === 'traces') await traces(true);
   else await handlers[page]();
   return connected;
 }
-$('refresh').addEventListener('click', async () => {
-  busy($('refresh'), true);
-  try { if (await refresh()) notify('Agent 状态已刷新'); else notify('Agent 连接中断', 'error'); }
-  catch (error) { notify(error.message, 'error'); }
-  finally { busy($('refresh'), false); }
-});
 function navigate(event) {
   if (document.body.classList.contains('locked')) return;
   const [route, query] = location.hash.slice(1).split('?');
-  const requested = route === 'memory' ? 'rules' : route;
+  const requested = route === 'memory' || operator && route === 'analysis' ? 'rules' : route;
   const params = new URLSearchParams(query);
   const previousPage = page;
   const previousArea = area;
   const focus = document.activeElement;
-  const wantsSettings = requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings';
-  const wantsOperations = (operator && !requested) || (operationsPages.has(requested) && (route !== 'memory' || operator)) || wantsSettings || params.get('area') === 'operations';
-  page = requested === 'settings' ? 'profile' : !requested ? operator ? 'overview' : 'chat' : views.has(requested) ? requested : 'not-found';
-  if (!operator && wantsOperations) {
+  const wantsSettings = operator && (requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings');
+  const wantsOperations = (operator && !requested) || (operationsPages.has(requested) && (requested !== 'rules' || operator)) || wantsSettings || params.get('area') === 'operations';
+  page = requested === 'settings' && operator ? 'profile' : !requested ? operator ? 'overview' : 'chat' : views.has(requested) ? requested : 'not-found';
+  if (!operator && requested === 'profile' && params.get('tab') === 'settings') {
+    page = 'settings';
+    window.history.replaceState(window.history.state, '', '#settings');
+  }
+  if (!operator && (wantsOperations || page === 'analysis')) {
+    const analysis = page === 'analysis';
     page = wantsSettings ? 'profile' : 'chat';
-    window.history.replaceState(window.history.state, '', '#' + page);
+    window.history.replaceState(window.history.state, '', '#' + page + (analysis ? '?mode=rule' : ''));
   }
   if (operator && ['chat','supplier'].includes(page)) page = 'audit';
   if (previousPage === 'chat' && page !== 'chat') chat.leave();
   document.body.dataset.page = page;
-  if (page !== 'profile' || wantsSettings) area = operator && wantsOperations ? 'operations' : 'agent';
-  document.body.dataset.area = area;
-  for (const group of document.querySelectorAll('[data-view-area]')) group.hidden = group.dataset.viewArea !== area;
-  for (const link of $('area-switch').querySelectorAll('[data-switch]')) {
-    if (link.dataset.switch === area) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
+  $('workspace-role').textContent = operator ? '管理端' : '';
+  set('employee-page-title', employeePages[page] || '工作台');
+  $('chat-rail').hidden = operator || page !== 'chat';
+  $('employee-recent').hidden = operator || page === 'chat';
+  if (previousPage !== page) {
+    for (const id of ['employee-inbox', 'employee-account']) {
+      if ($(id).matches(':popover-open')) $(id).hidePopover();
+    }
   }
+  area = operator ? 'operations' : 'agent';
+  document.body.dataset.area = area;
   $('preflight').hidden = !inOperations();
   $('overall-status').hidden = !inOperations();
-  $('refresh').hidden = !inOperations();
   if (previousArea !== area && page === 'audit' && lastAuditRun) renderRun($('audit-result'), lastAuditRun);
   closeDrawer();
   if (viewer.open) viewer.close();
+  if (event && feedbackDrawer.open) feedbackDrawer.close();
   if (page !== 'releases' && $('release-confirm').open) $('release-confirm').close('cancel');
   if (previousPage === 'traces' && page !== 'traces') {
     clearTimeout(tracePoll);
@@ -1333,57 +2578,248 @@ function navigate(event) {
   for (const view of views) $('view-' + view).hidden = view !== page;
   for (const link of document.querySelectorAll('.sidebar nav a')) {
     const group = link.closest('details');
-    if ((link.hash.split('?')[0] === '#' + page || page === 'rules' && link.hash === '#memory') && !group.hidden) {
+    const active = link.hash.split('?')[0] === '#' + page && (page !== 'profile' || wantsSettings) || page === 'rules' && link.hash === '#memory';
+    if (active && !group?.hidden && !link.closest('nav').hidden) {
       link.setAttribute('aria-current', 'page');
-      if (event && (previousPage !== page || previousArea !== area)) group.open = true;
+      if (group && event && (previousPage !== page || previousArea !== area)) group.open = true;
     }
     else link.removeAttribute('aria-current');
   }
-  if (page === 'profile') $('profile-link').setAttribute('aria-current', 'page');
-  else $('profile-link').removeAttribute('aria-current');
-  if (mobile.matches) menuState(false);
+  for (const id of ['profile-link']) {
+    if (page === 'profile') $(id).setAttribute('aria-current', 'page');
+    else $(id).removeAttribute('aria-current');
+  }
+  if (mobile.matches) {
+    $('view-' + previousPage).inert = false;
+    menuState(false);
+  }
   if (previousPage !== 'traces' || page !== 'traces' || mobile.matches) window.scrollTo(0, 0);
   if (event && (previousPage !== page || previousArea !== area) && !drawerPanel.open && (mobile.matches || !focus?.matches('[aria-current=page]'))) {
-    const heading = $('view-' + page).querySelector('h1');
+    const heading = [...$('view-' + page).querySelectorAll('h1')].find(node => node.getClientRects().length);
     if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
   }
+  if (operator && page === 'rules') {
+    if (params.has('draft')) { ruleTab = 'draft'; operatorRuleSelection = params.get('draft'); }
+    else if (params.get('tab') === 'feedback') {
+      ruleTab = 'feedback'; operatorRuleSelection = params.get('feedback') || undefined;
+      if (params.has('state')) $('operator-feedback-state').value = params.get('state');
+    } else if (['published','draft','deleted'].includes(params.get('tab'))) ruleTab = params.get('tab');
+  }
+  if (operator && page === 'workflow' && params.has('rule')) $('build-filter').value = params.get('rule');
+  if (previousPage === 'logs' && page !== 'logs') { ++logsRead; clearTimeout(logsTimer); }
+  if (operator && page === 'logs' && previousPage !== page) $('log-filter').value = '';
+  if (operator && page === 'history') {
+    if (params.has('employee')) $('history-employee').value = params.get('employee');
+    else if (previousPage !== page) $('history-employee').value = '';
+    if (params.has('state')) $('history-state').value = params.get('state');
+    else if (previousPage !== page) $('history-state').value = '';
+  }
+  if (operator && page === 'traces' && params.get('state') === 'error') setTraceState('error');
   void Promise.resolve(page === 'traces' ? traces(previousPage !== 'traces') : handlers[page]()).catch((error) => {
     if (page === 'audit') set('audit-status', error.message);
   });
+  if (page === 'history' && /^[0-9a-f-]{36}$/i.test(params.get('run') || '')) void runDetail(params.get('run'));
   if (inOperations() && (previousArea !== area || !event)) void services();
 }
-let routeTransition;
-window.addEventListener('hashchange', (event) => {
-  routeTransition?.skipTransition();
-  const target = location.hash.slice(1).split('?')[0];
-  if (!operator && page !== target && (page === 'chat' || target === 'chat') && !document.body.classList.contains('locked')) {
-    const destination = location.href;
-    const transition = transitionView(() => {
-      if (location.href === destination) navigate(event);
-    });
-    routeTransition = transition;
-    transition?.finished.finally(() => { if (routeTransition === transition) routeTransition = undefined; });
-  } else navigate(event);
+function installEmployeeTheme() {
+  const controls = [...document.querySelectorAll('[data-focus-theme]')];
+  const choices = [...document.querySelectorAll('[data-employee-theme-choice]')];
+  const root = document.documentElement;
+  const authControl = controls[0];
+  const focusKey = adminPortal ? 'o2-admin-focus' : 'o2-employee-focus';
+  authControl.hidden = false;
+  let dark = localStorage.getItem(focusKey) === 'dark';
+  const reveal = createThemeTransition();
+  function paint() {
+    root.dataset.employeeTheme = dark ? 'dark' : 'light';
+    drawTrend();
+    for (const choice of choices) choice.setAttribute('aria-pressed', String(choice.dataset.employeeThemeChoice === root.dataset.employeeTheme));
+    for (const control of controls) {
+      control.replaceChildren(element('i', dark ? '☾' : '☼', 'focus-theme-icon'),
+        element('span', dark ? '暗夜护眼' : '浅色专注'));
+      control.firstChild.setAttribute('aria-hidden', 'true');
+      control.setAttribute('aria-label', dark ? '切到浅色专注' : '切到暗夜护眼');
+      control.title = control.getAttribute('aria-label');
+    }
+  }
+  for (const control of controls) control.addEventListener('click', () => {
+    dark = !dark;
+    localStorage.setItem(focusKey, dark ? 'dark' : 'light');
+    reveal(control, paint);
+  });
+  for (const choice of choices) choice.addEventListener('click', () => {
+    const next = choice.dataset.employeeThemeChoice === 'dark';
+    if (dark === next) return;
+    dark = next;
+    localStorage.setItem(focusKey, dark ? 'dark' : 'light');
+    reveal(choice, paint);
+  });
+  paint();
+}
+
+const feedbackDrawer = $('employee-rule-feedback');
+function showRuleFeedback({ rule_id, rule_version, artifact_version }) {
+  const form = element('form', '', 'form-stack');
+  const input = element('textarea');
+  input.id = 'employee-feedback-note';
+  input.rows = 4;
+  input.required = true;
+  input.maxLength = 1200;
+  input.placeholder = '描述这条规则在实际审单中哪条要求不够清楚，或遇到了什么商品情况…';
+  const label = element('label', ruleVersionLabel(rule_id, rule_version));
+  label.htmlFor = input.id;
+  const save = element('button', '提交反馈', 'button primary');
+  save.type = 'submit';
+  const message = element('p', '', 'response');
+  message.setAttribute('role', 'alert');
+  let lastInput, requestId;
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const note = input.value.trim();
+    if (!note || save.disabled) return;
+    if (note !== lastInput) requestId = crypto.randomUUID();
+    lastInput = note;
+    message.textContent = '';
+    busy(save, true);
+    input.readOnly = true;
+    try {
+      await api('/api/rule-feedback', { id: requestId, rule_id, rule_version, artifact_version, note });
+      const confirm = () => notify('反馈已提交');
+      if (feedbackDrawer.open && form.isConnected) {
+        feedbackDrawer.addEventListener('close', confirm, { once: true });
+        dismissDialog(feedbackDrawer, 'drawer-out');
+      } else confirm();
+    } catch (error) {
+      message.textContent = error.status === 404 ? '找不到这版规则，请返回规则库再试。' : '反馈未提交，请重试。';
+      input.readOnly = false;
+      busy(save, false);
+    }
+  });
+  form.append(label, input, save, message);
+  $('employee-feedback-body').replaceChildren(form);
+  if (!feedbackDrawer.open) feedbackDrawer.showModal();
+}
+function closeRuleFeedback(event) {
+  event.preventDefault();
+  dismissDialog(feedbackDrawer, 'drawer-out');
+}
+feedbackDrawer.addEventListener('cancel', closeRuleFeedback);
+feedbackDrawer.querySelector('form[method=dialog]').addEventListener('submit', closeRuleFeedback);
+$('employee-account').addEventListener('click', event => {
+  if (event.target.closest('a')) $('employee-account').hidePopover();
 });
+
+let inboxItems = [];
+let inboxBusy = false;
+let inboxLoaded = false;
+function inboxRead() {
+  try { return new Set(JSON.parse(localStorage.getItem('o2-inbox:' + employeeScope) || '[]')); }
+  catch { return new Set(); }
+}
+function paintInbox() {
+  const read = inboxRead();
+  const unread = inboxItems.filter(item => !read.has(item.key)).length;
+  $('employee-inbox-dot').hidden = !unread || !employeePreferences().dot;
+  $('employee-inbox-toggle').setAttribute('aria-label', unread ? '待办通知，' + unread + ' 条未读' : '待办通知');
+  $('employee-inbox-read').disabled = !unread;
+  const list = $('employee-inbox-list');
+  if (!inboxItems.length) {
+    list.replaceChildren(element('p', inboxLoaded ? '今天没有新的待办' : '正在读取待办', 'muted'));
+    return;
+  }
+  list.replaceChildren(...inboxItems.map(item => {
+    const link = element('a', '', 'employee-notice');
+    link.href = item.href;
+    link.toggleAttribute('data-unread', !read.has(item.key));
+    link.append(element('strong', item.title), element('span', item.detail), element('time', time(item.at)));
+    link.addEventListener('click', () => {
+      markInboxRead([item.key]);
+      $('employee-inbox').hidePopover();
+    });
+    return link;
+  }));
+}
+function markInboxRead(keys) {
+  const read = inboxRead();
+  keys.forEach(key => read.add(key));
+  localStorage.setItem('o2-inbox:' + employeeScope, JSON.stringify([...read].slice(-150)));
+  paintInbox();
+}
+async function loadEmployeeNotices() {
+  if (document.hidden || inboxBusy) return;
+  inboxBusy = true;
+  try {
+    const [cases, runs, updates] = await Promise.allSettled([api('/api/chat/supplier'), api('/api/runs?mine=1&state=completed'), api('/api/rule-updates')]);
+    if (cases.status === 'rejected' && runs.status === 'rejected') {
+      $('employee-inbox-list').replaceChildren(button('重试读取待办', loadEmployeeNotices, 'button small'));
+      return;
+    }
+    const since = Date.now() - 7 * 86400000;
+    inboxItems = [
+      ...(updates.value || []).map(row => ({ key: 'rule:' + row.id, title: '规则已更新', detail: '', at: row.at, href: '#rules' })),
+      ...(cases.value || []).filter(row => row.state === 'review').map(row => ({
+        key: 'receipt:' + row.id + ':' + row.updated_at, title: '待核验新照片',
+        detail: row.brief?.note || '供应商补拍', at: row.updated_at, href: '#supplier?id=' + encodeURIComponent(row.id),
+      })),
+      ...(runs.value || []).filter(row => row.state === 'completed' && Date.parse(row.created_at) >= since).map(row => ({
+        key: 'audit:' + row.run_id, title: '已完成初审', detail: ruleVersionLabel(row.rule_id, row.rule_version),
+        at: row.created_at, href: '#history?' + qs({ run: row.run_id }),
+      })),
+    ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 24);
+    inboxLoaded = true;
+    paintInbox();
+  } finally { inboxBusy = false; }
+}
+function startEmployeeNotices() {
+  $('employee-inbox-read').addEventListener('click', () => markInboxRead(inboxItems.map(item => item.key)));
+  $('employee-inbox').addEventListener('toggle', event => { if (event.newState === 'open') void loadEmployeeNotices(); });
+  window.addEventListener('focus', loadEmployeeNotices);
+  setInterval(loadEmployeeNotices, 45000);
+  void loadEmployeeNotices();
+}
+$('employee-new-audit').addEventListener('click', () => {
+  if (page === 'chat') void chat.newChat();
+  else location.hash = '#chat?new=1';
+});
+
+window.addEventListener('hashchange', navigate);
 if (location.pathname === '/' && !location.hash) {
   location.replace('/product' + location.search);
 } else {
   installMotion();
-  installThemes(drawTrend);
+  installEmployeeTheme();
   stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
   updateSettingsControls();
   menuState(!mobile.matches);
   installAccount((user, scope) => {
     operator = user.role === 'operator';
     document.body.dataset.role = user.role;
-    $('employee-chat-nav').hidden = operator;
-    $('employee-supplier-nav').hidden = operator;
-    $('employee-memory-nav').hidden = operator;
-    if (!operator) $('employee-chat-nav').closest('.nav-items').querySelector('a[href="#analysis"]').hidden = true;
+    $('operator-navigation').hidden = !operator;
+    document.querySelectorAll('[data-employee]').forEach(control => { control.hidden = operator; });
+    employeeScope = scope ?? user.username;
+    $('employee-audit-materials').append($('task-detail'));
+    if (!operator) {
+      $('workspace-role').hidden = true;
+      const profileAside = $('operator-profile-sidebar');
+      $('employee-profile-header').append($('profile-avatar').closest('.profile-identity'), $('profile-tabs'));
+      profileAside.hidden = true;
+      set('audit-pick-title', '商品清单');
+      set('audit-result-heading', '审单进度与结论');
+      set('rules-title', '合规规则库');
+      startEmployeeNotices();
+      if (location.hash && !location.hash.startsWith('#chat')) {
+        void api('/api/chat').then(renderRecentSessions).catch(() => {
+          $('employee-recent-list').replaceChildren(element('p', '暂时无法读取会话', 'muted'));
+        });
+      }
+    } else {
+      set('rules-title', '规则管理');
+      set('rules-intro', '日常改规则从这里开始。保存草稿后，提交到待发布列表测试。');
+      installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
+    }
     const brand = document.querySelector('.topbar .brand');
     brand.href = operator ? '#overview' : '#chat';
-    if (operator) brand.lastElementChild.textContent = 'O2 运营工作台';
-    $('area-switch').hidden = !operator;
+    brand.lastElementChild.textContent = operator ? 'O2 运营工作台' : 'O2 审单工作台';
     for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
     sessionKey = `analysis-session:${scope ?? `${user.role}:${user.username}`}`;
     const legacyAdmin = operator && scope === user.username;
@@ -1394,3 +2830,8 @@ if (location.pathname === '/' && !location.hash) {
     setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
   });
 }
+
+// 待联调：通知已读、导入清单与常用指令跨端同步。
+// 待联调：未关联商品及原件的导入接口、后台批次队列。
+// 待联调：POST /api/runs/:id/cancel。
+// 待联调：会话级同类读取授权；单件审单后台接管与按阶段推送。

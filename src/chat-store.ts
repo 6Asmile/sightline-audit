@@ -7,7 +7,7 @@ import type { ChatRole } from './models.ts';
 
 export type ChatMode = 'full' | 'llm' | 'manual' | 'dialogue';
 export type ChatFile = { id: string; name: string; media_type: string; size: number };
-export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string };
+export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string; cancelled?: true };
 export type ChatApproval = { id: string; tool: string; detail: string };
 export type ChatSession = {
   id: string; title: string; mode: ChatMode; model: ChatRole; fork_id: string | null; updated_at: Date;

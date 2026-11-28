@@ -1,21 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { build, currentExecutor, loadArtifacts, type Rule } from './artifacts.ts';
+import { build, currentExecutor, loadArtifacts, ruleIdentifier, type Rule, type RulePolicy } from './artifacts.ts';
 import { AuditError, type Config } from './config.ts';
 import { atomicWrite, jsonl, packagePath, sha256 } from './protocol.ts';
 import type { BuildJob, PgRuns } from './store.ts';
 import type { Telemetry } from './telemetry.ts';
+import type { PageRequest } from './pagination.ts';
 
-const ruleId = /^R0(?:0[1-9]|[1-5][0-9]|60)$/;
 function parseRule(line: string): Rule {
   const rule = JSON.parse(line);
-  if (!rule || typeof rule.rule_id !== 'string' || !ruleId.test(rule.rule_id) ||
-    typeof rule.version !== 'string' || !/^\d+(\.\d+)*$/.test(rule.version) ||
-    typeof rule.title !== 'string' || !rule.title.trim() || typeof rule.rule_text !== 'string' || !rule.rule_text.trim()) {
+  if (!rule || typeof rule.rule_id !== 'string' || !ruleIdentifier.test(rule.rule_id) ||
+    typeof rule.version !== 'string' || rule.version.length > 32 || !/^\d+(\.\d+)*$/.test(rule.version) ||
+    typeof rule.title !== 'string' || !rule.title.trim() || rule.title.length > 100 || typeof rule.rule_text !== 'string' || !rule.rule_text.trim() || rule.rule_text.length > 20000) {
     throw new Error('invalid rule');
   }
   return rule;
+}
+
+function parsedSummary(policy: RulePolicy) {
+  return { guidance_count: policy.guidance?.length ?? 0, structured_check: policy.verification?.kind,
+    has_steps: Boolean(policy.sop), has_visual_model: Boolean(policy.models.vision) };
 }
 
 export class CompetitionWorkflow {
@@ -35,16 +40,46 @@ export class CompetitionWorkflow {
   }
 
   list() { return this.store.competitionStatus(this.workspace); }
+  async page(query: string, state: string, request: PageRequest) {
+    const result = await this.store.competitionPage(this.workspace, query, state, request);
+    for (const row of result.items) {
+      if (row.state !== 'built' || !row.result || row.result.summary) continue;
+      try {
+        const snapshot = loadArtifacts(join(this.cfg.data, 'competition-builds', row.id, 'artifact'));
+        row.result.summary = parsedSummary(snapshot.resolve(row.rule_id, row.version).policy);
+      } catch { row.result.summary_unavailable = true; }
+    }
+    return result;
+  }
+  counts() { return this.store.competitionCounts(this.workspace); }
   lastImport() { return this.store.lastImport(this.workspace); }
 
   async built(id: string) {
-    const row = (await this.list()).find(entry => entry.id === id && entry.state === 'built');
-    if (!row?.result?.digest) throw new AuditError('candidate_missing', '找不到当前已完成的构建产物。');
+    const row = await this.store.readyCompetitionBuild(this.workspace, id);
+    if (!row?.result?.digest) throw new AuditError('candidate_missing', '找不到已完成解析的规则。');
     return { id, title:String(row.title), rule_id:String(row.rule_id), version:String(row.version),
       root:join(this.cfg.data, 'competition-builds', id, 'artifact'), digest:String(row.result.digest) };
   }
 
   async source(id: string) { return (await this.store.competitionRules(this.workspace, id))[0]; }
+
+  async edit(input: Record<string, unknown>) {
+    const { id, version, title, body, expected } = input;
+    if (typeof id !== 'string' || !ruleIdentifier.test(id) || typeof version !== 'string' || version.length > 32 || !/^\d+(\.\d+)*$/.test(version)
+      || typeof title !== 'string' || !title.trim() || title.length > 100 || typeof body !== 'string' || !body.trim() || body.length > 20000)
+      throw new AuditError('bad_request', '请填写版本、标题和规则正文。');
+    const original = await this.source(id);
+    if (!original || expected !== sha256(JSON.stringify(original))) throw new AuditError('revision_conflict', '这条规则已更新，请重新打开。');
+    const next = { ...original, version, title: title.trim(), rule_text: body.trim() };
+    if (!await this.store.editCompetitionRule(this.workspace, original, next)) throw new AuditError('revision_conflict', '这条规则已更新，请重新打开。');
+    return next;
+  }
+
+  async archive(kind: 'rule' | 'build', id: string) {
+    const removed = kind === 'rule' ? await this.store.archiveCompetitionRule(this.workspace, id) : await this.store.archiveBuild(this.workspace, id);
+    if (!removed) throw new AuditError('revision_conflict', '当前无法移除，请刷新任务状态。');
+    return { archived: true };
+  }
 
   async importRules(text?: unknown) {
     if (text !== undefined && typeof text !== 'string') throw new AuditError('bad_request', '请选择 JSONL 规则文件。');
@@ -72,8 +107,21 @@ export class CompetitionWorkflow {
   }
 
   async queue(runtime: Config, id?: unknown) {
-    if (id !== undefined && (typeof id !== 'string' || !ruleId.test(id))) throw new AuditError('bad_request', '规则编号无效。');
-    const rules = await this.store.competitionRules(this.workspace, id);
+    if (id !== undefined && (typeof id !== 'string' || !ruleIdentifier.test(id))) throw new AuditError('bad_request', '规则编号无效。');
+    return this.enqueue(runtime, await this.store.competitionRules(this.workspace, id));
+  }
+
+  async queueSelected(runtime: Config, ids: unknown) {
+    if (!Array.isArray(ids) || !ids.length || ids.length > 300 || ids.some(id => typeof id !== 'string' || !ruleIdentifier.test(id))) {
+      throw new AuditError('bad_request', '请选择要构建的规则。');
+    }
+    const unique = new Set(ids);
+    const rules = (await this.store.competitionRules(this.workspace)).filter(rule => unique.has(rule.rule_id));
+    if (rules.length !== unique.size) throw new AuditError('revision_conflict', '所选规则已变更，请刷新后再试。');
+    return this.enqueue(runtime, rules);
+  }
+
+  private async enqueue(runtime: Config, rules: Rule[]) {
     if (!rules.length) throw new AuditError('build_rules_missing', '请先导入规则。');
     const { general, supplement } = JSON.parse(await readFile(packagePath(runtime, '04_最小对接样例', 'config.json'), 'utf8'));
     const { vision, ocr, ocrTask } = runtime.model;
@@ -112,19 +160,20 @@ export class CompetitionWorkflow {
     const config = join(directory, 'config.json');
     const target = join(directory, 'artifact');
     const detail = { trace_id: job.id, unit_id: job.rule_id };
-    this.telemetry.record({ level: 'info', action: 'build.start', message: '开始构建规则', ...detail });
+    this.telemetry.record({ level: 'info', action: 'build.start', message: '开始解析规则', ...detail });
     let result = null;
     let failure;
     try {
       await Promise.all([atomicWrite(source, jsonl([rule])), atomicWrite(config, JSON.stringify({ general, supplement, model: vision, executor }))]);
       const built = await build({ ...this.cfg, model: { ...this.cfg.model, ocr, ocrTask } }, source, config, target);
-      const { entry } = loadArtifacts(target).resolve(rule.rule_id, rule.version);
-      result = { artifact_version: entry.artifact_version, sha256: entry.sha256, digest: built.digest };
+      const { entry, policy } = loadArtifacts(target).resolve(rule.rule_id, rule.version);
+      result = { artifact_version: entry.artifact_version, sha256: entry.sha256, digest: built.digest,
+        summary: parsedSummary(policy) };
     } catch (error) {
-      failure = error instanceof AuditError ? error : new AuditError('build_failed', '规则产物构建失败。');
+      failure = error instanceof AuditError ? error : new AuditError('build_failed', '规则解析失败，请检查规则内容后重试。');
     }
     await this.store.finishBuild(job.id, result, failure);
-    this.telemetry.record({ level: failure ? 'error' : 'info', action: 'build.finish', message: failure?.message ?? '规则产物构建完成',
+    this.telemetry.record({ level: failure ? 'error' : 'info', action: 'build.finish', message: failure?.message ?? '规则解析完成',
       state: failure ? 'error' : 'completed', code: failure?.code, ...detail });
   }
 }
