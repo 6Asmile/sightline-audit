@@ -28,7 +28,9 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
   const supplied = join(kit, 'reference_predictions.jsonl');
   const references = join(kit, 'references', 'audit_gold.jsonl');
   const ruleFile = packagePath(cfg, '04_最小对接样例', 'rules.jsonl');
-  const settingsFile = packagePath(cfg, '04_最小对接样例', 'config.json');
+  const settingsFile = join(root, 'legacy-config.json');
+  const originalSettings = JSON.parse(await readFile(packagePath(cfg, '04_最小对接样例', 'config.json'), 'utf8'));
+  await atomicWrite(settingsFile, JSON.stringify({...originalSettings,executor:'pi-visual-13'}));
   const artifacts = join(root, 'baseline');
   const tasks = auditInputs(cfg, input).map(([task]) => task);
   const predictions = official<Prediction[]>(cfg, 'rows', [supplied]);
@@ -275,14 +277,14 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
     await step('P-TASK-15', '关闭零调用，插件失败独立记录', async () => {
       const first = await check();
       assert.ok(pluginCalls > 0);
-      assert.equal(first.plugins[0].report.errors.length, 0);
-      assert.ok(first.plugins[1].report.errors.length);
+      assert.equal(first.plugins.find((entry: {id: string}) => entry.id === 'quality').report.errors.length, 0);
+      assert.ok(first.plugins.find((entry: {id: string}) => entry.id === 'evidence').report.errors.length);
       const before = pluginCalls;
       await get('/api/releases/plugins', { id: 'evidence', enabled: false }, 'PATCH');
       report = await check();
       assert.equal(pluginCalls, before);
-      assert.deepEqual(report.plugins[1], { id: 'evidence', enabled: false });
-      assert.equal(report.plugins[0].report.errors.length, 0);
+      assert.deepEqual(report.plugins.find((entry: {id: string}) => entry.id === 'evidence'), { id: 'evidence', enabled: false });
+      assert.equal(report.plugins.find((entry: {id: string}) => entry.id === 'quality').report.errors.length, 0);
       return { unavailablePluginCalls: before, callsAfterDisable: pluginCalls - before, healthyReport: report.id };
     });
     let promoted: any;
@@ -394,6 +396,42 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       const reuse = await fetch(app!.url + '/api/runs', { method: 'POST', headers,
         body: JSON.stringify({ audit_unit_id: unit.audit_unit_id, run_id: promoted.run_id }) });
       assert.equal(reuse.status, 404);
+      const callEmployee = (path: string, method = 'GET', body?: unknown) => fetch(app!.url + path, {
+        method, headers, body:body === undefined ? undefined : JSON.stringify(body),
+      });
+      const preferences = {model:'rule',mode:'manual',dot:true,sound:false};
+      const template = {id:randomUUID(),title:'包装规格复核',prompt:'核对申报规格与包装照片。'};
+      const saved = await callEmployee('/api/preferences','PATCH',{preferences,templates:[template],'favorite-rules':['R060']});
+      assert.equal(saved.status,200);
+      await callEmployee('/api/preferences','PATCH',{migrate:true,preferences:{...preferences,model:'vision'}});
+      const state = await (await callEmployee('/api/preferences')).json();
+      assert.deepEqual(state.preferences,preferences);
+      assert.deepEqual(state.templates,[template]);
+      assert.deepEqual(state['favorite-rules'],['R060']);
+      assert.equal((await callEmployee('/api/inbox/read','POST',{keys:['audit:'+run]})).status,200);
+      const synced = await (await callEmployee('/api/preferences')).json();
+      assert.ok(synced.inbox.includes('audit:'+run));
+      const catalog = await callEmployee('/api/catalog','POST',{rows:[{audit_unit_id:'',sku:'NEW-SKU-01',product_name:'新商品',rule_id:'R060'}]});
+      assert.equal(catalog.status,201);
+      const [product] = await catalog.json();
+      const list = await (await callEmployee('/api/catalog')).json();
+      assert.equal(list[0].id,product.id);
+      assert.equal(list[0].task,null);
+      const batch = await callEmployee('/api/audit-batches','POST',{units:[unit.audit_unit_id,unit.audit_unit_id]});
+      assert.equal(batch.status,202);
+      const batchId = (await batch.json()).id;
+      const refreshed = await wait(async () => (await callEmployee('/api/audit-batches/'+batchId)).json(),
+        job => job.items[0]?.state === 'completed');
+      assert.equal(refreshed.items.length,1);
+      const testedRun = refreshed.items[0].run_id;
+      assert.equal((await callEmployee('/api/runs/'+testedRun+'/cancel','POST',{})).status,409);
+      const expired = randomUUID();
+      await db.query(`INSERT INTO ${schema}.audit_runs (run_id,audit_unit_id,rule_id,rule_version,state,created_at,deadline)
+        VALUES ($1,$2,$3,$4,'running',now()-interval '2 minutes',now()-interval '1 minute')`,
+      [expired,unit.audit_unit_id,unit.rule_id,unit.rule_version]);
+      const expiredRun = await get('/api/runs/'+expired);
+      assert.equal(expiredRun.state,'error');
+      assert.equal(expiredRun.prediction.error_code,'audit_interrupted');
       const feedbackId = randomUUID();
       const origin = (await get('/api/memory?q=R060@3.0'))[0];
       const posted = await fetch(app!.url + '/api/rule-feedback', { method:'POST', headers, body: JSON.stringify({
@@ -456,13 +494,12 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.equal((await get('/api/releases/check', { id: staged.id, scope: 'focused' }, 'POST', 422)).code, 'public_coverage_missing');
       const checked = await get('/api/releases/verify', { id: staged.id, scope: 'focused' }, 'POST', 202);
       assert.equal(checked.method, 'integrity');
+      await wait(() => get('/api/releases'), result => result.job?.id === checked.id && result.job.state === 'done');
       const report = await get('/api/releases/report/' + checked.id + '?page=1&pageSize=20');
-      assert.equal(report.source, 'rule_integrity');
+      assert.equal(report.source, 'rule_validation');
       assert.equal(report.changed_rules, 1);
       assert.equal(report.comparison, undefined);
-      assert.equal((await get('/api/releases/active', { id: staged.id }, 'PATCH', 409)).code, 'integrity_confirmation_required');
-      await get('/api/releases/active', { id: staged.id, confirm_integrity: randomUUID() }, 'PATCH', 409);
-      await get('/api/releases/active', { id: staged.id, confirm_integrity: checked.id }, 'PATCH');
+      await get('/api/releases/active', { id: staged.id }, 'PATCH');
       const live = await get('/api/releases?page=1&pageSize=20');
       assert.equal(live.currentRelease.title, source.title);
       assert.ok(live.currentRelease.since);

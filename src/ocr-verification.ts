@@ -10,9 +10,51 @@ export function sourceText(image: ImageContent, recognized: unknown[], task: Tas
   return textLines(image, recognized).map((line) => ({ ...line, material_id, page_index }));
 }
 
-export function extractLiteralFields(check: Verification, task: Task, lines: Line[]) {
+export function literalFieldValues(lines: Line[], field: string, valid: RegExp, words = 1) {
+  const escaped = field.replace(/[.*+?^$()[\]{}|\\]/g, '\\$&');
+  const label = new RegExp('(?:^|[\\s|；])' + escaped + '(?:\\s*[:：]\\s*|\\s+|$)', 'u');
+  const results: {value: string; line: Line}[] = [];
+  for (const origin of lines) {
+    const text = origin.text.normalize('NFKC').trim();
+    if (/^(?:档案号|运输记录|批次备注)(?:\s|[:：]|$)/.test(text)) continue;
+    const match = label.exec(text);
+    if (!match) continue;
+    const body = text.slice(match.index + match[0].length).trim().split(/\s+(?=[\p{Script=Han}]{1,16}[:：])/u)[0];
+    const parts = body.split(/[\s|；]+/u);
+    const token = parts.slice(0,words).join(' ');
+    const value = valid.test(token) ? token : parts[0];
+    if (valid.test(value)) {
+      results.push({value, line:origin});
+      continue;
+    }
+    if (body) continue;
+    const [left,top,right,bottom] = origin.bbox;
+    const height = bottom-top;
+    const neighbors = lines.filter(line => line !== origin && line.material_id === origin.material_id && line.page_index === origin.page_index)
+      .map(line => ({line, value:line.text.normalize('NFKC').trim()}))
+      .filter(({line,value}) => {
+        if (!valid.test(value)) return false;
+        const [x,y,endX,endY] = line.bbox;
+        const beside = x >= right-.01 && x-right <= Math.max(.08,4*height) && Math.min(bottom,endY)-Math.max(top,y) >= .4*height;
+        const beneath = y >= bottom-.01 && y-bottom <= height && Math.min(right,endX)-Math.max(left,x) >= .3*(right-left);
+        return beside || beneath;
+      });
+    if (neighbors.length === 1) {
+      const [x,y,endX,endY] = neighbors[0].line.bbox;
+      results.push({value:neighbors[0].value,line:{...origin,bbox:[Math.min(left,x),Math.min(top,y),Math.max(right,endX),Math.max(bottom,endY)]}});
+    }
+  }
+  return results;
+}
+
+export function extractLiteralFields(check: Verification, task: Task, lines: Line[], layoutAware = false) {
   const read = (field: string, value: string, line: Line) => ({ ...line, field, state: value ? 'readable' : 'unreadable', value });
   if (check.kind === 'primary_model') {
+    if (layoutAware) {
+      const candidates = literalFieldValues(lines, '主型号', /^[A-Za-z0-9][A-Za-z0-9._/ -]{1,62}$/, 8);
+      if (candidates.length && new Set(candidates.map(item => normalizeModel(item.value))).size === 1)
+        return { readings:[read('primary_model',candidates[0].value,candidates[0].line)] };
+    }
     const matches = lines.flatMap((line) => {
       const match = /^主型号\s*[:：]\s*(.*?)\s*$/.exec(line.text);
       return match ? [read('primary_model', match[1], line)] : [];

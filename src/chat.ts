@@ -12,8 +12,8 @@ import { runAgent } from './runtime.ts';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 type Body = Record<string, unknown>;
-type Pending = ChatApproval & { settle: (allow: boolean) => void };
-type Active = { owner: string; id: string; turn: ChatTurn; abort: AbortController; pending: Map<string, Pending>; done?: Promise<void> };
+type Pending = ChatApproval & { rememberable: boolean; settle: (allow: boolean) => void };
+type Active = { owner: string; id: string; turn: ChatTurn; abort: AbortController; pending: Map<string, Pending>; grants: Set<string>; done?: Promise<void> };
 type UnitSummary = { audit_unit_id: string; rule_id: string; rule_version: string };
 type AuditResult = Prediction & { run_id: string };
 type AuditTools = {
@@ -69,6 +69,10 @@ const unitParameters = { type: 'object', properties: { id: { type: 'string' } },
 export class EmployeeChat {
   private readonly store = new ChatStore();
   file(owner: string, id: string) { return this.store.file(owner, id); }
+  productFile(owner: string, product: string, id: string) { return this.store.productFile(owner,product,id); }
+  uploadProductFiles(owner: string, product: string, files: Parameters<ChatStore['uploadProductFiles']>[2]) {
+    return this.store.uploadProductFiles(owner,product,files);
+  }
   private readonly active = new Map<string, Active>();
   private preparing = 0;
 
@@ -79,7 +83,9 @@ export class EmployeeChat {
   private async permission(run: Active, id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal) {
     const runSignal = signal ? AbortSignal.any([signal, run.abort.signal]) : run.abort.signal;
     if (runSignal.aborted) throw new AuditError('cancelled', '运行已停止。');
-    if (run.turn.mode === 'full' || (run.turn.mode === 'llm' && !external)) return true;
+    const rememberable = !external && run.turn.mode === 'manual';
+    if (run.turn.mode === 'full' || (run.turn.mode === 'llm' && !external) ||
+        (rememberable && run.grants.has(tool))) return true;
     this.step(run, 'approval_wait', tool, undefined, detail);
     return new Promise<boolean>((resolve) => {
       const stop = () => settle(false, true);
@@ -89,7 +95,7 @@ export class EmployeeChat {
         this.step(run, 'approval_decision', tool, allow, detail, cancelled);
         resolve(allow);
       };
-      run.pending.set(id, { id, tool, detail, settle });
+      run.pending.set(id, { id, tool, detail, rememberable, settle });
       runSignal.addEventListener('abort', stop, { once: true });
     });
   }
@@ -113,9 +119,9 @@ export class EmployeeChat {
     };
     const tools = [
       defineTool({
-        name: 'find_audit_rules', label: '查询项目记忆', description: '按关键词、规则编号或编号@版本查询当前生效的项目记忆。传准确编号可读取原文、申报字段和复核动作。空查询给出目录。从员工描述匹配，多个可能时追问。',
+        name: 'find_audit_rules', label: '查询合规规则', description: '按关键词、规则编号或编号@版本查询当前生效的合规规则。传准确编号可读取原文、申报字段和复核动作。空查询给出目录。从员工描述匹配，多个可能时追问。',
         parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
-        execute: async (id, args, signal) => await approve(id,'匹配审核规则',String(args.query),false,signal)
+        execute: async (id, args, signal) => await approve(id, 'find_audit_rules',String(args.query),false,signal)
           ? toolResult(await sources.rules(String(args.query))) : denied(),
       }),
       defineTool({
@@ -131,7 +137,7 @@ export class EmployeeChat {
             const file = files.get(f.id)!;
             return file.name + (f.page ? ' · 第 ' + f.page + ' 页' : file.media_type === 'application/pdf' ? ' · 全部页' : '');
           }).join('、');
-          if (!await approve(id,'审核上传商品',String(args.rule) + '@' + args.version + ' · ' + detail,true,signal)) return denied();
+          if (!await approve(id, 'audit_uploaded_product',String(args.rule) + '@' + args.version + ' · ' + detail,true,signal)) return denied();
           return recordAudit(await sources.uploaded(cfg,run.owner,String(args.rule),String(args.version),String(args.artifact),args.metadata as Body,selected,signal));
         },
       }),
@@ -141,7 +147,7 @@ export class EmployeeChat {
         execute:async(id,args,signal) => {
           const key = args.run_id as string | undefined;
           if (key && !uuid.test(key)) throw new AuditError('bad_request','审核记录编号无效。');
-          if (!await approve(id,'回查审核记录',key || '最近记录',false,signal)) return denied();
+          if (!await approve(id, 'read_audit_records',key || '最近记录',false,signal)) return denied();
           return toolResult(await sources.records(run.owner,key));
         },
       }),
@@ -152,7 +158,7 @@ export class EmployeeChat {
           const row = await caseRow(args.case_id);
           const selected = files.get(String(args.file));
           if (!selected) throw new AuditError('chat_file_missing','请选择本会话的回件。');
-          if (!await approve(id,'登记供应商回件',row.brief.rule + ' · ' + selected.name,true,signal)) return denied();
+          if (!await approve(id, 'register_supplier_receipt',row.brief.rule + ' · ' + selected.name,true,signal)) return denied();
           const data = await this.store.file(run.owner,selected.id);
           return toolResult(await this.store.changeSupplierCase(run.owner,row.id,row.revision,{name:data.name,type:data.media_type,bytes:data.bytes},turn.id));
         },
@@ -165,8 +171,10 @@ export class EmployeeChat {
           const changes = Object.keys(args.metadata ?? {}).join('、');
           const source = row.receipt?.name || '待上传新图';
           const pages = args.page ? ' · 第 ' + args.page + ' 页' : row.receipt?.media_type === 'application/pdf' ? ' · 全部页' : '';
-          if (!await approve(id,'用回件重审',row.brief.rule + ' · ' + source + pages + (changes ? ' · 补充字段：' + changes : ''),true,signal)) return denied();
-          return recordAudit(await sources.recheck(cfg,run.owner,row,args.page as number | undefined,args.metadata as Body | undefined,signal));
+          if (!await approve(id, 'recheck_supplier_receipt',row.brief.rule + ' · ' + source + pages + (changes ? ' · 补充字段：' + changes : ''),true,signal)) return denied();
+          const result = await sources.recheck(cfg,run.owner,row,args.page as number | undefined,args.metadata as Body | undefined,signal);
+          await this.store.linkRecheck(run.owner,row.id,row.revision,result.run_id);
+          return recordAudit(result);
         },
       }),
       defineTool({
@@ -179,7 +187,7 @@ export class EmployeeChat {
           if (!note || note.length > 500) throw new AuditError('bad_request','请填写复核依据。');
           if (args.accept && (!uuid.test(key) || !await sources.verifiedReceipt(run.owner,key,row)))
             throw new AuditError('revision_conflict','结单需要本次回件已有引用回件原页的通过结论。');
-          if (!await approve(id,'提交补件复核',(args.accept ? '结单 · ' : '要求重补 · ') + note,true,signal)) return denied();
+          if (!await approve(id, 'review_supplier_receipt',(args.accept ? '结单 · ' : '要求重补 · ') + note,true,signal)) return denied();
           return toolResult(await this.store.changeSupplierCase(run.owner,row.id,row.revision,{accept:args.accept === true,note:note + (args.accept ? ' · 重审记录 ' + key : '')},turn.id));
         },
       }),
@@ -188,7 +196,7 @@ export class EmployeeChat {
         parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
         async execute(id, args, signal) {
           const query = String(args.query ?? '').trim().toLowerCase();
-          if (!await approve(id, '查找审核单元', query.slice(0, 100) || '查看可用审核单元', false, signal)) return denied();
+          if (!await approve(id, 'find_audit_units', query.slice(0, 100) || '查看可用审核单元', false, signal)) return denied();
           const matches = sources.units.filter((unit) => `${unit.rule_id}@${unit.rule_version} ${unit.audit_unit_id}`.toLowerCase().includes(query));
           return toolResult({ count: matches.length, units: matches.slice(0, 35) });
         },
@@ -198,7 +206,7 @@ export class EmployeeChat {
         parameters: unitParameters,
         async execute(id, args, signal) {
           const unit = String(args.id ?? '');
-          if (!await approve(id, '读取指定规则', unit.slice(0, 100), false, signal)) return denied();
+          if (!await approve(id, 'read_audit_rule', unit.slice(0, 100), false, signal)) return denied();
           return toolResult(await sources.rule(unit, run.owner));
         },
       }),
@@ -208,12 +216,12 @@ export class EmployeeChat {
         parameters: { type:'object', properties:{ id:{type:'string'},list:{type:'boolean',description:'查找本人已有补件单'} }, additionalProperties:false },
         execute: async (id,args,signal) => {
           if (args.list === true) {
-            if (!await approve(id,'查询补件单','查看我的补件单',false,signal)) return denied();
+            if (!await approve(id, 'read_supplier_case','查看我的补件单',false,signal)) return denied();
             return toolResult((await this.store.supplierCases(run.owner)).slice(0,50));
           }
           const target = String(args.id ?? run.id);
           if (!uuid.test(target)) throw new AuditError('bad_request','补证单标识无效。');
-          if (!await approve(id,'读取补证档案',target,false,signal)) return denied();
+          if (!await approve(id, 'read_supplier_case',target,false,signal)) return denied();
           const row = await this.store.supplierCase(run.owner,target);
           if (row.receipt) files.set(row.receipt.id, row.receipt);
           return toolResult(row);
@@ -227,7 +235,7 @@ export class EmployeeChat {
           required:['unit','artifact_version','material','page','issue','note'], additionalProperties:false },
         execute: async (id, args, signal) => {
           const brief = await sources.brief(args, run.owner);
-          if (!await approve(id,'建立供应商补证单',brief.rule + ' · 第 ' + brief.page + ' 页 · ' + brief.note,true,signal)) return denied();
+          if (!await approve(id, 'open_supplier_case',brief.rule + ' · 第 ' + brief.page + ' 页 · ' + brief.note,true,signal)) return denied();
           const created = await this.store.openSupplierCase(run.owner,turn.id + ':' + id,brief);
           this.step(run,'supplier_case','open_supplier_case',true,created.id);
           return toolResult({ id:created.id, state:created.state, letter:created.brief.letter });
@@ -238,7 +246,7 @@ export class EmployeeChat {
         parameters: unitParameters,
         execute: async (id, args, signal) => {
           const unit = String(args.id ?? '');
-          if (!await approve(id, '执行商品审核', unit.slice(0, 100), true, signal)) return denied();
+          if (!await approve(id, 'run_product_audit', unit.slice(0, 100), true, signal)) return denied();
           const result = await sources.audit(cfg, run.owner, unit, signal);
           return recordAudit(result);
         },
@@ -251,7 +259,7 @@ export class EmployeeChat {
           const file = files.get(String(args.id ?? ''));
           if (!file) throw new AuditError('chat_file_missing', '该附件不在当前会话。');
           const page = typeof args.page === 'number' && Number.isInteger(args.page) && args.page >= 1 && args.page <= 2000 ? args.page : 1;
-          if (!await approve(id, '读取会话附件', file.name + (file.media_type === 'application/pdf' ? ` · 第 ${page} 页` : ''), true, signal)) return denied();
+          if (!await approve(id, 'read_chat_attachment', file.name + (file.media_type === 'application/pdf' ? ` · 第 ${page} 页` : ''), true, signal)) return denied();
           const data = await this.store.file(run.owner, file.id);
           if (textMedia.has(file.media_type)) return toolResult(await readDeclaration(file.name, data.bytes, Number(args.offset ?? 0)));
           const image = await renderChatPage(data.bytes, file.media_type, page);
@@ -302,7 +310,7 @@ export class EmployeeChat {
     }
     const supplierDetail = /^\/api\/chat\/supplier\/([0-9a-f-]+)$/.exec(path);
     if (supplierDetail && uuid.test(supplierDetail[1]) && method === 'GET') return send(200,await this.store.supplierCase(owner,supplierDetail[1]));
-    const supplier = /^\/api\/chat\/supplier\/([0-9a-f-]+)\/(receipt|review)$/.exec(path);
+    const supplier = /^\/api\/chat\/supplier\/([0-9a-f-]+)\/(receipt|review|recheck)$/.exec(path);
     if (supplier && uuid.test(supplier[1]) && method === 'POST') {
       const revision = Number(address.searchParams.get('revision'));
       if (!Number.isSafeInteger(revision) || revision < 1) throw new AuditError('bad_request','请重新打开补证单。');
@@ -311,9 +319,23 @@ export class EmployeeChat {
         return send(200,await this.store.changeSupplierCase(owner,supplier[1],revision,file));
       }
       const args = await body();
+      const row = await this.store.supplierCase(owner, supplier[1]);
+      if (row.revision !== revision) throw new AuditError('revision_conflict', '补拍记录已更新，请刷新。');
+      if (supplier[2] === 'recheck') {
+        const page = args.page;
+        if (page !== undefined && (!Number.isSafeInteger(page) || Number(page) < 1))
+          throw new AuditError('bad_request', '请选择有效的回件页码。');
+        const result = await sources.recheck(cfg, owner, row, page as number | undefined);
+        await this.store.linkRecheck(owner, row.id, row.revision, result.run_id);
+        return send(200, result);
+      }
       if (typeof args.accept !== 'boolean' || typeof args.note !== 'string' || !args.note.trim() || args.note.trim().length > 500)
         throw new AuditError('bad_request','请填写 1 至 500 字的复核依据。');
-      return send(200,await this.store.changeSupplierCase(owner,supplier[1],revision,{ accept:args.accept, note:args.note.trim() }));
+      if (args.accept && args.run_id !== undefined &&
+          (typeof args.run_id !== 'string' || !uuid.test(args.run_id) || !await sources.verifiedReceipt(owner,args.run_id,row)))
+        throw new AuditError('revision_conflict','请选择本次回件已有引用原页的通过结论。');
+      const note = args.note.trim() + (args.accept && args.run_id ? ' · 重审记录 ' + args.run_id : '');
+      return send(200,await this.store.changeSupplierCase(owner,supplier[1],revision,{ accept:args.accept, note }));
     }
     if (path === '/api/chat/models' && method === 'GET') {
       const models = conversationModels(cfg);
@@ -345,7 +367,7 @@ export class EmployeeChat {
       const detail = await this.store.detail(owner, id);
       if (active?.owner === owner) return send(200, { ...detail,
         turns: detail.turns.map((turn) => turn.id === active.turn.id && turn.state === 'running' ? active.turn : turn),
-        approvals: [...active.pending.values()].map(({ id, tool, detail }) => ({ id, tool, detail })),
+        approvals: [...active.pending.values()].map(({ id, tool, detail, rememberable }) => ({ id, tool, detail, rememberable })),
       });
       return send(200, { ...detail, approvals: [] });
     }
@@ -386,10 +408,13 @@ export class EmployeeChat {
       if (this.active.size + this.preparing >= cfg.modelConcurrency) throw new AuditError('busy', 'Agent 正在处理其他会话，请稍后重试。');
       const runtime = mode === 'full' ? cfg : { ...cfg, modelTimeout: Math.max(cfg.modelTimeout, 180000) };
       this.preparing += 1;
-      const started = await this.store.start(owner, id, turnId, text.trim(), [...new Set<string>(ids)], mode, model, Math.max(runtime.modelTimeout, 360000) + 60000)
-        .finally(() => { this.preparing -= 1; });
+      const [grants, started] = await (async () => {
+        const grants = mode === 'manual' ? await this.store.readGrants(owner,id) : [];
+        const started = await this.store.start(owner, id, turnId, text.trim(), [...new Set<string>(ids)], mode, model, Math.max(runtime.modelTimeout, 360000) + 60000);
+        return [grants, started] as const;
+      })().finally(() => { this.preparing -= 1; });
       if (started.prior) {
-        const run = { owner, id, turn: started.turn, abort: new AbortController(), pending: new Map<string, Pending>() } as Active;
+        const run: Active = { owner, id, turn: started.turn, abort: new AbortController(), pending: new Map(), grants: new Set(grants) };
         this.active.set(id, run);
         run.done = this.execute(runtime, run, started.prior, sources).catch(() => undefined);
       }
@@ -402,7 +427,12 @@ export class EmployeeChat {
         const decision = await body();
         const prompt = typeof decision.id === 'string' ? active.pending.get(decision.id) : undefined;
         if (!prompt || typeof decision.allow !== 'boolean') throw new AuditError('chat_missing', '该权限请求已失效。');
-        prompt.settle(decision.allow);
+        if (decision.remember === true) {
+          if (!decision.allow || !prompt.rememberable) throw new AuditError('bad_request', '本次操作只能逐次授权。');
+          await this.store.grantRead(owner,id,prompt.tool);
+          active.grants.add(prompt.tool);
+        }
+        if (active.pending.get(prompt.id) === prompt) prompt.settle(decision.allow);
       }
       return send(200, { accepted: true });
     }

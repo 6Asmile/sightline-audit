@@ -207,7 +207,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     filter();
   }
 
-  function display(row, expected) {
+  async function display(row, expected) {
     const b = row.brief;
     const problem = issues[b.issue] || b.issue;
     const instructions = readableRuleReferences(b.letter);
@@ -332,14 +332,53 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
           );
       };
     } else {
+      const path = root + '/' + row.id;
+      const revision = '?revision=' + encodeURIComponent(row.revision);
+      const recheckable = imageTypes.has(row.receipt.media_type) || row.receipt.media_type === 'application/pdf';
+      if (recheckable) {
+        const check = button('用新图重新审单', async event => {
+          const control = event.currentTarget;
+          control.disabled = true;
+          alert.replaceChildren(element('p','正在按原规则核验新图。','muted'));
+          try {
+            const result = await api(path + '/recheck' + revision, {});
+            if (expected !== visit) return;
+            if (result.execution_status === 'error') notify(result.reason, 'error');
+            else notify('重审完成');
+            await enter();
+          } catch (error) { errorView(alert,error,{compact:true}); }
+          finally { control.disabled = false; }
+        }, 'button');
+        content.append(check);
+      }
+      if (row.recheck_run_id) {
+        try {
+          const run = await api('/api/runs/' + row.recheck_run_id);
+          if (expected !== visit) return;
+          const prediction = run.prediction;
+          if (prediction) {
+            const record = element('div','','supplier-preview');
+            record.append(element('h3','回件审核结论'),element('p',prediction.reason),
+              link('查看审单记录','#history?run=' + encodeURIComponent(row.recheck_run_id)));
+            for (const item of prediction.evidence ?? []) {
+              if (item.material_id === row.receipt.id) record.append(sourceImage(prediction.audit_unit_id,item.material_id,
+                item.fact,item.bbox,true,item.page_index));
+            }
+            content.append(record);
+            if (prediction.label === 'pass' && prediction.applicability === 'applicable' &&
+                (prediction.evidence ?? []).some(item => item.material_id === row.receipt.id)) form.dataset.run = row.recheck_run_id;
+          }
+        } catch (error) { if (expected === visit) errorView(alert,error,{compact:true}); }
+      }
       const note = remark();
-      note.placeholder = '记录核验结果（如：B 组件型号已经拍清楚；或需重拍正面条码）';
+      note.placeholder = '写明你核对的原页和字段，或记录需要补拍的位置';
       const accept = element('button', '核验通过，结束沟通', 'button primary'),
         retry = element('button', '仍不清楚，退回重拍', 'button');
       form.append(field('核验意见', note), accept, retry);
       form.onsubmit = (e) => {
         e.preventDefault();
-        const args = { accept: e.submitter === accept, note: note.value };
+        const approved = e.submitter === accept;
+        const args = { accept: approved, note: note.value, ...(approved && form.dataset.run && { run_id: form.dataset.run }) };
         void act(form, () => api(root + '/' + row.id + '/review?revision=' + row.revision, args), expected);
       };
     }
@@ -388,7 +427,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
             const loadDetail = async () => {
               try {
                 const detail = await api(root + '/' + row.id);
-                if (expected === visit) display(detail, expected);
+                if (expected === visit) await display(detail, expected);
               } catch (error) {
                 if (expected === visit) errorView(content, error, { retry: loadDetail });
               }

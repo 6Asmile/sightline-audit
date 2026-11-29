@@ -39,7 +39,7 @@ export async function analyze(cfg: Config, prompt: string, session?: string, sig
       : SessionManager.create(projectDir, directory);
     const result = await runAgent(cfg, {
       role: 'rule', manager, signal, onEvent, skill: 'rule-analysis',
-      system: '你是虚构商品规则的分析助手。只提出规则解释、证据要求和建议。区分原文、推断和待澄清事项。答复使用中文。',
+      system: '你负责商品合规规则分析。只提出规则解释、证据要求和建议。区分原文、推断和待澄清事项。答复使用中文。',
       prompt,
     });
     return { ...result, sessionId: id, piSessionId: result.sessionId };

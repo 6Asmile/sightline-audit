@@ -18,7 +18,7 @@ async function main() {
   }
   if (!Object.hasOwn(definitions, command)) throw new AuditError('unknown_command', '未知命令，使用 --help 查看命令');
   const required = definitions[command as keyof typeof definitions];
-  const optional = command === 'analyze' || command === 'tui' ? ['session'] : command === 'serve' ? ['input', 'artifacts'] : [];
+  const optional = command === 'analyze' || command === 'tui' ? ['session'] : command === 'serve' ? ['input', 'artifacts', 'references'] : command === 'build' ? ['previous'] : [];
   const flags = [...required, ...optional];
   const { values } = parseArgs({ args: process.argv.slice(3), options: Object.fromEntries(flags.map((name) => [name, { type: 'string' }])), strict: true });
   const arg = (name: string) => values[name] as string;
@@ -33,7 +33,7 @@ async function main() {
     switch (command) {
       case 'build': {
         const { build } = await import('./artifacts.ts');
-        return await build(cfg, file('rules'), file('config'), file('out'));
+        return await build(cfg, file('rules'), file('config'), file('out'), {previous: arg('previous') ? file('previous') : undefined});
       }
       case 'infer': {
         const { infer } = await import('./operations.ts');
@@ -65,7 +65,8 @@ async function main() {
       }
       case 'serve': {
         const { serve } = await import('./workbench.ts');
-        await serve(cfg, { input: arg('input') ? file('input') : undefined, artifacts: arg('artifacts') ? file('artifacts') : undefined, signal: stop.signal });
+        await serve(cfg, { input: arg('input') ? file('input') : undefined, artifacts: arg('artifacts') ? file('artifacts') : undefined,
+        references: arg('references') ? file('references') : undefined, signal: stop.signal });
         return;
       }
       case 'doctor': {

@@ -1,0 +1,114 @@
+import { sha256, type Task, type Verdict } from './protocol.ts';
+
+export const engine = {
+  applicability: {version: '1.0.0', requires: []},
+  text_exact: {version: '1.0.0', requires: []},
+  model_norm: {version: '1.0.0', requires: ['text_exact']},
+  date_calendar: {version: '1.0.0', requires: ['text_exact']},
+  identifier_format: {version: '1.0.0', requires: ['date_calendar']},
+  unit_math: {version: '1.0.0', requires: []},
+  visual_matrix: {version: '1.0.0', requires: ['model_norm']},
+  carrier_threshold: {version: '1.0.0', requires: ['visual_matrix', 'applicability']},
+} as const;
+export type Capability = keyof typeof engine;
+export type RuleClarification = { quote: string; action: 'verify' | 'clarify' };
+type Primitive = string | boolean | number;
+type Condition = {field: string; operator: 'equals' | 'integerAbove'; expected: Primitive; quote: string};
+export type RulePlan = {
+  version: 1; source_quotes: string[]; metadata_fields: string[]; applicability: Condition[];
+  evidence_requirements: string[]; normalization: string[];
+  priorities: string[]; clarifications: RuleClarification[];
+};
+const applicable: { phrase: string; conditions: Omit<Condition, 'quote'>[] }[] = [
+  {phrase: '所有有外包装的商品', conditions: [{field:'scenario.has_outer_package',operator:'equals',expected:true}]},
+  {phrase: '使用附签承载审核字段时', conditions: [{field:'scenario.uses_tag',operator:'equals',expected:true}]},
+  {phrase: '申报独立销售的多件商品', conditions: [{field:'scenario.independent_sale',operator:'equals',expected:true}]},
+  {phrase: '仅当 category 为“桌面灯”且 power_mode 为“可充电”时', conditions: [
+    {field:'category',operator:'equals',expected:'桌面灯'},{field:'power_mode',operator:'equals',expected:'可充电'},
+  ]},
+  {phrase: 'declared_quantity 大于 1 时包装须有“内含物”清单', conditions: [
+    {field:'declared_quantity',operator:'integerAbove',expected:1},
+  ]},
+];
+const contextual: [RegExp, string[]][] = [
+  [/正面|背面|开启面/, ['material_context.face_id']],
+  [/实拍|设计稿|渲染/, ['material_context.source_type']],
+  [/标准正视图/, ['material_context.is_standard_front_view']],
+  [/双语版/, ['language_mode']],
+  [/旧型号|old_model/, ['old_model']],
+  [/圆标.*包装/, ['scenario.declared_mark_type']],
+  [/声明“蓝版”/, ['scenario.declared_color_version', 'image_color_mode']],
+  [/收纳状态拆卸/, ['scenario.can_disassemble_in_storage']],
+  [/证明文件总页数/, ['expected_page_count']],
+  [/开封切线/, ['opening_cut_lines']],
+  [/撤回日/, ['withdrawal_date']],
+  [/生产日期|生产后/, ['production_date']],
+  [/练习盒/, ['scenario.is_practice_box', 'scenario.declared_color_version']],
+];
+
+export function compileRulePlan(text: string, required: string[] = []): { plan: RulePlan; capabilities: Capability[] } {
+  const clauses = text.match(/[^。；\n]+[。；]?/gu)?.map(clause => clause.trim()).filter(Boolean) ?? [text];
+  const applicability = applicable.flatMap(({phrase,conditions}) => text.includes(phrase)
+    ? conditions.map(condition => ({...condition, quote:phrase})) : []);
+  const capabilities: Capability[] = ['applicability', 'text_exact'];
+  const specialized: [Capability, RegExp][] = [
+    ['model_norm', /型号|model/], ['date_calendar', /日期|有效期|撤回日|自然日|截止日/],
+    ['identifier_format', /格式|位数字|连字符|正整数|主机名/], ['unit_math', /阈值|倍|百分比|前缀|区间|单位|mm/],
+    ['visual_matrix', /图|位置|标签|边界|正面|证明文件|载体/],
+    ['carrier_threshold', /未定义“较小”/],
+  ];
+  for (const [id, pattern] of specialized) if (pattern.test(text)) capabilities.push(id);
+  return {
+    capabilities,
+    plan: {
+      version: 1, source_quotes: clauses,
+      metadata_fields: [...new Set([...required,
+        ...Array.from(text.matchAll(/\b(?:declared|expected|required|package|old|power|language)_[a-z_]+\b/g), match => match[0]),
+        ...applicability.map(condition => condition.field),
+        ...contextual.flatMap(([pattern, fields]) => pattern.test(text) ? fields : [])])].sort(),
+      applicability,
+      evidence_requirements: clauses.filter(clause => /包装|本体|附签|证明|照片|原图|标签|说明/.test(clause)),
+      normalization: capabilities.filter(capability => capability !== 'applicability'),
+      priorities: clauses.filter(clause => /优先|不论|任一|同级|不得拼接|仍/.test(clause)),
+      clarifications: clauses.filter(clause => /未定义|同级要求/.test(clause)).map(quote => ({quote, action:'clarify'})),
+    },
+  };
+}
+
+export function dependencyOrder(capabilities: readonly Capability[]) {
+  const sorted = new Set<Capability>();
+  const visit = (id: Capability) => {
+    if (sorted.has(id)) return;
+    for (const dependency of engine[id].requires) visit(dependency);
+    sorted.add(id);
+  };
+  for (const id of capabilities) visit(id);
+  return [...sorted];
+}
+export function manifestFile(folder: string, name: string, value: unknown) {
+  const contents = JSON.stringify(value, null, 2) + '\n';
+  const digest = sha256(contents);
+  return { path: folder + '/' + name + '-' + digest.slice(0, 24) + '.json', sha256: digest, contents };
+}
+
+export function evaluateApplicability(task: Task, plan: RulePlan): Verdict | undefined {
+  const unknown: string[] = [];
+  for (const condition of plan.applicability) {
+    let value: unknown = task.metadata;
+    for (const part of condition.field.split('.')) {
+      value = value && typeof value === 'object' && Object.hasOwn(value, part) ? (value as Record<string, unknown>)[part] : undefined;
+    }
+    if (condition.operator === 'integerAbove' ? !Number.isSafeInteger(value) || Number(value) < 1
+      : typeof condition.expected !== typeof value || typeof value === 'string' && !value.trim()) {
+      unknown.push(condition.field);
+      continue;
+    }
+    const actual = typeof value === 'string' ? value.normalize('NFKC').trim() : value;
+    if (condition.operator === 'equals' ? actual !== condition.expected : Number(actual) <= Number(condition.expected)) {
+      return {label:'pass', applicability:'not_applicable', reason_code:'rule_not_applicable',
+        reason:'申报信息不符合本条适用条件。', evidence:[]};
+    }
+  }
+  if (unknown.length) return {label:'ambiguous', applicability:'unknown', reason_code:'applicability_unknown',
+    reason:'缺少或无法使用的申报条件：' + unknown.join('、'), evidence:[]};
+}

@@ -17,13 +17,7 @@ const toolNames = {
   register_supplier_receipt: '关联供应商新图', review_supplier_receipt: '记录补拍核验结果',
   find_audit_units: '查找待审商品', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件',
 };
-const approvalTools = {
-  匹配审核规则: 'find_audit_rules', 审核上传商品: 'audit_uploaded_product', 回查审核记录: 'read_audit_records',
-  登记供应商回件: 'register_supplier_receipt', 用回件重审: 'recheck_supplier_receipt', 提交补件复核: 'review_supplier_receipt',
-  查找审核单元: 'find_audit_units', 读取指定规则: 'read_audit_rule', 查询补件单: 'read_supplier_case', 读取补证档案: 'read_supplier_case',
-  建立供应商补证单: 'open_supplier_case', 执行商品审核: 'run_product_audit', 读取会话附件: 'read_chat_attachment',
-};
-const toolName = tool => toolNames[approvalTools[tool] || tool];
+const toolName = tool => toolNames[tool] || tool;
 const eventNames = { model_start: '模型请求', model_end: '模型响应', tool_start: '调用工具', tool_end: '工具返回',
   approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补拍记录' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '不确定' };
@@ -574,18 +568,17 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     if (retry) target.append(button('立即重连', poll, 'text-link'));
   }
 
-  async function decide(id, allow, control) {
+  async function decide(id, allow, control, remember = false) {
     const actions = [...control.parentElement.querySelectorAll('button')];
     actions.forEach(action => { action.disabled = true; });
     try {
-      await api(endpoint() + '/approval', { id, allow });
+      await api(endpoint() + '/approval', { id, allow, remember });
       await poll();
     } catch (error) { message(error.message, 'error'); }
     finally { actions.forEach(action => { action.disabled = false; }); }
   }
 
   function approvalImpact(tool) {
-    tool = approvalTools[tool] || tool;
     if (tool === 'open_supplier_case') return '生成中英补拍话术，保存补拍记录。';
     if (tool === 'register_supplier_receipt') return '将指定附件关联到补拍记录，转为待核验。';
     if (tool === 'review_supplier_receipt') return '记录核验决定，更新补拍状态。';
@@ -603,6 +596,8 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       const actions = element('div', '', 'actions');
       actions.append(button('跳过', event => void decision(request.id, false, event.currentTarget)),
         button('允许执行', event => void decision(request.id, true, event.currentTarget), 'chat-action chat-save'));
+      if (request.rememberable) actions.append(button('此会话内允许同类读取',
+        event => void decision(request.id, true, event.currentTarget, true)));
       row.append(element('strong', toolName(request.tool) || '核验操作'),
         element('p', [request.detail && readableRuleReferences(request.detail), approvalImpact(request.tool)].filter(Boolean).join(' · ')), actions);
       section.append(row);
@@ -728,7 +723,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
           });
           problem.append(element('strong', turn.state === 'cancelled' ? '这轮审单已停止' : '这轮审单中断'));
           if (turn.error) {
-            const detail = /model.*(?:key|auth)|missing.*key/i.test(turn.error) ? '暂时连不上审单服务，请稍后再试。' : turn.error;
+            const detail = turn.error;
             problem.append(element('p', detail));
           }
           problem.append(retry);
@@ -1243,7 +1238,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
           model.value = 'rule';
           controls();
         }
-        if (!configured) message('暂时连不上审单服务，请稍后再试。');
+        if (!configured) message('尚未配置模型，请联系管理员在服务配置中保存模型密钥。');
       } catch (error) { if (shown) message(error.message, 'error'); }
     },
     leave() {

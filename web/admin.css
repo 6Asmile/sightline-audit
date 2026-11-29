@@ -5,8 +5,8 @@ body[data-role=operator] {
   --ops-paper: var(--desk-nav);
   --ops-line: var(--desk-edge);
   --ops-selected: color-mix(in srgb, var(--blue) 8%, var(--ops-panel));
-  --ops-ease: cubic-bezier(.22, 1, .36, 1);
-  --ops-spring: cubic-bezier(.34, 1.56, .64, 1);
+  --ops-ease: var(--ease-damped);
+  --ops-spring: var(--ease-spring);
   --workspace-paper: var(--ops-paper);
   --workspace-border: var(--ops-line);
   --workspace-selected: var(--ops-selected);
@@ -69,7 +69,7 @@ body[data-role=operator] .sidebar .nav-items a[aria-current=page] {
 body[data-role=operator]:not([data-page=chat]) > main {
   background: var(--ops-canvas); border: 0; box-shadow: none; border-radius: 0; backdrop-filter: none;
 }
-body[data-role=operator] .view { max-width: 1320px; animation: none; }
+body[data-role=operator] .view { max-width: 1320px; }
 body[data-role=operator] :is(h1,h2,h3,summary) { text-wrap: balance; }
 body[data-role=operator] :is(p,li,td) { text-wrap: pretty; }
 body[data-role=operator] .view:not(.chat-layout) > .page-heading { padding-block: 0 14px; border-color: var(--ops-line); }
@@ -108,14 +108,8 @@ body[data-role=operator] :is(main,.drawer) :is(input:not([type=checkbox]):not([t
 }
 body[data-role=operator] :is(.drawer,.release-confirm) { background: var(--ops-panel); border-color: var(--ops-line); }
 body[data-role=operator] .drawer[open] { animation: drawer-in 240ms var(--ops-ease) both; }
-body[data-role=operator] .drawer.closing[open] { animation: drawer-out 180ms ease-in both; }
-body[data-role=operator] .toast { animation-duration: 200ms; animation-timing-function: var(--ops-ease); }
-body[data-role=operator] .state-skeleton i,
-.ops-grid-skeleton i { animation-duration: 1.3s; }
-body[data-role=operator] .table-wrap { animation: ops-content-in 200ms var(--ops-ease); }
-@keyframes ops-content-in { from { opacity: .45; } to { opacity: 1; } }
-.ops-grid-skeleton { display: grid; grid-template-columns: repeat(var(--grid-columns),minmax(0,1fr)); gap: 15px; padding: 18px; }
-.ops-grid-skeleton i { height: 20px; border-radius: 6px; background: linear-gradient(100deg,var(--desk-slot) 10%,var(--ops-panel) 43%,var(--desk-slot) 70%); background-size: 230% 100%; animation: skeleton-flow 1.3s linear infinite; }
+body[data-role=operator] .drawer.closing[open] { animation: drawer-out 180ms var(--ease-damped) both; }
+body[data-role=operator] .state-skeleton i { animation-duration: 1.3s; }
 
 .ops-opening { display: grid; grid-template-columns: minmax(0,1.45fr) minmax(250px,1fr); gap: 16px; }
 .ops-intro,.ops-rule-path { padding: 20px; border: 1px solid var(--ops-line); border-radius: 15px; background: var(--ops-panel); }
@@ -143,11 +137,6 @@ body[data-role=operator] .table-wrap { animation: ops-content-in 200ms var(--ops
 body[data-role=operator] :is(#rules-data,#workflow-data,#history-data,#logs-data,#traces-data,#employees-data,#comparison-results,#candidate-data) {
   position: relative; scroll-margin-top: calc(var(--header) + 10px);
 }
-:root[data-motion=full] body[data-role=operator] :is(#rules-data,#workflow-data,#history-data,#logs-data,#traces-data,#employees-data,#comparison-results,#candidate-data)[aria-busy=true]:has(:is(.table-wrap,.release-cards,.memory-list,.trace-card))::after {
-  content: ''; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
-  background: linear-gradient(105deg, transparent 22%, color-mix(in srgb,var(--desk-panel) 62%,transparent) 44%, transparent 67%) 100% 0 / 240% 100%;
-  animation: skeleton-flow 1.3s linear infinite;
-}
 .candidate-options { margin: 0; align-self: center; }
 .candidate-options summary { padding: 8px; cursor: pointer; }
 .candidate-options .button { margin: 3px 5px 3px 0; }
@@ -158,7 +147,9 @@ body[data-role=operator] :is(#rules-data,#workflow-data,#history-data,#logs-data
 .release-live-facts dd { margin: 0; color: var(--ink); }
 .correction-intro { margin: 0; color: var(--muted); max-width: 72ch; }
 .correction-files { color: var(--muted); }
-.correction-files summary, .plugin-breakdown summary { cursor: pointer; }
+.correction-heading { flex-wrap: wrap; }
+.correction-heading .actions { margin-inline-start: auto; }
+.plugin-breakdown summary { cursor: pointer; }
 .correction-files .drop-zone { margin-block: 10px 0; }
 #correction-status { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin: 0; }
 .release-test-scope { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; color: var(--muted); }
@@ -236,7 +227,7 @@ body[data-role=operator] .ops-segment-group button[aria-pressed=true] { backgrou
 .ops-segment-marker {
   position: absolute; inset: 0 auto auto 0; pointer-events: none; border-radius: 999px; z-index: 0;
   background: var(--ops-panel); box-shadow: 0 1px 2px #15223d18;
-  transition: transform 220ms var(--ops-ease),width 220ms var(--ops-ease),height 220ms var(--ops-ease);
+  transition: transform 240ms var(--ease-damped),width 240ms var(--ease-damped),height 240ms var(--ease-damped);
 }
 body[data-role=operator] #employees-data tbody tr { cursor: pointer; }
 body[data-role=operator] .table-wrap th { background: var(--ops-paper); }

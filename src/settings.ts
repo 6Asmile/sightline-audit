@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { parseEnv } from 'node:util';
 import { AuditError, config, type Config } from './config.ts';
 import { modelUrl } from './models.ts';
+import type { PoolConfig } from 'pg';
 
 const modelFields = [
   'OPENAI_BASE_URL', 'DASHSCOPE_BASE_URL', 'AUDIT_VISION_MODEL', 'AUDIT_RULE_MODEL', 'AUDIT_OCR_MODEL', 'AUDIT_OCR_TASK',
@@ -111,6 +112,21 @@ export class WorkbenchSettings {
   }
 
   read(cfg: Config) { return this.view(this.source(), cfg); }
+
+  databaseProbe(input: unknown): PoolConfig | undefined {
+    const values = parseEnv(this.source());
+    if (input !== undefined) {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new AuditError('bad_request', '数据库配置无效。');
+      for (const [key, value] of Object.entries(input)) {
+        if (!pgFields.some(field => field === key)) throw new AuditError('bad_request', '请输入数据库连接参数。');
+        if (value !== '') values[key] = validate(key, value);
+      }
+    }
+    if (!pgFields.some(key => Object.hasOwn(values,key) && values[key] !== this.pgAtStartup[key])) return;
+    const value = (key: typeof pgFields[number]) => values[key] || this.pgAtStartup[key] || undefined;
+    return { host:value('PGHOST'), port:value('PGPORT') ? Number(value('PGPORT')) : undefined,
+      database:value('PGDATABASE'), user:value('PGUSER'), password:value('PGPASSWORD') };
+  }
 
   save(cfg: Config, payload: Record<string, unknown>) {
     const source = this.source();

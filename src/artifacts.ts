@@ -3,14 +3,15 @@ import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { AuditError, type Config } from './config.ts';
 import { compileB001, type B001Sop } from './b001-sop.ts';
-import { official, readContained, sha256 } from './protocol.ts';
+import { atomicWrite, official, readContained, sha256 } from './protocol.ts';
+import { compileRulePlan, dependencyOrder, engine, manifestFile, type Capability, type RulePlan } from './rule-plan.ts';
 import { reviewChecks, type ReviewCheck } from './review-checks.ts';
 import { compileVerification, reviewGuidance, type Verification } from './verification.ts';
 
 export const ruleIdentifier = /^[A-Z][A-Z0-9-]{0,31}$/;
 export type Rule = { rule_id: string; version: string; title: string; rule_text: string; required_metadata?: string[]; material_role_candidates?: unknown };
-export const currentExecutor = 'pi-visual-13' as const;
-const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', currentExecutor] as const;
+export const currentExecutor = 'pi-visual-14' as const;
+const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', 'pi-visual-13', currentExecutor] as const;
 export type BuildExecutor = typeof buildExecutors[number];
 export type RulePolicy = {
   rule: Rule;
@@ -22,13 +23,19 @@ export type RulePolicy = {
   review?: ReviewCheck[];
   verification?: Verification;
   guidance?: string[];
+  clarifications?: import('./rule-plan.ts').RuleClarification[];
   sop?: B001Sop;
+  plan?: Dependency;
+  dependencies?: Dependency[];
+  atomic_capabilities?: Capability[];
 };
+type Dependency = { path: string; sha256: string };
+type BuildOptions = {previous?: string};
 type Entry = { rule_id: string; rule_version: string; artifact_version: string; path: string; sha256: string };
 
-export async function build(cfg: Config, source: string, settingsFile: string, output: string) {
+export async function build(cfg: Config, source: string, settingsFile: string, output: string, options: BuildOptions = {}) {
   const rules = official<Rule[]>(cfg, 'rows', [source]);
-  const settings = official<{ general?: string; supplement?: string; model?: string; executor?: BuildExecutor }>(cfg, 'json', [settingsFile]);
+  const settings = official<{ general?: string; supplement?: string; model?: string; executor?: BuildExecutor; capability_versions?: Partial<Record<Capability,string>> }>(cfg, 'json', [settingsFile]);
   if (!rules.length || !settings || typeof settings.general !== 'string' || !settings.general.trim()) {
     throw new AuditError('invalid_build_input', '请提供规则正文和通用审核要求。');
   }
@@ -42,6 +49,19 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
   const staging = await mkdtemp(`${root}.build-`);
   const entries: Entry[] = [];
   const seen = new Set<string>();
+  const previous = options.previous ? loadArtifacts(options.previous) : undefined;
+  const oldEntries = new Map(previous?.entries.map(entry => [entry.path, entry]));
+  const affected: string[] = [];
+  const reusedRules: string[] = [];
+  const written = new Set<string>();
+  const writeAsset = async (asset: ReturnType<typeof manifestFile>) => {
+    if (!written.has(asset.path)) {
+      await atomicWrite(join(staging, asset.path), asset.contents);
+      written.add(asset.path);
+    }
+    return { path: asset.path, sha256: asset.sha256 };
+  };
+  const ledger: string[][] = [];
   try {
     await mkdir(join(staging, 'rules'));
     for (const rule of rules) {
@@ -58,33 +78,92 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
         supplement: typeof settings.supplement === 'string' ? settings.supplement : '',
         models: { vision: settings.model || cfg.model.vision, ocr: cfg.model.ocr, ocrTask: cfg.model.ocrTask },
         executor,
-        verification: compileVerification(rule.rule_text),
+        verification: compileVerification(rule.rule_text, true, executor === currentExecutor),
         guidance: reviewGuidance(rule.rule_text, structured),
         sop: structured && rule.rule_id === 'B001' ? compileB001(rule.version, rule.rule_text) : undefined,
       };
+      if (executor === currentExecutor) {
+        const { plan, capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata);
+        policy.plan = await writeAsset(manifestFile('sop', rule.rule_id + '-' + rule.version, plan));
+        policy.atomic_capabilities = capabilities;
+        const dependencyFiles = new Map<Capability, Dependency>();
+        for (const id of dependencyOrder(capabilities)) {
+          const component = engine[id];
+          const version = settings.capability_versions?.[id] ?? component.version;
+          if (!/^\d+\.\d+\.\d+$/.test(version)) throw new AuditError('invalid_engine_version', '共享能力版本格式无效。');
+          const dependencies = component.requires.map(parent => dependencyFiles.get(parent as Capability)!);
+          dependencyFiles.set(id, await writeAsset(manifestFile('engine', id, { id, version, dependencies })));
+        }
+        policy.dependencies = [...dependencyFiles.values()];
+      }
       const body = `${JSON.stringify(policy, null, 2)}\n`;
       const digest = sha256(body);
-      const path = `rules/${rule.rule_id}-${rule.version}.json`;
-      await writeFile(join(staging, path), body);
-      entries.push({ rule_id: rule.rule_id, rule_version: rule.version, path, sha256: digest, artifact_version: `pi-${digest.slice(0, 20)}` });
+      const path = `${policy.plan ? 'policy' : 'rules'}/${rule.rule_id}-${rule.version}.json`;
+      const oldEntry = oldEntries.get(path);
+      if (oldEntry?.sha256 === digest && options.previous) {
+        previous!.resolve(rule.rule_id, rule.version);
+        await atomicWrite(join(staging, path), readContained(options.previous, path, 1024 * 1024).toString('utf8'));
+        reusedRules.push(key);
+      } else {
+        await atomicWrite(join(staging, path), body);
+        affected.push(key);
+      }
+      const artifactVersion = 'pi-' + digest.slice(0, 20);
+      entries.push({ rule_id: rule.rule_id, rule_version: rule.version, path, sha256: digest, artifact_version: artifactVersion });
+      if (policy.plan) ledger.push([rule.rule_id, rule.version, 'completed', artifactVersion, digest, policy.plan.path,
+        policy.atomic_capabilities!.join('|'), '', '0', '', '']);
     }
     entries.sort((a, b) => a.path.localeCompare(b.path, 'en'));
+    if (executor === currentExecutor) await writeLedger(staging, ledger);
+    const removed = previous?.entries.filter(entry => !seen.has(entry.rule_id + '@' + entry.rule_version))
+      .map(entry => entry.rule_id + '@' + entry.rule_version) ?? [];
+    const engineDigest = executor === currentExecutor ? official<string>(cfg,'hash',[join(staging,'engine')]) : undefined;
+    const impact = { rebuilt: affected, reused_rules: reusedRules, removed, regression_scope: [...affected, ...removed], engine_digest:engineDigest };
     await writeFile(join(staging, 'artifact_manifest.json'), `${JSON.stringify({ entries }, null, 2)}\n`);
     const digest = official<string>(cfg, 'hash', [staging]);
     if (existsSync(root)) {
       if (official<string>(cfg, 'hash', [root]) !== digest) throw new AuditError('artifact_dir_exists', '目标目录已有另一份构建结果，请选择新目录。');
-      return { count: entries.length, digest, reused: true };
+      return { count: entries.length, digest, reused: true, ...impact };
     }
     await rename(staging, root);
-    return { count: entries.length, digest, reused: false };
+    return { count: entries.length, digest, reused: false, ...impact };
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
 }
 
-export function loadArtifacts(root: string) {
+const ledgerHeader = 'rule_id,rule_version,build_status,artifact_version,artifact_sha256,trace_path,shared_capabilities,build_seconds,manual_edit_count,accuracy,machine_review_rate';
+
+async function writeLedger(root: string, rows: string[][]) {
+  rows.sort((a, b) => (a[0] + '@' + a[1]).localeCompare(b[0] + '@' + b[1], 'en'));
+  await atomicWrite(join(root, 'build_ledger.csv'), [ledgerHeader, ...rows.map(row => row.join(','))].join('\n') + '\n');
+}
+
+export async function refreshBuildLedger(root: string) {
+  const artifacts = loadArtifacts(root);
+  const rows = artifacts.entries.flatMap(entry => {
+    const { policy } = artifacts.resolve(entry.rule_id, entry.rule_version);
+    return policy.plan ? [[entry.rule_id, entry.rule_version, 'completed', entry.artifact_version, entry.sha256, policy.plan.path,
+      policy.atomic_capabilities!.join('|'), '', String(policy.clarifications?.length ?? 0), '', '']] : [];
+  });
+  if (rows.length) await writeLedger(root, rows);
+}
+
+function dependencyBytes(root: string, dependency: Dependency) {
+  const contents = readContained(root, dependency.path, 1024 * 1024);
+  if (sha256(contents) !== dependency.sha256) throw new AuditError('artifact_hash_mismatch', '规则依赖校验失败，请重新构建。');
+  return contents.toString('utf8');
+}
+
+export async function copyRuleDependencies(source: string, target: string, policy: RulePolicy) {
+  for (const dependency of [policy.plan, ...policy.dependencies ?? []]) {
+    if (dependency) await atomicWrite(join(target, dependency.path), dependencyBytes(source, dependency));
+  }
+}
+
+export function loadArtifacts(root: string, allowEmpty = false) {
   const entries = JSON.parse(readContained(root, 'artifact_manifest.json', 1024 * 1024).toString('utf8')).entries as Entry[];
-  if (!Array.isArray(entries) || !entries.length) throw new AuditError('invalid_manifest', '找不到可用的规则版本。');
+  if (!Array.isArray(entries) || (!entries.length && !allowEmpty)) throw new AuditError('invalid_manifest', '找不到可用的规则版本。');
   const byRule = new Map<string, Entry>();
   for (const entry of entries) {
     const key = `${entry.rule_id}@${entry.rule_version}`;
@@ -104,7 +183,7 @@ export function loadArtifacts(root: string) {
       const structured = buildExecutors.some((executor) => executor === policy.executor && executor !== 'pi-visual-4');
       if (!['pi-visual-1', 'pi-visual-2', 'pi-visual-3', ...buildExecutors].includes(policy.executor) || policy.rule.rule_id !== ruleId || policy.rule.version !== version
         || sha256(policy.rule.rule_text) !== policy.ruleSourceSha) throw new AuditError('artifact_policy_mismatch', '规则内容与所选版本不一致，请重新构建。');
-      if (policy.executor !== 'pi-visual-1' && (JSON.stringify(policy.verification) !== JSON.stringify(compileVerification(policy.rule.rule_text, policy.executor !== 'pi-visual-2'))
+      if (policy.executor !== 'pi-visual-1' && (JSON.stringify(policy.verification) !== JSON.stringify(compileVerification(policy.rule.rule_text, policy.executor !== 'pi-visual-2', policy.executor === currentExecutor))
         || JSON.stringify(policy.guidance) !== JSON.stringify(reviewGuidance(policy.rule.rule_text, structured)))) {
         throw new AuditError('artifact_policy_mismatch', '核验要点与规则正文不一致，请重新解析规则。');
       }
@@ -113,7 +192,32 @@ export function loadArtifacts(root: string) {
       if (policy.review && (!Array.isArray(policy.review) || policy.review.some((check) => !Object.hasOwn(reviewChecks, check)))) {
         throw new AuditError('artifact_policy_mismatch', '规则包含无法识别的复核步骤。');
       }
-      return { entry, policy };
+      let plan: RulePlan | undefined;
+      if (policy.executor === currentExecutor) {
+        if (!policy.plan || !policy.dependencies?.length || !policy.atomic_capabilities?.length)
+          throw new AuditError('artifact_policy_mismatch', '规则缺少执行计划或共享依赖。');
+        const expected = compileRulePlan(policy.rule.rule_text, policy.rule.required_metadata);
+        const stored = JSON.parse(dependencyBytes(root, policy.plan));
+        if (JSON.stringify(stored) !== JSON.stringify(expected.plan) ||
+            JSON.stringify(policy.atomic_capabilities) !== JSON.stringify(expected.capabilities))
+          throw new AuditError('artifact_policy_mismatch', '执行计划与冻结原文不一致。');
+        const permitted = new Map<string, string>();
+        const ordered = dependencyOrder(policy.atomic_capabilities);
+        if (ordered.length !== policy.dependencies.length) throw new AuditError('artifact_policy_mismatch', '共享依赖不完整。');
+        for (const [index, dependency] of policy.dependencies.entries()) {
+          const descriptor = JSON.parse(dependencyBytes(root, dependency));
+          if (descriptor.id !== ordered[index] || !Array.isArray(descriptor.dependencies) ||
+              JSON.stringify(descriptor.dependencies.map((ref: Dependency) => ref.path.split('/').at(-1)?.split('-').slice(0, -1).join('-'))) !== JSON.stringify(engine[ordered[index]].requires) ||
+              descriptor.dependencies.some((ref: Dependency) => permitted.get(ref.path) !== ref.sha256))
+            throw new AuditError('artifact_policy_mismatch', '共享依赖不完整或版本不一致。');
+          permitted.set(dependency.path, dependency.sha256);
+        }
+        if (policy.clarifications?.some(item => !['verify', 'clarify'].includes(item.action) ||
+            typeof item.quote !== 'string' || item.quote.length < 6 || !policy.rule.rule_text.includes(item.quote)))
+          throw new AuditError('artifact_policy_mismatch', '修订动作与冻结原文不一致。');
+        plan = { ...expected.plan, clarifications: [...expected.plan.clarifications, ...policy.clarifications ?? []] };
+      }
+      return { entry, policy, plan };
     },
   };
 }
