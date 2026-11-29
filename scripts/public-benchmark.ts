@@ -76,6 +76,21 @@ await atomicWrite(join(dir,'quality.json'),JSON.stringify(quality,null,2));
 await atomicWrite(join(dir,'annotation-score.json'),JSON.stringify({...annotation,score7:annotationScore},null,2));
 const actual = new Map(outputs.map(row => [row.audit_unit_id,row]));
 const correct = new Set(quality.correct_ids);
+const timings=new Map(built.measurements.map(row=>[row.rule_id+'@'+row.rule_version,row.build_seconds]));
+const annotated=Map.groupBy(gold,row=>row.rule_id+'@'+row.rule_version);
+const ledger=(await readFile(join(artifacts,'build_ledger.csv'),'utf8')).trimEnd().split(/\r?\n/);
+const measured=ledger.slice(1).filter(row=>/^R(?:00[1-9]|0[1-5]\d|060),/.test(row)).map(row=>{
+  const cells=row.split(',');
+  const key=cells[0]+'@'+cells[1];
+  const cohort=annotated.get(key) ?? [];
+  const decisions=cohort.filter(item=>['pass','reject'].includes(quality.outcomes[item.audit_unit_id]));
+  const right=cohort.filter(item=>correct.has(item.audit_unit_id));
+  cells[7]=timings.get(key)?.toFixed(6) ?? '';
+  cells[9]=cohort.length ? String(right.length/cohort.length) : '';
+  cells[10]=cohort.length ? String(decisions.length/cohort.length) : '';
+  return cells.join(',');
+});
+await atomicWrite(join(dir,'build_ledger.csv'),[ledger[0],...measured].join('\n')+'\n');
 const cases = gold.filter(row => !correct.has(row.audit_unit_id)).map(row => ({rule:row.rule_id+'@'+row.rule_version,
   id:row.audit_unit_id, expected:row.label+'/'+row.applicability, actual:quality.outcomes[row.audit_unit_id]+'/'+(actual.get(row.audit_unit_id)?.applicability ?? '—'),
   code:actual.get(row.audit_unit_id)?.error_code ?? actual.get(row.audit_unit_id)?.reason_code, issues:quality.issues[row.audit_unit_id] ?? [],
@@ -100,3 +115,4 @@ await atomicWrite(join(dir,'report.md'),markdown.concat([
   percent(typeof evidence.metrics.grounded_rate === 'number' ? evidence.metrics.grounded_rate : null) + '。', '',
   ...(evidence.errors.length ? ['插件执行异常 ' + evidence.errors.map(error => error.code).join('、'), ''] : []),
 ]).join('\n'));
+if (!evidence.errors.length) await atomicWrite(join(dir,'completed.json'),JSON.stringify({at:new Date().toISOString()}));

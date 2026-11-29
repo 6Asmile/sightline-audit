@@ -50,6 +50,10 @@ test('public release lifecycle with live inference', { skip: !real, timeout: 300
     await api('/api/releases/plugins', { id: 'evidence', enabled: false }, 'PATCH');
     const feedback = await api('/api/releases/sample-feedback');
     assert.equal(feedback.base_artifact_sha256, frozen.digest);
+    feedback.items = [{
+      packet_id: randomUUID(), audit_unit_id: unit.audit_unit_id, teacher_source: 'public release fixture',
+      teacher_proposal: '复核原文：本规则及任务附件未定义\u201c较小\u201d的尺寸范围或判别方法。',
+    }];
     const version = await api('/api/releases/candidate', { feedback });
     assert.equal(version.action, 'changed');
     const job = await api('/api/releases/check', { id: version.id, scope: 'focused' });
@@ -66,7 +70,8 @@ test('public release lifecycle with live inference', { skip: !real, timeout: 300
       if (evidenceDir) await atomicWrite(join(evidenceDir, 'real-public-release.json'), JSON.stringify(release, null, 2) + '\n');
     };
     await save();
-    assert.deepEqual(report.plugins.map((plugin: { id: string; enabled: boolean }) => [plugin.id, plugin.enabled]), [['quality', true], ['evidence', false]]);
+    const enabled = Object.fromEntries(report.plugins.map((plugin: { id: string; enabled: boolean }) => [plugin.id, plugin.enabled]));
+    assert.deepEqual(enabled, { quality: true, evidence: false });
     assert.equal(report.comparison.gate.promotion_eligible, true, JSON.stringify({ fixed: report.comparison.fixed_ids, newErrors: report.comparison.new_error_ids, gate: report.comparison.gate }));
     await api('/api/releases/active', { id: version.id }, 'PATCH');
     const active = await api('/api/runs', { audit_unit_id: unit.audit_unit_id, run_id: randomUUID() });

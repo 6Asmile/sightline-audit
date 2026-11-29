@@ -6,7 +6,7 @@ import { AuditError } from './config.ts';
 const lifetime = 10 * 60_000;
 const cooldown = 60_000;
 type Purpose = 'bind' | 'reset';
-export type AuthMailer = (recipient: string, purpose: Purpose, code: string) => Promise<void>;
+export type AuthMailer = (recipient: string, purpose: Purpose | 'test', code: string) => Promise<void>;
 type Claim = { username: string; role: Role; purpose: Purpose; email: string; revision: string };
 type Code = Claim & { id: string; hash: string; expires: number; attempts: number };
 
@@ -31,6 +31,10 @@ export function smtpMailer(env: NodeJS.ProcessEnv): AuthMailer | undefined {
     connectionTimeout: 8000, greetingTimeout: 8000, socketTimeout: 12000,
   });
   return async (recipient, purpose, code) => {
+    if (purpose==='test') {
+      await client.sendMail({from,to:recipient,subject:'O2 审核工作台 · 邮件服务测试',text:'O2 审核工作台已连接邮件服务。'});
+      return;
+    }
     const action = purpose === 'bind' ? '绑定恢复邮箱' : '重置密码';
     await client.sendMail({ from, to: recipient, subject: 'O2 审核 Agent · ' + action,
       text: `你的${action}验证码是 ${code}，10 分钟内有效，仅可使用一次。请勿向他人提供验证码。` });
@@ -40,12 +44,14 @@ export function smtpMailer(env: NodeJS.ProcessEnv): AuthMailer | undefined {
 export class RecoveryCodes {
   private readonly codes = new Map<string, Code>();
   private readonly recent = new Map<string, { until: number; id: string }>();
-  private readonly mail?: AuthMailer;
+  private mail?: AuthMailer;
   private readonly onDeliveryError?: () => void;
   constructor(mail?: AuthMailer, onDeliveryError?: () => void) {
     this.mail = mail;
     this.onDeliveryError = onDeliveryError;
   }
+
+  setMailer(mail?:AuthMailer) {this.mail=mail;}
 
   get configured() { return Boolean(this.mail); }
 

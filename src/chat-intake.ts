@@ -73,6 +73,17 @@ async function expand(name: string, bytes: Buffer) {
   } finally { unpacking--; }
 }
 
+export async function validationZip(encoded: string) {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length > 60 * mb) {
+    throw new AuditError('bad_request', '请选择 44 MiB 以内的 ZIP 材料包。');
+  }
+  const bytes=Buffer.from(encoded,'base64');
+  if (bytes.length > 44 * mb) throw new AuditError('bad_request','ZIP 材料包最多 44 MiB。');
+  const payload=JSON.parse(await pythonOutput('chat_archive.py',['materials.zip','--validation'],bytes,62 * mb));
+  if (payload.error) throw new AuditError('bad_request',payload.error);
+  return (payload.members as {name:string;data:string}[]).map(file=>({path:file.name,data:file.data}));
+}
+
 export async function receiveFiles(request: IncomingMessage, filename: string | null, allowArchive: boolean) {
   const name = filename?.replace(/[\u0000-\u001f\u007f/\\]/g, ' ').trim().slice(0, 160);
   if (!name) throw new AuditError('bad_request', '文件名无效。');

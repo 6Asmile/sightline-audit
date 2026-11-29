@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { lstatSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile, rename, rm } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { AuditError, projectDir, type Config } from './config.ts';
 
 const Ajv2020 = createRequire(import.meta.url)('ajv/dist/2020').default;
@@ -23,19 +23,20 @@ export type Evidence = { material_id: string; page_index: number; fact: string; 
 export type Verdict = { label: Label; applicability: Applicability; reason_code: string; reason: string; evidence: Evidence[] };
 export type Prediction = Omit<Verdict, 'label' | 'applicability'> & {
   audit_unit_id: string; rule_id: string; rule_version: string; trace_id: string; artifact_version: string;
-  latency_ms: number; cost_units: null; execution_status: 'completed' | 'error';
+  latency_ms: number; cost_units: number | null; execution_status: 'completed' | 'error';
   label: Label | null; applicability: Applicability | null; error_code?: string;
 };
 
-export function packagePath(cfg: Config, ...parts: string[]) {
+export function packagePath(cfg: Pick<Config, 'pack'>, ...parts: string[]) {
   if (!cfg.pack) throw new AuditError('package_missing', '请配置 AUDIT_PACKAGE_DIR');
   return join(cfg.pack, ...parts);
 }
 
-export function official<T>(cfg: Config, command: string, args: string[], timeout = cfg.pluginTimeout): T {
+export function official<T>(cfg: Pick<Config, 'pack' | 'pluginTimeout'>, command: string, args: string[], timeout = cfg.pluginTimeout): T {
   const validator = packagePath(cfg, '02_协议与评分', '校验工具');
   const python = process.platform === 'win32' ? 'python' : 'python3';
-  const result = spawnSync(python, ['-I', '-B', join(projectDir, 'scripts', 'protocol.py'), validator, command, ...args], {
+  const paths = process.platform==='win32' ? args.map(path=>toNamespacedPath(resolve(path))) : args;
+  const result = spawnSync(python, ['-I', '-B', '-X', 'utf8', join(projectDir, 'scripts', 'protocol.py'), validator, command, ...paths], {
     encoding: 'utf8', timeout, maxBuffer: 128 * 1024 * 1024,
     env: { PATH: process.env.PATH, LANG: 'en_US.UTF-8', PYTHONIOENCODING: 'utf-8' },
   });

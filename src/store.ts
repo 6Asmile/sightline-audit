@@ -30,15 +30,35 @@ export async function databaseStatus(pool?: Pool, settings?: PoolConfig) {
 }
 
 export class PgRuns {
-  private readonly pool = new Pool({ connectionTimeoutMillis: 1800, max: 5 });
+  private pool: Pool;
   private ready?: Promise<unknown>;
+  private readonly onIdleError?: () => void;
+  private retiring = new Set<Promise<void>>();
 
-  constructor(onIdleError?: () => void) {
-    this.pool.on('error', () => { this.ready = undefined; onIdleError?.(); });
+  constructor(onIdleError?: () => void, settings?: PoolConfig) {
+    this.onIdleError=onIdleError;
+    this.pool=new Pool({ ...settings, connectionTimeoutMillis: 1800, max: 5 });
+    this.observe(this.pool);
+  }
+  private observe(pool:Pool) {
+    pool.on('error',()=>{ if(this.pool===pool) { this.ready=undefined;this.onIdleError?.(); } });
+  }
+  async prepareDatabase(settings:PoolConfig) {
+    const next=new PgRuns(undefined,settings);
+    try {await next.ensureTable(); return next;}
+    catch(error){await next.close();throw error;}
+  }
+  reconfigure(next:PgRuns) {
+    const old=this.pool;
+    this.pool=next.pool;
+    this.ready=next.ready;
+    this.observe(this.pool);
+    const closing=old.end().catch(()=>{}).finally(()=>this.retiring.delete(closing));
+    this.retiring.add(closing);
   }
 
   status() { return databaseStatus(this.pool); }
-  close() { return this.pool.end(); }
+  async close() { await Promise.all([this.pool.end(),...this.retiring]); }
 
   private async ensureTable() {
     this.ready ??= this.pool.query(`CREATE TABLE IF NOT EXISTS audit_runs (
@@ -60,6 +80,12 @@ export class PgRuns {
     CREATE INDEX IF NOT EXISTS audit_runs_actor_created_idx ON audit_runs (actor, created_at DESC);
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS test_run boolean NOT NULL DEFAULT false;
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+    CREATE TABLE IF NOT EXISTS telemetry_events (
+      id uuid PRIMARY KEY,event_time timestamptz NOT NULL,trace_id text,event jsonb NOT NULL,workspace text NOT NULL DEFAULT ''
+    );
+    ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS workspace text NOT NULL DEFAULT '';
+    CREATE INDEX IF NOT EXISTS telemetry_events_workspace_time_idx ON telemetry_events(workspace,event_time DESC);
+    CREATE INDEX IF NOT EXISTS telemetry_events_trace_idx ON telemetry_events(trace_id,event_time) WHERE trace_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS audit_approvals (
       id uuid PRIMARY KEY, actor text NOT NULL, unit text NOT NULL,
       decision text NOT NULL CHECK (decision IN ('allowed', 'skipped')),
@@ -73,6 +99,7 @@ export class PgRuns {
     CREATE TABLE IF NOT EXISTS audit_batches (
       id uuid PRIMARY KEY, workspace text NOT NULL, actor text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE audit_batches ADD COLUMN IF NOT EXISTS cancelled_at timestamptz;
     CREATE TABLE IF NOT EXISTS audit_batch_items (
       batch_id uuid NOT NULL REFERENCES audit_batches(id), ordinal integer NOT NULL, task jsonb NOT NULL,
       visual boolean NOT NULL, artifact text NOT NULL, run_id uuid NOT NULL UNIQUE,
@@ -152,6 +179,22 @@ export class PgRuns {
     return rows[0]?.chat_task;
   }
 
+  async writeTelemetry(workspace:string,events: {id:string;time:string;trace_id?:string}[]) {
+    if (!events.length) return;
+    await this.ensureTable();
+    await this.pool.query(`INSERT INTO telemetry_events(id,event_time,trace_id,event,workspace)
+      SELECT (item->>'id')::uuid,(item->>'time')::timestamptz,item->>'trace_id',item,$2
+      FROM jsonb_array_elements($1::jsonb) AS item ON CONFLICT(id) DO NOTHING`,[JSON.stringify(events),workspace]);
+  }
+
+  async readTelemetry(workspace:string,since?:number,trace?:string) {
+    await this.ensureTable();
+    const {rows}=await this.pool.query(`SELECT event FROM telemetry_events
+      WHERE workspace=$3 AND ($1::timestamptz IS NULL OR event_time >= $1) AND ($2::text IS NULL OR trace_id=$2)
+      ORDER BY event_time,id`,[since===undefined?null:new Date(since),trace??null,workspace]);
+    return rows.map(row=>row.event);
+  }
+
   async reconcileRuns() {
     await this.ensureTable();
     await this.pool.query(`UPDATE audit_runs
@@ -220,7 +263,7 @@ export class PgRuns {
   }
 
   async recentFailures() {
-    await this.ensureTable();
+    await this.reconcileRuns();
     const { rows: [result] } = await this.pool.query("SELECT count(*)::int AS total FROM audit_runs WHERE archived_at IS NULL AND state='error' AND created_at >= now() - interval '24 hours'");
     return result.total as number;
   }
@@ -303,7 +346,7 @@ export class PgRuns {
   }
 
   async predictions(units: { audit_unit_id: string; rule_id: string; rule_version: string; artifact_version: string }[]) {
-    await this.ensureTable();
+    await this.reconcileRuns();
     const { rows } = await this.pool.query<{ prediction: Prediction }>(`SELECT DISTINCT ON (r.audit_unit_id) r.prediction FROM audit_runs r
       JOIN jsonb_to_recordset($1::jsonb) u(audit_unit_id text,rule_id text,rule_version text,artifact_version text)
       ON r.audit_unit_id=u.audit_unit_id AND r.rule_id=u.rule_id AND r.rule_version=u.rule_version
@@ -489,7 +532,7 @@ export class PgRuns {
 
   async batch(workspace: string, actor: string, id?: string) {
     await this.ensureTable();
-    const {rows} = await this.pool.query(`SELECT id,created_at FROM audit_batches
+    const {rows} = await this.pool.query(`SELECT id,created_at,cancelled_at FROM audit_batches
       WHERE workspace=$1 AND actor=$2 AND ($3::uuid IS NULL OR id=$3)
       ORDER BY created_at DESC,id LIMIT 1`,[workspace,actor,id ?? null]);
     const batch = rows[0];
@@ -500,19 +543,59 @@ export class PgRuns {
     return {...batch,items};
   }
 
+  async batches(workspace: string, actor: string) {
+    await this.ensureTable();
+    return (await this.pool.query(`SELECT b.id,b.created_at,b.cancelled_at,count(*)::int AS total,
+      count(*) FILTER (WHERE i.state IN ('completed','error','cancelled'))::int AS finished
+      FROM audit_batches b JOIN audit_batch_items i ON i.batch_id=b.id
+      WHERE workspace=$1 AND actor=$2 GROUP BY b.id ORDER BY b.created_at DESC,b.id LIMIT 50`,[workspace,actor])).rows;
+  }
+
+  async cancelBatch(workspace: string, actor: string, id: string) {
+    await this.ensureTable();
+    const {rows} = await this.pool.query<{run_id:string}>(`WITH selected AS (
+      UPDATE audit_batches b SET cancelled_at=coalesce(cancelled_at, now()) WHERE id=$1 AND workspace=$2 AND actor=$3 RETURNING b.id
+    ) UPDATE audit_batch_items i SET state='cancelled' FROM selected
+      WHERE i.batch_id=selected.id AND i.state IN ('queued','running') RETURNING i.run_id`,[id,workspace,actor]);
+    return rows.map(row=>row.run_id);
+  }
+
+  async cancelStaffBatches(workspace:string,actor:string) {
+    await this.ensureTable();
+    const {rows}=await this.pool.query<{run_id:string}>(`WITH selected AS (
+      UPDATE audit_batches b SET cancelled_at=now() WHERE b.workspace=$1 AND b.actor=$2 AND b.cancelled_at IS NULL
+        AND EXISTS (SELECT 1 FROM audit_batch_items i WHERE i.batch_id=b.id AND i.state IN ('queued','running'))
+      RETURNING b.id
+    ) UPDATE audit_batch_items i SET state='cancelled' FROM selected
+      WHERE selected.id=i.batch_id AND i.state IN ('queued','running') RETURNING i.run_id`,[workspace,actor]);
+    return rows.map(row=>row.run_id);
+  }
+
+  async retryBatchItems(workspace: string, actor: string, id: string) {
+    await this.ensureTable();
+    return (await this.pool.query<{task:Task;visual:boolean;artifact:string}>(`SELECT i.task,i.visual,i.artifact
+      FROM audit_batch_items i JOIN audit_batches b ON i.batch_id=b.id
+      WHERE b.id=$1 AND b.workspace=$2 AND b.actor=$3 AND i.state IN ('error','cancelled') ORDER BY i.ordinal`,[id,workspace,actor])).rows;
+  }
+
+  async batchOpen(workspace: string, actor: string, id: string) {
+    const {rows} = await this.pool.query('SELECT id FROM audit_batches WHERE id=$1 AND workspace=$2 AND actor=$3 AND cancelled_at IS NULL',[id,workspace,actor]);
+    return rows.length > 0;
+  }
+
   async resetBatchItems(workspace: string) {
     await this.pool.query(`UPDATE audit_batch_items i SET state='queued' FROM audit_batches b
-      WHERE i.batch_id=b.id AND b.workspace=$1 AND i.state='running'`,[workspace]);
+      WHERE i.batch_id=b.id AND b.workspace=$1 AND b.cancelled_at IS NULL AND i.state='running'`,[workspace]);
   }
 
   async nextBatchItem(workspace: string) {
-    const { rows } = await this.pool.query<{ actor:string;run_id:string; task:Task; visual:boolean; artifact:string }>(
+    const { rows } = await this.pool.query<{ actor:string;run_id:string; batch_id:string; task:Task; visual:boolean; artifact:string }>(
       `WITH next AS (
         SELECT i.batch_id,i.ordinal,b.actor FROM audit_batch_items i JOIN audit_batches b ON b.id=i.batch_id
-        WHERE b.workspace=$1 AND i.state='queued' ORDER BY b.created_at,b.id,i.ordinal LIMIT 1
+        WHERE b.workspace=$1 AND b.cancelled_at IS NULL AND i.state='queued' ORDER BY b.created_at,b.id,i.ordinal LIMIT 1 FOR UPDATE OF i SKIP LOCKED
       ) UPDATE audit_batch_items i SET state='running' FROM next
         WHERE i.batch_id=next.batch_id AND i.ordinal=next.ordinal AND i.state='queued'
-        RETURNING next.actor,i.run_id,i.task,i.visual,i.artifact`,[workspace]);
+        RETURNING next.actor,i.run_id,i.batch_id,i.task,i.visual,i.artifact`,[workspace]);
     return rows[0];
   }
 

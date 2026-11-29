@@ -4,14 +4,17 @@ import { dirname, join, resolve } from 'node:path';
 import { AuditError, type Config } from './config.ts';
 import { compileB001, type B001Sop } from './b001-sop.ts';
 import { atomicWrite, official, readContained, sha256 } from './protocol.ts';
-import { compileRulePlan, dependencyOrder, engine, manifestFile, type Capability, type RulePlan } from './rule-plan.ts';
+import { capabilityDefinition, compileRulePlan, dependencyOrder, extractionFields, manifestFile, type Capability, type DependencyMode, type RulePlan } from './rule-plan.ts';
 import { reviewChecks, type ReviewCheck } from './review-checks.ts';
 import { compileVerification, reviewGuidance, type Verification } from './verification.ts';
 
 export const ruleIdentifier = /^[A-Z][A-Z0-9-]{0,31}$/;
 export type Rule = { rule_id: string; version: string; title: string; rule_text: string; required_metadata?: string[]; material_role_candidates?: unknown };
-export const currentExecutor = 'pi-visual-14' as const;
-const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', 'pi-visual-13', currentExecutor] as const;
+export const currentExecutor = 'pi-visual-17' as const;
+const dependencyMode = (executor:unknown):DependencyMode => executor===currentExecutor?'bound':executor==='pi-visual-16'?'v16':'legacy';
+const hasObservationPlan = (executor: unknown) => executor === 'pi-visual-15' || executor === 'pi-visual-16' || executor === currentExecutor;
+const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', 'pi-visual-13', 'pi-visual-14', 'pi-visual-15', 'pi-visual-16', currentExecutor] as const;
+const hasPolicyPlan = (executor: unknown) => executor === 'pi-visual-14' || hasObservationPlan(executor);
 export type BuildExecutor = typeof buildExecutors[number];
 export type RulePolicy = {
   rule: Rule;
@@ -29,6 +32,16 @@ export type RulePolicy = {
   dependencies?: Dependency[];
   atomic_capabilities?: Capability[];
 };
+const engineParameters = {
+  applicability: { equals:'typed', integerAbove:'positiveSafeInteger', missing:'unknown', combine:'all' },
+  text_exact: { unicode:'NFKC', trim:true, caseSensitive:true },
+  model_norm: { unicode:'NFKC', ignore:['asciiSpace','hyphen','latinCase'], preserve:['O/0','I/1'] },
+  date_calendar: { calendar:'gregorian', interval:'closed', dateSource:'review_date' },
+  identifier_format: { comparison:'exact', missing:'unknown' },
+  unit_math: { representation:'rational', defaultTolerance:0 },
+  visual_matrix: { coordinateSpace:'normalized', cellStates:['present','absent','unreadable'] },
+  carrier_threshold: { measurementSource:'metadata', undefinedThreshold:'ambiguous', alternatives:'independent' },
+} as const;
 type Dependency = { path: string; sha256: string };
 type BuildOptions = {previous?: string};
 type Entry = { rule_id: string; rule_version: string; artifact_version: string; path: string; sha256: string };
@@ -62,9 +75,11 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
     return { path: asset.path, sha256: asset.sha256 };
   };
   const ledger: string[][] = [];
+  const measurements: {rule_id:string;rule_version:string;build_seconds:number}[]=[];
   try {
     await mkdir(join(staging, 'rules'));
     for (const rule of rules) {
+      const started=performance.now();
       if (!rule || typeof rule.rule_id !== 'string' || !ruleIdentifier.test(rule.rule_id)
         || typeof rule.version !== 'string' || rule.version.length > 32 || !/^\d+(\.\d+)*$/.test(rule.version)
         || typeof rule.rule_text !== 'string' || !rule.rule_text.trim()) {
@@ -78,21 +93,22 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
         supplement: typeof settings.supplement === 'string' ? settings.supplement : '',
         models: { vision: settings.model || cfg.model.vision, ocr: cfg.model.ocr, ocrTask: cfg.model.ocrTask },
         executor,
-        verification: compileVerification(rule.rule_text, true, executor === currentExecutor),
+        verification: compileVerification(rule.rule_text, true, hasPolicyPlan(executor)),
         guidance: reviewGuidance(rule.rule_text, structured),
-        sop: structured && rule.rule_id === 'B001' ? compileB001(rule.version, rule.rule_text) : undefined,
+        sop: structured && (hasObservationPlan(executor) || rule.rule_id==='B001') ? compileB001(rule.version,rule.rule_text) : undefined,
       };
-      if (executor === currentExecutor) {
-        const { plan, capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata);
+      if (hasPolicyPlan(executor)) {
+        const { plan, capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, hasObservationPlan(executor), dependencyMode(executor));
         policy.plan = await writeAsset(manifestFile('sop', rule.rule_id + '-' + rule.version, plan));
         policy.atomic_capabilities = capabilities;
         const dependencyFiles = new Map<Capability, Dependency>();
-        for (const id of dependencyOrder(capabilities)) {
-          const component = engine[id];
+        for (const id of dependencyOrder(capabilities,dependencyMode(executor))) {
+          const component = capabilityDefinition(id,dependencyMode(executor));
           const version = settings.capability_versions?.[id] ?? component.version;
           if (!/^\d+\.\d+\.\d+$/.test(version)) throw new AuditError('invalid_engine_version', '共享能力版本格式无效。');
           const dependencies = component.requires.map(parent => dependencyFiles.get(parent as Capability)!);
-          dependencyFiles.set(id, await writeAsset(manifestFile('engine', id, { id, version, dependencies })));
+          const parameters = hasObservationPlan(executor) ? engineParameters[id] : undefined;
+          dependencyFiles.set(id, await writeAsset(manifestFile('engine', id, { id, version, dependencies, parameters })));
         }
         policy.dependencies = [...dependencyFiles.values()];
       }
@@ -112,13 +128,14 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
       entries.push({ rule_id: rule.rule_id, rule_version: rule.version, path, sha256: digest, artifact_version: artifactVersion });
       if (policy.plan) ledger.push([rule.rule_id, rule.version, 'completed', artifactVersion, digest, policy.plan.path,
         policy.atomic_capabilities!.join('|'), '', '0', '', '']);
+      measurements.push({rule_id:rule.rule_id,rule_version:rule.version,build_seconds:(performance.now()-started)/1000});
     }
     entries.sort((a, b) => a.path.localeCompare(b.path, 'en'));
-    if (executor === currentExecutor) await writeLedger(staging, ledger);
+    if (hasPolicyPlan(executor)) await writeLedger(staging, ledger);
     const removed = previous?.entries.filter(entry => !seen.has(entry.rule_id + '@' + entry.rule_version))
       .map(entry => entry.rule_id + '@' + entry.rule_version) ?? [];
-    const engineDigest = executor === currentExecutor ? official<string>(cfg,'hash',[join(staging,'engine')]) : undefined;
-    const impact = { rebuilt: affected, reused_rules: reusedRules, removed, regression_scope: [...affected, ...removed], engine_digest:engineDigest };
+    const engineDigest = hasPolicyPlan(executor) ? official<string>(cfg,'hash',[join(staging,'engine')]) : undefined;
+    const impact = { rebuilt: affected, reused_rules: reusedRules, removed, regression_scope: [...affected, ...removed], engine_digest:engineDigest, measurements };
     await writeFile(join(staging, 'artifact_manifest.json'), `${JSON.stringify({ entries }, null, 2)}\n`);
     const digest = official<string>(cfg, 'hash', [staging]);
     if (existsSync(root)) {
@@ -183,41 +200,46 @@ export function loadArtifacts(root: string, allowEmpty = false) {
       const structured = buildExecutors.some((executor) => executor === policy.executor && executor !== 'pi-visual-4');
       if (!['pi-visual-1', 'pi-visual-2', 'pi-visual-3', ...buildExecutors].includes(policy.executor) || policy.rule.rule_id !== ruleId || policy.rule.version !== version
         || sha256(policy.rule.rule_text) !== policy.ruleSourceSha) throw new AuditError('artifact_policy_mismatch', '规则内容与所选版本不一致，请重新构建。');
-      if (policy.executor !== 'pi-visual-1' && (JSON.stringify(policy.verification) !== JSON.stringify(compileVerification(policy.rule.rule_text, policy.executor !== 'pi-visual-2', policy.executor === currentExecutor))
+      if (policy.executor !== 'pi-visual-1' && (JSON.stringify(policy.verification) !== JSON.stringify(compileVerification(policy.rule.rule_text, policy.executor !== 'pi-visual-2', hasPolicyPlan(policy.executor)))
         || JSON.stringify(policy.guidance) !== JSON.stringify(reviewGuidance(policy.rule.rule_text, structured)))) {
         throw new AuditError('artifact_policy_mismatch', '核验要点与规则正文不一致，请重新解析规则。');
       }
-      const expectedSop = structured && ruleId === 'B001' ? compileB001(version, policy.rule.rule_text) : undefined;
+      const expectedSop = structured && (hasObservationPlan(policy.executor) || ruleId==='B001') ? compileB001(version, policy.rule.rule_text) : undefined;
       if (JSON.stringify(policy.sop) !== JSON.stringify(expectedSop)) throw new AuditError('artifact_policy_mismatch', '这条规则的核验步骤与正文不一致，请重新解析。');
       if (policy.review && (!Array.isArray(policy.review) || policy.review.some((check) => !Object.hasOwn(reviewChecks, check)))) {
         throw new AuditError('artifact_policy_mismatch', '规则包含无法识别的复核步骤。');
       }
       let plan: RulePlan | undefined;
-      if (policy.executor === currentExecutor) {
+      const dependencies:{capability:Capability;version:string;sha256:string;requires:readonly Capability[]}[]=[];
+      if (hasPolicyPlan(policy.executor)) {
         if (!policy.plan || !policy.dependencies?.length || !policy.atomic_capabilities?.length)
           throw new AuditError('artifact_policy_mismatch', '规则缺少执行计划或共享依赖。');
-        const expected = compileRulePlan(policy.rule.rule_text, policy.rule.required_metadata);
+        const expected = compileRulePlan(policy.rule.rule_text, policy.rule.required_metadata, hasObservationPlan(policy.executor), dependencyMode(policy.executor));
         const stored = JSON.parse(dependencyBytes(root, policy.plan));
         if (JSON.stringify(stored) !== JSON.stringify(expected.plan) ||
             JSON.stringify(policy.atomic_capabilities) !== JSON.stringify(expected.capabilities))
           throw new AuditError('artifact_policy_mismatch', '执行计划与冻结原文不一致。');
         const permitted = new Map<string, string>();
-        const ordered = dependencyOrder(policy.atomic_capabilities);
+        const mode=dependencyMode(policy.executor);
+        const ordered = dependencyOrder(policy.atomic_capabilities,mode);
         if (ordered.length !== policy.dependencies.length) throw new AuditError('artifact_policy_mismatch', '共享依赖不完整。');
         for (const [index, dependency] of policy.dependencies.entries()) {
           const descriptor = JSON.parse(dependencyBytes(root, dependency));
           if (descriptor.id !== ordered[index] || !Array.isArray(descriptor.dependencies) ||
-              JSON.stringify(descriptor.dependencies.map((ref: Dependency) => ref.path.split('/').at(-1)?.split('-').slice(0, -1).join('-'))) !== JSON.stringify(engine[ordered[index]].requires) ||
+              hasObservationPlan(policy.executor) && JSON.stringify(descriptor.parameters) !== JSON.stringify(engineParameters[ordered[index]]) ||
+              JSON.stringify(descriptor.dependencies.map((ref: Dependency) => ref.path.split('/').at(-1)?.split('-').slice(0, -1).join('-'))) !== JSON.stringify(capabilityDefinition(ordered[index],mode).requires) ||
               descriptor.dependencies.some((ref: Dependency) => permitted.get(ref.path) !== ref.sha256))
             throw new AuditError('artifact_policy_mismatch', '共享依赖不完整或版本不一致。');
           permitted.set(dependency.path, dependency.sha256);
+          dependencies.push({capability:ordered[index],version:descriptor.version,sha256:dependency.sha256,requires:capabilityDefinition(ordered[index],mode).requires});
         }
-        if (policy.clarifications?.some(item => !['verify', 'clarify'].includes(item.action) ||
-            typeof item.quote !== 'string' || item.quote.length < 6 || !policy.rule.rule_text.includes(item.quote)))
+        if (policy.clarifications?.some(item => !['verify','clarify','extract'].includes(item.action) ||
+            typeof item.quote !== 'string' || item.quote.length < 6 || !policy.rule.rule_text.includes(item.quote) ||
+            item.action==='extract' && !extractionFields(expected.plan,item.quote,item.fields)))
           throw new AuditError('artifact_policy_mismatch', '修订动作与冻结原文不一致。');
         plan = { ...expected.plan, clarifications: [...expected.plan.clarifications, ...policy.clarifications ?? []] };
       }
-      return { entry, policy, plan };
+      return { entry, policy, plan, dependencies };
     },
   };
 }

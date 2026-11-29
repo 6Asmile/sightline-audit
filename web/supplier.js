@@ -60,6 +60,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       const hash = '#supplier?id=' + row.id;
       if (location.hash === hash) await enter();
       else location.hash = hash;
+      if (row.recheck_error) notify(row.recheck_error,'error');
     } catch (error) {
       if (expected === visit)
         errorView(alert, error, { compact: true, ...(error.status === 409 ? { retry: enter } : {}) });
@@ -262,6 +263,16 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     letterActions.append(copy, download);
     letterGroup.append(letter, letterActions);
     content.replaceChildren(summary, actions, letterGroup, original);
+    content.append(button('下载跟进单', () => {
+      const lines = ['# 供应商补拍',row.brief.ruleTitle || row.brief.rule,'',row.brief.letter,
+        '',row.receipt ? '已收到 '+row.receipt.name : '等待供应商回传',
+        ...(row.review_note ? ['','核验意见 '+row.review_note] : [])];
+      const href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/markdown;charset=utf-8'}));
+      const download=link('',''+href);
+      download.download='供应商补拍-'+row.id+'.md';
+      download.click();
+      setTimeout(()=>URL.revokeObjectURL(href),1000);
+    },'button small'));
     if (row.review_note) content.append(element('p', '核验意见 · ' + row.review_note, 'case-note'));
     if (row.receipt) {
       const href = '/api/chat/files/' + encodeURIComponent(row.receipt.id);
@@ -269,7 +280,10 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         const comparison = element('section', '', 'receipt-comparison');
         comparison.setAttribute('aria-label', '原图与供应商新图对照');
         const source = element('div', '', 'receipt-compare-item');
-        source.append(element('h3', '原图'), sourceImage(b.unit, b.material, '第 ' + b.page + ' 页', undefined, true, b.page));
+        const originalFigure=sourceImage(b.unit,b.material,'第 '+b.page+' 页',undefined,true,b.page);
+        const originalCaption=originalFigure.querySelector('figcaption');
+        if(originalCaption) originalFigure.append(originalCaption);
+        source.append(element('h3','原图'),originalFigure);
         const receipt = element('div', '', 'receipt-compare-item');
         const figure = element('figure', '', 'figure');
         const previewUrl = href + '?preview=1';
@@ -298,7 +312,9 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         image.addEventListener('error', () => {
           expand.replaceWith(element('p', '新图暂时无法预览，可下载查看。', 'muted'));
         }, { once: true });
-        figure.append(link('下载新图', href, 'button small'), expand, element('figcaption', row.receipt.name));
+        const receiptCaption=element('figcaption',row.receipt.name);
+        receiptCaption.append(link('下载新图',href,'button small'));
+        figure.append(expand,receiptCaption);
         receipt.append(element('h3', '供应商新图'), figure);
         comparison.append(source, receipt);
         content.append(comparison);
@@ -312,7 +328,10 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       input.required = true;
       input.accept = '.pdf,.png,.jpg,.jpeg,.webp,.bmp,.docx,.xlsx,.txt,.md,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml';
       const submit = element('button', '上传供应商新图', 'button primary');
-      form.append(field('选择供应商新图', input), submit);
+      const auto = element('input');
+      auto.type='checkbox';
+      auto.checked=true;
+      form.append(field('选择供应商新图', input),field('收到图片或 PDF 后自动核验',auto),submit);
       form.onsubmit = (e) => {
         e.preventDefault();
         const file = input.files[0];
@@ -325,7 +344,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
                   '/' +
                   row.id +
                   '/receipt?' +
-                  new URLSearchParams({ revision: row.revision, name: file.name }),
+                  new URLSearchParams({ revision: row.revision, name: file.name, recheck:auto.checked?'1':'0' }),
                 file,
               ),
             expected,
@@ -374,6 +393,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       note.placeholder = '写明你核对的原页和字段，或记录需要补拍的位置';
       const accept = element('button', '核验通过，结束沟通', 'button primary'),
         retry = element('button', '仍不清楚，退回重拍', 'button');
+      accept.disabled = recheckable && !form.dataset.run;
       form.append(field('核验意见', note), accept, retry);
       form.onsubmit = (e) => {
         e.preventDefault();

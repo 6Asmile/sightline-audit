@@ -766,7 +766,8 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     selected = detail.session;
     turns = detail.turns;
     approvals = detail.approvals;
-    connection(turns.at(-1)?.state === 'running' ? '正在审单…' : '');
+    connection(detail.waiting_for_reconnect ? '这条授权等待已中断，可以停止本轮并重新发送。'
+      : turns.at(-1)?.state === 'running' ? '正在审单…' : '');
     if (changed) void loadList().catch(() => {});
     render();
   }
