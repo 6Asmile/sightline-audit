@@ -8,6 +8,32 @@ from quality import gate, index_inputs, metric, score_annotations
 from artifact_hash import path_digest
 
 
+def rule_group(row):
+    import re
+    key = row['rule_id']
+    if key == 'B001':
+        return key + '@' + row['rule_version']
+    match = re.fullmatch(r'R(0[0-5][0-9]|060)', key)
+    number = int(match[1]) if match else 0
+    if number:
+        bounds = (6, 12, 18, 24, 30, 36, 42, 49, 54, 60)
+        return f'F{next(i for i, bound in enumerate(bounds, 1) if number <= bound):02}'
+    return key + '@' + row['rule_version']
+
+
+def by_group(inputs, references, outputs, versions=None):
+    groups = {}
+    for ref in references:
+        groups.setdefault(rule_group(ref), []).append(ref)
+    return [
+        {'group': group, **{name: metric(gold, [r for r in rows if isinstance(r, dict) and r.get('audit_unit_id') in ids],
+                                        inputs, (versions or {}).get(name))
+                            for name, rows in outputs.items()}}
+        for group, gold in sorted(groups.items())
+        for ids in [{ref['audit_unit_id'] for ref in gold}]
+    ]
+
+
 def compare(inputs, baseline, candidate, references, plan=None):
     tasks = index_inputs(inputs)
     versions = (plan or {}).get('versions', {})
@@ -23,6 +49,7 @@ def compare(inputs, baseline, candidate, references, plan=None):
         'baseline': old, 'candidate': new,
         'fixed_ids': sorted(new_ok - old_ok), 'new_error_ids': sorted(old_ok - new_ok),
         'unchanged_ids': sorted(set(old['outcomes']) - (old_ok ^ new_ok)),
+        'families': by_group(tasks, references, {'baseline': baseline, 'candidate': candidate}, versions),
     }
     if plan:
         repair = set(plan['repair_ids'])
@@ -53,7 +80,8 @@ def compare(inputs, baseline, candidate, references, plan=None):
                          'protected': {'baseline': initial, 'candidate': current, 'new_error_ids': dropped}}}
         else:
             result['gate'] = gate(groups['repair'], tasks, groups['protected'], tasks, outputs, versions)
-        result['gate']['promotion_eligible'] &= not any(old[k] or new[k] for k in ('extraneous', 'unidentified_invalid_records'))
+        result['gate']['promotion_eligible'] &= not result['new_error_ids'] and not any(
+            old[k] or new[k] for k in ('extraneous', 'unidentified_invalid_records'))
     return result
 
 
@@ -75,6 +103,9 @@ def main(command, *paths):
             if {r['audit_unit_id'] for r in references} != selected:
                 raise ValueError('Public reference coverage differs from plugin inputs')
         return metric(references, outputs, inputs)
+    if command == 'quality_families':
+        inputs, outputs, references = [read_rows(path, missing_ok=False) for path in paths]
+        return by_group(index_inputs(inputs), references, {'candidate': outputs})
     if command == 'compare':
         datasets = [read_rows(path, missing_ok=False) for path in paths[:4]]
         plan = strict_loads(regular_bytes(paths[4]).decode('utf-8')) if len(paths) == 5 else None

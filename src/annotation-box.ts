@@ -1,5 +1,8 @@
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { bboxOk } from './protocol.ts';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { projectDir } from './config.ts';
 
 export function nativeBox(value: unknown) {
   if (!Array.isArray(value) || value.length !== 4 || !value.every((coordinate) => Number.isInteger(coordinate) && coordinate >= 0 && coordinate <= 1000)) return undefined;
@@ -46,6 +49,23 @@ export function textLines(image: ImageContent, ocr: unknown[]) {
     }
   }
   return lines;
+}
+
+export function matrixCellBox(image:ImageContent, ocr:unknown[], target:string) {
+  const keys=[...new Set(target.match(/[A-Za-z][A-Za-z0-9_-]*\d+[A-Za-z0-9_-]*/g) ?? [])];
+  if (keys.length!==2) return;
+  const readings=textLines(image,ocr);
+  const bounds=keys.map(key=>readings.filter(line=>line.text.normalize('NFKC').trim().toUpperCase()===key.toUpperCase()));
+  if (bounds.some(rows=>rows.length!==1)) return;
+  const [row,column]=bounds.map(([line])=>line.bbox);
+  const x=(column[0]+column[2])/2, y=(row[1]+row[3])/2;
+  if (x<=row[2] || y<=column[3]) return;
+  const result=spawnSync(process.platform==='win32'?'python':'python3',['-I','-B',join(projectDir,'scripts','matrix-cell.py')],{
+    input:JSON.stringify({image:image.data,x,y}),encoding:'utf8',timeout:2500,maxBuffer:2048,windowsHide:true,
+  });
+  if (result.status!==0) return;
+  const found=JSON.parse(result.stdout) as unknown;
+  if (bboxOk(found)) return found;
 }
 
 export function textLineBox(image: ImageContent, ocr: unknown[], value: string) {

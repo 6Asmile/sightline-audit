@@ -1,5 +1,5 @@
 import { nativeBox } from './annotation-box.ts';
-import type { Evidence, Task, Verdict } from './protocol.ts';
+import { bboxOk, type Evidence, type Task, type Verdict } from './protocol.ts';
 
 type Input = string | number | boolean | string[] | number[];
 type Field = { name: string; description: string; metadata?: string };
@@ -102,12 +102,24 @@ export function compileObservation(source: string): ObservationPlan | undefined 
     test: {operator,operands,...(parameter !== undefined && {parameter})} };
 }
 
+const runtimeGuidance: Record<string,string> = {
+  edges:'沿包装主面逐一追踪上、右、下、左四条边。如果某条线走出照片边界，实际主面的边已经被裁掉，填 false。不要把照片边缘、文字框、证件表格或背景线充作包装边。证据框贴近裁断处或四边。',
+  outerNumber:'只看材料编号是不是实印、实贴在外包装面。照片中若可见编号在连接件另一端的独立签卡，与外包装不在同一个物理表面，即使同框也不计入 outerNumber。',
+  tagNumber:'只有实际写明材料编号的独立签卡连在外包装或商品上才算 true。看清独立签卡的整个边缘且没有连接件时填 false。',
+  attached:'只有同时看到附签、连接件和相连载体才填 true。整张附签独立可见且无连接件或载体时填 false。定位附签及连接件原本应出现的位置。',
+  firstPageNumber:'首页字段区完整清楚但没有材料编号时，value 用空字符串并框出字段区。页脚流水号不能算正文编号。首页未提供或字段区模糊时才用 null。',
+  typeHeight:'可用 1 至 1000 标度的整数报告字符高度：观察单个同组型号字符的字形外沿，取下边减上边。不要用行距或整个标签高度。',
+  symbolBounds:'可用 0 至 1000 的整数坐标。标志很小但边缘清楚也要给坐标，不能因为尺寸不达标就填空。',
+};
+
 export function observationPrompt(plan: ObservationPlan) {
   return [
     '逐项记录可观察事实。你只读图，不给审核结论，不从申报值抄成图片读数。只用图中明确可见的数据。',
     ...plan.fields.filter(item=>!item.metadata).map(item => item.name+'：'+item.description),
+    ...plan.fields.flatMap(item=>runtimeGuidance[item.name] ? [runtimeGuidance[item.name]] : []),
     '返回 JSON 对象，唯一键 observations。每项包含 field（上面的名称）、value（规定类型；看不清为 null）、evidence（源页数组）。数组条目为 image_index（从 1 开始）、fact（该图的一个直接事实）、bbox_2d（可选，左上右下，0..1000）。',
-    '不把对比结果、申报数据、跨页推导或同一物体的另一面写成该页的事实。即使 value 为 null 也尽量附原图明确可观察的遮挡或残缺事实。',
+    '对布尔项，清楚看见反例时填 false，并框出反例。检查完整、清晰的指定区域后确认目标缺失时也填 false，框出已检查的区域；只有区域遮挡、模糊或缺页而无法判断时填 null。对明确检查完毕的清单字段，缺失用空数组，数值字段看不清用 null。',
+    '不把对比结果、申报数据、跨页推导或同一物体的另一面写成该页的事实。每项可定位的事实都给出 bbox_2d，包括反例、留白、裁边和遮挡。需要说明两个位置时分别引证。',
   ].join('\n');
 }
 
@@ -204,16 +216,28 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
   if (!Array.isArray(rows)) return;
   const sources = new Map<string,Evidence[]>();
   const observed = new Map<string,Input|null>();
+  const booleanFields=new Set(['edges','attached','frontModel','bodySerial','outerNumber','tagNumber','circle','outline','indoor','outdoor','voidMark','contents','hollowFront']);
+  const numericFields=new Set(['internalDots','allDots','circleX','squareX','stars','typeHeight']);
+  const positionFields=new Set(['circleX','squareX','typeHeight']);
+  const boxFields=new Set(['faceBounds','symbolBounds','modelBounds','numberBounds']);
   for (const row of rows) {
     if (!row || typeof row!=='object') return;
-    const {field,value,evidence} = row as Record<string,unknown>;
+    const {field,evidence} = row as Record<string,unknown>;
+    let value=(row as Record<string,unknown>).value;
     if (typeof field!=='string' || observed.has(field) || !plan.fields.some(item=>item.name===field && !item.metadata) || !Array.isArray(evidence)) return;
+    if (booleanFields.has(field) && typeof value==='string' && /^(?:true|false)$/i.test(value.trim())) value=value.trim().toLowerCase()==='true';
+    if (numericFields.has(field) && typeof value==='string' && /^\d+(?:\.\d+)?$/.test(value.trim())) value=Number(value.trim());
+    if (positionFields.has(field) && typeof value==='number' && value>1 && value<=1000) value/=1000;
+    if (boxFields.has(field) && Array.isArray(value) && !bboxOk(value)) value=nativeBox(value)??null;
     if (!(value===null || typeof value==='string' || typeof value==='boolean' || typeof value==='number' && Number.isFinite(value) || texts(value) || numbers(value))) return;
     const proof: Evidence[] = [];
     for (const item of evidence.slice(0,12)) {
-      const material = item && Number.isSafeInteger(item.image_index) ? task.materials[item.image_index-1] : undefined;
+      const index=typeof item?.image_index==='string' && /^\d+$/.test(item.image_index)?Number(item.image_index):item?.image_index;
+      const material=Number.isSafeInteger(index)?task.materials[index-1]:task.materials.find(source=>
+        source.material_id===item?.material_id && source.page_index===Number(item?.page_index));
       if (!material || typeof item.fact!=='string' || !item.fact.trim()) continue;
-      const bounds = nativeBox(item.bbox_2d);
+      const bounds = nativeBox(item.bbox_2d) ?? (bboxOk(item.bbox) ? item.bbox : undefined)
+        ?? (boxFields.has(field) && Array.isArray(value) && bboxOk(value) && evidence.length===1 ? value : undefined);
       proof.push({ material_id:material.material_id,page_index:material.page_index, fact:item.fact.trim().slice(0,280),
         ...(bounds && {bbox:bounds}),rule_quote:plan.source_quote });
     }
@@ -222,6 +246,18 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
   }
   const fields = plan.fields.filter(item=>!item.metadata);
   if (fields.some(item=>!observed.has(item.name))) return;
+  if (plan.test.operands.includes('faces') && observed.has('faces')) {
+    const context=task.metadata.material_context as Record<string,{source_type?:string;face_id?:string}>|undefined;
+    const photos=task.materials.filter(item=>item.role==='package_photos').map(item=>context?.[item.material_id]);
+    if (photos.length && photos.every(item=>item?.source_type && item.source_type!=='unknown')) {
+      const valid=new Set(photos.filter(item=>item?.source_type==='photo').flatMap(item=>item?.face_id?[item.face_id]:[]));
+      const fromImage=observed.get('faces');
+      if (texts(fromImage)) for (const face of fromImage) {
+        if (!photos.some(item=>item?.face_id===face && item.source_type!=='photo')) valid.add(face);
+      }
+      observed.set('faces',[...valid]);
+    }
+  }
   const evidence = [...new Map([...sources.values()].flat().map(item=>[JSON.stringify(item),item])).values()];
   if (!evidence.length) return;
   const result = tests(plan.test,plan.fields.map(field=>field.metadata ? pathValue(task.metadata,field.metadata) : observed.get(field.name)),task,sources);

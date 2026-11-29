@@ -19,7 +19,8 @@ type EventFields = {
   model_id?: string;
   cost_units?: number;
   cost_rate_version?: string;
-  state?: 'completed' | 'error';
+  state?: 'completed' | 'error' | 'cancelled' | 'interrupted';
+  entrypoint?: string;
 };
 type LogEvent = EventFields & { id: string; time: string };
 
@@ -29,7 +30,9 @@ export class Telemetry {
   private readonly workspace:string;
   private database?:PgRuns;
   private pending=Promise.resolve();
-  constructor(directory: string) {
+  private readonly rates:()=>string|undefined;
+  constructor(directory: string, rates=()=>process.env.AUDIT_COST_RATES) {
+    this.rates=rates;
     this.workspace=createHash('sha256').update(directory).digest('hex');
     const folder = join(directory, 'telemetry');
     mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -51,7 +54,7 @@ export class Telemetry {
     const isOCR=event.tool==='ocr_material' || event.tool==='OCR';
     const action=event.type==='model_start'?'model.start':event.type==='model_end'?'model.end'
       : event.type==='tool_start'? (isOCR?'ocr.start':'tool.start') : event.type==='tool_end' ? (isOCR?'ocr.end':'tool.end') : scope+'.'+event.type;
-    const cost=modelCost(event.model_id,event.usage);
+    const cost=modelCost(event.model_id,event.usage,this.rates());
     this.record({level:event.ok===false || event.type==='failure'?'error':'info',action,
       message:event.tool ?? scope,trace_id,unit_id,model_id:event.model_id,code:event.code,duration_ms:event.duration_ms,
       input_tokens:event.usage?.input,output_tokens:event.usage?.output,...(cost && {cost_units:cost.units,cost_rate_version:cost.version})});
@@ -101,11 +104,24 @@ export class Telemetry {
       const start = group[0];
       const finish = group.findLast((event) => event.state);
       return { trace_id: start.trace_id, unit_id: start.unit_id, action: start.action, time: start.time, message: start.message,
-        duration_ms: finish?.duration_ms, state: finish?.state ?? 'running', count: group.length };
+        duration_ms: finish?.duration_ms, state: finish?.state ?? 'running', count: group.length,
+        entrypoint: start.entrypoint ?? start.action.split('.')[0], usage:this.usage(group) };
     });
   }
 
   trace(id: string) { return this.read(undefined,id); }
+
+  private usage(rows:LogEvent[]) {
+    const calls=rows.filter(row=>row.action==='model.end' || row.action==='ocr.end');
+    const sum=(key:'input_tokens'|'output_tokens')=>{
+      const known=calls.flatMap(row=>typeof row[key]==='number'?[row[key]]:[]);
+      return known.length?known.reduce((a,b)=>a+b,0):null;
+    };
+    const costs=Object.fromEntries([...Map.groupBy(calls.filter(row=>row.cost_rate_version && row.cost_units!==undefined),row=>row.cost_rate_version!).entries()]
+      .map(([version,events])=>[version,events.reduce((total,row)=>total+row.cost_units!,0)]));
+    return { input:sum('input_tokens'), output:sum('output_tokens'), costs,
+      model_calls:calls.filter(row=>row.action==='model.end').length, ocr_calls:calls.filter(row=>row.action==='ocr.end').length };
+  }
 
   async metrics(hours: number) {
     const step = (hours <= 24 ? 1 : 6) * 3600000;
@@ -114,7 +130,7 @@ export class Telemetry {
     const start = now - hours * 3600000;
     const first = Math.floor(start / step) * step;
     const rows = await this.read(start);
-    const executions = rows.filter((row) => row.action === 'audit.finish');
+    const executions = rows.filter(row=>['audit.finish','build.finish','release.finish','chat.finish','annotation.finish'].includes(row.action));
     const buckets = Array.from({ length: (last - first) / step + 1 }, (_, index) => ({
       time: new Date(first + index * step).toISOString(), completed: 0, errors: 0,
     }));
@@ -122,19 +138,20 @@ export class Telemetry {
     const latency: number[] = [];
     for (const row of executions) {
       const bucket = byTime.get(Math.floor(Date.parse(row.time) / step) * step);
-      if (bucket) bucket[row.state === 'error' ? 'errors' : 'completed'] += 1;
+      if (bucket && (row.state==='completed' || row.state==='error')) bucket[row.state === 'error' ? 'errors' : 'completed'] += 1;
       if (row.duration_ms !== undefined) latency.push(row.duration_ms);
     }
     latency.sort((a, b) => a - b);
     const p95 = latency.length ? latency[Math.ceil(latency.length * .95) - 1] : null;
-    const calls = rows.filter((row) => row.action === 'model.end' || row.action === 'ocr.end');
-    const tokenTotal = (key: 'input_tokens' | 'output_tokens') => {
-      const known = calls.flatMap((row) => typeof row[key] === 'number' ? [row[key]] : []);
-      return known.length ? known.reduce((sum, value) => sum + value, 0) : null;
-    };
+    const usage=this.usage(rows);
+    const sources=[...Map.groupBy(executions,row=>row.entrypoint ?? row.action.split('.')[0]).entries()].map(([entrypoint,events])=>{
+      const ids=new Set(events.map(row=>row.trace_id));
+      const times=events.flatMap(row=>row.duration_ms===undefined?[]:[row.duration_ms]).sort((a,b)=>a-b);
+      return {entrypoint,total:events.length,failed:events.filter(row=>row.state==='error').length,
+        p95_ms:times.length?times[Math.ceil(times.length*.95)-1]:null,...this.usage(rows.filter(row=>row.trace_id && ids.has(row.trace_id)))};
+    });
     return { total: executions.length, failed: executions.filter((row) => row.state === 'error').length, p95_ms: p95,
-      model_calls: calls.length, usage: { input: tokenTotal('input_tokens'), output: tokenTotal('output_tokens'),
-        costs: Object.fromEntries([...Map.groupBy(calls.filter(row=>row.cost_rate_version && row.cost_units!==undefined),row=>row.cost_rate_version!).entries()]
-          .map(([version,events])=>[version,events.reduce((total,row)=>total+row.cost_units!,0)])) }, buckets };
+      completed:executions.filter(row=>row.state==='completed').length, model_calls:usage.model_calls, ocr_calls:usage.ocr_calls,
+      usage, sources, buckets };
   }
 }

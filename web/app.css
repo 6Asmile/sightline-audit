@@ -331,10 +331,13 @@ summary { color: var(--blue); cursor: pointer; font-size: 13px; font-weight: 650
 .trace-thread-title { display: flex; gap: 11px; align-items: center; }
 .trace-back { display: none; }
 .trace-detail { display: grid; gap: 21px; padding: clamp(15px, 4vw, 38px); }
-.trace-request { justify-self: end; display: grid; gap: 4px; max-width: min(100%, 470px); padding: 12px 15px; border: 1px solid color-mix(in srgb,var(--cyan) 32%,white); border-radius: 17px 17px 5px 17px; background: color-mix(in srgb,var(--cyan) 18%,white); animation: detail-reveal .27s var(--ease-out) both; }
+.trace-request { display:grid; grid-template-columns:1fr auto; gap:4px 12px; min-inline-size:0; padding:12px 15px; border:1px solid var(--line); border-radius:12px; background:var(--stage-mid); }
+.trace-request strong { grid-column:1; grid-row:1; }
+.trace-request time { grid-column:2; grid-row:1; }
+.trace-request code { grid-column:1 / -1; overflow-wrap:anywhere; }
 .trace-request time, .trace-request code { color: #4b5b74; font-size: 11px; }
 .trace-request strong { font-size: 14px; }
-.trace-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 13px; background: var(--line); }
+.trace-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 13px; background: var(--line); }
 .trace-metrics > div { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; background: #fff; padding: 10px 12px; }
 .trace-metrics dt { font-size: 11px; color: var(--muted); }
 .trace-metrics dd { margin: 0; font-size: 13px; font-weight: 660; font-variant-numeric: tabular-nums; }

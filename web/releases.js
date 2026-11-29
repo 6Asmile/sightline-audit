@@ -1,12 +1,13 @@
 import { api, apiPath, element, errorView, ruleVersionLabel, stateView } from './states.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installFileDrop, installSwipeDismiss } from './motion.js';
+import { definitionList, familyMetrics, imageEvidence, percent } from './inspection.js';
 
 const $ = (id) => document.getElementById(id);
 const pluginLabels = { quality: '结论质量', evidence: '证据依据' };
-const tabs = ['versions', 'compare', 'plugins'];
+const tabs = ['versions', 'compare', 'plugins', 'benchmarks'];
 const pluginMetricLabels = {
-  all: '测试商品数', correct: '判定正确数', label_only_correct: '结论正确数', applicability_correct: '规则适用判断正确数',
+  all: '评估商品数', correct: '判定正确数', label_only_correct: '结论正确数', applicability_correct: '规则适用判断正确数',
   binary_correct: '通过或驳回判定正确数', binary_truth: '标注为通过或驳回的商品数',
   pass: '通过', reject: '驳回', ambiguous: '待确认', error: '执行异常', invalid: '结果格式有误', missing: '缺少结果',
   extraneous: '清单外结果', unidentified_invalid_records: '无法匹配商品的结果',
@@ -15,14 +16,14 @@ const pluginMetricLabels = {
   valid_structure_count: '结果格式通过数', completed_structure_count: '已完成的审核数', structural_issue_rows: '格式问题数',
   claims: '证据条数', boxed_claims: '带坐标的证据数', judged: '已核验证据数', supported: '证据支持条数', unsupported: '证据不足条数',
   unverified: '未能核验条数', grounded_rate: '证据支持率', judged_grounded_rate: '已核验证据支持率',
-  model_calls: '模型调用次数', format_retries: '格式重试次数',
+  model_calls: '模型调用次数', ocr_calls: 'OCR 调用次数', format_retries: '格式重试次数',
 };
 const ratioMetrics = new Set(['accuracy', 'label_only_accuracy', 'applicability_accuracy', 'machine_review_rate', 'machine_accuracy',
   'correct_decisive_coverage', 'quality', 'grounded_rate', 'judged_grounded_rate']);
 const metricNumber = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—';
 const issueText = (code) => ({
-  plugin_timeout: '评估超时，请重新测试', plugin_input_unreadable: '评估材料无法读取', plugin_input_changed: '评估材料在测试时更新',
-  plugin_exit: '评估服务意外退出', plugin_failed: '评估未完成，请重新测试', plugin_invalid_output: '评估结果格式有误',
+  plugin_timeout: '评估超时，请重新运行', plugin_input_unreadable: '评估材料无法读取', plugin_input_changed: '评估材料在运行时更新',
+  plugin_exit: '评估服务意外退出', plugin_failed: '评估未完成，请重新运行', plugin_invalid_output: '评估结果格式有误',
   cancelled: '评估已取消', model_rate_limited: '模型请求太频繁，请稍后重试', model_timeout: '模型响应超时',
   model_key_missing: '请先设置模型密钥', model_access_denied: '模型暂未授权', model_json_invalid: '模型结果格式有误',
   evidence_response_invalid: '证据核验结果格式有误', evidence_evaluation_failed: '证据核验未完成',
@@ -48,7 +49,7 @@ const link = (label, href, className = 'button') => {
   return item;
 };
 
-export function installReleases({ table, button, drawer, notify, busy, isVisible }) {
+export function installReleases({ table, button, drawer, notify, busy, openEvidenceViewer, isVisible }) {
   const feedback = $('release-feedback');
   const switches = $('plugin-switches');
   const controls = () => [...switches.querySelectorAll('[data-plugin]')];
@@ -303,6 +304,30 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     $('comparison-plugin-link').hidden = true;
   }
 
+  const materialURL=(base,item,annotation=false)=>base+'/material?'+new URLSearchParams({
+    unit:item.audit_unit_id,id:item.material_id,page:item.page_index,...(annotation && {annotation:annotation==='custom'?'custom':'1'}),
+  });
+  function compareItem(report,row) {
+    const show=drawer('商品结论对比');
+    return api('/api/releases/report/'+report+'/item?'+new URLSearchParams({unit:row.id})).then(data=>show(target=>{
+      const columns=element('div','','comparison-evidence');
+      for (const [heading,prediction] of [['当前版本',data.baseline],['待发布版本',data.candidate]]) {
+        const section=element('section','','inspection-group');section.append(element('h3',heading));
+        if (!prediction) stateView(section,'empty',{title:heading+'暂无这件商品的结论',compact:true});
+        else {
+          section.append(outcomePill(prediction.label ?? prediction.execution_status),
+            definitionList([['规则适用性',({ applicable:'适用',not_applicable:'不适用',unknown:'待确认' })[prediction.applicability]],
+              ['产物版本',prediction.artifact_version],['耗时',Number.isFinite(prediction.latency_ms)?Math.round(prediction.latency_ms)+' ms':null]]),
+            element('p',prediction.reason));
+          for (const proof of prediction.evidence??[]) section.append(imageEvidence(materialURL('/api/releases/report/'+report,
+            {...proof,audit_unit_id:row.id}),proof,'第 '+proof.page_index+' 页 · '+proof.fact));
+        }
+        columns.append(section);
+      }
+      target.replaceChildren(columns);
+    })).catch(error=>show(target=>errorView(target,error)));
+  }
+
   function renderComparison(report) {
     const data = $('comparison-data');
     const compare = report.comparison;
@@ -318,12 +343,14 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       meta.append(element('span', scopeLabel(report.scope)),
         element('span', `改动规则样本 ${report.samples.repair} 件`),
         element('span', `防改坏抽检 ${report.samples.protected} 件`),
-        element('strong', compare.gate?.promotion_eligible ? '发布前测试通过' : '发布前验证未通过'));
+        element('strong', compare.gate?.promotion_eligible ? '发布验证通过' : '发布前验证未通过'));
     } else meta.append(element('span', `本次比较 ${compare.baseline.all} 件已标注商品`));
     const counts = element('div', '', 'comparison-metrics');
     table(counts, ['指标', '当前版本', '待发布版本'], [
-      ['准确率', ratio(compare.baseline.accuracy), ratio(compare.candidate.accuracy)],
-      ['结论质量', ratio(compare.baseline.quality), ratio(compare.candidate.quality)],
+      ['A 准确率', percent(compare.baseline.accuracy), percent(compare.candidate.accuracy)],
+      ['U 正确覆盖', percent(compare.baseline.correct_decisive_coverage), percent(compare.candidate.correct_decisive_coverage)],
+      ['Q 结论质量', percent(compare.baseline.quality), percent(compare.candidate.quality)],
+      ['M 机审率', percent(compare.baseline.machine_review_rate), percent(compare.candidate.machine_review_rate)],
       ...[['执行错误', 'error'], ['格式异常', 'invalid'], ['漏判', 'missing'], ['清单外结果', 'extraneous']].map(([label, key]) =>
         [label, String(compare.baseline[key]), String(compare.candidate[key])]),
     ]);
@@ -345,11 +372,12 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       const results = element('div');
       results.id = 'comparison-results';
       changes.append(filters, results);
-      data.replaceChildren(strip, meta, counts, changes);
+      data.replaceChildren(strip, meta, counts, ...(compare.families?.length ? [familyMetrics(compare.families,table,true)] : []), changes);
     }
     const results = $('comparison-results');
     table(results, ['商品', '规则', '变化', '当前版本', '待发布版本'], report.results.items.map((row, index) =>
-      [row.product_label || '商品 ' + ((report.results.page - 1) * report.results.pageSize + index + 1), row.rule_id,
+      [button(row.product_label || '商品 ' + ((report.results.page - 1) * report.results.pageSize + index + 1),
+        ()=>compareItem(report.id,row),'text-link'), row.rule_id,
         changeLabels[row.change], outcomePill(row.baseline), outcomePill(row.candidate)]), { title: '没有匹配的商品' });
     pageControls(results, report.results, load);
     data.setAttribute('aria-busy', 'false');
@@ -361,9 +389,9 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     if (!indicators.hidden) indicators.href = '#releases?tab=plugins&report=' + encodeURIComponent(report.id);
   }
 
-  function renderPluginReport(target, report) {
+  function renderPluginReport(target, report, base) {
     if (!report.plugins.length) {
-      stateView(target, 'empty', { title: '该次检查没有生成评估指标', detail: '完成一次历史商品测试后，即可查看评分。' });
+      stateView(target, 'empty', { title: '该次检查没有生成评估指标', detail: '完成一次评估后即可查看结果。' });
       return;
     }
     const reports = report.plugins.map(entry => {
@@ -371,11 +399,11 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       const body = entry.report;
       const heading = element('header', '', 'plugin-report-heading');
       heading.append(element('h3', cachedState?.plugin_catalog?.find(plugin => plugin.id === entry.id)?.title || pluginLabels[entry.id] || entry.id),
-        element('span', !entry.enabled ? '本次关闭' : body?.errors.length ? '部分结果待核验' : '评估完成',
-          'pill ' + (!entry.enabled ? 'history' : body?.errors.length ? 'warn' : 'completed')));
+        element('span', !entry.enabled ? '本次关闭' : body?.errors?.length ? '部分结果待核验' : '评估完成',
+          'pill ' + (!entry.enabled ? 'history' : body?.errors?.length ? 'warn' : 'completed')));
       section.append(heading);
       if (!entry.enabled || !body) return section;
-      const metrics = body.metrics;
+      const metrics = body.metrics ?? {};
       const featured = entry.id === 'quality'
         ? [['结论质量得分', ratio(metrics.quality)], ['审单准确率', ratio(metrics.accuracy)], ['可自动判定比例', ratio(metrics.machine_review_rate)]]
         : [['证据支持率', ratio(metrics.grounded_rate)], ['证据坐标覆盖率', ratio(metrics.claims ? metrics.boxed_claims / metrics.claims : null)],
@@ -414,23 +442,36 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
         const details = element('details', '', 'plugin-breakdown');
         details.open = true;
         details.append(element('summary', `查看 ${rows.length} 条核验明细`));
-        const list = element('div');
-        table(list, ['商品 / 规则', '位置', '核验结果'], rows.map(item => {
+        const list = element('div','','inspection-table');
+        const select = element('select');
+        select.setAttribute('aria-label','筛选证据判定');
+        select.append(new Option('全部证据',''),new Option('证据不足','unsupported'),new Option('未能核验','unverified'));
+        const filtered = () => rows.filter(item => !select.value || (select.value === 'unsupported' ? item.grounded === false : item.grounded === undefined));
+        const draw = () => table(list, ['商品 / 规则', '位置', '核验结果'], filtered().map(item => {
           const product = report.products[item.audit_unit_id];
           const location = element('div');
           if (item.page_index != null) location.append(element('span', `第 ${item.page_index} 页`));
           if (item.material_id && item.audit_unit_id && item.page_index != null) {
-            const original = link('查看原页', '/api/material?' + new URLSearchParams({unit: item.audit_unit_id, id: item.material_id, page: item.page_index}), 'text-link');
-            original.target = '_blank';
-            original.rel = 'noopener';
-            location.append(' ', original);
+            const inspect=button('查看原页',()=>{
+              const body=element('div','','inspection-proof');
+              body.append(definitionList([['证据原文',item.fact],['判定',item.grounded===undefined?null:item.grounded?'证据支持':'证据不足'],
+                ['判定依据',item.reason],['原图坐标',item.bbox?.join('、')]]),imageEvidence(materialURL(base,item),item));
+              openEvidenceViewer(body,'证据核验');
+            },'text-link');
+            location.append(' ',inspect);
           }
           const message = item.code ? [issueText(item.code)] : (item.issues ?? []).map(issueText);
           if (item.reason) message.push(item.reason);
           if (typeof item.grounded === 'boolean') message.unshift(item.grounded ? '证据支持' : '证据不足');
           return [[product?.name, product?.rule].filter(Boolean).join(' · ') || '本次评估',
             location.childElementCount ? location : '—', [...new Set(message)].join(' · ') || '核验未完成'];
-        }));
+        }),{title:'当前筛选下没有证据'});
+        if (rows.some(item=>typeof item.grounded==='boolean')) {
+          select.addEventListener('change',draw);
+          const controls=element('div','','inspection-toolbar');
+          controls.append(select);details.append(controls);
+        }
+        draw();
         details.append(list);
         section.append(details);
       }
@@ -439,7 +480,105 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     target.replaceChildren(...reports);
   }
 
+  let benchmarkRequest=0;
+  let annotationPoll;
+  const benchmarkControl=$('benchmark-run');
+  async function loadBenchmark(benchmarkId) {
+    const data=$('benchmark-summary');
+    const ticket=++benchmarkRequest;
+    clearTimeout(annotationPoll);
+    if (!benchmarkId) { stateView(data,'empty',{title:'暂无可读取的评估批次'});return; }
+    stateView(data,'loading',{compact:true});
+    try {
+      const report=await api('/api/benchmarks/'+benchmarkId);
+      if (ticket!==benchmarkRequest || activeView()!=='benchmarks') return;
+      const metrics=report.quality;
+      const cards=definitionList([['已判对商品',metrics.correct+' / '+metrics.all],['A 准确率',percent(metrics.accuracy)],
+        ['U 正确覆盖',percent(metrics.correct_decisive_coverage)],['Q 结论质量',percent(metrics.quality)],
+        ['M 机审率',percent(metrics.machine_review_rate)],['证据支持率',percent(report.evidence?.grounded_rate)],
+        ['标注得分',report.annotation ? report.annotation.score7+' / 7' : null]]);
+      const top=element('div','','section-body inspection-group');
+      const actions=element('div','','actions');
+      const evidenceLink=element('a','查看插件评估','button small');
+      evidenceLink.href='#releases?tab=plugins&benchmark='+encodeURIComponent(benchmarkId);
+      actions.append(evidenceLink);
+      const section=element('section','','section-body inspection-group');
+      const head=element('div','','inspection-toolbar');
+      const start=button(report.annotationRunning?'正在提取标注':'重新提取标注',async event=>{
+        await act(event.currentTarget,async()=>{
+          await api('/api/benchmarks/'+benchmarkId+'/annotations',{},'POST');
+          notify('已启动标注提取');await loadBenchmark(benchmarkId);
+        });
+      },'button small');
+      start.disabled=report.annotationRunning;
+      head.append(element('h3','标注提取'),start);
+      const list=element('div','','inspection-table');
+      table(list,['标注项目','页码','提取内容','读取状态','审单结论','原图'],report.annotations.map(item=>[
+        item.annotation_id,item.page_index,item.value ?? '—',
+        {value:'已提取',unreadable:'无法读清',invalid_value:'内容不合规'}[item.status] ?? item.status,
+        outcomePill(item.label),button('查看标注区域',()=>openEvidenceViewer(
+          imageEvidence(materialURL('/api/benchmarks/'+benchmarkId,item,true),item,item.value ?? '遮挡或不可读范围'),'标注原图'),'text-link'),
+      ]),{title:'暂无标注结果'});
+      const targets=element('input');
+      targets.type='file';
+      targets.accept='.jsonl,application/x-ndjson';
+      targets.setAttribute('aria-label','自定义标注目标');
+      const custom=button('提取自定义目标',async event=>{
+        await act(event.currentTarget,async()=>{
+          const file=targets.files[0];
+          if (!file) { targets.click();return; }
+          if (file.size>500*1024) throw new Error('标注目标文件最多 500 KiB。');
+          await api('/api/benchmarks/'+benchmarkId+'/annotations',{targets:await file.text()},'POST');
+          notify('正在从当前验证材料提取标注');await loadBenchmark(benchmarkId);
+        });
+      },'button small');
+      custom.disabled=report.annotationRunning;
+      const upload=element('div','','inspection-toolbar');
+      const targetLabel=element('label','当前验证材料的目标 JSONL');
+      targetLabel.append(targets);
+      upload.append(targetLabel,custom);
+      section.append(head,list,upload);
+      if (report.customAnnotation) {
+        const result=report.customAnnotation;
+        const results=element('div','','inspection-table');
+        table(results,['目标','页码','提取内容','原图'],result.rows.map(item=>[
+          item.annotation_id,item.page_index,item.value ?? '无法读清',button('查看标注区域',()=>openEvidenceViewer(
+            imageEvidence(materialURL('/api/benchmarks/'+benchmarkId,item,'custom'),item,item.value ?? '遮挡或不可读范围'),'自定义标注原图'),'text-link'),
+        ]),{title:'本轮没有成功提取的标注'});
+        section.append(element('h4',`自定义标注 · ${result.rows.length} / ${result.count}`),results);
+        if (result.errors.length) {
+          const failures=element('ul');
+          for (const failure of result.errors) failures.append(element('li',failure.annotation_id+'：'+(failure.message ?? '提取失败')));
+          section.append(failures);
+        }
+      }
+      top.append(cards,actions);
+      data.replaceChildren(top,familyMetrics(report.families,table),section);
+      data.setAttribute('aria-busy','false');
+      if (report.annotationRunning) annotationPoll=setTimeout(()=>loadBenchmark(benchmarkId),2000);
+    } catch(error) { if(ticket===benchmarkRequest)errorView(data,error,{retry:()=>loadBenchmark(benchmarkId)}); }
+  }
+  async function benchmarkPicker(requested) {
+    const runs=await api('/api/benchmarks');
+    const selected=runs.find(row=>row.id===requested)??runs.find(row=>!row.annotationErrors)??runs[0];
+    benchmarkControl.replaceChildren(...runs.map(row=>new Option(dateTime.format(new Date(row.at))+' · '+row.id.replace('public-benchmark-','')+
+      (row.annotationErrors ? ' · 标注有异常' : ''),row.id)));
+    if (selected) benchmarkControl.value=selected.id;
+    await loadBenchmark(selected?.id);
+  }
+  benchmarkControl.addEventListener('change',()=>{
+    history.replaceState(history.state,'','#releases?tab=benchmarks&benchmark='+encodeURIComponent(benchmarkControl.value));
+    void loadBenchmark(benchmarkControl.value);
+  });
+
   async function loadReport(id, tabsName, ticket) {
+    const benchmarkId=new URLSearchParams(location.hash.split('?')[1]).get('benchmark');
+    if (tabsName==='benchmarks') {
+      try { await benchmarkPicker(benchmarkId); }
+      catch(error){ if(ticket===request)errorView($('benchmark-summary'),error); }
+      return;
+    }
+    clearTimeout(annotationPoll);
     const comparison = $('comparison-data');
     const plugins = $('plugin-results');
     if (tabsName === 'compare') {
@@ -470,15 +609,16 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
         if (ticket === request) results?.setAttribute('aria-busy', 'false');
       }
     } else if (tabsName === 'plugins') {
-      if (!id) { stateView(plugins, 'empty', { title: '暂无插件报告' }); return; }
-      if (lastPluginReport === id) return;
+      if (!id && !benchmarkId) { stateView(plugins, 'empty', { title: '暂无插件报告' }); return; }
+      const base=benchmarkId ? '/api/benchmarks/'+benchmarkId : '/api/releases/report/'+id;
+      if (lastPluginReport === base) return;
       stateView(plugins, 'loading', { compact: true });
       try {
-        const report = await api(`/api/releases/report/${id}?view=plugins`);
+        const report = await api(benchmarkId ? base+'/plugins' : base+'?view=plugins');
         if (ticket !== request) return;
         plugins.setAttribute('aria-busy', 'false');
-        renderPluginReport(plugins, report);
-        lastPluginReport = id;
+        renderPluginReport(plugins, report, base);
+        lastPluginReport = base;
       } catch (error) { if (ticket === request) errorView(plugins, error, { retry: load }); }
     }
   }
@@ -492,6 +632,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     for (const name of tabs) $(`release-${name}`).hidden = name !== tab;
     if (!cachedState) loading = setTimeout(() => stateView($('active-release'), 'loading', { compact: true }), 120);
     const candidates = $('candidate-data');
+    if (tab==='versions') void refreshDataset();
     candidates.setAttribute('aria-busy', 'true');
     const finish = tab === 'versions' && !refreshing ? beginPageLoad(candidates) : undefined;
     let changed = false;
@@ -552,7 +693,23 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       const tasksFile=importSet.elements.inputs.files[0];
       const labelsFile=importSet.elements.labels.files[0];
       const assetsFiles=[...importSet.elements.assets.files];
+      const archive=importSet.elements.archive.files[0];
       const inputs=await tasksFile.text();
+      const encode=async file=>{
+        const bytes=new Uint8Array(await file.arrayBuffer());
+        let raw='';
+        for (let part=0;part<bytes.length;part+=8192) raw+=String.fromCharCode(...bytes.subarray(part,part+8192));
+        return btoa(raw);
+      };
+      if (archive) {
+        if (archive.size>44*1024*1024) throw new Error('ZIP 材料包最多 44 MiB。');
+        const result=await api('/api/releases/validation-set',{inputs,zip:await encode(archive),...(labelsFile && {labels:await labelsFile.text()})});
+        notify('已保存 '+result.tasks+' 件验证商品');
+        importSet.reset();importSet.hidden=true;
+        $('toggle-validation-set').setAttribute('aria-expanded','false');
+        await refreshDataset();
+        return;
+      }
       const names=new Set(inputs.split(/\r?\n/).filter(line=>line.trim()).flatMap(line=>(JSON.parse(line).materials ?? []).map(row=>row.relative_path)));
       const selected=new Map();
       for (const file of assetsFiles) {
@@ -563,18 +720,32 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       }
       if (selected.size!==names.size) throw new Error('所选目录缺少 '+(names.size-selected.size)+' 份验证材料。');
       if ([...selected.values()].reduce((sum,file)=>sum+file.size,0)>44*1024*1024) throw new Error('每批验证材料最多 44 MiB。');
-      const assets=await Promise.all([...selected].map(async ([path,file])=>{
-        const bytes=new Uint8Array(await file.arrayBuffer());
-        let raw='';
-        for (let part=0;part<bytes.length;part+=8192) raw+=String.fromCharCode(...bytes.subarray(part,part+8192));
-        return {path,data:btoa(raw)};
-      }));
+      const assets=await Promise.all([...selected].map(async ([path,file])=>({path,data:await encode(file)})));
       const result=await api('/api/releases/validation-set',{inputs,assets,...(labelsFile && {labels:await labelsFile.text()})});
       notify('已保存 '+result.tasks+' 件验证商品');
+      await refreshDataset();
       importSet.reset();
       importSet.hidden=true;
       $('toggle-validation-set').setAttribute('aria-expanded','false');
     });
+  });
+  const datasetChoice=$('validation-source');
+  let changingDataset=false;
+  async function refreshDataset() {
+    if (changingDataset) return;
+    try {
+      const status=await api('/api/releases/validation-set');
+      datasetChoice.options[1].disabled=!status.uploaded;
+      datasetChoice.value=status.current;
+      $('validation-description').textContent=status.task_count+' 件商品 · '+(status.has_labels?'含验证标注':'未添加验证标注');
+    }catch(error){$('validation-description').textContent=error.message;}
+  }
+  datasetChoice.addEventListener('change',async()=>{
+    changingDataset=true;
+    datasetChoice.disabled=true;
+    try{await api('/api/releases/validation-set',{source:datasetChoice.value},'PATCH');}
+    catch(error){notify(error.message,'error');}
+    finally{changingDataset=false;datasetChoice.disabled=false;void refreshDataset();}
   });
   $('choose-validation-labels').addEventListener('click', () => $('validation-labels').click());
   $('validation-labels').addEventListener('change', async event => {
@@ -585,6 +756,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       if (file.size > 3 * 1024 * 1024) throw new Error('验证标注文件最多 3 MB。');
       const result = await api('/api/releases/validation-set', { labels: await file.text() });
       notify('已导入 ' + result.count + ' 条验证标注');
+      await refreshDataset();
     });
   });
   const draft = $('feedback-draft');

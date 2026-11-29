@@ -25,7 +25,9 @@ def bounded(stream, limit):
     return data
 
 
-def unpack(name, raw):
+def unpack(name, raw, validation=False):
+    member_limit, total_limit = (12 * MB, 44 * MB) if validation else (MEMBER_LIMIT, TOTAL_LIMIT)
+    max_entries, max_members = (2000, 2000) if validation else (MAX_ENTRIES, 24)
     source = io.BytesIO(raw)
     members = []
     skipped = []
@@ -40,10 +42,10 @@ def unpack(name, raw):
         if PurePosixPath(path).suffix.lower() not in {".png", ".webp", ".bmp", ".jpg", ".jpeg", ".pdf", ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml", ".docx", ".xlsx"}:
             skipped.append(path)
             return
-        if size < 0 or size > MEMBER_LIMIT or total + size > TOTAL_LIMIT or len(members) >= 24:
-            raise ValueError("每包最多 24 份可用材料，单份 8 MB，展开合计 32 MB。")
+        if size < 0 or size > member_limit or total + size > total_limit or len(members) >= max_members:
+            raise ValueError(f"每包最多 {max_members} 份可用材料，单份 {member_limit // MB} MiB，展开合计 {total_limit // MB} MiB。")
         with read() as stream:
-            data = bounded(stream, min(MEMBER_LIMIT, TOTAL_LIMIT - total))
+            data = bounded(stream, min(member_limit, total_limit - total))
         if len(data) != size:
             raise ValueError("压缩包内文件长度异常。")
         total += size
@@ -55,11 +57,11 @@ def unpack(name, raw):
         read_members(raw, name.rsplit(".", 1)[-1], take, MAX_ENTRIES)
     elif name.endswith(".zip"):
         end = raw.rfind(b"PK\x05\x06", max(0, len(raw) - 65557))
-        if end < 0 or end + 22 > len(raw) or struct.unpack_from("<H", raw, end + 10)[0] > MAX_ENTRIES or struct.unpack_from("<I", raw, end + 12)[0] > 128 * 1024:
-            raise ValueError("ZIP 目录无效或超过 128 项。")
+        if end < 0 or end + 22 > len(raw) or struct.unpack_from("<H", raw, end + 10)[0] > max_entries or struct.unpack_from("<I", raw, end + 12)[0] > (1024 if validation else 128) * 1024:
+            raise ValueError(f"ZIP 目录无效或超过 {max_entries} 项。")
         with zipfile.ZipFile(source) as z:
-            if len(z.infolist()) > MAX_ENTRIES:
-                raise ValueError("压缩包目录超过 128 项。")
+            if len(z.infolist()) > max_entries:
+                raise ValueError(f"压缩包目录超过 {max_entries} 项。")
             for item in z.infolist():
                 if item.flag_bits & 1 or stat.S_ISLNK(item.external_attr >> 16):
                     raise ValueError("请移除链接并解密压缩包后再上传。")
@@ -91,7 +93,8 @@ def unpack(name, raw):
 
 if __name__ == "__main__":
     try:
-        members, skipped = unpack(sys.argv[1], bounded(sys.stdin.buffer, 16 * MB))
+        validation = sys.argv[2:] == ['--validation']
+        members, skipped = unpack(sys.argv[1], bounded(sys.stdin.buffer, (44 if validation else 16) * MB), validation)
         if not members:
             raise ValueError("包内没有可读取的图片、PDF 或文本材料。")
         print(json.dumps({"members": members, "skipped": skipped}))

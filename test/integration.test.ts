@@ -160,6 +160,7 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
       if (++evidenceCalls === 1) return { content: 'fixture malformed output' };
       return { content: JSON.stringify({ grounded: false, reason: '夹具判定不支持' }) };
     }
+    if (transcript.includes('键 records 为数组')) return {content:JSON.stringify({records:[]})};
     if (transcript.includes('outer_model_label') && !transcript.includes('指定规则')) {
       return { content: JSON.stringify({ carrier: 'attached_tag', model: 'readable', outer_model_label: 'absent', carrier_bbox_2d: [100, 200, 400, 700] }) };
     }
@@ -193,11 +194,11 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
   assert.equal(old.prediction.evidence[0].material_id, 'photo-1');
   assert.equal(mock.ocrCalls(), 2);
   assert.equal(mock.chats[0].tools?.length ?? 0, 0);
-  assert.deepEqual(mock.chats[1].tools?.map((tool) => tool.function.name), ['ocr_material']);
+  assert.deepEqual(mock.chats[2].tools?.map((tool) => tool.function.name), ['ocr_material']);
   assert.deepEqual(fresh.prediction.evidence[0].bbox, [0.1, 0.2, 0.4, 0.7]);
   assert.ok(old.trace.events.some((event) => event.type === 'tool_end' && event.ok));
   const modelPhases = old.trace.events.filter((event) => event.type === 'model_start' || event.type === 'model_end');
-  assert.deepEqual(modelPhases.map((event) => event.type), ['model_start', 'model_end', 'model_start', 'model_end', 'model_start', 'model_end']);
+  assert.deepEqual(modelPhases.map((event) => event.type), ['model_start', 'model_end', 'model_start', 'model_end', 'model_start', 'model_end', 'model_start', 'model_end']);
   assert.ok(old.trace.events.some((event) => event.usage?.input === 7));
   const tasksFile = join(root, 'tasks.jsonl');
   await writeFile(tasksFile, `${JSON.stringify(task)}\n`);

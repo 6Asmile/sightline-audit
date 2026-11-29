@@ -20,6 +20,7 @@ import { emailAddress, RecoveryCodes, smtpMailer, type AuthMailer } from './auth
 import { EmployeeChat } from './chat.ts';
 import { CompetitionWorkflow } from './workflow.ts';
 import { Releases } from './releases.ts';
+import { Benchmarks } from './benchmarks.ts';
 import { reviewChecks } from './review-checks.ts';
 import { chatMaterials, materialRoles, type Selection } from './chat-materials.ts';
 import type { SupplierCase } from './chat-store.ts';
@@ -53,7 +54,7 @@ function json(response: ServerResponse, status: number, data: unknown) {
 }
 
 const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const operatorSections = new Set(['status', 'overview', 'settings', 'releases', 'workflow', 'predictions', 'metrics', 'logs', 'traces', 'rules', 'preflight', 'employees']);
+const operatorSections = new Set(['status', 'overview', 'settings', 'releases', 'workflow', 'benchmarks', 'predictions', 'metrics', 'logs', 'traces', 'rules', 'preflight', 'employees']);
 
 function productIdentity(task?: Pick<Task, 'metadata'>) {
   const { product_name, sku } = task?.metadata ?? {};
@@ -97,12 +98,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     }
   }
   const artifacts = loadArtifacts(baselineRoot, !options.artifacts);
-  const telemetry = new Telemetry(cfg.data);
+  const telemetry = new Telemetry(cfg.data,()=>liveConfig.costRates);
   const chat = new EmployeeChat(telemetry);
   const activeAudits = new Map<string, { actor: string; controller: AbortController }>();
   const store = new PgRuns(() => telemetry.record({ level: 'warn', action: 'postgres.disconnect', message: 'PostgreSQL 连接中断', code: 'postgres_unavailable' }));
   telemetry.attach(store);
   const workflow = new CompetitionWorkflow(cfg, store, telemetry, () => liveConfig);
+  const benchmarks = new Benchmarks(() => liveConfig, telemetry);
   const releases = cfg.pack ? new Releases(cfg, options.input, baselineRoot, artifacts,
     [...tasks.values()], store, telemetry, () => liveConfig, options.references) : undefined;
   const activeArtifacts = (artifactVersion?: string) => releases?.current(artifactVersion) ?? Promise.resolve(artifacts);
@@ -128,12 +130,12 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   }
   const auditDeadline = (runtime: Config) => 150_000 + runtime.modelTimeout * 12;
   async function runTracked(runtime: Config, id: string, task: Task, visual: boolean, actor: string,
-    snapshot: ReturnType<typeof loadArtifacts>, signal?: AbortSignal, artifact?: string) {
+    snapshot: ReturnType<typeof loadArtifacts>, signal?: AbortSignal, artifact?: string, entrypoint = 'audit') {
     const controller = new AbortController();
     activeAudits.set(id, { actor, controller });
     const deadline = AbortSignal.timeout(auditDeadline(runtime));
     const stop = AbortSignal.any(signal ? [signal, controller.signal, deadline] : [controller.signal, deadline]);
-    const trace = { trace_id: id, unit_id: task.audit_unit_id };
+    const trace = { trace_id: id, unit_id: task.audit_unit_id, entrypoint };
     telemetry.record({ level: 'info', action: 'audit.start', message: '商品审单开始', ...trace });
     try {
       const result = await auditUnit(runtime, task, visual, inputRoot ?? '', snapshot, stop, {
@@ -158,7 +160,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     const runId = randomUUID();
     task = { ...task, audit_unit_id: 'chat-' + runId };
     await store.start(runId, task, owner, artifact, receipt, false, auditDeadline(runtime) + 60_000);
-    const result = await runTracked(runtime, runId, task, true, owner, snapshot, signal, artifact);
+    const result = await runTracked(runtime, runId, task, true, owner, snapshot, signal, artifact, receipt ? 'supplier' : 'chat_audit');
     return { run_id: runId, ...result.prediction };
   }
   async function projectRules(query: string) {
@@ -248,7 +250,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (!unit || !inputRoot || !snapshot) throw new AuditError('task_missing', '找不到商品或对应的规则。');
       const runId = randomUUID();
       await store.start(runId, unit[0], actor, undefined, undefined, false, auditDeadline(runtime) + 60_000);
-      const result = await runTracked(runtime, runId, ...unit, actor, snapshot, signal);
+      const result = await runTracked(runtime, runId, ...unit, actor, snapshot, signal, undefined, 'chat_audit');
       return { run_id: runId, ...result.prediction };
     },
   };
@@ -291,10 +293,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (!await store.batchOpen(batchWorkspace,actor,batch_id)) {
             const interrupted = new AbortController();
             interrupted.abort();
-            await runTracked(runtime,id,task,item.visual,actor,snapshot,interrupted.signal,artifact);
+            await runTracked(runtime,id,task,item.visual,actor,snapshot,interrupted.signal,artifact,'batch');
             continue;
           }
-          const {prediction} = await runTracked(runtime,id,task,item.visual,actor,snapshot,stopBatches.signal,artifact);
+          const {prediction} = await runTracked(runtime,id,task,item.visual,actor,snapshot,stopBatches.signal,artifact,'batch');
           if (stopBatches.signal.aborted) break;
           await store.finishBatchItem(id,prediction.execution_status,prediction);
         } catch (error) {
@@ -348,6 +350,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/chat.js', ['chat.js', 'text/javascript; charset=utf-8']],
     ['/chat.css', ['chat.css', 'text/css; charset=utf-8']],
     ['/releases.js', ['releases.js', 'text/javascript; charset=utf-8']],
+    ['/inspection.js', ['inspection.js', 'text/javascript; charset=utf-8']],
+    ['/inspection.css', ['inspection.css', 'text/css; charset=utf-8']],
     ['/audit-glass.jpg', ['audit-glass.jpg', 'image/jpeg']],
     ['/account-glass.jpg', ['account-glass.jpg', 'image/jpeg']],
     ['/auth-hero.jpg', ['auth-hero.jpg', 'image/jpeg']],
@@ -684,6 +688,30 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         const [runs, feedback] = await Promise.all([store.history(undefined, '', key), store.ruleFeedback(undefined, key)]);
         return json(response, 200, { ...employee, runs: runs.items.slice(0, 12).map(({actor: _, ...row}) => row), feedback: feedback.items.slice(0, 12) });
       }
+      if (path === '/api/benchmarks' && request.method === 'GET') return json(response,200,await benchmarks.list());
+      const benchmark = /^\/api\/benchmarks\/([a-zA-Z0-9_-]+)(?:\/(plugins|ledger|material|annotations|item))?$/.exec(path);
+      if (benchmark) {
+        const [, id, view] = benchmark;
+        if (request.method === 'POST' && view === 'annotations') {
+          const {targets}=await requestBody(request,1024*1024);
+          if (targets!==undefined && !releases) throw new AuditError('input_not_configured','请先载入验证材料。');
+          const custom=targets===undefined ? undefined : {input:await releases!.annotationInput(),targets};
+          return json(response,202,await benchmarks.startAnnotation(id,custom));
+        }
+        if (request.method === 'GET') {
+          if (view === 'ledger') return json(response,200,benchmarks.ledger(id));
+          if (view === 'plugins') return json(response,200,benchmarks.plugin(id));
+          const unit = address.searchParams.get('unit') ?? '';
+          if (view === 'material') {
+            const image = benchmarks.material(id,unit,address.searchParams.get('id') ?? '',address.searchParams.get('page') ?? '',
+              address.searchParams.get('annotation'));
+            response.writeHead(200,{'content-type':image.mimeType});
+            return response.end(Buffer.from(image.data,'base64'));
+          }
+          if (view === 'item') return json(response,200,benchmarks.prediction(id,unit) ?? null);
+          return json(response,200,await benchmarks.summary(id));
+        }
+      }
       if (path === '/api/releases' || path.startsWith('/api/releases/')) {
         if (!releases) throw new AuditError('input_not_configured', '请先载入商品样本和当前规则。');
         const action = path.slice('/api/releases'.length);
@@ -700,6 +728,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const body = await requestBody(request);
           return json(response, 200, await releases.setPlugin(body.id, body.enabled));
         }
+        if (action === '/validation-set' && request.method === 'GET') return json(response,200,await releases.datasetStatus());
+        if (action === '/validation-set' && request.method === 'PATCH') return json(response,200,await releases.selectDataset((await requestBody(request)).source));
         if (action === '/validation-set' && request.method === 'POST') {
           return json(response, 200, await releases.saveDataset(await requestBody(request, 64 * 1024 * 1024)));
         }
@@ -748,6 +778,15 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (request.method === 'PATCH' && !candidate[2]) return json(response, 200, await releases.updateCandidate(candidate[1], (await requestBody(request)).note));
           if (request.method === 'DELETE' && !candidate[2]) return json(response, 200, await releases.updateCandidate(candidate[1], undefined, true));
         }
+        const inspection=/^\/report\/([0-9a-f-]+)\/(material|item)$/.exec(action);
+        if (inspection && uuid.test(inspection[1]) && request.method==='GET') {
+          const unit=address.searchParams.get('unit') ?? '';
+          if (inspection[2]==='item') return json(response,200,await releases.reportItem(inspection[1],unit));
+          const image=await releases.reportImage(inspection[1],unit,
+            address.searchParams.get('id') ?? '',address.searchParams.get('page') ?? '');
+          response.writeHead(200,{'content-type':image.mimeType});
+          return response.end(Buffer.from(image.data,'base64'));
+        }
         const specific = /^\/(report|feedback|corrections)\/([0-9a-f-]+)$/.exec(action);
         if (request.method === 'GET' && specific && uuid.test(specific[2])) {
           if (specific[1] === 'corrections') return json(response, 200, await releases.correctionDetails(specific[2]));
@@ -765,8 +804,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
                 if (row.audit_unit_id) referenced.add(row.audit_unit_id);
               }
             }
+            const evaluated = await releases.reportTasks(specific[2]);
             const products = Object.fromEntries([...referenced].map(id => {
-              const task = tasks.get(id)?.[0];
+              const task = evaluated.get(id);
               const identity = productIdentity(task);
               return [id, { name: identity.product_name || identity.sku || (task ? `商品 ${id.slice(-8).toUpperCase()}` : '商品记录'), rule: task?.rule_id }];
             }));
@@ -779,9 +819,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
               unchanged: unchanged_ids.filter((id: string) => baseline.outcomes[id] === candidate.outcomes[id]),
               changed: unchanged_ids.filter((id: string) => baseline.outcomes[id] !== candidate.outcomes[id]),
             } as Record<string, string[]>;
+            const inspected=await releases.reportTasks(specific[2]);
             const state = address.searchParams.get('state') || '';
             const rows = Object.entries(groups).flatMap(([change, ids]) => !state || change === state ? ids.map((id) => {
-              const task = tasks.get(id)?.[0];
+              const task = inspected.get(id);
               const product = productIdentity(task);
               return { id, ...product, product_label: product.product_name || product.sku || (task ? `商品 ${id.slice(-8).toUpperCase()}` : undefined),
                 rule_id: task?.rule_id, change, baseline: baseline.outcomes[id], candidate: candidate.outcomes[id] };
@@ -817,6 +858,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             return json(response, 200, { ...paginate(issues, paging), counts, active });
           }
           return json(response, 200, { ...await workflow.page(query, state, paging), counts, active });
+        }
+        if (path === '/api/workflow/impact') return json(response,200,await workflow.impact(
+          address.searchParams.get('capability') ?? undefined,address.searchParams.get('rule') ?? undefined));
+        if (path === '/api/workflow/ledger') {
+          const built=await workflow.list();
+          const measured=await benchmarks.recentLedger();
+          return json(response,200,{built, measured});
         }
         if (path === '/api/workflow/source') {
           const source = await workflow.source(address.searchParams.get('id') ?? '');
@@ -898,9 +946,12 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             (!artifactVersion || entry.artifact_version === artifactVersion))) {
             return json(response, 404, { code: 'rule_missing', message: '找不到这版规则，请返回规则库重新选择。' });
           }
-          const { entry, policy } = snapshot.resolve(id, version);
+          const { entry, policy, plan, dependencies } = snapshot.resolve(id, version);
+          const measured = operator ? (await benchmarks.recentLedger()).find(row => row.artifact_sha256 === entry.sha256) : undefined;
           return json(response, 200, { title: policy.rule.title, body: policy.rule.rule_text, sha256: entry.sha256, artifactVersion: entry.artifact_version,
-            checks: (policy.review ?? []).map(check => ({ id: check, text: reviewChecks[check].instruction })) });
+            checks: (policy.review ?? []).map(check => ({ id: check, text: reviewChecks[check].instruction })),
+            execution: { plan, sop:policy.sop, verification:policy.verification, guidance:policy.guidance, models:policy.models,
+              capabilities:policy.atomic_capabilities, dependencies, measured } });
         }
         if (path === '/api/drafts') return json(response, 200, listed(await store.listDrafts(query, address.searchParams.get('deleted') === '1', draftOwner, page())));
         if (path === '/api/tasks') return json(response, 200, [...tasks.values()].map(([task]) => ({
@@ -965,7 +1016,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const run = await store.get(runId, operator ? undefined : dataKey);
           if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
           const approval = operator ? undefined : await store.auditApproval(dataKey, runId);
-          return json(response, 200, { ...run, approval, chat_task: undefined, actor: undefined,
+          return json(response, 200, { ...run, approval, chat_task: undefined, actor: undefined, artifact_sha256:run.trace?.artifact_sha256,
             ...productIdentity(run.chat_task?.task ?? tasks.get(run.audit_unit_id)?.[0]),
             ...(operator ? { submitted_by: run.actor?.replace(/^~(?:employee|operator)~/, '') } : { trace: undefined }),
           });
@@ -1141,6 +1192,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         const { rule_id, rule_ids } = await requestBody(request);
         return json(response, 202, rule_ids === undefined ? await workflow.queue(runtime, rule_id) : await workflow.queueSelected(runtime, rule_ids));
       }
+      if (request.method === 'PATCH' && path === '/api/workflow/capability') {
+        const {id,version,expected}=await requestBody(request);
+        return json(response,202,await workflow.updateCapability(runtime,id,version,expected));
+      }
       if (request.method === 'PATCH' && path === '/api/workflow/source') return json(response, 200, await workflow.edit(await requestBody(request)));
       if (request.method === 'DELETE' && ['/api/workflow/source','/api/workflow/build'].includes(path)) {
         const { id } = await requestBody(request);
@@ -1212,7 +1267,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           operation = 'audit';
           started = performance.now();
           const result = await runTracked(runtime, id, ...unit, dataKey, snapshot, signal, artifact);
-          return json(response, 200, operator ? { run_id: id, ...result } : { run_id: id, prediction: result.prediction, approval });
+          return json(response, 200, operator ? { run_id: id, ...result } : { run_id: id, prediction: result.prediction, artifact_sha256:result.trace.artifact_sha256, approval });
         } finally {
           active -= 1;
         }

@@ -21,6 +21,7 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
     pluginTimeout: positiveInt(env, 'AUDIT_PLUGIN_TIMEOUT_SECONDS', 30, 1800) * 1000,
     webHost: '127.0.0.1',
     webPort: positiveInt(env, 'AUDIT_WEB_PORT', 8792, 65535),
+    costRates: env.AUDIT_COST_RATES,
     chatModels: {
       vision: env.AUDIT_CHAT_VISION_MODEL?.trim(),
       rule: env.AUDIT_CHAT_RULE_MODEL?.trim(),

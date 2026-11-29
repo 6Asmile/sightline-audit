@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, posix } from 'node:path';
+import { basename, dirname, join, resolve, posix } from 'node:path';
 import { AuditError, type Config } from './config.ts';
 import { build, copyRuleDependencies, loadArtifacts, refreshBuildLedger, type Rule } from './artifacts.ts';
-import { auditUnit, mapConcurrent } from './audit.ts';
+import { auditUnit, mapConcurrent, readImage } from './audit.ts';
+import { validationZip } from './chat-intake.ts';
 import { iterate, type IterationReport } from './operations.ts';
-import { atomicWrite, jsonl, official, packagePath, readContained, sha256, type Task } from './protocol.ts';
+import { atomicWrite, jsonl, official, packagePath, readContained, sha256, type Prediction, type Task } from './protocol.ts';
 import { availablePlugins, pluginIds, pluginSettings, runPlugin, type PluginId, type PluginReport } from './plugins.ts';
 import type { PgRuns } from './store.ts';
 import type { Telemetry } from './telemetry.ts';
@@ -230,7 +231,8 @@ export class Releases {
     try {
       const file = join(pending, 'feedback.json');
       await atomicWrite(file, JSON.stringify(feedback));
-      await iterate(runtime, parent.root, file, this.input, this.candidate(id), this.stop.signal);
+      const feedbackInput = forOperations ? this.input : (await this.dataset()).input;
+      await iterate(runtime, parent.root, file, feedbackInput, this.candidate(id), this.stop.signal);
       const report = this.iteration(id);
       const version: Version = { id, digest: this.digest(this.candidate(id)), created_at: new Date().toISOString(),
         parent: parent.digest, action: report.action, changes: report.changes, feedback_id: report.feedback_id,
@@ -419,6 +421,8 @@ export class Releases {
       .map(({ id, at }) => ({ id, at }));
   }
 
+  async annotationInput() { return (await this.dataset()).input; }
+
   private async dataset(): Promise<Dataset> {
     const active = await readFile(join(this.root,'validation-current'),'utf8').catch((error:NodeJS.ErrnoException)=>{
       if (error.code==='ENOENT') return '';
@@ -447,7 +451,9 @@ export class Releases {
   }
 
   async saveDataset(body: Record<string,unknown>) {
-    const {inputs,labels,assets} = body;
+    const {inputs,labels} = body;
+    let assets = body.assets;
+    if (typeof body.zip === 'string') assets = await validationZip(body.zip);
     if (this.worker) throw new AuditError('check_busy','请等本轮验证结束再更新材料。');
     if (labels!==undefined && (typeof labels!=='string' || !labels.trim()))
       throw new AuditError('bad_request','请选择有效的标注 JSONL。');
@@ -490,7 +496,9 @@ export class Releases {
         if (!count) throw new AuditError('bad_request','标注没有可验证商品。');
         await rm(blank,{force:true});
       }
-      if (typeof inputs==='string') await atomicWrite(join(this.root,'validation-current'),id);
+      if (typeof inputs==='string') await Promise.all([
+        atomicWrite(join(this.root,'validation-current'),id),atomicWrite(join(this.root,'validation-uploaded'),id),
+      ]);
       else {
         const target=input===this.input ? join(this.root,'validation-labels.jsonl') : join(dirname(input),'labels.jsonl');
         await atomicWrite(target,labels as string);
@@ -503,6 +511,63 @@ export class Releases {
     }
   }
 
+  async datasetStatus() {
+    const active=await this.dataset();
+    const uploaded=await readFile(join(this.root,'validation-uploaded'),'utf8').catch((error:NodeJS.ErrnoException)=>{
+      if (error.code==='ENOENT') return '';
+      throw error;
+    });
+    return { current: active.input===this.input?'configured':'uploaded', uploaded: uuid.test(uploaded) || active.input!==this.input,
+      task_count:active.units.length, has_labels:Boolean(active.labels) };
+  }
+
+  async selectDataset(source: unknown) {
+    if (this.worker) throw new AuditError('check_busy','请等本轮验证结束再切换材料。');
+    if (!['configured','uploaded'].includes(source as string)) throw new AuditError('bad_request','请选择验证商品来源。');
+    const active=await this.dataset();
+    const marker=join(this.root,'validation-uploaded');
+    if (active.input!==this.input) await atomicWrite(marker,basename(dirname(active.input)));
+    const selected=source==='configured'?'configured':await readFile(marker,'utf8').catch(()=> '');
+    if (source==='uploaded' && !uuid.test(selected)) throw new AuditError('task_missing','请先上传验证材料。');
+    await atomicWrite(join(this.root,'validation-current'),selected);
+    return this.datasetStatus();
+  }
+
+  private async reportSelection(id: string) {
+    await this.report(id);
+    const folder=this.evaluation(id);
+    const selection=await readFile(join(folder,'selection.json'),'utf8').then(text=>JSON.parse(text) as Pick<Selection,'tasks'|'materialRoot'>,
+      (error:NodeJS.ErrnoException)=>{if(error.code==='ENOENT') return undefined; throw error;});
+    return selection ?? {tasks:this.units,materialRoot:dirname(this.input)};
+  }
+
+  async reportTasks(id:string) {
+    return new Map((await this.reportSelection(id)).tasks.map(([task])=>[task.audit_unit_id,task]));
+  }
+
+  async reportItem(id:string,unit:string) {
+    const task=(await this.reportTasks(id)).get(unit);
+    if (!task) throw new AuditError('task_missing','找不到这件验证商品。');
+    const folder=this.evaluation(id);
+    const output = async (name:string) => {
+      const body=await readFile(join(folder,name+'.jsonl'),'utf8').catch((error:NodeJS.ErrnoException)=>{
+        if (error.code==='ENOENT') return '';
+        throw error;
+      });
+      return body.split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line) as Prediction).find(row=>row.audit_unit_id===unit);
+    };
+    const [baseline,candidate]=await Promise.all([output('baseline'),output('candidate')]);
+    return {rule_id:task.rule_id,rule_version:task.rule_version,baseline,candidate};
+  }
+
+  async reportImage(id:string,unit:string,materialId:string,page:string) {
+    const scope=await this.reportSelection(id);
+    const material=scope.tasks.find(([task])=>task.audit_unit_id===unit)?.[0].materials
+      .find(row=>row.material_id===materialId && String(row.page_index)===page);
+    if (!material) throw new AuditError('material_missing','找不到验证材料原页。');
+    return readImage(scope.materialRoot,material);
+  }
+
   async compareFiles(baseline: unknown, candidate: unknown) {
     if (typeof baseline!=='string' || typeof candidate!=='string' || !baseline.trim() || !candidate.trim())
       throw new AuditError('bad_request','请选择当前版本和待发布版本的两份结果文件。');
@@ -511,7 +576,8 @@ export class Releases {
     const id=randomUUID();
     const folder=this.evaluation(id);
     const a=join(folder,'baseline.jsonl'), b=join(folder,'candidate.jsonl');
-    await Promise.all([atomicWrite(a,baseline),atomicWrite(b,candidate)]);
+    await Promise.all([atomicWrite(a,baseline),atomicWrite(b,candidate),
+      atomicWrite(join(folder,'selection.json'),JSON.stringify({tasks:data.units, materialRoot:dirname(data.input)}))]);
     const comparison=official<Comparison>(this.cfg,'compare',[data.input,a,b,data.labels]);
     const report={id,source:'public_files',comparison};
     await atomicWrite(join(folder,'report.json'),JSON.stringify(report));
@@ -595,13 +661,22 @@ export class Releases {
 
   private launch(runtime:Config,job:Job,parent:ReturnType<Releases['releaseParent']>,snapshot:VersionSnapshot,version:Version,selection:Selection) {
     const controller=new AbortController();
+    const started=performance.now();
+    this.telemetry.record({level:'info',action:'release.start',message:'开始版本验证',trace_id:job.id});
     this.jobStop=controller;
     const signal=AbortSignal.any([this.stop.signal,controller.signal]);
     this.worker=this.runCheck(runtime,job,parent,snapshot,version,selection,signal).catch(error=>
       this.complete(job,undefined,this.stop.signal.aborted ? 'interrupted' : controller.signal.aborted ? 'cancelled' : 'error',error))
       .catch(error=>this.telemetry.record({level:'error',action:'release.check.save',message:'验证结果暂未保存',trace_id:job.id,
         code:error instanceof AuditError ? error.code : 'regression_failed'}))
-      .finally(()=>{this.worker=undefined;this.jobStop=undefined;});
+      .finally(async ()=>{
+        const outcome=await this.get().catch(()=>undefined);
+        const state=outcome?.state.job?.state;
+        this.telemetry.record({level:state==='done'?'info':'warn',action:'release.finish',message:'版本验证结束',
+          state:state==='done'?'completed':state==='error'?'error':state==='cancelled'?'cancelled':'interrupted',
+          trace_id:job.id,duration_ms:performance.now()-started});
+        this.worker=undefined;this.jobStop=undefined;
+      });
   }
 
   private async runCheck(runtime:Config,job:Job,parent:ReturnType<Releases['releaseParent']>,snapshot:VersionSnapshot,

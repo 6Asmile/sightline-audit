@@ -280,7 +280,10 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         const comparison = element('section', '', 'receipt-comparison');
         comparison.setAttribute('aria-label', '原图与供应商新图对照');
         const source = element('div', '', 'receipt-compare-item');
-        source.append(element('h3', '原图'), sourceImage(b.unit, b.material, '第 ' + b.page + ' 页', undefined, true, b.page));
+        const originalFigure=sourceImage(b.unit,b.material,'第 '+b.page+' 页',undefined,true,b.page);
+        const originalCaption=originalFigure.querySelector('figcaption');
+        if(originalCaption) originalFigure.append(originalCaption);
+        source.append(element('h3','原图'),originalFigure);
         const receipt = element('div', '', 'receipt-compare-item');
         const figure = element('figure', '', 'figure');
         const previewUrl = href + '?preview=1';
@@ -309,7 +312,9 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         image.addEventListener('error', () => {
           expand.replaceWith(element('p', '新图暂时无法预览，可下载查看。', 'muted'));
         }, { once: true });
-        figure.append(link('下载新图', href, 'button small'), expand, element('figcaption', row.receipt.name));
+        const receiptCaption=element('figcaption',row.receipt.name);
+        receiptCaption.append(link('下载新图',href,'button small'));
+        figure.append(expand,receiptCaption);
         receipt.append(element('h3', '供应商新图'), figure);
         comparison.append(source, receipt);
         content.append(comparison);

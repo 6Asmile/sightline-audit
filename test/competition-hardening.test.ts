@@ -9,7 +9,9 @@ import { build, loadArtifacts } from '../src/artifacts.ts';
 import { config, projectDir } from '../src/config.ts';
 import { availablePlugins, runPlugin } from '../src/plugins.ts';
 import { atomicWrite, jsonl, official, packagePath, sha256, type Prediction, type Task } from '../src/protocol.ts';
-import { compileRulePlan, evaluateApplicability } from '../src/rule-plan.ts';
+import { compileRulePlan, dependencyOrder, evaluateApplicability } from '../src/rule-plan.ts';
+import { aggregateConflicts } from '../src/b001-conflicts.ts';
+import { compileB001 } from '../src/b001-sop.ts';
 import { compileVerification } from '../src/verification.ts';
 import { evaluateObservation } from '../src/observations.ts';
 import { modelCost } from '../src/costs.ts';
@@ -23,7 +25,8 @@ test('A-INCR-02 rebuilds transitive date dependencies and preserves unrelated po
   const settings = join(root,'settings.json');
   await atomicWrite(source,jsonl([
     {rule_id:'DATES',version:'1.0',title:'有效期',rule_text:'证明文件有效起始日与截止日须合法且有序，审核基准日期须位于闭区间内。'},
-    {rule_id:'FORMAT',version:'1.0',title:'格式',rule_text:'批次号必须是非空且符合格式。'},
+    {rule_id:'FORMAT',version:'1.0',title:'格式',rule_text:'批次号必须含真实公历日期 YYYYMMDD、一个半角连字符、3 位数字流水号。'},
+    {rule_id:'ID',version:'1.0',title:'材料号',rule_text:'材料编号由大写 QLAB- 后接恰好 6 位数字组成。'},
     {rule_id:'WORDS',version:'1.0',title:'文案',rule_text:'需出现“仅供练习使用”。'},
   ]));
   const first = join(root,'first');
@@ -33,7 +36,7 @@ test('A-INCR-02 rebuilds transitive date dependencies and preserves unrelated po
   await atomicWrite(settings,JSON.stringify({general:'按规则正文审核。',capability_versions:{date_calendar:'1.0.1'}}));
   const plan = await build(cfg,source,settings,second,{previous:first});
   assert.deepEqual(plan.rebuilt,['DATES@1.0','FORMAT@1.0']);
-  assert.deepEqual(plan.reused_rules,['WORDS@1.0']);
+  assert.deepEqual([...plan.reused_rules].sort(),['ID@1.0','WORDS@1.0']);
   assert.deepEqual(plan.regression_scope,plan.rebuilt);
   assert.deepEqual(loadArtifacts(first).resolve('WORDS','1.0').entry, loadArtifacts(second).resolve('WORDS','1.0').entry);
   const rebuilt = await build(cfg,source,settings,join(root,'clean'));
@@ -54,6 +57,104 @@ test('all 60 official rules compile to a typed check or source-backed observatio
     assert.ok(plan.source_quotes.every(quote=>rule.rule_text.includes(quote)),rule.rule_id);
     if(plan.observation) assert.ok(rule.rule_text.includes(plan.observation.source_quote),rule.rule_id);
   }
+});
+
+test('shared techniques agree with the frozen verification and their transitive dependencies',{skip:!process.env.AUDIT_PACKAGE_DIR}, () => {
+  const cfg=config();
+  const rules=official<{rule_id:string;rule_text:string}[]>(cfg,'rows',[packagePath(cfg,'01_规则包','进阶规则60条.jsonl')]);
+  const byId=new Map(rules.map(rule=>[rule.rule_id,dependencyOrder(compileRulePlan(rule.rule_text,[],true).capabilities)]));
+  for (const id of ['R037','R038','R039','R040','R041']) assert.ok(byId.get(id)?.includes('unit_math'),id);
+  for (const id of ['R022','R057']) assert.ok(byId.get(id)?.includes('carrier_threshold'),id);
+  for (const id of ['R025','R026','R028']) assert.ok(byId.get(id)?.includes('visual_matrix'),id);
+  for (const id of ['R043','R049','R057']) assert.ok(byId.get(id)?.includes('identifier_format'),id);
+  assert.ok(!byId.get('R017')?.includes('visual_matrix'));
+  assert.ok(!byId.get('R058')?.includes('unit_math'));
+  assert.deepEqual(byId.get('R022'),['applicability','text_exact','visual_matrix','carrier_threshold']);
+  assert.deepEqual(byId.get('R043'),['applicability','text_exact','visual_matrix','identifier_format']);
+  assert.deepEqual(byId.get('R044'),['applicability','text_exact','date_calendar']);
+});
+
+test('the whole rule pack rebuilds only its exact unit, carrier and calendar closures',{skip:!process.env.AUDIT_PACKAGE_DIR}, async t => {
+  const cfg=config();
+  const root=await mkdtemp(join(tmpdir(),'o2-full-impact-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const rules=join(root,'rules.jsonl');
+  const sources=['基础规则版本.jsonl','进阶规则60条.jsonl'].map(file=>packagePath(cfg,'01_规则包',file));
+  await atomicWrite(rules,(await Promise.all(sources.map(file=>readFile(file,'utf8')))).map(data=>data.trim()).join('\n')+'\n');
+  const settings=join(root,'settings.json');
+  const base=join(root,'original');
+  await atomicWrite(settings,JSON.stringify({general:'按冻结规则核验。'}));
+  await build(cfg,rules,settings,base);
+  const initial=loadArtifacts(base);
+  assert.equal(initial.entries.length,62);
+  const expectedClosures={
+    unit_math:['R037@3.0','R038@3.0','R039@3.0','R040@3.0','R041@3.0'],
+    carrier_threshold:['B001@3.0','B001@3.1','R022@3.0','R057@3.0','R060@3.0'],
+    date_calendar:['B001@3.0','B001@3.1','R014@3.0','R017@3.0','R042@3.0','R044@3.0','R048@3.0','R058@3.0'],
+  };
+  for (const capability of ['unit_math','carrier_threshold','date_calendar'] as const) {
+    await atomicWrite(settings,JSON.stringify({general:'按冻结规则核验。',capability_versions:{[capability]:'1.0.1'}}));
+    const target=join(root,capability);
+    const result=await build(cfg,rules,settings,target,{previous:base});
+    const current=loadArtifacts(target);
+    const expected:string[]=[];
+    for (const entry of initial.entries) {
+      const imported=initial.resolve(entry.rule_id,entry.rule_version);
+      const next=current.resolve(entry.rule_id,entry.rule_version).entry;
+      if (imported.dependencies.some(row=>row.capability===capability)) {
+        expected.push(entry.rule_id+'@'+entry.rule_version);
+        assert.notEqual(next.sha256,entry.sha256);
+      } else assert.equal(next.sha256,entry.sha256);
+    }
+    assert.deepEqual(expected.sort(),expectedClosures[capability]);
+    assert.deepEqual(result.rebuilt.sort(),expected.sort());
+    assert.equal(result.reused_rules.length+expected.length,initial.entries.length);
+  }
+});
+
+test('multiple packaging labels need original-page material numbers before they can conflict',{skip:!process.env.AUDIT_PACKAGE_DIR}, () => {
+  const cfg=config();
+  const [rule]=official<{version:string;rule_text:string}[]>(cfg,'rows',[packagePath(cfg,'01_规则包','基础规则版本.jsonl')]);
+  const sop=compileB001(rule.version,rule.rule_text)!;
+  const m={material_id:'img',page_index:1,relative_path:'a.png',role:'package_photos',media_type:'image/png'};
+  const mark=(number:string,voided=false)=>({number,void:voided,linked:true,bbox_2d:[100,100,900,900]});
+  const page=(records:unknown[])=>[{material:m,observed:{records}}];
+  const text=(number:string)=>({material_id:m.material_id,page_index:1,text:'材料编号 '+number,bbox:[.2,.2,.4,.3]});
+  assert.equal(aggregateConflicts(sop,page([mark('A-13'),mark('QLAB-101122')])),undefined);
+  const both=page([mark('QLAB-101122'),mark('QLAB-101123')]);
+  assert.equal(aggregateConflicts(sop,both,[text('QLAB-101122')]),undefined);
+  assert.equal(aggregateConflicts(sop,both,[text('QLAB-101122'),text('QLAB-101123')])?.reason_code,'material_conflict');
+  assert.equal(aggregateConflicts(sop,page([mark('QLAB-101122'),mark('QLAB-101123',true)])),undefined);
+});
+
+test('B001 ties split certificate fields to the correct source pages only',{skip:!process.env.AUDIT_PACKAGE_DIR}, () => {
+  const cfg=config();
+  const [rule]=official<{version:string;rule_text:string}[]>(cfg,'rows',[packagePath(cfg,'01_规则包','基础规则版本.jsonl')]);
+  const sop=compileB001(rule.version,rule.rule_text)!;
+  const material=(material_id:string,relative_path:string,page_index:number)=>({
+    material_id,relative_path,page_index,role:'certificate_pages',media_type:'application/pdf'});
+  const first=material('first','a.pdf',1), second=material('second','a.pdf',2), other=material('other','b.pdf',1);
+  const number='QLAB-101122';
+  const page=(source:ReturnType<typeof material>,fields:Record<string,string>)=>({material:source,
+    observed:{records:[{void:false,bbox_2d:[100,100,900,900],...fields}]}});
+  const split=[page(first,{number}),page(second,{start:'2026-01-01',end:'2026-12-31'}),
+    page(other,{number,start:'2026-02-01',end:'2026-12-31'})];
+  const ocr=split.flatMap(({material,observed})=>Object.entries(observed.records[0]).flatMap(([key,value])=>{
+    const titles:Record<string,string>={number:'材料编号',start:'有效起始日',end:'有效截止日'};
+    const title=titles[key];
+    return title ? [{material_id:material.material_id,page_index:material.page_index,text:title+' '+value,bbox:[.2,.2,.5,.32]}] : [];
+  }));
+  const result=aggregateConflicts(sop,split,ocr);
+  assert.equal(result?.reason_code,'material_conflict');
+  assert.ok(result?.evidence.some(row=>row.page_index===2 && row.fact.includes('2026-01-01') && row.bbox?.[0]===.2));
+  assert.equal(aggregateConflicts(sop,[split[0],{...split[1],material:material('second','unrelated.pdf',2)},split[2]],ocr),undefined);
+  assert.equal(aggregateConflicts(sop,split,ocr.filter(row=>!row.text.includes('2026-01-01'))),undefined);
+  const task:Task={audit_unit_id:'split',sample_id:'split',rule_id:'B001',rule_version:rule.version,review_date:'2026-08-31',metadata:{},
+    materials:[first,second,other]};
+  const observed=[{material:first,observed:{page_void:false,records:[]}},
+    {material:second,observed:{page_void:false,records:[]}},split[2]];
+  assert.equal(aggregateConflicts(sop,observed,ocr,task)?.reason_code,'material_conflict');
+  assert.equal(aggregateConflicts(sop,[observed[0],{material:second,observed:{page_void:true}},split[2]],ocr,task),undefined);
 });
 
 test('triangular marks reject a clearly missing dot even when another observation is unknown', () => {

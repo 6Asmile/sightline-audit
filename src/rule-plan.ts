@@ -1,7 +1,9 @@
 import { sha256, type Task, type Verdict } from './protocol.ts';
 import { compileObservation, type ObservationPlan } from './observations.ts';
+import { compileVerification, type ExactProgram, type Verification } from './verification.ts';
+import { compileB001 } from './b001-sop.ts';
 
-export const engine = {
+const baselineEngine = {
   applicability: {version: '1.0.0', requires: []},
   text_exact: {version: '1.0.0', requires: []},
   model_norm: {version: '1.0.0', requires: ['text_exact']},
@@ -11,7 +13,50 @@ export const engine = {
   visual_matrix: {version: '1.0.0', requires: ['model_norm']},
   carrier_threshold: {version: '1.0.0', requires: ['visual_matrix', 'applicability']},
 } as const;
+export const engine = {...baselineEngine,
+  identifier_format: {version:'1.0.0',requires:['text_exact']},
+  visual_matrix: {version:'1.0.0',requires:[]},
+} as const;
 export type Capability = keyof typeof engine;
+export type DependencyMode = 'legacy'|'v16'|'bound';
+
+const exactCapabilities = {
+  qlab:['identifier_format'],count:['identifier_format'],url:['identifier_format'],
+  dates:['date_calendar'],bilingual:['text_exact'],six_chars:['text_exact'],warning:['text_exact'],
+  capacity:['unit_math'],weights:['unit_math'],height:['unit_math'],fill:['unit_math'],
+  elapsed:['date_calendar'],validity:['date_calendar'],version:['text_exact'],
+  batch_range:['identifier_format'],power:['text_exact'],model_prefix:['date_calendar','text_exact'],
+} as const satisfies Record<ExactProgram,readonly Capability[]>;
+const verificationCapabilities = {
+  primary_model:['model_norm'],batch_date:['identifier_format','date_calendar'],
+  weight_tolerance:['unit_math'],withdrawal:['date_calendar'],component_pairs:['visual_matrix','model_norm'],
+  language_phrase:['text_exact'],threshold_carrier:['carrier_threshold'],
+} as const satisfies Record<Exclude<Verification['kind'],'exact'>,readonly Capability[]>;
+const observationCapabilities = {
+  equals:['visual_matrix'],models:['model_norm'],modelSet:['model_norm'],pages:['visual_matrix'],unique:['identifier_format'],
+  leftOf:['visual_matrix'],heightRatio:['visual_matrix'],upperHalf:['visual_matrix'],alternatives:['carrier_threshold','identifier_format'],
+  conflict:['text_exact'],numberCarrier:['carrier_threshold'],textPair:['visual_matrix'],samePair:['model_norm'],
+  threeNumbers:['identifier_format'],cutLine:['visual_matrix'],ordered:['text_exact'],containsAll:['visual_matrix'],
+  covered:['visual_matrix'],conditionalShape:['visual_matrix'],
+} as const satisfies Record<ObservationPlan['test']['operator'],readonly Capability[]>;
+
+function boundCapabilities(text:string, observation:ObservationPlan|undefined, strategy:RulePlan['strategy']) {
+  const capabilities=new Set<Capability>(['applicability','text_exact']);
+  const check=compileVerification(text,true,true);
+  const add=(ids:readonly Capability[])=>ids.forEach(id=>capabilities.add(id));
+  if (check) add(check.kind==='exact' ? exactCapabilities[check.program] : verificationCapabilities[check.kind]);
+  if (observation) {
+    const {operator,operands}=observation.test;
+    add(observationCapabilities[operator]);
+    if (operands.includes('firstPageNumber')) add(['identifier_format']);
+    if (operands.includes('documentNumbers')) add(['identifier_format']);
+  }
+  if (strategy==='supplement_identity') add(['visual_matrix','identifier_format']);
+  if (strategy==='label_boundaries') add(['visual_matrix']);
+  if (strategy==='threshold_carrier') add(['carrier_threshold']);
+  if (compileB001('3.0',text)) add(['carrier_threshold','model_norm','date_calendar','identifier_format']);
+  return [...capabilities];
+}
 export type RuleClarification =
   | { quote:string;action:'verify'|'clarify' }
   | { quote:string;action:'extract';fields:string[] };
@@ -50,7 +95,7 @@ const contextual: [RegExp, string[]][] = [
   [/练习盒/, ['scenario.is_practice_box', 'scenario.declared_color_version']],
 ];
 
-export function compileRulePlan(text: string, required: string[] = [], programs = false): { plan: RulePlan; capabilities: Capability[] } {
+export function compileRulePlan(text: string, required: string[] = [], programs = false, dependencyMode: DependencyMode = programs?'bound':'legacy'): { plan: RulePlan; capabilities: Capability[] } {
   const clauses = text.match(/[^。；\n]+[。；]?/gu)?.map(clause => clause.trim()).filter(Boolean) ?? [text];
   const additional = programs ? [
     {phrase:'标为双语版的包装', conditions:[{field:'language_mode',operator:'equals' as const,expected:'双语'}]},
@@ -61,18 +106,33 @@ export function compileRulePlan(text: string, required: string[] = [], programs 
   ] : [];
   const applicability = [...applicable,...additional].flatMap(({phrase,conditions}) => text.includes(phrase)
     ? conditions.map(condition => ({...condition, quote:phrase})) : []);
-  const capabilities: Capability[] = ['applicability', 'text_exact'];
+  let capabilities: Capability[] = ['applicability', 'text_exact'];
   const specialized: [Capability, RegExp][] = [
     ['model_norm', /型号|model/], ['date_calendar', /日期|有效期|撤回日|自然日|截止日/],
     ['identifier_format', /格式|位数字|连字符|正整数|主机名/], ['unit_math', /阈值|倍|百分比|前缀|区间|单位|mm/],
     ['visual_matrix', /图|位置|标签|边界|正面|证明文件|载体/],
     ['carrier_threshold', /未定义“较小”/],
   ];
-  for (const [id, pattern] of specialized) if (pattern.test(text)) capabilities.push(id);
+  if (dependencyMode!=='bound') for (const [id, pattern] of specialized) if (pattern.test(text)) capabilities.push(id);
   const observation = programs ? compileObservation(text) : undefined;
+  if (dependencyMode==='v16') {
+    const check = compileVerification(text, true, true);
+    const add = (...ids: Capability[]) => { for (const id of ids) if (!capabilities.includes(id)) capabilities.push(id); };
+    const remove = (id: Capability) => { const index = capabilities.indexOf(id); if (index !== -1) capabilities.splice(index, 1); };
+    if (check?.kind === 'weight_tolerance' || check?.kind === 'exact' && ['capacity','weights','height','fill'].includes(check.program))
+      add('unit_math');
+    if (check?.kind === 'exact' && check.program === 'dates') remove('visual_matrix');
+    if (check?.kind === 'exact' && check.program === 'model_prefix') remove('unit_math');
+    if (['numberCarrier','alternatives'].includes(observation?.test.operator ?? '') ||
+        /包装最长边不小于 \d+ 毫米时/.test(text)) add('carrier_threshold');
+    if (['circle','outline','color'].some(field => observation?.test.operands.includes(field))) add('visual_matrix');
+    if (['firstPageNumber','packageNumber','outerNumber','tagNumber','expectedNumber'].some(field => observation?.test.operands.includes(field)))
+      add('identifier_format');
+  }
   const strategy = !programs ? undefined : text.includes('同一字段无遮挡的补充视图') ? 'supplement_identity' as const
     : text.includes('同一张具有可辨认边界的标签') ? 'label_boundaries' as const
     : text.includes('本规则及任务附件未定义“较小”') ? 'threshold_carrier' as const : undefined;
+  if (dependencyMode==='bound') capabilities=boundCapabilities(text,observation,strategy);
   return {
     capabilities,
     plan: {
@@ -99,11 +159,15 @@ export function extractionFields(plan:RulePlan|undefined,quote:string,fields:unk
     ? [...new Set(fields as string[])] : undefined;
 }
 
-export function dependencyOrder(capabilities: readonly Capability[]) {
+export function capabilityDefinition(id:Capability, mode:DependencyMode='bound') {
+  return (mode==='bound'?engine:baselineEngine)[id];
+}
+
+export function dependencyOrder(capabilities: readonly Capability[], mode:DependencyMode='bound') {
   const sorted = new Set<Capability>();
   const visit = (id: Capability) => {
     if (sorted.has(id)) return;
-    for (const dependency of engine[id].requires) visit(dependency);
+    for (const dependency of capabilityDefinition(id,mode).requires) visit(dependency);
     sorted.add(id);
   };
   for (const id of capabilities) visit(id);

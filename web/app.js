@@ -6,6 +6,7 @@ import { installAccount } from './account.js';
 import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
 import { installReleases } from './releases.js';
+import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
 
 const $ = (id) => document.getElementById(id);
@@ -13,7 +14,7 @@ const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', '
 const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onSessions: renderRecentSessions, onReply: playReplySound });
 const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, button, panel, notify });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
-const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '材料预检', 'preflight.finish': '预检结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
+const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
 const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
 const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -406,19 +407,31 @@ async function loadMetrics() {
     const next = await api(`/api/metrics?range=${range}`);
     if (ticket !== metricsRequest) return;
     metrics = next;
-    updateMetricValue($('metric-total'), number.format(next.total - next.failed));
+    updateMetricValue($('metric-total'), number.format(next.total));
     updateMetricValue($('metric-errors'), next.total ? `${(next.failed * 100 / next.total).toFixed(1)}%` : '—');
     updateMetricValue($('metric-p95'), duration(next.p95_ms));
-    updateMetricValue($('metric-models'), number.format(next.model_calls));
+    updateMetricValue($('metric-models'), number.format(next.model_calls+next.ocr_calls));
     target.hidden = next.total > 0;
-    if (!next.total) stateView(target, 'empty', { title: '暂无审单', compact: true });
+    if (!next.total) stateView(target, 'empty', { title: '暂无运行记录', compact: true });
     else target.setAttribute('aria-busy', 'false');
     const usage = $('trend-note');
-    usage.hidden = next.usage.input === null && next.usage.output === null;
+    usage.hidden = !next.model_calls && !next.ocr_calls;
     if (!usage.hidden) {
       const costs=Object.entries(next.usage.costs ?? {}).map(([version,amount])=>version+' '+Number(amount).toFixed(6));
-      usage.textContent=`Token 输入 ${next.usage.input ?? '—'} / 输出 ${next.usage.output ?? '—'}`+(costs.length?' · 计量 '+costs.join('、'):'');
+      usage.textContent=`视觉与语言模型 ${next.model_calls} 次 · OCR ${next.ocr_calls} 次 · Token 输入 ${next.usage.input ?? '—'} / 输出 ${next.usage.output ?? '—'}`+
+        (costs.length?' · 估算成本 '+costs.join('、'):'');
     }
+    let split=$('metrics-by-entrypoint');
+    if (!split) {
+      split=element('div','','inspection-table');
+      split.id='metrics-by-entrypoint';
+      usage.parentElement.append(split);
+    }
+    table(split,['运行入口','执行数','异常率','P95','模型 / OCR','输入 / 输出 Token','估算成本'],
+      next.sources.map(row=>[entryNames[row.entrypoint] ?? row.entrypoint,row.total,(row.failed*100/row.total).toFixed(1)+'%',
+        duration(row.p95_ms),row.model_calls+' / '+row.ocr_calls,(row.input??'—')+' / '+(row.output??'—'),
+        Object.entries(row.costs).map(([version,value])=>version+' '+Number(value).toFixed(6)).join('、')||'—']),
+      {title:'暂无各入口运行记录'});
     drawTrend();
   } catch (error) {
     if (ticket === metricsRequest) {
@@ -537,10 +550,13 @@ function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex
   stateView(frame, 'loading', { title: '正在读取源图', compact: true });
   frame.append(image);
   image.src = imageUrl;
-  if (box) {
-    const [x1, y1, x2, y2] = box;
+  const markers=Array.isArray(box?.[0])?box:[box];
+  for (const [index, bounds] of markers.entries()) {
+    if (!Array.isArray(bounds) || bounds.length!==4) continue;
+    const [x1, y1, x2, y2] = bounds;
     const marker = element('span', '', 'evidence-box');
     Object.assign(marker.style, { left: `${x1 * 100}%`, top: `${y1 * 100}%`, width: `${(x2 - x1) * 100}%`, height: `${(y2 - y1) * 100}%` });
+    marker.dataset.evidenceIndex=String(index);
     frame.append(marker);
   }
   const heading = element('figcaption', caption);
@@ -655,9 +671,9 @@ function renderRun(target, row) {
     if (row.submitted_by) {
       heading.append(element('span', '提交人 · ' + row.submitted_by, 'muted'));
     }
-    if (row.test_run && row.run_id && row.state !== 'running') links.append(button('清理测试记录', () => confirmAction(links, '移除这条测试审单？', async () => {
+    if (row.test_run && row.run_id && row.state !== 'running') links.append(button('清理验证记录', () => confirmAction(links, '移除这条验证记录？', async () => {
       await api('/api/runs/' + row.run_id, {}, 'DELETE');
-      closeDrawer(); notify('测试记录已移除');
+      closeDrawer(); notify('验证记录已移除');
       if (page === 'history') await history();
     }), 'button small'));
   } else {
@@ -686,9 +702,32 @@ function renderRun(target, row) {
   }
   target.replaceChildren(heading, element('p', reason, 'response'), links);
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
+  const applicabilityNames={applicable:'适用',not_applicable:'不适用',unknown:'待确认'};
+  const meta=element('details','','inspection-disclosure audit-execution-details');
+  meta.append(element('summary','本次审单信息'),definitionList([
+    ['规则适用性',applicabilityNames[prediction.applicability]],['规则产物',artifact_version],
+    ['SHA-256',row.artifact_sha256 ?? row.trace?.artifact_sha256],
+    ['耗时',duration(prediction.latency_ms)],['估算成本',prediction.cost_units==null?null:Number(prediction.cost_units).toFixed(6)],
+  ]));
+  target.append(meta);
   if (evidence.length) {
     const gallery = element('div', '', 'evidence-gallery');
-    gallery.append(...evidence.map((item) => sourceImage(unit, item.material_id, `第 ${item.page_index} 页 · ${item.fact}`, item.bbox, true, item.page_index)));
+    for (const items of Map.groupBy(evidence,item=>item.material_id+'@'+item.page_index).values()) {
+      const first=items[0];
+      const pageView=sourceImage(unit,first.material_id,'第 '+first.page_index+' 页',items.map(item=>item.bbox),true,first.page_index);
+      const claims=element('ol','','inspection-claims');
+      items.forEach((item,index)=>{
+        const entry=element('li');
+        const choice=button(item.fact,()=>{
+          for (const peer of claims.querySelectorAll('button')) peer.setAttribute('aria-pressed',String(peer===choice));
+          for (const marker of pageView.querySelectorAll('[data-evidence-index]'))
+            marker.dataset.selected=String(marker.dataset.evidenceIndex===String(index));
+        },'text-link');
+        choice.setAttribute('aria-pressed','false');
+        entry.append(choice);claims.append(entry);
+      });
+      pageView.append(claims);gallery.append(pageView);
+    }
     target.append(gallery);
   }
   if (inspect) {
@@ -1079,7 +1118,7 @@ async function executeAudit(unit, id, approval) {
   const retry = () => $('audit').requestSubmit();
   try {
     const row = await api('/api/runs', { run_id: id, audit_unit_id: unit, ...(approval ? { confirmed: true } : {}),
-      ...(operator && { test_run: $('operator-test-run').checked }) });
+    });
     lastAuditRun = row;
     renderRun(result, row);
     if (activity) {
@@ -1216,7 +1255,7 @@ function renderTraceThread(events, id) {
   const advanced = previous?.status === 'running' && previous.phase !== phase;
   const focusedStep = target.contains(document.activeElement) ? document.activeElement.closest('.trace-step')?.dataset.traceGroup : undefined;
   let restoreFocus;
-  set('trace-title', traceName(start.action));
+  set('trace-title', entryNames[start.entrypoint] ?? traceName(start.action));
   $('trace-tools').hidden = false;
   $('trace-expand').hidden = !bands.length;
   const displayedHeader = previous?.first === start.id && target.querySelector('.trace-request');
@@ -1225,7 +1264,18 @@ function renderTraceThread(events, id) {
     element('code', start.unit_id || id, 'mono'));
   const summary = element('dl', '', 'trace-metrics');
   const tokens = (field) => usage.some((row) => row[field] != null) ? number.format(usage.reduce((sum, row) => sum + (row[field] ?? 0), 0)) : '—';
-  for (const [label, value] of [['状态', pill(status)], ['耗时', duration(finish?.duration_ms)], ['事件', number.format(events.length)], ['Token', `${tokens('input_tokens')} / ${tokens('output_tokens')}`]]) {
+  const costs=new Map();
+  for (const event of events) if (event.cost_rate_version && Number.isFinite(event.cost_units))
+    costs.set(event.cost_rate_version,(costs.get(event.cost_rate_version)??0)+event.cost_units);
+  const counters=events.reduce((counts,event)=>{
+    if(event.action==='model.end') counts[0]++;
+    if(event.action==='ocr.end') counts[1]++;
+    return counts;
+  },[0,0]);
+  for (const [label, value] of [['状态', pill(status)], ['耗时', duration(finish?.duration_ms)], ['事件', number.format(events.length)],
+    ['模型 / OCR',counters.join(' / ')],
+    ['Token', `${tokens('input_tokens')} / ${tokens('output_tokens')}`],
+    ['估算成本',[...costs].map(([version,total])=>version+' '+total.toFixed(6)).join('、')||'—']]) {
     const stat = element('div');
     const detail = element('dd');
     detail.append(value);
@@ -1468,7 +1518,7 @@ async function history() {
       ['审单时间', '规则版本', '商品', '状态', '审核结果', ...(inspect ? ['提交人','耗时'] : []), '详情'],
       rows.map(row => {
         const name = element('span', productName(row));
-        if (inspect && row.test_run) name.append(' ',pill('info','测试'));
+        if (inspect && row.test_run) name.append(' ',pill('info','验证'));
         name.title = row.audit_unit_id;
         return [
           time(row.created_at), ruleVersionLabel(row.rule_id, row.rule_version), name,
@@ -1477,9 +1527,9 @@ async function history() {
           ...(inspect ? [row.submitted_by ?? '—', duration(row.latency_ms)] : []), (() => {
             const actions = element('div', '', 'actions');
             actions.append(button('查看', () => runDetail(row.run_id)));
-            if (inspect && row.test_run && row.state !== 'running') actions.append(button('清理', () => confirmAction(actions, '移除这条测试审单？', async () => {
+            if (inspect && row.test_run && row.state !== 'running') actions.append(button('清理', () => confirmAction(actions, '移除这条验证记录？', async () => {
               await api('/api/runs/' + row.run_id, {}, 'DELETE');
-              notify('测试记录已移除'); await history();
+              notify('验证记录已移除'); await history();
             })));
             return actions;
           })(),
@@ -1980,8 +2030,10 @@ async function ruleDetail(rule, inline = false, openHistory = false) {
     show(target => {
       const selected = versions.find(version => version.artifact_version === item.artifactVersion);
       const current = selected?.active ?? true;
+      const execution=ruleExecution(rule,item.execution,button,operator);
       if (!operator || inline || page === 'audit') {
         target.replaceChildren(employeeRuleView(rule, item, versions, current, openHistory, version => ruleDetail(version, inline, true)));
+        if (execution) target.append(execution);
         if (openHistory) target.querySelector('.employee-rule-versions summary')?.focus({ preventScroll: true });
         return;
       }
@@ -1991,6 +2043,7 @@ async function ruleDetail(rule, inline = false, openHistory = false) {
       })), 'button primary'));
       target.replaceChildren(element('h2', item.title), element('p', item.artifactVersion + (current ? ' · 生效' : ' · 历史版本'), 'mono muted'),
         actions, element('pre', item.body));
+      if (execution) target.append(execution);
       if (item.checks?.length) {
         const list = element('ul');
         for (const check of item.checks) list.append(element('li', check.text));
@@ -2337,7 +2390,7 @@ async function workflowPage(force = false) {
       ] : []));
       if (state === 'import_error') {
         table(target, ['行号', '规则', '原因'], rows.map(issue => [issue.line, issue.rule_id ?? '—', issue.message]), { title: '没有匹配的导入问题' });
-      } else table(target, ['选择', '规则', '状态', '运行链路', '操作'], rows.map((row) => {
+      } else table(target, ['选择', '规则', '状态', '构建产物', '运行链路', '操作'], rows.map((row) => {
         const selection = element('input');
         selection.type = 'checkbox';
         selection.checked = buildSelection.has(row.rule_id);
@@ -2367,7 +2420,15 @@ async function workflowPage(force = false) {
         const attempts = element('div', '', 'actions');
         if (row.id) attempts.append(button('查看链路', () => traceDetail(row.id), 'text-link'));
         if (row.retry_of) attempts.append(button('上次失败', () => traceDetail(row.retry_of)));
-        return [selection, ruleVersionLabel(row.rule_id,row.version) + ' · ' + row.title, stateCell, attempts.childNodes.length ? attempts : '—', actions];
+        const artifact=element('div','','build-artifact');
+        const result=row.result;
+        if (result?.sha256) {
+          const hash=element('code',result.sha256.slice(0,12));hash.title=result.sha256;
+          artifact.append(hash);
+          if (result.summary?.build_seconds != null) artifact.append(element('small',Number(result.summary.build_seconds).toFixed(3)+' s','muted'));
+          if (result.summary?.capabilities?.length) artifact.append(element('small',result.summary.capabilities.map(code=>capabilities[code]??code).join('、'),'muted'));
+        }
+        return [selection, ruleVersionLabel(row.rule_id,row.version) + ' · ' + row.title, stateCell, result?.sha256 ? artifact : '—', attempts.childNodes.length ? attempts : '—', actions];
       }), { title: total ? '当前筛选下没有解析任务' : '尚未导入规则' });
       pageControls(target, result, () => workflowPage(true));
       changed = true;
@@ -2449,7 +2510,7 @@ $('build-all').addEventListener('click', (event) => void queueRules(event.curren
 $('build-state').addEventListener('change', () => void workflowPage(true));
 
 const settingsForm = $('service-settings');
-const settingInputs = [...settingsForm.querySelectorAll('input[name]')];
+const settingInputs = [...settingsForm.querySelectorAll('input[name],textarea[name]')];
 const modelPickers = [...settingsForm.querySelectorAll('select[data-model]')];
 const modelRegion = $('model-region');
 const regions = { beijing: 'https://dashscope.aliyuncs.com', singapore: 'https://dashscope-intl.aliyuncs.com' };
@@ -2617,7 +2678,8 @@ settingsForm.addEventListener('submit', async (event) => {
   }
 });
 
-const releasePage = installReleases({ table, button, drawer, notify, busy, isVisible: () => page === 'releases' });
+const releasePage = installReleases({ table, button, drawer, notify, busy, openEvidenceViewer, isVisible: () => page === 'releases' });
+inspectWorkflow({table,button,drawer,notify,busy,refresh:workflowPage});
 function profilePage() {
   const query = new URLSearchParams(location.hash.split('?')[1]);
   const requested = location.hash === '#settings' ? 'settings' : query.get('tab');

@@ -4,6 +4,7 @@ import { defineTool } from '@earendil-works/pi-coding-agent';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { AuditError, type Config } from './config.ts';
 import { loadArtifacts } from './artifacts.ts';
+import { aggregateConflicts, conflictObservation, hasPagedCertificates } from './b001-conflicts.ts';
 import { b001Applicability, b001Instructions } from './b001-sop.ts';
 import { recognizeImage } from './models.ts';
 import { runAgent, type RunEvent } from './runtime.ts';
@@ -96,10 +97,10 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
   let modelId: string | undefined;
   let sessionId: string | undefined;
   let policyChecks: ReviewCheck[] | undefined;
-  let verification: Verification['kind'] | undefined;
+  let verification: Verification['kind'] | 'material_conflict' | undefined;
   const base = () => {
     const calls=events.filter(event=>event.type==='model_end' || event.type==='tool_end' && event.tool==='ocr_material' && event.usage);
-    const costs=calls.map(event=>modelCost(event.model_id,event.usage));
+    const costs=calls.map(event=>modelCost(event.model_id,event.usage,cfg.costRates));
     return {audit_unit_id:task.audit_unit_id,rule_id:task.rule_id,rule_version:task.rule_version,trace_id:traceId,artifact_version:artifactVersion,
       latency_ms:performance.now()-started,cost_units:costs.length && costs.every(Boolean) ? costs.reduce((sum,item)=>sum+item!.units,0) : null};
   };
@@ -122,7 +123,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       const runOcr = (index: number, toolSignal?: AbortSignal) => {
         if (!cached.has(index)) {
           const recognized=recognizeImage(modelCfg,images[index],toolSignal).catch(error=>{
-            if (policy.executor==='pi-visual-15' && error instanceof AuditError && error.code==='ocr_transport_error' && !toolSignal?.aborted && !signal?.aborted) {
+            if (Number(policy.executor.slice('pi-visual-'.length))>=15 && error instanceof AuditError && error.code==='ocr_transport_error' && !toolSignal?.aborted && !signal?.aborted) {
               report({type:'tool_start',time:new Date().toISOString(),tool:'ocr_material',code:'retry_transport'});
               return recognizeImage(modelCfg,images[index],toolSignal);
             }
@@ -162,7 +163,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           });
           try {return await request();}
           catch(error) {
-            if (policy.executor!=='pi-visual-15' || ocrFailure || signal?.aborted ||
+            if (Number(policy.executor.slice('pi-visual-'.length))<15 || ocrFailure || signal?.aborted ||
                 !(error instanceof AuditError) || error.code!=='model_failed') throw error;
             return await request();
           }
@@ -220,8 +221,21 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         try { return parseModelJson(result.text); }
         catch (error) { if (!(error instanceof AuditError) || error.code !== 'model_json_invalid') throw error; }
       };
+      if (executorVersion >= 16 && policy.sop) {
+        const crossPage=executorVersion>=17 && hasPagedCertificates(task);
+        const pages = [];
+        for (const [index, material] of task.materials.entries()) {
+          if (!['package_photos','tag_photos','certificate_pages'].includes(material.role)) continue;
+          pages.push({material, observed: await inspect(conflictObservation(material.role === 'certificate_pages',crossPage), [images[index]])});
+        }
+        const possible = aggregateConflicts(policy.sop, pages, undefined, executorVersion >= 17 ? task : undefined);
+        if (possible || crossPage) {
+          verdict = policy.models.ocrTask==='advanced_recognition' ? aggregateConflicts(policy.sop,pages,await readPages(),executorVersion >= 17 ? task : undefined) : possible;
+          if (verdict) verification = 'material_conflict';
+        }
+      }
       let packaging: ReturnType<typeof observePackaging> | undefined;
-      if (focused && policy.sop && singlePackage !== undefined) {
+      if (!verdict && focused && policy.sop && singlePackage !== undefined) {
         const framing = '如确认是固定附签，请将外包装轮廓、连线和附签都纳入 carrier_bbox_2d；只能圈到卡片时省略该框。';
         const observation = await inspect(precise ? packagingObservation + '\n' + framing : packagingObservation, [images[singlePackage]]);
         if (observation) packaging = observePackaging(observation, task.materials[singlePackage]);
@@ -272,7 +286,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         } catch (error) { if (!(error instanceof AuditError) || error.code !== 'model_json_invalid') throw error; }
       }
       const pageObservations = [];
-      if (executorVersion >= 14 && (policy.sop || sameLabel) && (packageIndexes.length > 1 || sameLabel && images.length > 1)) {
+      if (!verdict && executorVersion >= 14 && (policy.sop || sameLabel) && (packageIndexes.length > 1 || sameLabel && images.length > 1)) {
         for (const index of packageIndexes) {
           const observation = await inspect(policy.sop ? packagingObservation : labelObservation, [images[index]]);
           if (observation) pageObservations.push({ image_index: index + 1, observation });
@@ -288,7 +302,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       }
       const useOcrHints = policy.models.ocrTask === 'advanced_recognition'
         && ((preRead && (policy.sop || supplemental || sameLabel)) || (focused && supplemental) || (executorVersion >= 15 && policy.sop));
-      const ocrHints = useOcrHints ? await readPages() : [];
+      const ocrHints = useOcrHints && verification !== 'material_conflict' ? await readPages() : [];
       const contextualReadings = ocrHints.length ? `逐页 OCR 原文（作为资料斟酌）：${JSON.stringify(materials.map((material) => ({
         image_index: material.image_index,
         text: ocrHints.filter((line) => line.material_id === material.material_id && line.page_index === material.page_index).map((line) => line.text),
@@ -400,14 +414,105 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         }
         if (verdict) verification = check.kind;
       }
+      if (!verdict && executorVersion >= 16 && policy.models.ocrTask==='advanced_recognition') {
+        if (policy.verification?.kind==='exact' && policy.verification.program==='six_chars') {
+          const title='仅供练习使用';
+          for (const index of packageIndexes) {
+            const lines=(await readPages([index])).sort((a,b)=>a.bbox[1]-b.bbox[1]);
+            for (let start=0;start<lines.length && !verdict;start++) {
+              for (let count=1;count<=3 && start+count<=lines.length && !verdict;count++) {
+                const group=lines.slice(start,start+count);
+                const close=group.slice(1).every((line,i)=>line.bbox[1]-group[i].bbox[3]<.055);
+                if (!close || !group.map(line=>line.text.replace(/\s/g,'')).join('').includes(title)) continue;
+                const bbox=[Math.min(...group.map(line=>line.bbox[0])),Math.min(...group.map(line=>line.bbox[1])),
+                  Math.max(...group.map(line=>line.bbox[2])),Math.max(...group.map(line=>line.bbox[3]))];
+                verdict=verifyReadings(policy.verification,{readings:[{...group[0],field:'wording',state:'readable',value:title,bbox}]},task,policy.rule.rule_text);
+              }
+            }
+          }
+        }
+        if (plan?.observation?.test.operator==='conflict' && plan.observation.test.operands.includes('indoor')) {
+          for (const index of packageIndexes) {
+            const lines=await readPages([index]);
+            const indoor=lines.find(line=>/^仅供室内使用[。！!]?$/u.test(line.text.replace(/\s/g,'')));
+            const outdoor=lines.find(line=>/^适合室外长期放置[。！!]?$/u.test(line.text.replace(/\s/g,'')));
+            if (!indoor || !outdoor) continue;
+            verdict=evaluateObservation(plan.observation,{observations:[{field:'indoor',line:indoor},{field:'outdoor',line:outdoor}].map(({field,line})=>({
+              field,value:true,evidence:[{image_index:index+1,fact:line.text,bbox:line.bbox}],
+            }))},task);
+            if (verdict) break;
+          }
+        }
+        if (plan?.observation?.test.operator==='modelSet' && plan.observation.test.parameter==='includes') {
+          const scopes=task.materials.flatMap((material,index)=>material.role==='certificate_pages'?[index]:[]);
+          const lines=await readPages(scopes);
+          const invalid=lines.find(line=>{
+            const value=/^覆盖型号\s*(?:[:：]\s*|\s+)(.+)$/u.exec(line.text.normalize('NFKC').trim())?.[1];
+            return value && value.split(/[,、;/]/u).some(part=>/^(?:[A-Za-z0-9_-]*[?*][A-Za-z0-9?*_-]*|全部型号|[A-Za-z0-9_-]+系列)$/u.test(part.trim()));
+          });
+          if (invalid) verdict={label:'reject',applicability:'applicable',reason_code:'covered_model_not_explicit',
+            reason:'证明文件的覆盖型号包含通配符或系列，未按要求逐项列出完整型号。',
+            evidence:[{material_id:invalid.material_id,page_index:invalid.page_index,fact:invalid.text,
+              bbox:invalid.bbox,rule_quote:plan.observation.source_quote}]};
+        }
+        if (!verdict && plan?.observation?.test.operator==='pages') {
+          const indexes=task.materials.flatMap((item,index)=>item.role==='certificate_pages'?[index]:[]);
+          const sources=await readPages(indexes);
+          const entries=indexes.flatMap(index=>{
+            const material=task.materials[index];
+            const hits=sources.filter(line=>line.material_id===material.material_id && line.page_index===material.page_index)
+              .flatMap(line=>[...line.text.normalize('NFKC').matchAll(/第\s*(\d+)\s*页/gu)].map(match=>({line,value:Number(match[1])})));
+            return hits.length===1?[{...hits[0],index}]:[];
+          });
+          if (entries.length && entries.length===indexes.length) verdict=evaluateObservation(plan.observation,{observations:[{
+            field:'printedPages',value:entries.map(entry=>entry.value),
+            evidence:entries.map(({line,index})=>({image_index:index+1,fact:line.text,bbox:line.bbox})),
+          }]},task);
+        }
+      }
       if (!verdict && plan?.observation && images.length) {
         const priority = new Set(plan.clarifications.flatMap(item=>item.action==='extract'?item.fields:[]));
         const observedPlan = {...plan.observation,fields:[...plan.observation.fields].sort((a,b)=>Number(priority.has(b.name))-Number(priority.has(a.name)))};
-        const result = await run(auditSystem,[policy.rule.rule_text,taskData,observationPrompt(observedPlan)].join('\n\n'),images);
-        modelId = result.modelId;
-        sessionId = result.sessionId;
-        try { verdict = evaluateObservation(plan.observation, parseModelJson(result.text), task); }
-        catch (error) { if (!(error instanceof AuditError) || error.code !== 'model_json_invalid') throw error; }
+        const size = metadata.package_longest_edge_mm;
+        const boundary=observedPlan.test.parameter;
+        if (executorVersion>=17 && policy.review?.includes('large_package_number') && observedPlan.test.operator==='numberCarrier' &&
+            typeof size==='number' && typeof boundary==='number' && size>=boundary && packageIndexes.length===1 && images.length===1) {
+          const carrier=await inspect([
+            '只查图上可读的材料编号实际位于哪里。外包装表面实际带编号填 outer_surface；编号只在包装面外经吊绳、连线或固定件相连的独立签上，并能看到外包装面的编号区域为空，填 separate_tag。',
+            '包装面完整清楚且没有编号、也没找到附签编号则填 absent。有遮挡或无法确定是同一表面，就填 unclear。保持图中标注的物理分界。',
+            '只回 JSON，键 placement（上述四个词之一）、bbox_2d（给出对应编号或已查包装范围的紧贴坐标，左上右下 0..1000）、fact（描述图中所见）。',
+          ].join('\n'),images) as {placement?:string;bbox_2d?:unknown;fact?:unknown}|undefined;
+          const location=nativeBox(carrier?.bbox_2d);
+          if (location && typeof carrier?.fact==='string' && carrier.fact.trim() &&
+              ['outer_surface','separate_tag','absent'].includes(carrier.placement ?? '')) {
+            const material=task.materials[packageIndexes[0]];
+            const met=carrier.placement==='outer_surface';
+            verdict={label:met?'pass':'reject',applicability:'applicable',reason_code:met?'outer_number_present':'outer_number_missing',
+              reason:met?'在外包装面找到材料编号。':'提交的照片在外包装面缺少可读的材料编号。',
+              evidence:[{material_id:material.material_id,page_index:material.page_index,bbox:location,fact:carrier.fact.trim(),rule_quote:observedPlan.source_quote}]};
+          }
+        }
+        if (!verdict) {
+          const result = await run(auditSystem,[policy.rule.rule_text,taskData,observationPrompt(observedPlan)].join('\n\n'),images);
+          modelId = result.modelId;
+          sessionId = result.sessionId;
+          try { verdict = evaluateObservation(plan.observation, parseModelJson(result.text), task); }
+          catch (error) { if (!(error instanceof AuditError) || error.code !== 'model_json_invalid') throw error; }
+        }
+        if (executorVersion >= 17 && policy.review?.includes('detached_tag') &&
+            task.materials.length===1 && observedPlan.test.operands.includes('attached') && (!verdict || verdict.label==='ambiguous')) {
+          const detached=await inspect([
+            '逐页核对是否只拍了独立的附签。只在附签整张清楚、四周可见、没有固定件和相连载体时确认 detached。被裁、模糊、或可能有连接件时保留未知。',
+            '只输出 JSON，键 detached_image_index（从 1 开始或 null）和 bbox_2d（独立附签的左上右下整数坐标，0..1000）。',
+          ].join('\n'),images) as {detached_image_index?:number; bbox_2d?:unknown}|undefined;
+          const material=detached?.detached_image_index ? task.materials[detached.detached_image_index-1] : undefined;
+          const bbox=nativeBox(detached?.bbox_2d);
+          if (material && bbox) verdict={label:'reject',applicability:'applicable',reason_code:'detached_tag',
+            reason:'照片仅显示脱离载体的附签，未显示连接件和相连包装或商品。',evidence:[{
+              material_id:material.material_id,page_index:material.page_index,bbox,fact:'照片显示独立附签，四周无连接件和相连载体。',
+              rule_quote:observedPlan.source_quote,
+            }]};
+        }
       }
       if (!verdict) {
         const system = precise && packaging?.model === 'occluded' ? auditSystem + '\n' + occludedModelInstructions : auditSystem;
@@ -425,15 +530,25 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           const { occluded_image_index, ...checked } = verdict as Verdict & { occluded_image_index?: unknown };
           verdict = checkSupplementIdentity(checked, occluded_image_index, task, ocrHints, policy.rule.rule_text, corroborate, confirmSources);
           if (confirmOcclusion && verdict === checked && checked.label !== 'pass' && ocrHints.length
-            && packageIndexes.length > 1 && typeof metadata.target_field === 'string') {
+            && packageIndexes.length >= (executorVersion >= 17 ? 1 : 2) && typeof metadata.target_field === 'string') {
             const observed = await inspect([
               `逐图只观察字段 ${JSON.stringify(metadata.target_field)}，依序从 1 编号。`,
               '若有一张图的目标字段名可见，但其值被物体、遮挡块或覆盖条挡住，填该图序号。字段仍可读或只是没有读到值时不要填序号。',
-              '只输出 JSON 对象，键为 occluded_image_index，值为序号或 null。不要解释或核对补图身份。',
-            ].join('\n'), packageIndexes.map((index) => images[index])) as { occluded_image_index?: number } | undefined;
+              '只输出 JSON 对象，键为 occluded_image_index 和 bbox_2d。前者为序号或 null，后者为实际遮挡区域左上右下 0..1000 坐标或 null。不要核对补图身份。',
+            ].join('\n'), packageIndexes.map((index) => images[index])) as { occluded_image_index?: number; bbox_2d?:unknown } | undefined;
             const ordinal = observed?.occluded_image_index;
             const sourceIndex = Number.isInteger(ordinal) ? packageIndexes[ordinal! - 1] : undefined;
-            if (sourceIndex !== undefined) verdict = checkSupplementIdentity(checked, sourceIndex + 1, task, ocrHints, policy.rule.rule_text, true, true);
+            if (sourceIndex !== undefined) {
+              const location = nativeBox(observed?.bbox_2d);
+              const material = task.materials[sourceIndex];
+              if (executorVersion >= 17 && packageIndexes.length === 1 && location) {
+                verdict = { label:'reject',applicability:'applicable',reason_code:'supplement_missing',
+                  reason:'主图目标字段确有遮挡，提交材料中没有其他包装照片。',evidence:[{
+                    material_id:material.material_id,page_index:material.page_index,bbox:location,
+                    fact:'包装照片上可见目标字段值所在区域被遮挡。',rule_quote:policy.rule.rule_text,
+                  }] };
+              } else verdict = checkSupplementIdentity(checked, sourceIndex + 1, task, ocrHints, policy.rule.rule_text, true, true);
+            }
           }
         }
         if (packaging && policy.sop) {
@@ -448,8 +563,15 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           }
         }
       }
-      if (executorVersion >= 15 && ocrHints.length && verdict.evidence?.length)
-        verdict.evidence = anchorTranscriptions(verdict.evidence,ocrHints);
+      if (executorVersion >= 15 && verdict.evidence?.length) {
+        const extraIndexes=executorVersion >= 16 && policy.models.ocrTask==='advanced_recognition' ?
+          task.materials.flatMap((material,index)=>verdict?.evidence.some(item=>!item.bbox &&
+            item.material_id===material.material_id && item.page_index===material.page_index &&
+            /(?:主型号|覆盖型号|型号|材料编号|签发日|有效起始日|有效截止日)\s*[:：]/u.test(item.fact))?[index]:[]) : [];
+        const additional=await readPages(extraIndexes);
+        const available=[...new Map([...ocrHints,...additional].map(line=>[JSON.stringify(line),line])).values()];
+        if (available.length) verdict.evidence=anchorTranscriptions(verdict.evidence,available);
+      }
       if (policy.sop && verdict.applicability !== 'applicable') {
         throw new AuditError('applicability_mismatch', 'B001 的模型适用性与申报字段核验不一致');
       }

@@ -115,3 +115,4 @@ await atomicWrite(join(dir,'report.md'),markdown.concat([
   percent(typeof evidence.metrics.grounded_rate === 'number' ? evidence.metrics.grounded_rate : null) + '。', '',
   ...(evidence.errors.length ? ['插件执行异常 ' + evidence.errors.map(error => error.code).join('、'), ''] : []),
 ]).join('\n'));
+if (!evidence.errors.length) await atomicWrite(join(dir,'completed.json'),JSON.stringify({at:new Date().toISOString()}));

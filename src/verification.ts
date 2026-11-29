@@ -56,7 +56,7 @@ const exactPrograms = {
   power: ['包装须包含“充电前阅读说明”', ['wording']],
   model_prefix: ['早于 2026-01-01 时型号前缀要求 OLD-', ['model']],
 } as const satisfies Record<string, readonly [string, readonly Field[]]>;
-type ExactProgram = keyof typeof exactPrograms;
+export type ExactProgram = keyof typeof exactPrograms;
 const requiredFields = (spec: Verification): readonly Field[] => spec.kind === 'exact' ? exactPrograms[spec.program][1] : fields[spec.kind];
 
 export function compileVerification(text: string, modern = true, advanced = false): Verification | undefined {
@@ -79,7 +79,7 @@ export function verificationPrompt(verification: Verification, modern = false) {
   const location = modern ? '来源只填 image_index（附件序号，从 1 开始）。可定位时填 bbox_2d [左,上,右,下]，宽高各以 1000 为标度。' : '';
   if (verification.kind === 'component_pairs') return [
     '仅从证明文件提取实际存在的组件编号与型号配对。不要补写申报里的值。普通表按行读取。矩阵按图中图例和实际行列标题读取，黑点为存在，空白为不存在，斜纹为不可读。',
-    `输出 JSON 对象，键 tables 为数组。每张表有 ${modern ? 'image_index' : 'material_id、page_index'}、complete、pairs、unreadable。complete 表示已看过完整表格范围。`,
+    `输出 JSON 对象，键 tables 为数组。每张表有 ${modern ? 'image_index' : 'material_id、page_index'}、complete、pairs、unreadable。complete 表示已看过完整表格范围。给表格和每个配对添加 bbox_2d，配对框只圈可见的一行或有记录的交叉格。`,
     'pairs 是可确认存在的记录，每项为 component_id 和 model 字符串。unreadable 是存在不可读格或字段的组件编号数组，组件编号本身不可读用空字符串。可选 bbox 圈整表。',
     location, '只输出这些字段，不推导结论、不输出解释或 Markdown。',
   ].join('\n');
@@ -187,23 +187,25 @@ function verifyPairs(value: object, task: Task, rule: string): Verdict | undefin
     if (!table || typeof table.complete !== 'boolean' || !Array.isArray(table.pairs) || !Array.isArray(table.unreadable)) return undefined;
     if (!task.materials.some((item) => item.material_id === table.material_id && item.page_index === table.page_index)) return undefined;
     complete &&= table.complete;
-    const facts: string[] = [];
+    const facts=new Map<string,number[]|undefined>();
     for (const pair of table.pairs) {
       const id = token(pair?.component_id); const model = token(pair?.model);
       if (!id || !model) return undefined;
       seen.add(id);
       mismatch ||= expected.get(id) !== normalizeModel(model);
-      facts.push(`组件表中，${id} 对应 ${model}。`);
+      facts.set(`组件表中，${id} 对应 ${model}。`,nativeBox(pair.bbox_2d) ?? (bboxOk(pair.bbox)?pair.bbox:undefined));
     }
     for (const item of table.unreadable) {
       if (typeof item !== 'string') return undefined;
       const id = token(item) ?? '';
       modelUnknown.add(id);
-      facts.push(id ? `组件表中，${id} 的配对状态无法读出。` : '组件表中有一处编号不可读。');
+      facts.set(id ? `组件表中，${id} 的配对状态无法读出。` : '组件表中有一处编号不可读。',undefined);
     }
-    for (const fact of new Set(facts.length ? facts : ['该证明页未读到组件型号配对。']))
-      evidence.push({material_id:table.material_id,page_index:table.page_index,fact,rule_quote:rule,
-        ...(bboxOk(table.bbox)?{bbox:table.bbox}:{})});
+    if (!facts.size) facts.set('该证明页未读到组件型号配对。',undefined);
+    for (const [fact,box] of facts) {
+      const bbox=box ?? (bboxOk(table.bbox)?table.bbox:undefined);
+      evidence.push({material_id:table.material_id,page_index:table.page_index,fact,rule_quote:rule,...(bbox && {bbox})});
+    }
   }
   const absent = [...expected.keys()].filter((id) => !seen.has(id) && !modelUnknown.has(id));
   if (mismatch || (complete && !modelUnknown.has('') && absent.length)) {

@@ -43,13 +43,66 @@ export class CompetitionWorkflow {
   }
 
   list() { return this.store.competitionStatus(this.workspace); }
+
+  async impact(capability: unknown, ruleId?: string) {
+    if (capability !== undefined && (typeof capability !== 'string' || !Object.hasOwn(engine,capability))) {
+      throw new AuditError('bad_request', '请选择共享能力。');
+    }
+    const rules = await this.store.competitionRules(this.workspace);
+    const ledger = new Map((await this.list()).map(row=>[row.rule_id,row]));
+    const { versions } = await this.buildSettings(this.cfg);
+    const definitions = Object.entries(engine).map(([id,row]) => ({
+      id, version:versions[id as Capability] ?? row.version, requires:row.requires,
+    }));
+    const rows = rules.map(rule => {
+      const dependencies = dependencyOrder(compileRulePlan(rule.rule_text, rule.required_metadata, true).capabilities);
+      return {rule_id:rule.rule_id, version:rule.version, title:rule.title, dependencies,
+        affected: capability !== undefined ? dependencies.includes(capability as Capability) : rule.rule_id === ruleId,
+        sha256:ledger.get(rule.rule_id)?.result?.sha256 ?? null };
+    });
+    return {definitions, rows};
+  }
+
+  private async buildSettings(runtime:Config) {
+    const configured=JSON.parse(await readFile(packagePath(runtime,'04_最小对接样例','config.json'),'utf8')) as {
+      general:string; supplement:string; capability_versions?:Partial<Record<Capability,string>>;
+    };
+    const directory=join(this.cfg.data,'competition-capabilities.json');
+    const saved=await readFile(directory,'utf8').then(text=>JSON.parse(text) as Partial<Record<Capability,string>>,
+      (error:NodeJS.ErrnoException)=>{ if (error.code==='ENOENT') return {}; throw error; });
+    return {...configured, directory, versions:{ ...configured.capability_versions, ...saved }};
+  }
+
+  private capabilityChange?: Promise<unknown>;
+  updateCapability(runtime:Config, id:unknown, version:unknown, expected:unknown) {
+    if (this.capabilityChange) throw new AuditError('busy','共享能力正在更新。');
+    if (typeof id !== 'string' || !Object.hasOwn(engine,id) || typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) {
+      throw new AuditError('bad_request','请选择能力并填写版本号。');
+    }
+    const capability=id as Capability;
+    this.capabilityChange=(async()=>{
+      const impact=await this.impact(capability);
+      if (impact.definitions.find(row=>row.id===id)?.version!==expected || version===expected)
+        throw new AuditError('revision_conflict','能力版本已更新或未变更。');
+      const ids=new Set(impact.rows.filter(row=>row.affected).map(row=>row.rule_id));
+      if (!ids.size) throw new AuditError('build_rules_missing','当前导入的规则没有引用这项能力。');
+      const rules=(await this.store.competitionRules(this.workspace)).filter(rule=>ids.has(rule.rule_id));
+      const settings=await this.buildSettings(runtime);
+      const versions={...settings.versions,[capability]:version};
+      const result=await this.enqueue(runtime,rules,versions);
+      await atomicWrite(settings.directory,JSON.stringify(versions));
+      return {...result, affected:[...ids]};
+    })().finally(()=>{this.capabilityChange=undefined;});
+    return this.capabilityChange;
+  }
   async page(query: string, state: string, request: PageRequest) {
     const result = await this.store.competitionPage(this.workspace, query, state, request);
     for (const row of result.items) {
-      if (row.state !== 'built' || !row.result || row.result.summary) continue;
+      if (row.state !== 'built' || !row.result || row.result.summary?.capabilities) continue;
       try {
         const snapshot = loadArtifacts(join(this.cfg.data, 'competition-builds', row.id, 'artifact'));
-        row.result.summary = parsedSummary(snapshot.resolve(row.rule_id, row.version).policy);
+        const {policy,dependencies}=snapshot.resolve(row.rule_id,row.version);
+        row.result.summary = {...parsedSummary(policy), capabilities:dependencies.map(item=>item.capability)};
       } catch { row.result.summary_unavailable = true; }
     }
     return result;
@@ -124,16 +177,14 @@ export class CompetitionWorkflow {
     return this.enqueue(runtime, rules);
   }
 
-  private async enqueue(runtime: Config, rules: Rule[]) {
+  private async enqueue(runtime: Config, rules: Rule[], override?: Partial<Record<Capability,string>>) {
     if (!rules.length) throw new AuditError('build_rules_missing', '请先导入规则。');
-    const { general, supplement, capability_versions } = JSON.parse(await readFile(packagePath(runtime, '04_最小对接样例', 'config.json'), 'utf8')) as {
-      general: string; supplement: string; capability_versions?: Partial<Record<Capability,string>>;
-    };
+    const { general, supplement, versions: configured } = await this.buildSettings(runtime);
     const { vision, ocr, ocrTask } = runtime.model;
     const jobs = rules.map((rule) => {
       const previousInput = { rule, general, supplement, vision, ocr, ocrTask };
       const { capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, true);
-      const versions = Object.fromEntries(dependencyOrder(capabilities).map(id => [id,capability_versions?.[id] ?? engine[id].version]));
+      const versions = Object.fromEntries(dependencyOrder(capabilities).map(id => [id,(override ?? configured)[id] ?? engine[id].version]));
       const input: BuildJob['input'] = { ...previousInput, executor: currentExecutor, capability_versions:versions };
       return { id: randomUUID(), rule_id: rule.rule_id, signature: sha256(JSON.stringify(input)), input,
         legacy_signature: sha256(JSON.stringify(previousInput)) };
@@ -167,20 +218,22 @@ export class CompetitionWorkflow {
     const config = join(directory, 'config.json');
     const target = join(directory, 'artifact');
     const detail = { trace_id: job.id, unit_id: job.rule_id };
+    const started=performance.now();
     this.telemetry.record({ level: 'info', action: 'build.start', message: '开始解析规则', ...detail });
     let result = null;
     let failure;
     try {
       await Promise.all([atomicWrite(source, jsonl([rule])), atomicWrite(config, JSON.stringify({ general, supplement, model: vision, executor, capability_versions }))]);
       const built = await build({ ...this.cfg, model: { ...this.cfg.model, ocr, ocrTask } }, source, config, target);
-      const { entry, policy } = loadArtifacts(target).resolve(rule.rule_id, rule.version);
+      const { entry, policy, dependencies } = loadArtifacts(target).resolve(rule.rule_id, rule.version);
       result = { artifact_version: entry.artifact_version, sha256: entry.sha256, digest: built.digest,
-        summary: parsedSummary(policy) };
+        summary: { ...parsedSummary(policy), capabilities: dependencies.map(item=>item.capability),
+          build_seconds:built.measurements[0]?.build_seconds } };
     } catch (error) {
       failure = error instanceof AuditError ? error : new AuditError('build_failed', '规则解析失败，请检查规则内容后重试。');
     }
     await this.store.finishBuild(job.id, result, failure);
     this.telemetry.record({ level: failure ? 'error' : 'info', action: 'build.finish', message: failure?.message ?? '规则解析完成',
-      state: failure ? 'error' : 'completed', code: failure?.code, ...detail });
+      state: failure ? 'error' : 'completed', code: failure?.code, duration_ms:performance.now()-started, ...detail });
   }
 }

@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { parseEnv } from 'node:util';
 import { AuditError, config, type Config } from './config.ts';
 import { modelUrl } from './models.ts';
+import { validateCostRates } from './costs.ts';
 import type { PoolConfig } from 'pg';
 
 const modelFields = [
@@ -11,7 +12,7 @@ const modelFields = [
 ] as const;
 const pgFields = ['PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD'] as const;
 const mailFields = ['AUDIT_SMTP_HOST','AUDIT_SMTP_PORT','AUDIT_SMTP_FROM','AUDIT_SMTP_USER','AUDIT_SMTP_PASSWORD'] as const;
-const fields = [...modelFields, ...pgFields,...mailFields];
+const fields = [...modelFields, ...pgFields,...mailFields,'AUDIT_COST_RATES'] as const;
 const writable = new Set<string>(fields);
 const secrets = new Set<string>(['DASHSCOPE_API_KEY', 'PGPASSWORD','AUDIT_SMTP_PASSWORD']);
 const numericBounds: Record<string, number> = {
@@ -30,10 +31,12 @@ function runtimeValues(cfg: Config) {
     AUDIT_MODEL_TIMEOUT_SECONDS: String(cfg.modelTimeout / 1000),
     AUDIT_PLUGIN_TIMEOUT_SECONDS: String(cfg.pluginTimeout / 1000),
     DASHSCOPE_API_KEY: cfg.model.key,
+    AUDIT_COST_RATES:cfg.costRates,
   };
 }
 
 function validate(key: string, raw: unknown) {
+  if(key==='AUDIT_COST_RATES') return validateCostRates(raw);
   if (typeof raw !== 'string' || raw.length > 2048 || /[\r\n\x00-\x1f\x7f]/.test(raw)) {
     throw new AuditError('bad_request', `${key} 需要单行文本`);
   }
@@ -160,7 +163,7 @@ export class WorkbenchSettings {
     }));
     const modelCfg = config({ ...runtimeValues(cfg), ...changes });
     const live = { ...cfg, model: modelCfg.model, modelConcurrency: modelCfg.modelConcurrency,
-      modelTimeout: modelCfg.modelTimeout, pluginTimeout: modelCfg.pluginTimeout };
+      modelTimeout: modelCfg.modelTimeout, pluginTimeout: modelCfg.pluginTimeout, costRates:modelCfg.costRates };
     if (!Object.keys(changes).length) return { live, response: this.view(source, live) };
     const next = updateSource(source, changes);
     const temporary = `${this.path}.${randomUUID()}.tmp`;
