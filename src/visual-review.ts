@@ -114,7 +114,7 @@ export function reviewLabel(raw: object, material: Material, rule: string): Verd
       [label, reason_code, reason] = ['reject', 'label_field_missing', `完整清晰的标签中缺少${missing_field}字段。`];
       break;
     case 'unknown':
-      [label, reason_code, reason] = ['ambiguous', 'label_boundary_unknown', '现有图像无法辨认承载字段的标签边界。'];
+      [label, reason_code, reason] = ['ambiguous', 'label_boundary_unknown', '所示范围内未能完整辨认标签的物理边线。'];
       break;
     default:
       return;

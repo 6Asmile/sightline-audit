@@ -415,7 +415,10 @@ async function loadMetrics() {
     else target.setAttribute('aria-busy', 'false');
     const usage = $('trend-note');
     usage.hidden = next.usage.input === null && next.usage.output === null;
-    if (!usage.hidden) usage.textContent = `Token 输入 ${next.usage.input ?? '—'} / 输出 ${next.usage.output ?? '—'}`;
+    if (!usage.hidden) {
+      const costs=Object.entries(next.usage.costs ?? {}).map(([version,amount])=>version+' '+Number(amount).toFixed(6));
+      usage.textContent=`Token 输入 ${next.usage.input ?? '—'} / 输出 ${next.usage.output ?? '—'}`+(costs.length?' · 计量 '+costs.join('、'):'');
+    }
     drawTrend();
   } catch (error) {
     if (ticket === metricsRequest) {
@@ -878,20 +881,43 @@ function setMultiSelect(enabled) {
 }
 $('employee-multi').addEventListener('click', () => setMultiSelect(!multiSelect));
 let batchFetch = 0;
+const batchHistory = $('employee-batch-history');
+batchHistory.addEventListener('change', () => { if (batchHistory.value) void watchBatch(batchHistory.value); });
+async function batchAction(id, action, control) {
+  control.disabled = true;
+  try { const result = await api('/api/audit-batches/' + id + '/' + action,{}); await watchBatch(result.id); }
+  catch (error) { notify(error.message,'error'); }
+  finally { control.disabled = false; }
+}
+
 async function watchBatch(id) {
   clearTimeout(batchTimer);
   const ticket = ++batchFetch;
   try {
-    const batch = await api('/api/audit-batches' + (id ? '/' + id : ''));
+    const [batch, history] = await Promise.all([
+      api('/api/audit-batches' + (id ? '/' + id : '?latest=1')),
+      api('/api/audit-batches'),
+    ]);
     if (ticket !== batchFetch || page !== 'audit') return;
     $('employee-batch-panel').hidden = !batch;
     if (!batch) return;
+    batchHistory.replaceChildren(...history.map(row => {
+      const option = element('option',new Date(row.created_at).toLocaleString('zh-CN')+' · '+row.finished+'/'+row.total);
+      option.value = row.id;
+      return option;
+    }));
+    batchHistory.value = batch.id;
     const list = element('ol','','employee-batch-list');
-    const done = batch.items.filter(item=>['completed','error'].includes(item.state)).length;
+    const done = batch.items.filter(item=>['completed','error','cancelled'].includes(item.state)).length;
+    const controls = $('employee-batch-actions');
+    controls.replaceChildren();
+    if (done < batch.items.length) controls.append(button('取消批次', event => void batchAction(batch.id,'cancel',event.currentTarget),'button small'));
+    if (done === batch.items.length && batch.items.some(row=>['error','cancelled'].includes(row.state)))
+      controls.append(button('重试未完成', event => void batchAction(batch.id,'retry',event.currentTarget),'button small'));
     for (const row of batch.items) {
       const item = element('li');
       const state = row.state === 'running' ? '审单中' : row.state === 'queued' ? '排队中'
-        : row.state === 'error' ? '执行失败' : labels[row.prediction?.label] ?? '已完成';
+        : row.state === 'cancelled' ? '已取消' : row.state === 'error' ? '执行失败' : labels[row.prediction?.label] ?? '已完成';
       item.append(element('strong',productName(auditCatalog().find(item=>item.audit_unit_id===row.audit_unit_id) || row)),
         pill(row.prediction?.label || row.state,state));
       const actions = element('div','','actions');
@@ -2452,7 +2478,7 @@ function updateSettingsControls() {
 }
 
 function settingsEdited() {
-  settingsMessage(updateSettingsControls() ? '有未保存的更改。' : savedSettings?.postgresRestartRequired ? '数据库配置已保存，重启服务后生效。' : '');
+  settingsMessage(updateSettingsControls() ? '有未保存的更改。' : '');
 }
 
 function syncRegion() {
@@ -2493,11 +2519,11 @@ function showSavedSettings(result, message) {
   syncRegion();
   $('settings-load').replaceChildren();
   $('settings-load').setAttribute('aria-busy', 'false');
-  for (const [id, key] of [['settings-model-secret', 'DASHSCOPE_API_KEY'], ['settings-db-secret', 'PGPASSWORD']]) {
+  for (const [id, key] of [['settings-model-secret', 'DASHSCOPE_API_KEY'], ['settings-db-secret', 'PGPASSWORD'], ['settings-mail-secret','AUDIT_SMTP_PASSWORD']]) {
     const configured = result.configured[key];
     indicator(id, configured ? '已保存' : '待配置', configured ? 'ok' : 'warn');
   }
-  settingsMessage(message || (result.postgresRestartRequired ? '数据库配置已保存，重启服务后生效。' : ''));
+  settingsMessage(message || '');
 }
 
 async function settingsPage(reload = false) {
@@ -2546,8 +2572,10 @@ for (const control of settingsForm.querySelectorAll('[data-test-service]')) cont
   status.textContent = '正在测试已生效的配置…';
   status.removeAttribute('data-tone');
   try {
-    const values = service === 'database' ? Object.fromEntries(settingInputs.filter(field => field.name.startsWith('PG')).map(field => [field.name,field.value])) : undefined;
-    const detail = await api('/api/settings/test', { service, values });
+    const prefix = service==='database' ? 'PG' : service==='mail' ? 'AUDIT_SMTP_' : '';
+    const values=prefix ? Object.fromEntries(settingInputs.filter(field=>field.name.startsWith(prefix)).map(field=>[field.name,field.value])) : undefined;
+    const recipient=service==='mail' ? $('mail-test-recipient').value : undefined;
+    const detail = await api('/api/settings/test', { service, values, recipient });
     status.textContent = detail.message;
     status.dataset.tone = detail.ok ? 'ok' : 'error';
   } catch (error) {
@@ -2576,7 +2604,7 @@ settingsForm.addEventListener('submit', async (event) => {
   settingsMessage('正在保存…');
   try {
     const result = await api('/api/settings', { revision: savedSettings.revision, values }, 'PATCH');
-    const message = result.postgresRestartRequired ? '数据库配置已保存，重启服务后生效。' : '配置已生效。';
+    const message = '配置已生效。';
     showSavedSettings(result, message);
     notify(message);
     await services();

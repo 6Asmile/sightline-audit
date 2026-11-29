@@ -27,14 +27,32 @@ def compare(inputs, baseline, candidate, references, plan=None):
     if plan:
         repair = set(plan['repair_ids'])
         protected = set(plan['protected_ids'])
-        if not repair or not protected or repair & protected:
-            raise ValueError('Public regression groups must be nonempty and disjoint')
+        if not repair or repair & protected:
+            raise ValueError('Regression must select a disjoint, nonempty changed cohort')
         groups = {name: [r for r in references if r['audit_unit_id'] in ids]
                   for name, ids in [('repair', repair), ('protected', protected)]}
         outputs = {f'{version}_{name}': [row for row in predictions if row['audit_unit_id'] in ids]
                    for version, predictions in [('baseline', baseline), ('candidate', candidate)]
                    for name, ids in [('repair', repair), ('protected', protected)]}
-        result['gate'] = gate(groups['repair'], tasks, groups['protected'], tasks, outputs, versions)
+        if plan.get('allow_new'):
+            comparable = [r for r in groups['repair'] if r['rule_id']+'@'+r['rule_version'] in versions.get('baseline', {})]
+            old_repair = metric(comparable, outputs['baseline_repair'], tasks, versions.get('baseline'))
+            new_repair = metric(comparable, outputs['candidate_repair'], tasks, versions.get('candidate'))
+            new_rules = [r for r in groups['repair'] if r not in comparable]
+            new_rule_metric = metric(new_rules, outputs['candidate_repair'], tasks, versions.get('candidate'))
+            initial = metric(groups['protected'], outputs['baseline_protected'], tasks, versions.get('baseline'))
+            current = metric(groups['protected'], outputs['candidate_protected'], tasks, versions.get('candidate'))
+            dropped = sorted(set(initial['correct_ids']) - set(current['correct_ids']))
+            failures = [uid for uid,outcome in new['outcomes'].items() if outcome in ('invalid','missing','error')
+                        and old['outcomes'].get(uid) not in ('invalid','missing','error')]
+            valid = not (new['invalid'] or new['missing'] or old['invalid'] or old_repair['missing'] or initial['missing'])
+            stable = not comparable or new_repair['accuracy'] >= old_repair['accuracy']
+            result['gate'] = {'comparison_inputs_valid': valid, 'promotion_eligible': valid and stable and not dropped and not failures
+                and new_rule_metric['correct']==len(new_rules), 'new_execution_failure_ids': failures,
+                'sets': {'repair': {'baseline': old_repair, 'candidate': new_repair},
+                         'protected': {'baseline': initial, 'candidate': current, 'new_error_ids': dropped}}}
+        else:
+            result['gate'] = gate(groups['repair'], tasks, groups['protected'], tasks, outputs, versions)
         result['gate']['promotion_eligible'] &= not any(old[k] or new[k] for k in ('extraneous', 'unidentified_invalid_records'))
     return result
 

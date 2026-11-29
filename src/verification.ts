@@ -155,7 +155,12 @@ function readings(value: object, spec: Verification, task: Task) {
     if (!task.materials.some((material) => material.material_id === raw.material_id && material.page_index === raw.page_index)) return undefined;
     const field = raw.field as Field;
     const label = fieldNames[field];
-    const fact = raw.state === 'readable' ? `可见${label}为 ${raw.value}` : raw.state === 'missing' ? `该视图的完整可读检查区域未见${label}` : `${label}无法确认`;
+    const transcription = { primary_model: '主型号', issued: '签发日', valid_from: '有效起始日', valid_until: '有效截止日' }[field as 'primary_model' | 'issued' | 'valid_from' | 'valid_until'];
+    const fact = raw.state === 'readable'
+      ? (transcription ? `${transcription}：${raw.value}` : `可见${label}为 ${raw.value}`)
+      : raw.state === 'missing'
+        ? (field === 'outer_model' && bboxOk(raw.bbox) ? '框选的外包装正面范围内未显示型号字段。' : `该视图的完整可读检查区域未见${label}`)
+        : `${label}无法确认`;
     const evidence: Evidence = { material_id: raw.material_id, page_index: raw.page_index, fact, ...(bboxOk(raw.bbox) ? { bbox: raw.bbox } : {}) };
     parsed.set(field, { field, state: raw.state, value: raw.state === 'readable' ? raw.value : undefined, evidence });
   }
@@ -188,17 +193,17 @@ function verifyPairs(value: object, task: Task, rule: string): Verdict | undefin
       if (!id || !model) return undefined;
       seen.add(id);
       mismatch ||= expected.get(id) !== normalizeModel(model);
-      facts.push(`${id} → ${model}`);
+      facts.push(`组件表中，${id} 对应 ${model}。`);
     }
     for (const item of table.unreadable) {
       if (typeof item !== 'string') return undefined;
       const id = token(item) ?? '';
       modelUnknown.add(id);
-      facts.push(id ? `${id} 的配对不可读` : '有组件编号不可读');
+      facts.push(id ? `组件表中，${id} 的配对状态无法读出。` : '组件表中有一处编号不可读。');
     }
-    evidence.push({ material_id: table.material_id, page_index: table.page_index,
-      fact: facts.length ? `组件表：${facts.join('；')}` : '该证明页未读到组件型号配对。',
-      rule_quote: rule, ...(bboxOk(table.bbox) ? { bbox: table.bbox } : {}) });
+    for (const fact of new Set(facts.length ? facts : ['该证明页未读到组件型号配对。']))
+      evidence.push({material_id:table.material_id,page_index:table.page_index,fact,rule_quote:rule,
+        ...(bboxOk(table.bbox)?{bbox:table.bbox}:{})});
   }
   const absent = [...expected.keys()].filter((id) => !seen.has(id) && !modelUnknown.has(id));
   if (mismatch || (complete && !modelUnknown.has('') && absent.length)) {

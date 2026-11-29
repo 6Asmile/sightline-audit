@@ -399,10 +399,11 @@ summary { color: var(--blue); cursor: pointer; font-size: 13px; font-weight: 650
 }
 .settings-shell { max-width: 1000px; background: linear-gradient(155deg,#fbfdff 48%,#f7fbfd); }
 .settings-heading { padding: 13px 22px; background: var(--stage-mid); }
-.settings-tabs { display: grid; grid-template-columns: repeat(3, 1fr); position: relative; isolation: isolate; padding: 4px; background: #e4edf7; border-radius: 11px; border: 1px solid #d7e4f0; }
-.settings-tabs::before { content: ""; position: absolute; inset: 4px auto 4px 4px; width: calc((100% - 8px) / 3); z-index: -1; border-radius: 8px; background: #fff; box-shadow: 0 2px 7px #1e427e23; translate: calc(var(--tab-offset, 0) * 100%) 0; transition: translate var(--motion-slide, 240ms) var(--ease-out); }
+.settings-tabs { display: grid; grid-template-columns: repeat(4, 1fr); position: relative; isolation: isolate; padding: 4px; background: #e4edf7; border-radius: 11px; border: 1px solid #d7e4f0; }
+.settings-tabs::before { content: ""; position: absolute; inset: 4px auto 4px 4px; width: calc((100% - 8px) / 4); z-index: -1; border-radius: 8px; background: #fff; box-shadow: 0 2px 7px #1e427e23; translate: calc(var(--tab-offset, 0) * 100%) 0; transition: translate var(--motion-slide, 240ms) var(--ease-out); }
 .settings-tabs[data-index="1"] { --tab-offset: 1; }
 .settings-tabs[data-index="2"] { --tab-offset: 2; }
+.settings-tabs[data-index="3"] { --tab-offset: 3; }
 .settings-tabs button { border: 0; padding: 8px 14px; border-radius: 8px; background: transparent; color: #53657c; font-size: 13px; white-space: nowrap; cursor: pointer; }
 .settings-tabs button:hover { color: #004c7b; }
 .settings-tabs button[aria-selected=true] { color: #064b78; font-weight: 650; }

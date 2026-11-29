@@ -90,11 +90,10 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     });
   }
 
-  async function publish(control, id, name, label, integrity, message) {
+  async function publish(control, id, name, label, message) {
     if (!(await confirmRelease(label, name))) return;
     await act(control, async () => {
-      await api('/api/releases/active', { id, notify: $('confirm-notify').checked,
-        ...(integrity && { confirm_integrity: integrity.id }) }, 'PATCH');
+      await api('/api/releases/active', { id, notify: $('confirm-notify').checked }, 'PATCH');
       notify(message);
       await load();
     });
@@ -220,9 +219,17 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     }));
     const job = $('release-job');
     job.replaceChildren();
-    if (checking) stateView(job, 'loading', { title: '正在测试已标注商品', compact: true });
-    else if (state.job?.state === 'error') stateView(job, 'error', { title: '本次测试未完成', detail: state.job.message, compact: true });
-    else if (state.job?.state === 'done') job.append(link('查看最近验证结果', reportLink(state.job.id), 'text-link'));
+    if (checking) stateView(job, 'loading', { title: '正在验证规则与商品', compact: true });
+    if (state.job?.id && checking) job.append(button('取消验证', event => act(event.currentTarget, async () => {
+      await api('/api/releases/cancel',{id:state.job.id}); await load();
+    }),'button small'));
+    if (['interrupted','cancelled','error'].includes(state.job?.state)) {
+      const status={interrupted:'验证已中断',cancelled:'验证已取消',error:'验证未完成'}[state.job.state];
+      job.append(element('p',state.job.message || status));
+      if (state.job.mode) job.append(button('继续验证',event => act(event.currentTarget,async()=>{
+        await api('/api/releases/resume',{id:state.job.id}); await load();
+      }),'button small'));
+    } else if (state.job?.state === 'done') job.append(link('查看最近验证结果', reportLink(state.job.id), 'text-link'));
     const candidates = $('candidate-data');
     const cards = element('div', '', 'release-cards');
     const selectedCandidate = new URLSearchParams(location.hash.split('?')[1]).get('candidate');
@@ -230,7 +237,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       const card = element('article', '', 'release-card');
       const active = version.id === state.active;
       const title = versionTitle(version);
-      const canPublish = version.check?.eligible || version.integrity;
+      const canPublish = version.check?.eligible;
       card.toggleAttribute('data-active', active);
       card.toggleAttribute('data-selected', version.id === selectedCandidate);
       const head = element('div', '', 'release-card-head');
@@ -243,12 +250,11 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       if (version.removable) more.append(button('废弃版本', () => manageCandidate(version, true), 'button small'));
       const accuracy = Number.isFinite(version.check?.accuracy) ? ' · 准确率 ' + ratio(version.check.accuracy) : '';
       const status = version.check ? (version.check.eligible ? '验证通过' : '验证未通过') + accuracy
-        : version.integrity ? '规则与依赖已验证'
         : version.action === 'changed' ? '未验证' : '本次纠偏未改动规则';
       if (version.action === 'changed' && !active) {
-        const start = button(version.check || version.integrity ? '重新验证' : '发布前验证', event => act(event.currentTarget, async () => {
+        const start = button(version.check ? '重新验证' : '发布前验证', event => act(event.currentTarget, async () => {
           const result = await api('/api/releases/verify', { id: version.id, scope: $('regression-scope').value });
-          if (result.method === 'integrity') notify('已开始验证规则和可用商品');
+          if (result.mode === 'trial') notify('已开始验证规则和关联商品');
           await load();
         }), canPublish ? 'button small' : 'button small primary');
         start.disabled = checking;
@@ -257,12 +263,12 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       if (canPublish && !active) {
         const label = version.historical ? '回滚到此版本' : '确认上线';
         const activate = button(label, event => publish(event.currentTarget, version.id, title, label,
-          version.integrity, version.historical ? '已回滚' : '版本已上线'), 'button small primary');
+          version.historical ? '已回滚' : '版本已上线'), 'button small primary');
         activate.disabled = checking;
         actions.append(activate);
       }
       const summary = element('div', '', 'release-card-status');
-      const report = version.check?.id ?? version.integrity?.id;
+      const report = version.check?.id;
       summary.append(report ? link(status, reportLink(report), 'text-link') : element('span', status));
       if (version.created_at) summary.append(element('time', dateTime.format(new Date(version.created_at)), 'release-submitted'));
       const changes = version.changes.map(change => ruleVersionLabel(change.rule_id, change.rule_version));
@@ -279,7 +285,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     pageControls(candidates, state.candidates, load);
   }
 
-  function renderIntegrity(report) {
+  function renderTrial(report) {
     const section = element('section', '', 'section-body integrity-result');
     const rows = report.samples ?? [];
     const label = value => ({pass:'通过',reject:'驳回',ambiguous:'待确认'})[value] ?? '—';
@@ -449,7 +455,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       try {
         const report = await api(`/api/releases/report/${id}?${query}`);
         if (ticket !== request) return;
-        if (['rule_integrity','rule_validation'].includes(report.source)) renderIntegrity(report);
+        if (['rule_integrity','rule_validation'].includes(report.source)) renderTrial(report);
         else renderComparison(report);
         reportId = id;
         loadedReportQuery = query;
@@ -535,6 +541,41 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     return load();
   }
   for (const item of document.querySelectorAll('[data-release-tab]')) item.addEventListener('click', () => { feedback.replaceChildren(); location.hash = `releases?tab=${item.dataset.releaseTab}`; });
+  const importSet = $('validation-set-form');
+  $('toggle-validation-set').addEventListener('click', event => {
+    importSet.hidden = !importSet.hidden;
+    event.currentTarget.setAttribute('aria-expanded', String(!importSet.hidden));
+  });
+  importSet.addEventListener('submit', event => {
+    event.preventDefault();
+    void act(event.submitter,async () => {
+      const tasksFile=importSet.elements.inputs.files[0];
+      const labelsFile=importSet.elements.labels.files[0];
+      const assetsFiles=[...importSet.elements.assets.files];
+      const inputs=await tasksFile.text();
+      const names=new Set(inputs.split(/\r?\n/).filter(line=>line.trim()).flatMap(line=>(JSON.parse(line).materials ?? []).map(row=>row.relative_path)));
+      const selected=new Map();
+      for (const file of assetsFiles) {
+        const raw=file.webkitRelativePath || file.name;
+        const rel=raw.split('/').slice(1).join('/');
+        const name=[raw,rel].find(path=>names.has(path));
+        if (name) selected.set(name,file);
+      }
+      if (selected.size!==names.size) throw new Error('所选目录缺少 '+(names.size-selected.size)+' 份验证材料。');
+      if ([...selected.values()].reduce((sum,file)=>sum+file.size,0)>44*1024*1024) throw new Error('每批验证材料最多 44 MiB。');
+      const assets=await Promise.all([...selected].map(async ([path,file])=>{
+        const bytes=new Uint8Array(await file.arrayBuffer());
+        let raw='';
+        for (let part=0;part<bytes.length;part+=8192) raw+=String.fromCharCode(...bytes.subarray(part,part+8192));
+        return {path,data:btoa(raw)};
+      }));
+      const result=await api('/api/releases/validation-set',{inputs,assets,...(labelsFile && {labels:await labelsFile.text()})});
+      notify('已保存 '+result.tasks+' 件验证商品');
+      importSet.reset();
+      importSet.hidden=true;
+      $('toggle-validation-set').setAttribute('aria-expanded','false');
+    });
+  });
   $('choose-validation-labels').addEventListener('click', () => $('validation-labels').click());
   $('validation-labels').addEventListener('change', async event => {
     const [file] = event.target.files;
@@ -666,10 +707,10 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     });
   });
   $('rollback-release').addEventListener('click', event =>
-    publish(event.currentTarget, 'baseline', '初始上线版本', '回滚到初始版本', undefined, '已回滚到初始版本'));
+    publish(event.currentTarget, 'baseline', '初始上线版本', '回滚到初始版本', '已回滚到初始版本'));
   $('rollback-previous').addEventListener('click', event => {
     const previous = cachedState?.rollback;
-    if (previous) return publish(event.currentTarget, previous.id, previous.title, '回滚到上一版本', previous.integrity, '已回滚到上一版本');
+    if (previous) return publish(event.currentTarget, previous.id, previous.title, '回滚到上一版本', '已回滚到上一版本');
   });
   switches.addEventListener('change', async ({ target: control }) => {
     if (!control.matches('[data-plugin]')) return;

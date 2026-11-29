@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, posix } from 'node:path';
 import { AuditError, type Config } from './config.ts';
 import { build, copyRuleDependencies, loadArtifacts, refreshBuildLedger, type Rule } from './artifacts.ts';
 import { auditUnit, mapConcurrent } from './audit.ts';
@@ -16,6 +16,8 @@ import { paginate, type PageRequest } from './pagination.ts';
 const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const ruleKey = (rule: Pick<Task, 'rule_id' | 'rule_version'>) => rule.rule_id + '@' + rule.rule_version;
 type Batch = [Task, boolean][];
+type Dataset = { input:string; units:Batch; labels?:string };
+type Selection = { tasks:Batch; repairIds:string[]; controlIds:string[]; materialRoot:string; switches:Record<PluginId,boolean> };
 type Comparison = {
   baseline: Record<string, unknown> & { outcomes: Record<string, string> }; candidate: Record<string, unknown> & { outcomes: Record<string, string> };
   fixed_ids: string[]; new_error_ids: string[]; unchanged_ids: string[];
@@ -25,11 +27,12 @@ type CandidateSource = { kind: 'draft' | 'build'; id: string; revision?: number;
 type Version = { id: string; digest: string; created_at: string; parent: string; action: IterationReport['action'];
   source?: CandidateSource; parent_release?: string;
   note?: string; discarded_at?: string;
-  feedback_id: string; changes: IterationReport['changes']; check?: { id: string; eligible: boolean; scope: string; report_sha256: string; accuracy?: number | null };
-  integrity?: { id: string; report_sha256: string }; correction?: boolean };
-type Job = { method?: 'integrity'; id: string; version: string; scope: string; state: 'running' | 'done' | 'error'; code?: string; message?: string };
+  feedback_id: string; changes: IterationReport['changes'];
+  check?: { id: string; eligible: boolean; scope: string; mode?: 'labeled'|'trial'; report_sha256: string; accuracy?: number | null };
+  correction?: boolean };
+type Job = { id: string; version: string; scope: string; mode?: 'labeled'|'trial'; state: 'running' | 'done' | 'error' | 'cancelled' | 'interrupted'; code?: string; message?: string };
 type ReleaseState = { initialized_at?: string; baseline: string; active: string; candidates: Version[]; plugins: Record<PluginId, boolean>;
-  job?: Job; last_comparison?: string; switches: { id: string; from: string; to: string; at: string; notify?: boolean; integrity?: { id: string; actor: string } }[] };
+  job?: Job; last_comparison?: string; switches: { id: string; from: string; to: string; at: string; notify?: boolean }[] };
 type Stored = { revision: number; state: ReleaseState };
 type VersionSnapshot = ReturnType<typeof loadArtifacts>;
 const releaseName = (version?: Version) => !version ? '初始上线版本' : version.source?.title || (version.correction && version.feedback_id)
@@ -37,18 +40,8 @@ const releaseName = (version?: Version) => !version ? '初始上线版本' : ver
 
 function comparableScope(rows: Batch, changed: Set<string>, full: boolean) {
   const repair = rows.filter(([task]) => changed.has(ruleKey(task)));
-  const groups = new Map<string, number>();
-  for (const [task] of repair) groups.set(ruleKey(task), (groups.get(ruleKey(task)) ?? 0) + 1);
-  if (groups.size !== changed.size || [...groups.values()].some((count) => count < 2)) {
-    throw new AuditError('public_coverage_missing', '本次改动的规则缺少足够的已标注商品。');
-  }
   const unaffected = rows.filter(([task]) => !changed.has(ruleKey(task)));
-  // The sampled gate includes all cases for each changed rule and two input-selected controls.
-  const metadataControl = ([task]: Batch[number]) => task.rule_id === 'B001' &&
-    Object.entries({ market: 'Q', category: '桌面灯', power_mode: '可充电' }).some(([key, value]) => task.metadata[key] !== value);
-  const controls = unaffected.filter(metadataControl);
-  const protectedRows = full ? unaffected : (controls.length >= 2 ? controls : unaffected).slice(0, 2);
-  if (protectedRows.length < 2) throw new AuditError('public_coverage_missing', '可用于比较的其他商品不足。');
+  const protectedRows = full ? unaffected : unaffected.slice(0, 2);
   return { repair, protectedRows };
 }
 
@@ -67,6 +60,8 @@ export class Releases {
   private readonly stop = new AbortController();
   private readonly loaded = new Map<string, VersionSnapshot>();
   private worker?: Promise<void>;
+  get busy() {return Boolean(this.worker);}
+  private jobStop?: AbortController;
 
   constructor(cfg: Config, input: string | undefined, baseline: string, initial: VersionSnapshot, units: Batch, store: PgRuns, telemetry: Telemetry,
     live = () => cfg, configuredReferences?: string) {
@@ -91,6 +86,19 @@ export class Releases {
     const current = await this.get();
     if (current) {
       current.state.plugins = { ...pluginSettings(), ...current.state.plugins };
+      for (const version of current.state.candidates) {
+        const legacy = version as Version & {integrity?: {id:string;report_sha256:string}};
+        if (!legacy.check && legacy.integrity) {
+          const body = await this.reportBody(legacy.integrity.id).catch(()=>'');
+          if (body && sha256(body)===legacy.integrity.report_sha256) {
+            const report = JSON.parse(body);
+            if (report.source==='rule_validation' && report.errors===0 ||
+                report.source==='rule_integrity' && current.state.switches.some(event=>event.to===version.id))
+              legacy.check = {...legacy.integrity,eligible:true,scope:'focused',mode:'trial'};
+          }
+        }
+        delete legacy.integrity;
+      }
       return current;
     }
     const baseline = this.digest(this.baselineRoot);
@@ -110,20 +118,20 @@ export class Releases {
   async list() {
     const { state } = await this.state();
     return { ...state, plugin_catalog: availablePlugins(), candidates: state.candidates.filter(version => !version.discarded_at), job: state.job?.state === 'running' && !this.worker
-      ? { ...state.job, state: 'error', code: 'check_interrupted', message: '校验已中断，可重新运行' } : state.job };
+      ? { ...state.job, state: 'interrupted', code: 'check_interrupted', message: '校验已中断，可继续运行' } : state.job };
   }
 
   async paged(request: PageRequest, query: string, status: string, pinned?: string | null) {
     const { candidates, ...state } = await this.list();
     const activeVersion = candidates.find(row => row.id === state.active);
-    const recentPluginReport = state.job?.state === 'done' && !state.job.method ? state.job.id
+    const recentPluginReport = state.job?.state === 'done' && state.job.mode !== 'trial' ? state.job.id
       : candidates.findLast(row => row.check)?.check?.id;
     const parents = new Set(candidates.map(row => row.parent_release));
     const published = new Set(state.switches.map(row => row.to));
-    const prepared = candidates.filter(row => row.id !== state.active && (row.check?.eligible || row.integrity) && !published.has(row.id));
+    const prepared = candidates.filter(row => row.id !== state.active && row.check?.eligible && !published.has(row.id));
     const needle = query.toLowerCase();
     const matches = candidates.slice().reverse().filter(row =>
-      (!status || (status === 'ready' ? prepared.includes(row) : status === 'unchecked' ? !row.check && !row.integrity && row.action === 'changed' : row.action === 'changed' && row.check && !row.check.eligible)) &&
+      (!status || (status === 'ready' ? prepared.includes(row) : status === 'unchecked' ? !row.check && row.action === 'changed' : row.action === 'changed' && row.check && !row.check.eligible)) &&
       (!needle || [row.source?.title, row.feedback_id, row.note, ...row.changes.map(change => change.rule_id)].some(value => value?.toLowerCase().includes(needle))));
     const position = pinned && request.page === 1 ? matches.findIndex(row => row.id === pinned) : -1;
     const size = request.pageSize;
@@ -141,7 +149,6 @@ export class Releases {
     };
     const rollback = lastSwitch && (previous || lastSwitch.from === 'baseline') ? {
       id: lastSwitch.from, title: releaseName(previous),
-      integrity: previous?.integrity,
     } : null;
     return { ...current, activeVersion, currentRelease, rollback, recentPluginReport, ready: prepared.length, candidates: results };
   }
@@ -412,195 +419,274 @@ export class Releases {
       .map(({ id, at }) => ({ id, at }));
   }
 
-  private async references() {
-    const uploaded = join(this.root, 'validation-labels.jsonl');
-    try { await realpath(uploaded); return uploaded; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    if (this.configuredReferences) return this.configuredReferences;
-    const standard = packagePath(this.cfg, '03_公开开发集', 'inputs', 'audit_inputs.jsonl');
-    const canonical = (path: string) => realpath(path).catch(() => undefined);
-    const [input, expected] = await Promise.all([canonical(this.input), canonical(standard)]);
-    if (input && input === expected) return packagePath(this.cfg, '03_公开开发集', 'references', 'audit_gold.jsonl');
-    throw new AuditError('validation_labels_missing', '请上传这批商品的验证标注。');
+  private async dataset(): Promise<Dataset> {
+    const active = await readFile(join(this.root,'validation-current'),'utf8').catch((error:NodeJS.ErrnoException)=>{
+      if (error.code==='ENOENT') return '';
+      throw error;
+    });
+    if (uuid.test(active)) {
+      const input=join(this.root,'validation-sets',active,'inputs.jsonl');
+      const labels=join(dirname(input),'labels.jsonl');
+      const uploaded=await realpath(labels).then(()=>labels,(error:NodeJS.ErrnoException)=>{
+        if (error.code==='ENOENT') return undefined;
+        throw error;
+      });
+      return {input,units:official<Batch>(this.cfg,'tasks',[input]),labels:uploaded};
+    }
+    const saved=await realpath(join(this.root,'validation-labels.jsonl')).catch((error:NodeJS.ErrnoException)=>{
+      if (error.code==='ENOENT') return undefined;
+      throw error;
+    });
+    let labels=saved ?? this.configuredReferences;
+    if (!labels && this.units.length) {
+      const standard=packagePath(this.cfg,'03_公开开发集','inputs','audit_inputs.jsonl');
+      const files=await Promise.all([this.input,standard].map(path=>realpath(path).catch(()=>undefined)));
+      if (files[0] && files[0]===files[1]) labels=packagePath(this.cfg,'03_公开开发集','references','audit_gold.jsonl');
+    }
+    return {input:this.input,units:this.units,labels};
   }
 
-  async saveReferences(labels: unknown) {
-    if (this.worker) throw new AuditError('check_busy', '请等本轮验证结束再更新标注。');
-    if (typeof labels !== 'string' || !labels.trim() || !this.units.length)
-      throw new AuditError('bad_request', '请选择与已载入商品对应的标注 JSONL。');
-    const temp = await mkdtemp(join(tmpdir(),'o2-labels-'));
+  async saveDataset(body: Record<string,unknown>) {
+    const {inputs,labels,assets} = body;
+    if (this.worker) throw new AuditError('check_busy','请等本轮验证结束再更新材料。');
+    if (labels!==undefined && (typeof labels!=='string' || !labels.trim()))
+      throw new AuditError('bad_request','请选择有效的标注 JSONL。');
+    const data=await this.dataset();
+    if (inputs===undefined && !labels) throw new AuditError('bad_request','请选择验证商品或标注文件。');
+    if (inputs!==undefined && (typeof inputs!=='string' || !inputs.trim() || !Array.isArray(assets) || assets.length>2000))
+      throw new AuditError('bad_request','请选择任务清单及对应材料。');
+    const id=randomUUID();
+    const root=join(this.root,'validation-sets',id);
+    await mkdir(root,{recursive:true});
     try {
-      const file = join(temp,'labels.jsonl');
-      const noPredictions = join(temp,'predictions.jsonl');
-      await Promise.all([atomicWrite(file,labels), atomicWrite(noPredictions,'')]);
-      const {all} = official<{all:number}>(this.cfg,'quality',[this.input,noPredictions,file]);
-      if (!all) throw new AuditError('bad_request', '标注文件没有商品记录。');
-      await atomicWrite(join(this.root,'validation-labels.jsonl'), labels);
-      return { count: all };
-    } finally { await rm(temp,{recursive:true,force:true}); }
+      const input=typeof inputs==='string' ? join(root,'inputs.jsonl') : data.input;
+      const refs=join(root,'labels.jsonl');
+      const blank=join(root,'blank.jsonl');
+      if (typeof inputs==='string') await atomicWrite(input,inputs);
+      const units=typeof inputs==='string' ? official<Batch>(this.cfg,'tasks',[input]) : data.units;
+      if (!units.length || units.length>2000) throw new AuditError('bad_request','一次需要 1 至 2000 件验证商品。');
+      if (typeof inputs==='string') {
+        const required = new Set(units.flatMap(([task])=>task.materials.map(material=>material.relative_path)));
+        const safe=(path:string)=>!path.includes('\\') && path.length<320 && !path.includes(':') &&
+          !posix.isAbsolute(path) && path.split('/').every(part=>part && part!=='.' && part!=='..') &&
+          path!=='inputs.jsonl' && path!=='labels.jsonl' && path!=='blank.jsonl';
+        if ([...required].some(path=>!safe(path))) throw new AuditError('bad_request','任务清单中有无效的材料相对路径。');
+        for (const asset of assets as {path:unknown;data:unknown}[]) {
+          if (!asset || typeof asset.path!=='string' || !required.has(asset.path) || typeof asset.data!=='string' ||
+              !/^[A-Za-z0-9+/]+={0,2}$/.test(asset.data)) throw new AuditError('bad_request','材料和任务清单不匹配。');
+          const bytes=Buffer.from(asset.data,'base64');
+          if (!bytes.length || bytes.length>12*1024*1024) throw new AuditError('bad_request','单份材料最多 12 MiB。');
+          const target=join(root,asset.path);
+          await mkdir(dirname(target),{recursive:true});
+          await writeFile(target,bytes,{flag:'wx',mode:0o600});
+          required.delete(asset.path);
+        }
+        if (required.size) throw new AuditError('bad_request','缺少 '+required.size+' 份验证材料。');
+      }
+      let count=0;
+      if (typeof labels==='string') {
+        await Promise.all([atomicWrite(refs,labels),atomicWrite(blank,'')]);
+        count=official<{all:number}>(this.cfg,'quality',[input,blank,refs]).all;
+        if (!count) throw new AuditError('bad_request','标注没有可验证商品。');
+        await rm(blank,{force:true});
+      }
+      if (typeof inputs==='string') await atomicWrite(join(this.root,'validation-current'),id);
+      else {
+        const target=input===this.input ? join(this.root,'validation-labels.jsonl') : join(dirname(input),'labels.jsonl');
+        await atomicWrite(target,labels as string);
+        await rm(root,{recursive:true,force:true});
+      }
+      return { count, tasks:units.length };
+    } catch (error) {
+      await rm(root,{recursive:true,force:true});
+      throw error;
+    }
   }
 
   async compareFiles(baseline: unknown, candidate: unknown) {
-    if (typeof baseline !== 'string' || typeof candidate !== 'string' || !baseline.trim() || !candidate.trim()) {
-      throw new AuditError('bad_request', '请选择当前版本和待发布版本的两份结果文件。');
-    }
-    const refs = await this.references();
-    const id = randomUUID();
-    const folder = this.evaluation(id);
-    const a = join(folder, 'baseline.jsonl');
-    const b = join(folder, 'candidate.jsonl');
-    await Promise.all([atomicWrite(a, baseline), atomicWrite(b, candidate)]);
-    const comparison = official<Comparison>(this.cfg, 'compare', [this.input, a, b, refs]);
-    const report = { id, source: 'public_files', comparison };
-    await atomicWrite(join(folder, 'report.json'), JSON.stringify(report));
-    const current = await this.state();
-    current.state.last_comparison = id;
+    if (typeof baseline!=='string' || typeof candidate!=='string' || !baseline.trim() || !candidate.trim())
+      throw new AuditError('bad_request','请选择当前版本和待发布版本的两份结果文件。');
+    const data=await this.dataset();
+    if (!data.labels) throw new AuditError('validation_labels_missing','请添加这批商品的验证标注。');
+    const id=randomUUID();
+    const folder=this.evaluation(id);
+    const a=join(folder,'baseline.jsonl'), b=join(folder,'candidate.jsonl');
+    await Promise.all([atomicWrite(a,baseline),atomicWrite(b,candidate)]);
+    const comparison=official<Comparison>(this.cfg,'compare',[data.input,a,b,data.labels]);
+    const report={id,source:'public_files',comparison};
+    await atomicWrite(join(folder,'report.json'),JSON.stringify(report));
+    const current=await this.state();
+    current.state.last_comparison=id;
     await this.save(current);
     return report;
   }
 
-  async check(runtime: Config, id: unknown, scope: unknown, forOperations = false) {
-    if (this.worker) throw new AuditError('check_busy', '已有版本正在测试，请稍后再试。');
-    if (scope !== 'focused' && scope !== 'full') throw new AuditError('bad_request', '请选择发布前测试范围。');
-    const { current, version } = await this.version(id);
-    if (version.action === 'no_change') throw new AuditError('candidate_unchanged', '这版规则无变更。');
-    if (this.digest(this.baselineRoot) !== current.state.baseline || this.digest(this.candidate(version.id)) !== version.digest) {
-      throw new AuditError('release_digest_changed', '规则版本已更新，请重新测试。');
-    }
-    const parent = this.releaseParent(current.state, version.parent_release ?? 'baseline');
-    if (parent.digest !== version.parent || this.digest(parent.root) !== parent.digest)
-      throw new AuditError('release_digest_changed', '本次测试对应的线上版本已变化。');
-    let labelRows: {audit_unit_id:string}[];
-    let scopeRows: ReturnType<typeof comparableScope>;
-    try {
-      const reference = await this.references();
-      labelRows = official<{audit_unit_id:string}[]>(runtime,'rows',[reference]);
-      const labels = new Set(labelRows.map(row => row.audit_unit_id));
-      scopeRows = comparableScope(this.units.filter(([task]) => labels.has(task.audit_unit_id)), new Set(version.changes.map(ruleKey)), scope === 'full');
-    } catch (error) {
-      if (!forOperations || !(error instanceof AuditError) || !['public_coverage_missing', 'validation_labels_missing'].includes(error.code)) throw error;
-      return this.checkIntegrity(runtime, current, version, parent, scope === 'full');
-    }
-    const job: Job = { id: randomUUID(), version: version.id, scope, state: 'running' };
-    const plugins = { ...current.state.plugins };
-    const reference = join(this.evaluation(job.id), 'labels.jsonl');
-    await atomicWrite(reference, jsonl(labelRows));
-    current.state.job = job;
-    version.check = undefined;
-    version.integrity = undefined;
+  private checkVersions(current: Stored, version: Version) {
+    const parent=this.releaseParent(current.state,version.parent_release ?? 'baseline');
+    if (this.digest(this.baselineRoot)!==current.state.baseline || parent.digest!==version.parent ||
+        this.digest(parent.root)!==parent.digest || this.digest(this.candidate(version.id))!==version.digest)
+      throw new AuditError('release_digest_changed','版本已更改，请重新验证。');
+    const snapshot=this.open(version);
+    for (const entry of snapshot.entries) snapshot.resolve(entry.rule_id,entry.rule_version);
+    return {parent,snapshot};
+  }
+
+  async check(runtime: Config, id: unknown, scope: unknown) {
+    if (this.worker) throw new AuditError('check_busy','已有版本正在验证。');
+    if (scope!=='focused' && scope!=='full') throw new AuditError('bad_request','请选择验证范围。');
+    const {current,version}=await this.version(id);
+    if (version.action==='no_change') throw new AuditError('candidate_unchanged','这版规则无变更。');
+    const {parent,snapshot}=this.checkVersions(current,version);
+    const data=await this.dataset();
+    const changed=new Set(version.changes.map(ruleKey));
+    const keys=new Set(snapshot.entries.map(ruleKey));
+    const parentKeys=new Set(parent.snapshot.entries.map(ruleKey));
+    const available=data.units.filter(([task])=>keys.has(ruleKey(task)));
+    const truth=data.labels ? official<{audit_unit_id:string}[]>(runtime,'rows',[data.labels]) : [];
+    const lab=new Set(truth.map(row=>row.audit_unit_id));
+    const scoped=comparableScope(available.filter(([task])=>lab.has(task.audit_unit_id)),changed,scope==='full');
+    const covered=new Set(scoped.repair.map(([task])=>ruleKey(task)));
+    const mode=covered.size && [...changed].every(key=>covered.has(key)) ? 'labeled' : 'trial';
+    const trials=scope==='full' ? available : available.filter(([task])=>changed.has(ruleKey(task)));
+    const trialsMissing=[...changed].filter(key=>!trials.some(([task])=>ruleKey(task)===key));
+    if (mode==='trial' && covered.size && trialsMissing.length>0)
+      throw new AuditError('validation_coverage_missing','有改动规则缺少验证商品，请补齐任务材料。');
+    const job:Job={id:randomUUID(),version:version.id,scope,state:'running',mode};
+    const folder=this.evaluation(job.id);
+    const selected=mode==='labeled' ? [...scoped.repair,...scoped.protectedRows.filter(([task])=>parentKeys.has(ruleKey(task)))] : trials;
+    const selection:Selection={tasks:selected,repairIds:scoped.repair.map(([task])=>task.audit_unit_id),
+      controlIds:scoped.protectedRows.filter(([task])=>parentKeys.has(ruleKey(task))).map(([task])=>task.audit_unit_id),
+      materialRoot:dirname(data.input),switches:{...current.state.plugins}};
+    const selectedIds=new Set(selected.map(([task])=>task.audit_unit_id));
+    await Promise.all([atomicWrite(join(folder,'selection.json'),JSON.stringify(selection)),
+      atomicWrite(join(folder,'inputs.jsonl'),jsonl(selected.map(([task])=>task))),
+      atomicWrite(join(folder,'labels.jsonl'),jsonl(truth.filter(row=>selectedIds.has(row.audit_unit_id))))]);
+    current.state.job=job;
+    version.check=undefined;
     await this.save(current);
-    this.telemetry.record({ level: 'info', action: 'release.check.start', message: scope === 'full' ? '开始测试所有已标注商品' : '开始测试本次改动和抽查商品', trace_id: job.id });
-    this.worker = this.runCheck(runtime, job, parent, version, scopeRows, reference, plugins)
-      .catch((error) => this.complete(job, undefined, undefined, error))
-      .catch(() => { /* the persisted job is recoverable as interrupted */ })
-      .finally(() => { this.worker = undefined; });
+    this.launch(runtime,job,parent,snapshot,version,selection);
     return job;
   }
 
-  private async checkIntegrity(runtime: Config, current: Stored, version: Version,
-    parent: ReturnType<Releases['releaseParent']>, full: boolean) {
-    if (version.check) throw new AuditError('regression_blocked', '请按此版本已有的标注验证结果处理。');
-    const snapshot = loadArtifacts(this.candidate(version.id));
-    for (const entry of snapshot.entries) snapshot.resolve(entry.rule_id, entry.rule_version);
-    for (const change of version.changes) {
-      if (snapshot.resolve(change.rule_id, change.rule_version).entry.sha256 !== change.after_sha256)
-        throw new AuditError('release_digest_changed', '待发布规则已发生变更，请重新提交。');
-    }
-    const id = randomUUID();
-    const job: Job = { id, version: version.id, scope: full ? 'full' : 'focused', method: 'integrity', state: 'running' };
-    const changed = new Set(version.changes.map(ruleKey));
-    const available = new Set(snapshot.entries.map(ruleKey));
-    const tasks = this.units.filter(([task]) => available.has(ruleKey(task)) && (full || changed.has(ruleKey(task))));
-    current.state.job = job;
-    version.integrity = undefined;
-    await this.save(current);
+  async cancel(id: unknown) {
+    const current=await this.state();
+    const active=current.state.job;
+    if (!active || active.id!==id || active.state!=='running') throw new AuditError('bad_request','找不到正在验证的任务。');
+    if (this.jobStop) this.jobStop.abort();
+    else {current.state.job={...active,state:'cancelled'};await this.save(current);}
+    return {id:active.id};
+  }
 
-    const run = async () => {
-      const oldKeys = new Set(parent.snapshot.entries.map(ruleKey));
-      const rows = await mapConcurrent(tasks, runtime.modelConcurrency, async ([task, visual]) => {
-        const inspect = (artifacts: VersionSnapshot) => auditUnit(runtime, task, visual, dirname(this.input), artifacts, this.stop.signal);
-        const old = oldKeys.has(ruleKey(task)) ? (await inspect(parent.snapshot)).prediction : undefined;
-        const next = (await inspect(snapshot)).prediction;
-        return { unit: task.audit_unit_id, rule: ruleKey(task), before: old?.label, after: next.label, state: next.execution_status,
-          before_applicability:old?.applicability,after_applicability:next.applicability,error_code: next.error_code };
+  async resume(runtime: Config,id:unknown) {
+    if (this.worker) throw new AuditError('check_busy','已有版本正在验证。');
+    const current=await this.state();
+    const previous=current.state.job;
+    if (!previous || previous.id!==id || !previous.mode || previous.state==='done') throw new AuditError('bad_request','找不到可继续的验证任务。');
+    const version=current.state.candidates.find(row=>row.id===previous.version && !row.discarded_at);
+    if (!version) throw new AuditError('candidate_missing','找不到待发布版本。');
+    const {parent,snapshot}=this.checkVersions(current,version);
+    const selection=JSON.parse(await readFile(join(this.evaluation(previous.id),'selection.json'),'utf8')) as Selection;
+    const job:Job={id:previous.id,version:version.id,mode:previous.mode,scope:previous.scope,state:'running'};
+    current.state.job=job;
+    await this.save(current);
+    this.launch(runtime,job,parent,snapshot,version,selection);
+    return job;
+  }
+
+  private launch(runtime:Config,job:Job,parent:ReturnType<Releases['releaseParent']>,snapshot:VersionSnapshot,version:Version,selection:Selection) {
+    const controller=new AbortController();
+    this.jobStop=controller;
+    const signal=AbortSignal.any([this.stop.signal,controller.signal]);
+    this.worker=this.runCheck(runtime,job,parent,snapshot,version,selection,signal).catch(error=>
+      this.complete(job,undefined,this.stop.signal.aborted ? 'interrupted' : controller.signal.aborted ? 'cancelled' : 'error',error))
+      .catch(error=>this.telemetry.record({level:'error',action:'release.check.save',message:'验证结果暂未保存',trace_id:job.id,
+        code:error instanceof AuditError ? error.code : 'regression_failed'}))
+      .finally(()=>{this.worker=undefined;this.jobStop=undefined;});
+  }
+
+  private async runCheck(runtime:Config,job:Job,parent:ReturnType<Releases['releaseParent']>,snapshot:VersionSnapshot,
+    version:Version,selection:Selection,signal:AbortSignal) {
+    const folder=this.evaluation(job.id);
+    const inputs=join(folder,'inputs.jsonl'), refs=join(folder,'labels.jsonl');
+    const baselineKeys=new Set(parent.snapshot.entries.map(ruleKey));
+    type Result=Awaited<ReturnType<typeof auditUnit>>;
+    const phase=async(name:string,artifacts:VersionSnapshot,selected:Batch) => (await mapConcurrent(selected,runtime.modelConcurrency,async([task,visual])=>{
+      if (signal.aborted) return;
+      const file=join(folder,'stages',name,sha256(task.audit_unit_id)+'.json');
+      const existing=await readFile(file,'utf8').then(body=>JSON.parse(body) as Result,(error:NodeJS.ErrnoException)=>{
+        if (error.code==='ENOENT') return undefined;
+        throw error;
       });
-      if (this.stop.signal.aborted) throw new AuditError('check_interrupted','规则验证已中断。');
-      const failed = rows.filter(row => row.state === 'error').length;
-      const report = { id, source: 'rule_validation', version_id: version.id, baseline: version.parent, candidate: version.digest,
-        checked_rules: snapshot.entries.length, changed_rules: version.changes.length, samples: rows, errors: failed,
-        created_at: new Date().toISOString() };
-      const body = JSON.stringify(report);
-      await atomicWrite(join(this.evaluation(id), 'report.json'), body);
-      for (let attempt=0;attempt<4;attempt++) {
-        const latest = await this.version(version.id);
-        if (latest.current.state.job?.id !== id) return;
-        latest.version.integrity = failed ? undefined : {id,report_sha256:sha256(body)};
-        latest.current.state.job = failed ? {...job,state:'error',code:'validation_run_failed',message:'部分商品执行失败。'} : {...job,state:'done'};
-        latest.current.state.last_comparison = id;
-        if (await this.store.saveReleaseState(this.key,latest.current.state,latest.current.revision)) return;
-      }
-      throw new AuditError('release_conflict','规则验证报告保存冲突。');
-    };
-    this.worker = run().catch(error => this.complete(job,undefined,undefined,error)).catch(() => {}).finally(() => { this.worker = undefined; });
-    return job;
+      if (existing?.prediction.execution_status==='completed') return existing;
+      if (signal.aborted) return;
+      const result=await auditUnit(runtime,task,visual,selection.materialRoot,artifacts,signal,{
+        onEvent:event=>this.telemetry.runtime('release.agent',event,job.id,task.audit_unit_id),
+      });
+      if (!signal.aborted) await atomicWrite(file,JSON.stringify(result));
+      return result;
+    })).filter((row):row is Result=>Boolean(row));
+    const old=await phase('baseline',parent.snapshot,selection.tasks.filter(([task])=>baselineKeys.has(ruleKey(task))));
+    const fresh=await phase('candidate',snapshot,selection.tasks);
+    if (signal.aborted) throw new AuditError('check_interrupted','验证已停止。');
+    const a=join(folder,'baseline.jsonl'), b=join(folder,'candidate.jsonl');
+    await Promise.all([atomicWrite(a,jsonl(old.map(row=>row.prediction))),atomicWrite(b,jsonl(fresh.map(row=>row.prediction))),
+      atomicWrite(join(folder,'baseline.trace.jsonl'),jsonl(old.map(row=>row.trace))),
+      atomicWrite(join(folder,'candidate.trace.jsonl'),jsonl(fresh.map(row=>row.trace)))]);
+    const metadata={id:job.id,scope:job.scope,baseline:parent.digest,candidate:version.digest,version_id:version.id};
+    let report:Record<string,unknown>;
+    let eligible:boolean;
+    let accuracy:number|null=null;
+    if (job.mode==='labeled') {
+      const versions=(group:VersionSnapshot)=>Object.fromEntries(group.entries.map(entry=>[ruleKey(entry),entry.artifact_version]));
+      const plan=join(folder,'plan.json');
+      await atomicWrite(plan,JSON.stringify({repair_ids:selection.repairIds,protected_ids:selection.controlIds,allow_new:true,
+        versions:{baseline:versions(parent.snapshot),candidate:versions(snapshot)}}));
+      const comparison=official<Comparison>(runtime,'compare',[inputs,a,b,refs,plan]);
+      const reports=await Promise.all(pluginIds.map(async(id):Promise<{id:PluginId;enabled:boolean;report?:PluginReport}> => {
+        if (!selection.switches[id]) return {id,enabled:false};
+        const report=await runPlugin(runtime,id,inputs,b,refs,signal,{materialRoot:selection.materialRoot,scoped:true});
+        this.telemetry.record({level:report.errors.length?'error':'info',action:'plugin.finish',message:id,trace_id:job.id,code:report.errors[0]?.code});
+        return {id,enabled:true,report};
+      }));
+      eligible=comparison.gate?.promotion_eligible===true;
+      accuracy=typeof comparison.candidate.accuracy==='number' ? comparison.candidate.accuracy : null;
+      report={...metadata,source:'public_regression',eligible,comparison,plugins:reports,samples:{repair:selection.repairIds.length,protected:selection.controlIds.length}};
+    } else {
+      const originals=new Map(old.map(row=>[row.prediction.audit_unit_id,row.prediction]));
+      const samples=fresh.map(({prediction:next})=>{
+        const before=originals.get(next.audit_unit_id);
+        return {unit:next.audit_unit_id,rule:ruleKey(next),before:before?.label,after:next.label,state:next.execution_status,
+          before_applicability:before?.applicability,after_applicability:next.applicability,error_code:next.error_code};
+      });
+      const errors=samples.filter(row=>row.state==='error').length;
+      eligible=errors===0 && samples.length===selection.tasks.length;
+      report={...metadata,source:'rule_validation',eligible,checked_rules:snapshot.entries.length,changed_rules:version.changes.length,
+        scope_rules:version.changes.map(ruleKey),samples,errors,created_at:new Date().toISOString()};
+    }
+    if (signal.aborted) throw new AuditError('check_interrupted','验证已停止。');
+    const body=JSON.stringify(report);
+    await atomicWrite(join(folder,'report.json'),body);
+    await this.complete(job,{id:job.id,scope:job.scope,mode:job.mode,eligible,report_sha256:sha256(body),accuracy},'done');
   }
 
-  private async runCheck(runtime: Config, job: Job, parent: ReturnType<Releases['releaseParent']>, version: Version, batches: ReturnType<typeof comparableScope>, refs: string,
-    switches: Record<PluginId, boolean>) {
-    const folder = this.evaluation(job.id);
-    const after = this.open(version);
-    const tasks = [...batches.repair, ...batches.protectedRows];
-    const inputs = join(folder, 'inputs.jsonl');
-    const materialRoot = dirname(this.input);
-    await atomicWrite(inputs, jsonl(tasks.map(([task]) => task)));
-    const run = (snapshot: VersionSnapshot) => mapConcurrent(tasks, runtime.modelConcurrency, ([task, visual]) =>
-      auditUnit(runtime, task, visual, materialRoot, snapshot, this.stop.signal));
-    const old = await run(parent.snapshot);
-    const fresh = await run(after);
-    if (this.stop.signal.aborted) throw new AuditError('check_interrupted', '校验已中断');
-    const a = join(folder, 'baseline.jsonl');
-    const b = join(folder, 'candidate.jsonl');
-    const plan = join(folder, 'plan.json');
-    const ids = (rows: Batch) => rows.map(([task]) => task.audit_unit_id);
-    const versions = (snapshot: VersionSnapshot) => Object.fromEntries(snapshot.entries.map((entry) => [ruleKey(entry), entry.artifact_version]));
-    await Promise.all([atomicWrite(a, jsonl(old.map((entry) => entry.prediction))), atomicWrite(b, jsonl(fresh.map((entry) => entry.prediction))),
-      atomicWrite(join(folder, 'baseline.trace.jsonl'), jsonl(old.map((entry) => entry.trace))),
-      atomicWrite(join(folder, 'candidate.trace.jsonl'), jsonl(fresh.map((entry) => entry.trace))),
-      atomicWrite(plan, JSON.stringify({ repair_ids: ids(batches.repair), protected_ids: ids(batches.protectedRows),
-        versions: { baseline: versions(parent.snapshot), candidate: versions(after) } }))]);
-    const comparison = official<Comparison>(this.cfg, 'compare', [this.input, a, b, refs, plan]);
-    const reports = await Promise.all(pluginIds.map(async (id): Promise<{ id: PluginId; enabled: boolean; report?: PluginReport }> => {
-      if (!switches[id]) return { id, enabled: false };
-      this.telemetry.record({ level: 'info', action: 'plugin.start', message: id, trace_id: job.id });
-      const report = await runPlugin(runtime, id, inputs, b, refs, this.stop.signal, { materialRoot, scoped: true });
-      this.telemetry.record({ level: report.errors.length ? 'error' : 'info', action: 'plugin.finish', message: id, trace_id: job.id, code: report.errors[0]?.code });
-      return { id, enabled: true, report };
-    }));
-    const report = { id: job.id, source: 'public_regression', scope: job.scope, baseline:parent.digest, candidate: version.digest,
-      version_id: version.id, samples: { repair: batches.repair.length, protected: batches.protectedRows.length }, comparison, plugins: reports };
-    const reportBody = JSON.stringify(report);
-    await atomicWrite(join(folder, 'report.json'), reportBody);
-    await this.complete(job, comparison, sha256(reportBody));
-  }
-
-  private async complete(job: Job, comparison?: Comparison, reportDigest?: string, error?: unknown) {
-    for (let retry = 0; retry < 4; retry++) {
-      const { current, version } = await this.version(job.version);
-      if (current.state.job?.id !== job.id) return;
-      current.state.job = comparison ? { ...job, state: 'done' } : { ...job, state: 'error',
-        code: error instanceof AuditError ? error.code : 'regression_failed', message: error instanceof AuditError ? error.message : '回归执行失败' };
-      if (comparison && reportDigest) {
-        version.check = { id: job.id, eligible: comparison.gate?.promotion_eligible === true, scope: job.scope, report_sha256: reportDigest,
-          accuracy: typeof comparison.candidate.accuracy === 'number' ? comparison.candidate.accuracy : null };
-        current.state.last_comparison = job.id;
+  private async complete(job:Job,check:Version['check'],state:Job['state'],error?:unknown) {
+    for (let retry=0;retry<4;retry++) {
+      const {current,version}=await this.version(job.version);
+      if (current.state.job?.id!==job.id) return;
+      const finished:Job={...job,state,...(error!==undefined && {code:error instanceof AuditError ? error.code : 'regression_failed',
+        message:state==='cancelled'?'验证已取消':state==='interrupted'?'验证已中断，可继续运行':error instanceof AuditError ? error.message : '验证执行失败'})};
+      current.state.job=finished;
+      if (check) {
+        version.check=check;
+        current.state.last_comparison=job.id;
       }
-      if (await this.store.saveReleaseState(this.key, current.state, current.revision)) {
-        this.telemetry.record({ level: comparison ? 'info' : 'error', action: 'release.check.finish',
-          message: comparison?.gate?.promotion_eligible ? '发布前测试通过' : '发布前测试未通过', trace_id: job.id, code: current.state.job.code });
+      if (await this.store.saveReleaseState(this.key,current.state,current.revision)) {
+        this.telemetry.record({level:state==='done'?'info':state==='error'?'error':'warn',action:'release.check.finish',
+          message:check?.eligible?'发布前验证通过':finished.message ?? '发布前验证未通过',trace_id:job.id,code:finished.code});
         return;
       }
     }
-    throw new AuditError('release_conflict', '测试结果保存时发生冲突，请重试。');
+    throw new AuditError('release_conflict','验证结果保存冲突。');
   }
 
   async report(id: string) {
@@ -616,34 +702,33 @@ export class Releases {
     }
   }
 
-  async switch(target: unknown, notifyEmployees = false, confirmation?: { id: unknown; actor: string }) {
+  async switch(target: unknown, notifyEmployees = false) {
     if (this.worker) throw new AuditError('check_busy', '请等本次测试结束再切换版本。');
     const current = await this.state();
     const next = current.state.candidates.find((row) => row.id === target && !row.discarded_at);
     if (this.digest(this.baselineRoot) !== current.state.baseline) throw new AuditError('baseline_changed', '初始版本已更改。');
     if (target !== 'baseline') {
-      const integrity = next?.check ? undefined : next?.integrity;
-      if (!next || !next.check?.eligible && !integrity) throw new AuditError('regression_blocked', '请先通过发布前测试。');
+      if (!next?.check?.eligible) throw new AuditError('regression_blocked', '请先通过发布前验证。');
       const parent = this.releaseParent(current.state, next.parent_release ?? 'baseline');
       if (parent.digest !== next.parent || this.digest(parent.root) !== parent.digest)
         throw new AuditError('release_digest_changed', '对照版本已更改。');
       if (next.parent_release && current.state.active !== next.parent_release && current.state.active !== next.id &&
         !current.state.switches.some(event => event.to === next.id))
         throw new AuditError('release_conflict', '线上版本已更新，请基于当前规则重新提交修改。');
-      const verification = (next.check ?? integrity)!;
+      const verification = next.check;
       const raw = await this.reportBody(verification.id);
       if (sha256(raw) !== verification.report_sha256) throw new AuditError('report_digest_changed', '检查结果已更新，请重新测试。');
       const report = JSON.parse(raw);
-      const verified = integrity ? report.version_id === next.id && (report.source === 'rule_validation' && report.errors === 0 ||
-          report.source === 'rule_integrity' && (confirmation?.id === integrity.id || current.state.switches.some(event => event.to === next.id)))
+      const verified = verification.mode === 'trial' ? report.version_id === next.id &&
+        (report.source === 'rule_validation' && report.errors === 0 ||
+         report.source === 'rule_integrity' && current.state.switches.some(event=>event.to===next.id))
         : report.comparison?.gate?.promotion_eligible === true;
       if (!verified || report.baseline !== next.parent || report.candidate !== next.digest ||
         this.digest(this.candidate(next.id)) !== next.digest) throw new AuditError('release_digest_changed', '规则版本已更新，请重新测试。');
     }
     const id = next?.id ?? 'baseline';
     if (current.state.active !== id) {
-      current.state.switches.push({ id: randomUUID(), from: current.state.active, to: id, at: new Date().toISOString(), ...(notifyEmployees && { notify: true }),
-        ...(next?.integrity && confirmation?.id === next.integrity.id ? { integrity: { id: next.integrity.id, actor: confirmation.actor } } : {}) });
+      current.state.switches.push({ id: randomUUID(), from: current.state.active, to: id, at: new Date().toISOString(), ...(notifyEmployees && { notify: true }) });
       current.state.active = id;
       await this.save(current);
     }

@@ -1,9 +1,26 @@
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { textLines } from './annotation-box.ts';
-import type { Task, Verdict } from './protocol.ts';
+import type { Evidence, Task, Verdict } from './protocol.ts';
 import { dateParts, normalizeModel, type Verification } from './verification.ts';
 
 type Line = { text: string; bbox: number[]; material_id: string; page_index: number };
+
+// Re-anchor only literal transcriptions whose contents are present on the same page.
+export function anchorTranscriptions(evidence: Evidence[], lines: Line[]) {
+  const compact = (value:string) => value.normalize('NFKC').replace(/\s+/g,'');
+  const fields = /(?:主型号|兼容型号|覆盖型号|型号|材料编号|签发日|有效起始日|有效截止日)\s*[:：]\s*[A-Za-z0-9][A-Za-z0-9 -]{0,63}/gu;
+  const result = evidence.flatMap(item => {
+    const page = lines.filter(line=>line.material_id===item.material_id && line.page_index===item.page_index);
+    const localClause = item.fact.match(/^(?:证明文件|包装正面标签)(?:中)?(?:可见|含|显示)[^，,；;。]+(?=[，,；;。](?:与申报|但包装|但证明|与另一页))/u)?.[0];
+    const factText = localClause ?? item.fact;
+    const readings = [...factText.matchAll(fields)].map(match=>match[0].trim());
+    if (!readings.length || /不一致|比对|申报|推测|遮挡|未见|缺失|作废/.test(factText)) return [item];
+    const anchored = readings.map(fact=>({fact, hits:page.filter(line=>compact(line.text)===compact(fact))}));
+    if (anchored.some(row=>row.hits.length!==1)) return [item];
+    return anchored.map(({fact,hits:[line]})=>({...item,fact,bbox:line.bbox}));
+  });
+  return [...new Map(result.map(item=>[JSON.stringify(item),item])).values()];
+}
 
 export function sourceText(image: ImageContent, recognized: unknown[], task: Task, index: number): Line[] {
   const { material_id, page_index } = task.materials[index];
@@ -123,15 +140,15 @@ export function checkSupplementIdentity(verdict: Verdict, occludedIndex: unknown
     if (marked && matched?.number && matched.reading) return {
       label: 'pass', applicability: 'applicable', reason_code: 'supplement_business_id_match',
       reason: '主视图的目标字段被遮挡，补图显示相同材料编号和同名目标字段的可读值。',
-      evidence: [...mainEvidence, cite(mainNumber.line, `主图的材料编号为 ${mainNumber.id}。`),
-        cite(matched.number.line, `补图的材料编号为 ${matched.number.id}。`),
-        cite(matched.reading.line, `补图中的${target}为 ${matched.reading.value}。`)],
+      evidence: [...mainEvidence, cite(mainNumber.line, `材料编号：${mainNumber.id}`),
+        cite(matched.number.line, `材料编号：${matched.number.id}`),
+        cite(matched.reading.line, `${target}：${matched.reading.value}`)],
     };
     const unknown = verifyUnknown && marked && options.find(({ number }) => !number);
     if (unknown && unknown.reading) return {
       label: 'ambiguous', applicability: 'applicable', reason_code: 'supplement_identity_unconfirmed',
       reason: '主视图的目标字段被遮挡。补图能读出同名字段，关联编号无法确认，无法核实补图身份。',
-      evidence: [...mainEvidence, cite(unknown.reading.line, `补图中的${target}为 ${unknown.reading.value}。`)],
+      evidence: [cite(mainNumber.line,`材料编号：${mainNumber.id}`),cite(unknown.reading.line,`${target}：${unknown.reading.value}`)],
     };
   }
   if (!numbers.slice(1).every((value) => value && value.id !== mainNumber.id)) return verdict;

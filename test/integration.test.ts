@@ -176,7 +176,10 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
   const settings = packagePath(cfg, '04_最小对接样例', 'config.json');
   const initial = await build(cfg, rules, settings, artifactRoot);
   assert.equal(initial.count, 2);
-  assert.deepEqual(await build(cfg, rules, settings, artifactRoot), { ...initial, reused: true });
+  const {measurements: first, ...firstBuild}=initial;
+  const {measurements: second, ...secondBuild}=await build(cfg,rules,settings,artifactRoot);
+  assert.deepEqual(secondBuild,{...firstBuild,reused:true});
+  assert.ok([...first,...second].every(row=>row.build_seconds>=0));
   await writeFile(join(root, 'tag.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/u6kAAAAASUVORK5CYII=', 'base64'));
   const task: Task = { audit_unit_id: 'unit', sample_id: 'sample', rule_id: 'B001', rule_version: '3.0', review_date: '2026-06-15',
     metadata: { market: 'Q', category: '桌面灯', power_mode: '可充电', package_longest_edge_mm: 90 },
@@ -349,20 +352,34 @@ test('workbench settings keep secrets out of responses and save validated change
   assert.equal((await patch(initial.revision, { OPENAI_BASE_URL: 'file:///tmp/something' })).status, 400);
   assert.equal((await patch(initial.revision, { PATH: '/tmp' })).status, 400);
   const pgSecret = 'fixture # value " and \' and $literal';
-  const updated = await patch(initial.revision, { AUDIT_MODEL_CONCURRENCY: '7', DASHSCOPE_API_KEY: 'new-fixture-key', PGPORT: '55436', PGPASSWORD: pgSecret });
+  const failed=await patch(initial.revision,{AUDIT_MODEL_CONCURRENCY:'8',PGPORT:'55436',PGPASSWORD:pgSecret});
+  assert.equal(failed.status,503);
+  assert.equal(parseEnv(await readFile(settingsFile,'utf8')).PGPASSWORD,'default-fixture');
+  const updated = await patch(initial.revision, { AUDIT_MODEL_CONCURRENCY: '7', DASHSCOPE_API_KEY: 'new-fixture-key',
+    AUDIT_SMTP_HOST:'smtp.example.test',AUDIT_SMTP_FROM:'audit@example.test',AUDIT_SMTP_USER:'fixture',AUDIT_SMTP_PASSWORD:pgSecret });
   assert.equal(updated.status, 200);
   const body = await updated.text();
   assert.ok(!body.includes(pgSecret) && !body.includes('new-fixture-key') && !body.includes('default-fixture'));
-  assert.equal(JSON.parse(body).postgresRestartRequired, true);
+  assert.equal(JSON.parse(body).configured.AUDIT_SMTP_PASSWORD,true);
+  assert.equal(JSON.parse(body).values.AUDIT_SMTP_PASSWORD,undefined);
   assert.equal(JSON.parse(body).configured.DASHSCOPE_API_KEY, true);
   const file = await readFile(settingsFile, 'utf8');
   assert.ok(file.startsWith('# fixture\nUNMANAGED=keep\n'));
-  assert.equal(parseEnv(file).PGPASSWORD, pgSecret);
+  assert.equal(parseEnv(file).AUDIT_SMTP_PASSWORD, pgSecret);
   if (process.platform !== 'win32') assert.equal((await stat(settingsFile)).mode & 0o777, 0o600);
   assert.equal((await patch(initial.revision, { AUDIT_MODEL_CONCURRENCY: '8' })).status, 409);
   const status = await (await client.fetch('/api/status')).json();
   assert.equal(status.concurrency, 7);
   assert.equal(status.modelReady, true);
+  if (process.env.PGHOST==='127.0.0.1' && process.env.PGPASSWORD) {
+    const active=await patch(JSON.parse(body).revision,{PGHOST:'localhost',PGPASSWORD:process.env.PGPASSWORD});
+    assert.equal(active.status,200);
+    const switched=await active.json();
+    assert.equal(switched.postgresRestartRequired,false);
+    assert.equal(switched.values.PGHOST,'localhost');
+    const health=await (await client.fetch('/api/status')).json();
+    assert.equal(health.postgres.reachable,true);
+  }
 });
 
 

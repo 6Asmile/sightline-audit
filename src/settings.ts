@@ -10,11 +10,12 @@ const modelFields = [
   'AUDIT_MODEL_CONCURRENCY', 'AUDIT_MODEL_TIMEOUT_SECONDS', 'AUDIT_PLUGIN_TIMEOUT_SECONDS', 'DASHSCOPE_API_KEY',
 ] as const;
 const pgFields = ['PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD'] as const;
-const fields = [...modelFields, ...pgFields];
+const mailFields = ['AUDIT_SMTP_HOST','AUDIT_SMTP_PORT','AUDIT_SMTP_FROM','AUDIT_SMTP_USER','AUDIT_SMTP_PASSWORD'] as const;
+const fields = [...modelFields, ...pgFields,...mailFields];
 const writable = new Set<string>(fields);
-const secrets = new Set<string>(['DASHSCOPE_API_KEY', 'PGPASSWORD']);
+const secrets = new Set<string>(['DASHSCOPE_API_KEY', 'PGPASSWORD','AUDIT_SMTP_PASSWORD']);
 const numericBounds: Record<string, number> = {
-  PGPORT: 65535, AUDIT_MODEL_CONCURRENCY: 64, AUDIT_MODEL_TIMEOUT_SECONDS: 1800, AUDIT_PLUGIN_TIMEOUT_SECONDS: 1800,
+  PGPORT: 65535, AUDIT_SMTP_PORT:65535, AUDIT_MODEL_CONCURRENCY: 64, AUDIT_MODEL_TIMEOUT_SECONDS: 1800, AUDIT_PLUGIN_TIMEOUT_SECONDS: 1800,
 };
 
 function runtimeValues(cfg: Config) {
@@ -37,6 +38,7 @@ function validate(key: string, raw: unknown) {
     throw new AuditError('bad_request', `${key} 需要单行文本`);
   }
   const value = secrets.has(key) ? raw : raw.trim();
+  if (!value && (key==='AUDIT_SMTP_HOST' || key==='AUDIT_SMTP_FROM' || key==='AUDIT_SMTP_USER')) return '';
   if (!value || (secrets.has(key) && !value.trim())) throw new AuditError('bad_request', `${key} 不能为空`);
   if (numericBounds[key] && (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > numericBounds[key])) {
     throw new AuditError('bad_request', `${key} 需要在 1 到 ${numericBounds[key]} 之间`);
@@ -87,7 +89,7 @@ function updateSource(source: string, changes: Record<string, string>) {
 export class WorkbenchSettings {
   private readonly path: string;
   private readonly revisionKey = randomBytes(32);
-  private readonly pgAtStartup = Object.fromEntries(pgFields.map((key) => [key, process.env[key] ?? '']));
+  private pgActive = Object.fromEntries(pgFields.map((key) => [key, process.env[key] ?? '']));
 
   constructor(path: string) { this.path = path; }
 
@@ -102,12 +104,12 @@ export class WorkbenchSettings {
 
   private view(source: string, cfg: Config) {
     const values = parseEnv(source);
-    const fallback: Record<string, string | undefined> = { ...this.pgAtStartup, ...runtimeValues(cfg) };
+    const fallback: Record<string, string | undefined> = { ...Object.fromEntries(mailFields.map(key=>[key,process.env[key]])), ...this.pgActive, ...runtimeValues(cfg) };
     return {
       revision: this.revision(source),
       values: Object.fromEntries(fields.filter((key) => !secrets.has(key)).map((key) => [key, displayValue(key, values[key] ?? fallback[key] ?? '')])),
       configured: Object.fromEntries([...secrets].map((key) => [key, Boolean(values[key] ?? fallback[key])])),
-      postgresRestartRequired: pgFields.some((key) => Object.hasOwn(values, key) && values[key] !== this.pgAtStartup[key]),
+      postgresRestartRequired: pgFields.some((key) => Object.hasOwn(values, key) && values[key] !== this.pgActive[key]),
     };
   }
 
@@ -122,10 +124,28 @@ export class WorkbenchSettings {
         if (value !== '') values[key] = validate(key, value);
       }
     }
-    if (!pgFields.some(key => Object.hasOwn(values,key) && values[key] !== this.pgAtStartup[key])) return;
-    const value = (key: typeof pgFields[number]) => values[key] || this.pgAtStartup[key] || undefined;
+    if (!pgFields.some(key => Object.hasOwn(values,key) && values[key] !== this.pgActive[key])) return;
+    const value = (key: typeof pgFields[number]) => values[key] || this.pgActive[key] || undefined;
     return { host:value('PGHOST'), port:value('PGPORT') ? Number(value('PGPORT')) : undefined,
       database:value('PGDATABASE'), user:value('PGUSER'), password:value('PGPASSWORD') };
+  }
+
+  markDatabaseActive(pool:PoolConfig) {
+    this.pgActive={PGHOST:pool.host ?? '', PGPORT:pool.port ? String(pool.port) : '',
+      PGDATABASE:pool.database ?? '',PGUSER:pool.user ?? '',PGPASSWORD:typeof pool.password==='string'?pool.password:''};
+  }
+
+  databaseCandidate(payload:unknown) {
+    if (!payload || typeof payload!=='object' || Array.isArray(payload)) return;
+    const values=Object.fromEntries(Object.entries(payload).filter(([key])=>pgFields.some(field=>field===key)));
+    if (Object.keys(values).length) return this.databaseProbe(values);
+  }
+
+  mailEnvironment(input?:unknown) {
+    const stored=parseEnv(this.source());
+    const patch=input && typeof input==='object' && !Array.isArray(input) ? input as Record<string,unknown> : {};
+    return Object.fromEntries(mailFields.map(key=>[key,Object.hasOwn(patch,key) && patch[key]!==''
+      ? validate(key,patch[key]) : stored[key] ?? process.env[key]])) as NodeJS.ProcessEnv;
   }
 
   save(cfg: Config, payload: Record<string, unknown>) {

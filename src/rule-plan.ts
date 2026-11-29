@@ -1,4 +1,5 @@
 import { sha256, type Task, type Verdict } from './protocol.ts';
+import { compileObservation, type ObservationPlan } from './observations.ts';
 
 export const engine = {
   applicability: {version: '1.0.0', requires: []},
@@ -11,13 +12,16 @@ export const engine = {
   carrier_threshold: {version: '1.0.0', requires: ['visual_matrix', 'applicability']},
 } as const;
 export type Capability = keyof typeof engine;
-export type RuleClarification = { quote: string; action: 'verify' | 'clarify' };
+export type RuleClarification =
+  | { quote:string;action:'verify'|'clarify' }
+  | { quote:string;action:'extract';fields:string[] };
 type Primitive = string | boolean | number;
 type Condition = {field: string; operator: 'equals' | 'integerAbove'; expected: Primitive; quote: string};
 export type RulePlan = {
   version: 1; source_quotes: string[]; metadata_fields: string[]; applicability: Condition[];
   evidence_requirements: string[]; normalization: string[];
-  priorities: string[]; clarifications: RuleClarification[];
+  priorities: string[]; clarifications: RuleClarification[]; observation?: ObservationPlan;
+  strategy?: 'supplement_identity'|'label_boundaries'|'threshold_carrier';
 };
 const applicable: { phrase: string; conditions: Omit<Condition, 'quote'>[] }[] = [
   {phrase: '所有有外包装的商品', conditions: [{field:'scenario.has_outer_package',operator:'equals',expected:true}]},
@@ -46,9 +50,16 @@ const contextual: [RegExp, string[]][] = [
   [/练习盒/, ['scenario.is_practice_box', 'scenario.declared_color_version']],
 ];
 
-export function compileRulePlan(text: string, required: string[] = []): { plan: RulePlan; capabilities: Capability[] } {
+export function compileRulePlan(text: string, required: string[] = [], programs = false): { plan: RulePlan; capabilities: Capability[] } {
   const clauses = text.match(/[^。；\n]+[。；]?/gu)?.map(clause => clause.trim()).filter(Boolean) ?? [text];
-  const applicability = applicable.flatMap(({phrase,conditions}) => text.includes(phrase)
+  const additional = programs ? [
+    {phrase:'标为双语版的包装', conditions:[{field:'language_mode',operator:'equals' as const,expected:'双语'}]},
+    {phrase:'申报使用“圆标”的包装', conditions:[{field:'scenario.declared_mark_type',operator:'equals' as const,expected:'圆标'}]},
+    {phrase:'申报可在收纳状态拆卸的商品', conditions:[{field:'scenario.can_disassemble_in_storage',operator:'equals' as const,expected:true}]},
+    {phrase:'所有练习盒都在正面展示空心圆', conditions:[{field:'scenario.is_practice_box',operator:'equals' as const,expected:true}]},
+    {phrase:'其他练习盒须把型号放在外包装', conditions:[{field:'scenario.is_practice_box',operator:'equals' as const,expected:true}]},
+  ] : [];
+  const applicability = [...applicable,...additional].flatMap(({phrase,conditions}) => text.includes(phrase)
     ? conditions.map(condition => ({...condition, quote:phrase})) : []);
   const capabilities: Capability[] = ['applicability', 'text_exact'];
   const specialized: [Capability, RegExp][] = [
@@ -58,13 +69,18 @@ export function compileRulePlan(text: string, required: string[] = []): { plan: 
     ['carrier_threshold', /未定义“较小”/],
   ];
   for (const [id, pattern] of specialized) if (pattern.test(text)) capabilities.push(id);
+  const observation = programs ? compileObservation(text) : undefined;
+  const strategy = !programs ? undefined : text.includes('同一字段无遮挡的补充视图') ? 'supplement_identity' as const
+    : text.includes('同一张具有可辨认边界的标签') ? 'label_boundaries' as const
+    : text.includes('本规则及任务附件未定义“较小”') ? 'threshold_carrier' as const : undefined;
   return {
     capabilities,
     plan: {
-      version: 1, source_quotes: clauses,
+      version: 1, source_quotes: clauses, ...(observation && {observation}), ...(strategy && {strategy}),
       metadata_fields: [...new Set([...required,
         ...Array.from(text.matchAll(/\b(?:declared|expected|required|package|old|power|language)_[a-z_]+\b/g), match => match[0]),
         ...applicability.map(condition => condition.field),
+        ...(observation?.fields.flatMap(field=>field.metadata ? [field.metadata] : []) ?? []),
         ...contextual.flatMap(([pattern, fields]) => pattern.test(text) ? fields : [])])].sort(),
       applicability,
       evidence_requirements: clauses.filter(clause => /包装|本体|附签|证明|照片|原图|标签|说明/.test(clause)),
@@ -73,6 +89,14 @@ export function compileRulePlan(text: string, required: string[] = []): { plan: 
       clarifications: clauses.filter(clause => /未定义|同级要求/.test(clause)).map(quote => ({quote, action:'clarify'})),
     },
   };
+}
+
+export function extractionFields(plan:RulePlan|undefined,quote:string,fields:unknown) {
+  const program=plan?.observation;
+  if (!program || !quote || !Array.isArray(fields) || (!quote.includes(program.source_quote) && !program.source_quote.includes(quote))) return;
+  const names=new Set(program.fields.filter(field=>!field.metadata).map(field=>field.name));
+  return fields.length>0 && fields.every(field=>typeof field==='string' && names.has(field))
+    ? [...new Set(fields as string[])] : undefined;
 }
 
 export function dependencyOrder(capabilities: readonly Capability[]) {

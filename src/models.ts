@@ -5,7 +5,7 @@ import { AuditError, type Config } from './config.ts';
 export type ChatRole = 'vision' | 'rule';
 export type ModelUsage = { input: number | null; output: number | null };
 
-export function configuredKey(cfg: Config) {
+export function configuredKey(cfg: Pick<Config, 'model'>) {
   if (!cfg.model.key) throw new AuditError('model_key_missing', '请先在服务配置中保存模型密钥。');
   return cfg.model.key;
 }
@@ -21,7 +21,7 @@ export function modelUrl(value: string) {
   return url.toString().replace(/\/$/, '');
 }
 
-export async function openChatModel(cfg: Config, role: ChatRole, modelId = cfg.model[role]) {
+export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, modelId = cfg.model[role]) {
   const key = configuredKey(cfg);
   const provider = 'audit-dashscope';
   const model: Model<'openai-completions'> = {
@@ -49,7 +49,7 @@ export async function openChatModel(cfg: Config, role: ChatRole, modelId = cfg.m
   return { runtime, model: runtime.getModel(provider, modelId) ?? model };
 }
 
-export async function recognizeImage(cfg: Config, image: ImageContent, signal?: AbortSignal) {
+export async function recognizeImage(cfg: Pick<Config, 'model' | 'modelTimeout'>, image: ImageContent, signal?: AbortSignal) {
   const deadline = AbortSignal.timeout(cfg.modelTimeout);
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const key = configuredKey(cfg);

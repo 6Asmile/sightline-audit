@@ -32,7 +32,9 @@ export type PluginReport = {
   metrics: Record<string, unknown>; diagnostics: unknown[]; errors: { code: string }[];
 };
 export type PluginContext = {
-  cfg: Config; files: {inputs:string;outputs:string;references?:string}; schema_version:'1.3.1';
+  protocol: Pick<Config, 'pack' | 'pluginTimeout'>;
+  modelRuntime?: Pick<Config, 'model' | 'modelConcurrency' | 'modelTimeout' | 'data' | 'pack' | 'pluginTimeout'>;
+  files: {inputs:string;outputs:string;references?:string}; schema_version:'1.3.1';
   purpose:'evaluation'; manifest:Manifest; materialRoot:string; scoped:boolean; signal?:AbortSignal;
 };
 
@@ -47,7 +49,10 @@ export async function evaluateRegistered(cfg: Config, id: string, inputs: string
   const rows = (path: string) => official<unknown[]>(cfg,'rows',[path]);
   const labels = manifest.requires_references ? references : undefined;
   return evaluator(rows(inputs),rows(outputs),labels ? rows(labels) : [],{
-    cfg, files:{inputs,outputs,references:labels}, schema_version:'1.3.1', purpose:'evaluation', manifest, signal,
+    protocol: { pack: cfg.pack, pluginTimeout: cfg.pluginTimeout },
+    ...(manifest.needs_model ? { modelRuntime: { model: {...cfg.model}, modelConcurrency: cfg.modelConcurrency,
+      modelTimeout: cfg.modelTimeout, data: cfg.data, pack: cfg.pack, pluginTimeout: cfg.pluginTimeout } } : {}),
+    files:{inputs,outputs,references:labels}, schema_version:'1.3.1', purpose:'evaluation', manifest, signal,
     materialRoot:options.materialRoot ?? dirname(inputs), scoped:options.scoped === true,
   } satisfies PluginContext) as Promise<PluginReport> | PluginReport;
 }
@@ -75,7 +80,8 @@ export async function runPlugin(cfg: Config, plugin: string, inputs: string, out
     const env: NodeJS.ProcessEnv = { PATH:process.env.PATH, LANG:process.env.LANG, AUDIT_PACKAGE_DIR:cfg.pack, AUDIT_PLUGIN_DIR:pluginRoot,
       AUDIT_DATA_DIR:work, AUDIT_MODEL_CONCURRENCY:String(cfg.modelConcurrency),
       AUDIT_PLUGIN_TIMEOUT_SECONDS:String(Math.ceil(cfg.pluginTimeout/1000)), AUDIT_MODEL_TIMEOUT_SECONDS:String(Math.ceil(cfg.modelTimeout/1000)) };
-    if (manifest.needs_model) Object.assign(env,{DASHSCOPE_API_KEY:cfg.model.key, OPENAI_BASE_URL:cfg.model.compatibleUrl, AUDIT_VISION_MODEL:cfg.model.vision});
+    if (manifest.needs_model) Object.assign(env,{DASHSCOPE_API_KEY:cfg.model.key, OPENAI_BASE_URL:cfg.model.compatibleUrl,
+      DASHSCOPE_BASE_URL:cfg.model.nativeUrl,AUDIT_VISION_MODEL:cfg.model.vision,AUDIT_OCR_MODEL:cfg.model.ocr,AUDIT_OCR_TASK:cfg.model.ocrTask});
     const child = spawn(process.execPath,[join(projectDir,'src','plugin-worker.ts'),plugin,copies[0],copies[1],copies[2] ?? '',
       options.materialRoot ?? dirname(inputs),options.scoped ? 'scoped' : ''],{cwd:work,env,stdio:['ignore','pipe','ignore'],signal:stop});
     let stdout = '';

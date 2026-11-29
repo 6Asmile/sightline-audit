@@ -32,6 +32,7 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
   const originalSettings = JSON.parse(await readFile(packagePath(cfg, '04_最小对接样例', 'config.json'), 'utf8'));
   await atomicWrite(settingsFile, JSON.stringify({...originalSettings,executor:'pi-visual-13'}));
   const artifacts = join(root, 'baseline');
+  let delayVerification = false;
   const tasks = auditInputs(cfg, input).map(([task]) => task);
   const predictions = official<Prediction[]>(cfg, 'rows', [supplied]);
   const outcomes = new Map(predictions.map((row) => [row.audit_unit_id, row]));
@@ -50,6 +51,8 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ output: { choices: [{ message: { content: [{ text: 'fixture OCR' }] } }] } }));
       return;
     }
+    if (delayVerification) await delay(750);
+    if (res.destroyed) return;
     const history = (payload.messages as { content: string | { type: string; text?: string }[] }[]).flatMap(({ content }) =>
       typeof content === 'string' ? [content] : Array.isArray(content) ? content.filter((part) => part.type === 'text').map((part) => part.text ?? '') : []).join('\n');
     if (history.includes('核验图像证据是否支持')) {
@@ -58,7 +61,9 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       return;
     }
     let answer;
-    if (history.includes('核对纠偏说明')) {
+    if (history.includes('只记录图中所见。先找外包装轮廓')) {
+      answer = { carrier:'unknown', model:'unknown', outer_model_label:'unknown' };
+    } else if (history.includes('核对纠偏说明')) {
       answer = { decision: 'reject', reason: '原文明确未定义尺寸范围，建议自设阈值。', quote: '本规则及任务附件未定义“较小”的尺寸范围或判别方法。' };
     } else if (history.includes('逐图盘点外包装和附签两个位置')) {
       const messages = JSON.stringify(payload.messages);
@@ -289,7 +294,7 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
     });
     let promoted: any;
     await step('P-TASK-13', '校验门槛与生效候选推理绑定', async () => {
-      assert.equal(report.comparison.gate.promotion_eligible, true);
+      assert.equal(report.comparison.gate.promotion_eligible, true,JSON.stringify(report.comparison.gate));
       assert.ok(report.comparison.fixed_ids.includes(unit.audit_unit_id));
       assert.equal((await get('/api/releases/active', { id: candidate.id }, 'PATCH')).digest, candidate.digest);
       const memory = await get('/api/memory/history?rule=R060');
@@ -363,7 +368,9 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.equal(fromBuild.source.kind,'build');
       assert.equal(fromBuild.parent,staged.digest);
       assert.equal(fromBuild.changes[0].after_sha256,built.result.sha256);
-      assert.equal((await get('/api/releases/check',{id:fromBuild.id,scope:'focused'},'POST',422)).code,'public_coverage_missing');
+      const trial=await get('/api/releases/check',{id:fromBuild.id,scope:'focused'},'POST',202);
+      assert.equal(trial.mode,'trial');
+      await wait(versions,state=>state.job?.id===trial.id && state.job.state==='done');
       assert.equal((await get('/api/memory?q=R001@3.0'))[0].artifact_version,unchangedRule);
       const diff = await get('/api/releases/candidate/' + staged.id + '/diff');
       assert.equal(diff[0].before, originalText);
@@ -491,9 +498,8 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       const parsed = await wait(listing, report => report.items[0]?.state === 'built');
       assert.equal(parsed.items[0].result.summary.has_visual_model, true);
       const staged = await get('/api/releases/build-candidate', { id: parsed.items[0].id }, 'POST', 201);
-      assert.equal((await get('/api/releases/check', { id: staged.id, scope: 'focused' }, 'POST', 422)).code, 'public_coverage_missing');
       const checked = await get('/api/releases/verify', { id: staged.id, scope: 'focused' }, 'POST', 202);
-      assert.equal(checked.method, 'integrity');
+      assert.equal(checked.mode,'trial');
       await wait(() => get('/api/releases'), result => result.job?.id === checked.id && result.job.state === 'done');
       const report = await get('/api/releases/report/' + checked.id + '?page=1&pageSize=20');
       assert.equal(report.source, 'rule_validation');
@@ -516,6 +522,26 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.match(correction[0].quotations[0], /尺寸范围/);
       assert.ok(!('packet_id' in correction[0]));
       assert.equal((await get('/api/releases/active', { id: live.rollback.id }, 'PATCH')).active, staged.parent_release);
+    });
+    await t.test('上传单条验证材料后可以取消和继续，无需额外对照样本',async()=>{
+      const original=official<Prediction[]>(cfg,'rows',[references]).find(row=>row.audit_unit_id===unit.audit_unit_id);
+      assert.ok(original);
+      const assets=await Promise.all(unit.materials.map(async material=>({path:material.relative_path,
+        data:(await readFile(join(kit,'inputs',material.relative_path))).toString('base64')})));
+      const imported=await get('/api/releases/validation-set',{inputs:jsonl([unit]),labels:jsonl([original]),assets},'POST',200);
+      assert.deepEqual(imported,{count:1,tasks:1});
+      delayVerification=true;
+      const started=await get('/api/releases/check',{id:candidate.id,scope:'focused'},'POST',202);
+      assert.equal(started.mode,'labeled');
+      await get('/api/releases/cancel',{id:started.id},'POST',202);
+      await wait(versions,state=>state.job?.id===started.id && state.job.state==='cancelled');
+      delayVerification=false;
+      const resumed=await get('/api/releases/resume',{id:started.id},'POST',202);
+      assert.equal(resumed.id,started.id);
+      await wait(versions,state=>state.job?.id===resumed.id && state.job.state==='done');
+      const report=await get('/api/releases/report/'+resumed.id);
+      assert.deepEqual(report.samples,{repair:1,protected:0});
+      assert.equal(report.comparison.gate.promotion_eligible,true);
     });
     const folder = process.env.AUDIT_ACCEPTANCE_OUTPUT;
     if (folder) await atomicWrite(join(folder, 'public-product-acceptance.json'), JSON.stringify(passed, null, 2) + '\n');

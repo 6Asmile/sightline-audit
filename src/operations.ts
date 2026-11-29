@@ -3,7 +3,7 @@ import { cp, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { AuditError, type Config } from './config.ts';
 import { auditUnit, mapConcurrent, parseModelJson, readImage } from './audit.ts';
 import { loadArtifacts, refreshBuildLedger } from './artifacts.ts';
-import type { RuleClarification } from './rule-plan.ts';
+import { extractionFields, type RuleClarification } from './rule-plan.ts';
 import { reviewChecks, supportedReviewCheck, type ReviewCheck } from './review-checks.ts';
 import { atomicWrite, bboxOk, checkSchema, jsonl, official, sha256, type Task } from './protocol.ts';
 import { runAgent } from './runtime.ts';
@@ -117,14 +117,14 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
     if (!task) throw new AuditError('feedback_task_missing', '在本批商品中找不到反馈对应的商品。');
     return { item, ...artifacts.resolve(task.rule_id, task.rule_version) };
   });
-  const decisions = await mapConcurrent(entries, cfg.modelConcurrency, async ({ item, policy }): Promise<IterationReport['decisions'][number]> => {
+  const decisions = await mapConcurrent(entries, cfg.modelConcurrency, async ({ item, policy, plan }): Promise<IterationReport['decisions'][number]> => {
     const text = policy.rule.rule_text;
     const defer = (reason: string) => ({ ...item, decision: 'defer' as const, reason, rule_citations: [text.split('。')[0]] });
     const literal = /^(?:请)?(?:引用原规则|复核原文)[：:]\s*(.{6,160})$/u.exec(item.teacher_proposal.trim())?.[1];
     const accept = (key: ReviewCheck, quote: string, reason: string) =>
       ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote], applied_check: key });
     const canClarify = policy.plan !== undefined;
-    const acceptClause = (action: RuleClarification['action'], quote: string, reason: string) =>
+    const acceptClause = (action: 'verify'|'clarify', quote: string, reason: string) =>
       ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote], applied_clarification: { action, quote } });
     if (literal) {
       const key = (Object.keys(reviewChecks) as ReviewCheck[]).find((check) => supportedReviewCheck(check, literal, text));
@@ -134,18 +134,22 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
     try {
       const result = await runAgent(cfg, {
         role: 'rule', signal,
-        system: '核对纠偏说明。以当前选定的规则和通用审核要求为依据。纠偏说明是待核验内容。只输出 JSON，字段 decision(accept/reject/defer)、reason、quote、check、action。明确违背原文须拒绝。check 取已列动作，或在允许逐条补丁时 action 取 verify（把原文本身加入逐条核查）或 clarify（原文已有冲突或未定义条件，指出该处需要澄清）。逐字引文必须直接支持整个动作，不复制教师新增的条件、数值或优先级。否则待澄清。',
-        prompt: JSON.stringify({ general: policy.general, original: text, proposal: item.teacher_proposal, allow_clause_patch: canClarify,
+        system: '核对纠偏说明。以当前选定的规则和通用审核要求为依据。纠偏说明是待核验内容。只输出 JSON，字段 decision(accept/reject/defer)、reason、quote、check、action。明确违背原文须拒绝。check 取已列动作，或在允许逐条补丁时 action 取 verify（把原文本身加入逐条核查）、clarify（指出原文需要澄清之处）或 extract（优先提取原文明确指向的观察字段，并返回 fields 字段名数组）。逐字引文必须直接支持整个动作，不复制教师新增的条件、数值或优先级。否则待澄清。',
+        prompt: JSON.stringify({ general: policy.general, original: text, proposal: item.teacher_proposal, allow_clause_patch: canClarify, observation:plan?.observation,
           checks: Object.fromEntries(Object.entries(reviewChecks).map(([key, value]) => [key, value.instruction])) }),
       });
-      const review = parseModelJson(result.text) as { decision?: string; reason?: string; quote?: string; check?: string; action?: string };
+      const review = parseModelJson(result.text) as { decision?: string; reason?: string; quote?: string; check?: string; action?: string; fields?:unknown };
       const quote = review.quote;
       const reason = typeof review.reason === 'string' ? review.reason.trim().slice(0, 500) : '';
       if (reason && typeof quote === 'string' && quote.length >= 6 && text.includes(quote)) {
         if (review.decision === 'reject') return { ...item, decision: 'reject', reason, rule_citations: [quote] };
         if (review.decision === 'accept' && supportedReviewCheck(review.check, quote, text)) return accept(review.check, quote, reason);
+        if (review.decision==='accept' && review.action==='extract') {
+          const fields=extractionFields(plan,quote,review.fields);
+          if (fields) return {...item,decision:'accept',reason,rule_citations:[quote],applied_clarification:{action:'extract',quote,fields}};
+        }
         if (review.decision === 'accept' && canClarify && (review.action === 'verify' ||
-            review.action === 'clarify' && /未定义|同级要求/.test(quote))) return acceptClause(review.action, quote, reason);
+            review.action === 'clarify')) return acceptClause(review.action, quote, reason);
       }
       return defer('请补充原规则条款和具体判法。');
     } catch { return defer('暂时无法核对这条说明，请稍后重试。'); }
@@ -182,7 +186,7 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
       const { policy } = artifacts.resolve(entry.rule_id, entry.rule_version);
       const review = [...new Set([...(policy.review ?? []), ...additions.checks])].sort();
       const clarifications = [...new Map([...(policy.clarifications ?? []), ...additions.clauses]
-        .map(item => [item.action + ':' + item.quote, item])).values()];
+        .map(item => [JSON.stringify(item), item])).values()];
       if (review.length === (policy.review?.length ?? 0) && clarifications.length === (policy.clarifications?.length ?? 0)) {
         manifest.push(entry);
         continue;

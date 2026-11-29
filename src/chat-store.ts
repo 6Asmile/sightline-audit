@@ -1,7 +1,7 @@
 import type { IntakeFile } from './chat-intake.ts';
 import type { SupplierBrief } from './supplier.ts';
 import { randomUUID } from 'node:crypto';
-import { Pool, type PoolClient } from 'pg';
+import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import { AuditError } from './config.ts';
 import type { ChatRole } from './models.ts';
 
@@ -36,10 +36,30 @@ const turnFields = 'id,prompt,answer,files,steps,mode,model,state,error,started_
 const missing = () => new AuditError('chat_missing', '此会话已不存在。');
 
 export class ChatStore {
-  private readonly pool = new Pool({ max: 4, connectionTimeoutMillis: 3000 });
+  private pool:Pool;
   private ready?: Promise<unknown>;
+  private retiring = new Set<Promise<void>>();
 
-  constructor() { this.pool.on('error', () => { this.ready = undefined; }); }
+  constructor(settings?:PoolConfig) {
+    this.pool=new Pool({...settings,max:4,connectionTimeoutMillis:3000});
+    this.observe(this.pool);
+  }
+  private observe(pool:Pool) {
+    pool.on('error',()=>{ if(this.pool===pool) this.ready=undefined; });
+  }
+  async prepareDatabase(settings:PoolConfig) {
+    const next=new ChatStore(settings);
+    try {await next.open();return next;}
+    catch(error) {await next.close();throw error;}
+  }
+  reconfigure(next:ChatStore) {
+    const old=this.pool;
+    this.pool=next.pool;
+    this.ready=next.ready;
+    this.observe(this.pool);
+    const closing=old.end().catch(()=>{}).finally(()=>this.retiring.delete(closing));
+    this.retiring.add(closing);
+  }
 
   private async open() {
     await (this.ready ??= this.pool.query(`
@@ -64,6 +84,12 @@ export class ChatStore {
         steps jsonb NOT NULL DEFAULT '[]', mode text NOT NULL, model text NOT NULL,
         state text NOT NULL, error text, started_at timestamptz NOT NULL DEFAULT now(),
         finished_at timestamptz, deadline timestamptz NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS o2_chat_approvals (
+        turn_id uuid NOT NULL REFERENCES o2_chat_turns(id), request_id text NOT NULL,
+        tool text NOT NULL, detail text NOT NULL, rememberable boolean NOT NULL,
+        state text NOT NULL DEFAULT 'pending', expires_at timestamptz NOT NULL, decided_at timestamptz,
+        PRIMARY KEY(turn_id,request_id)
       );
       CREATE INDEX IF NOT EXISTS o2_chat_turns_order_idx ON o2_chat_turns(session_id,seq);
       CREATE UNIQUE INDEX IF NOT EXISTS o2_chat_turns_running_idx ON o2_chat_turns(session_id) WHERE state='running';
@@ -199,8 +225,11 @@ export class ChatStore {
   }
 
   private async reconcile(query: Pick<PoolClient, 'query'>, id: string) {
-    await query.query(`UPDATE o2_chat_turns SET state='error',error='运行已中断，可以重新发送。',finished_at=now()
-      WHERE session_id=$1 AND state='running' AND deadline<=now()`, [id]);
+    await query.query(`WITH expired AS (
+      UPDATE o2_chat_approvals a SET state='expired',decided_at=now() FROM o2_chat_turns t
+      WHERE t.id=a.turn_id AND t.session_id=$1 AND a.state='pending' AND a.expires_at<=now() RETURNING a.turn_id
+    ) UPDATE o2_chat_turns SET state='error',error='本轮回复已中断，请重新发送。',finished_at=now()
+      WHERE session_id=$1 AND state='running' AND deadline<=now()`,[id]);
   }
 
   async assertSession(owner: string, id: string) {
@@ -214,7 +243,10 @@ export class ChatStore {
     if (!session) throw missing();
     await this.reconcile(this.pool, id);
     const { rows: turns } = await this.pool.query<ChatTurn>(`SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 ORDER BY seq`, [id]);
-    return { session, turns };
+    const pending=(await this.pool.query<{id:string;tool:string;detail:string;rememberable:boolean;expires_at:string}>(
+      `SELECT a.request_id AS id,a.tool,a.detail,a.rememberable,a.expires_at FROM o2_chat_approvals a
+      JOIN o2_chat_turns t ON t.id=a.turn_id WHERE t.session_id=$1 AND t.state='running' AND a.state='pending'`,[id])).rows;
+    return { session, turns, pending };
   }
 
   async branch(owner: string, id: string, through?: string, before = false) {
@@ -309,11 +341,33 @@ export class ChatStore {
     });
   }
 
+  async waitApproval(turnId:string,approval:ChatApproval,rememberable:boolean) {
+    await this.open();
+    await this.pool.query(`INSERT INTO o2_chat_approvals(turn_id,request_id,tool,detail,rememberable,expires_at)
+      VALUES($1,$2,$3,$4,$5,now()+interval '2 minutes')`,[turnId,approval.id,approval.tool,approval.detail,rememberable]);
+  }
+
+  async decideApproval(turnId:string,id:string,state:'allowed'|'skipped'|'expired') {
+    await this.pool.query(`UPDATE o2_chat_approvals SET state=$3,decided_at=now() WHERE turn_id=$1 AND request_id=$2 AND state='pending'`,[turnId,id,state]);
+  }
+
+  async cancelInterrupted(id:string) {
+    await this.pool.query(`WITH pending AS (
+      UPDATE o2_chat_approvals SET state='expired',decided_at=now() WHERE turn_id=$1 AND state='pending' RETURNING turn_id
+    ) UPDATE o2_chat_turns SET state='cancelled',error='已停止本轮回复。',finished_at=now()
+    WHERE id=$1 AND state='running' AND EXISTS (SELECT 1 FROM pending)`,[id]);
+  }
+
+  async checkpoint(id: string, steps: ChatStep[]) {
+    await this.open();
+    await this.pool.query("UPDATE o2_chat_turns SET steps=$2 WHERE id=$1 AND state='running'",[id,JSON.stringify(steps)]);
+  }
+
   async finish(id: string, state: ChatTurn['state'], answer: string, steps: ChatStep[], error: string | null) {
     await this.open();
     await this.pool.query(`UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
       WHERE id=$1 AND state='running'`, [id, state, answer, JSON.stringify(steps), error]);
   }
 
-  async close() { await this.pool.end(); }
+  async close() { await Promise.all([this.pool.end(),...this.retiring]); }
 }

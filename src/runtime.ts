@@ -13,6 +13,8 @@ export type RunEvent = {
   ok?: boolean;
   usage?: ModelUsage;
   code?: string;
+  model_id?: string;
+  duration_ms?: number;
 };
 
 type RunOptions = {
@@ -44,7 +46,7 @@ function modelFailure(message: string) {
   return new AuditError('model_failed', '模型服务执行失败。');
 }
 
-export async function runAgent(cfg: Config, options: RunOptions) {
+export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'data'>, options: RunOptions) {
   if (options.signal?.aborted) throw new AuditError('cancelled', '运行已取消');
   const agentDir = join(cfg.data, 'pi');
   await mkdir(agentDir, { recursive: true, mode: 0o700 });
@@ -80,6 +82,8 @@ export async function runAgent(cfg: Config, options: RunOptions) {
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const abort = () => { void session.abort().catch(() => undefined); };
   let turns = 0;
+  let modelStarted=0;
+  const toolStarted=new Map<string,number>();
   let turnLimit = false;
   let lastStop: string | undefined;
   let providerError: AuditError | undefined;
@@ -91,18 +95,28 @@ export async function runAgent(cfg: Config, options: RunOptions) {
       if (++turns > (options.maxTurns ?? 4)) {
         turnLimit = true;
         abort();
-      } else if (!signal.aborted) emit({ type: 'model_start' });
+      } else if (!signal.aborted) {
+        modelStarted=performance.now();
+        emit({ type:'model_start',model_id:model.id });
+      }
     }
-    if (event.type === 'tool_execution_start') emit({ type: 'tool_start', tool: event.toolName });
-    if (event.type === 'tool_execution_end') emit({ type: 'tool_end', tool: event.toolName, ok: !event.isError,
-      ...(event.toolName === 'ocr_material' && !event.isError ? { usage: event.result.details?.usage } : {}) });
+    if (event.type==='tool_execution_start') {
+      toolStarted.set(event.toolCallId,performance.now());
+      emit({type:'tool_start',tool:event.toolName});
+    }
+    if (event.type==='tool_execution_end') {
+      const started=toolStarted.get(event.toolCallId);
+      toolStarted.delete(event.toolCallId);
+      emit({type:'tool_end',tool:event.toolName,ok:!event.isError,duration_ms:started===undefined?undefined:performance.now()-started,
+        ...(event.toolName==='ocr_material' && !event.isError ? {usage:event.result.details?.usage,model_id:event.result.details?.model} : {})});
+    }
     if (event.type === 'message_end' && event.message.role === 'assistant') {
       lastStop = event.message.stopReason;
       providerError = lastStop === 'error' ? modelFailure(event.message.errorMessage ?? '') : undefined;
       const usage = event.message.usage;
       const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
-        code: providerError?.code, usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null } });
+        code: providerError?.code, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined, usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null } });
     }
   };
   const unsubscribe = session.agent.subscribe(observe);

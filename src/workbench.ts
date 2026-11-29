@@ -16,7 +16,7 @@ import { Telemetry } from './telemetry.ts';
 import type { RunEvent } from './runtime.ts';
 import { WorkbenchSettings } from './settings.ts';
 import { WorkbenchAuth, registrationPassword } from './auth.ts';
-import { RecoveryCodes, smtpMailer, type AuthMailer } from './auth-mail.ts';
+import { emailAddress, RecoveryCodes, smtpMailer, type AuthMailer } from './auth-mail.ts';
 import { EmployeeChat } from './chat.ts';
 import { CompetitionWorkflow } from './workflow.ts';
 import { Releases } from './releases.ts';
@@ -28,13 +28,6 @@ import { atomicWrite, jsonl, readContained, sha256, type Material, type Task } f
 
 type WebOptions = { input?: string; artifacts?: string; references?: string; signal?: AbortSignal; port?: number; settingsFile?: string;
   captchaCode?: () => string; authMailer?: AuthMailer };
-const runtimeActions: Partial<Record<RunEvent['type'], readonly [string, string]>> = {
-  model_start: ['model.start', '开始调用模型'],
-  model_end: ['model.end', '模型请求结束'],
-  tool_start: ['ocr.start', '提交 OCR 取证'],
-  tool_end: ['ocr.end', 'OCR 取证结束'],
-  failure: ['agent.failure', 'Agent 运行失败'],
-};
 
 async function requestBody(request: IncomingMessage, maxBytes = 128 * 1024) {
   if (request.headers['content-type']?.split(';')[0] !== 'application/json') throw new AuditError('bad_request', '请求必须使用 JSON');
@@ -93,7 +86,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   if (Boolean(options.input) !== Boolean(options.artifacts)) throw new AuditError('input_not_configured', '请同时传入 --input 和 --artifacts');
   const inputRoot = options.input ? dirname(options.input) : undefined;
   const tasks = new Map(options.input ? auditInputs(cfg, options.input).map((row) => [row[0].audit_unit_id, row]) : []);
-  const chat = new EmployeeChat();
+
   const chatUnits = [...tasks.values()].map(([{ audit_unit_id, rule_id, rule_version }]) => ({ audit_unit_id, rule_id, rule_version }));
   const baselineRoot = options.artifacts ?? join(cfg.data, 'workspace-baseline');
   if (!options.artifacts) {
@@ -105,8 +98,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   }
   const artifacts = loadArtifacts(baselineRoot, !options.artifacts);
   const telemetry = new Telemetry(cfg.data);
+  const chat = new EmployeeChat(telemetry);
   const activeAudits = new Map<string, { actor: string; controller: AbortController }>();
   const store = new PgRuns(() => telemetry.record({ level: 'warn', action: 'postgres.disconnect', message: 'PostgreSQL 连接中断', code: 'postgres_unavailable' }));
+  telemetry.attach(store);
   const workflow = new CompetitionWorkflow(cfg, store, telemetry, () => liveConfig);
   const releases = cfg.pack ? new Releases(cfg, options.input, baselineRoot, artifacts,
     [...tasks.values()], store, telemetry, () => liveConfig, options.references) : undefined;
@@ -143,13 +138,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     try {
       const result = await auditUnit(runtime, task, visual, inputRoot ?? '', snapshot, stop, {
         traceId: id, ...(artifact && { image: (material: Material) => sourceImage(actor, material) }),
-        onEvent(event) {
-          const stage = runtimeActions[event.type];
-          if (!stage) return;
-          const [action, message] = stage;
-          telemetry.record({ level: event.ok === false || event.type === 'failure' ? 'error' : 'info', action, message,
-            code: event.code, input_tokens: event.usage?.input, output_tokens: event.usage?.output, ...trace });
-        },
+        onEvent: event=>telemetry.runtime('audit.agent',event,id,task.audit_unit_id),
       });
       if (deadline.aborted && result.prediction.error_code === 'cancelled') {
         result.prediction.error_code = 'audit_timeout';
@@ -271,11 +260,20 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     if (stopBatches.signal.aborted) return;
     if (batchWorker) { batchWake = true; return; }
     batchWorker = store.withBatchLease(batchWorkspace, async () => {
+      const worker = async () => {
       while (!stopBatches.signal.aborted) {
         const item = await store.nextBatchItem(batchWorkspace);
         if (!item) break;
-        const { task, actor, run_id: id } = item;
+        const { task, actor, run_id: id, batch_id } = item;
         try {
+          const staff = await auth.staffIdentity(actor.replace(/^~employee~/,''),true).catch(error=>{
+            if (error instanceof AuditError && error.code==='account_missing') return undefined;
+            throw error;
+          });
+          if (!staff?.enabled || staff.dataKey!==actor) {
+            for (const active of await store.cancelBatch(batchWorkspace,actor,batch_id)) activeAudits.get(active)?.controller.abort();
+            continue;
+          }
           const previous = await store.get(id, actor);
           const resume = previous?.state === 'running' || ['audit_interrupted','cancelled'].includes(previous?.prediction?.error_code);
           if (previous?.prediction && !resume) {
@@ -290,6 +288,12 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (resume) await store.restartBatchRun(id, actor, lease);
           else if (!await store.start(id, task, actor, artifact, undefined, false, lease))
             throw new AuditError('revision_conflict','审单记录已经存在。');
+          if (!await store.batchOpen(batchWorkspace,actor,batch_id)) {
+            const interrupted = new AbortController();
+            interrupted.abort();
+            await runTracked(runtime,id,task,item.visual,actor,snapshot,interrupted.signal,artifact);
+            continue;
+          }
           const {prediction} = await runTracked(runtime,id,task,item.visual,actor,snapshot,stopBatches.signal,artifact);
           if (stopBatches.signal.aborted) break;
           await store.finishBatchItem(id,prediction.execution_status,prediction);
@@ -300,7 +304,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             code:error instanceof AuditError ? error.code : 'audit_runtime_error'});
         }
       }
-    }).catch(() => {}).finally(() => {
+      };
+      await Promise.all(Array.from({length:liveConfig.modelConcurrency},worker));
+    }).catch(error => telemetry.record({level:'warn',action:'batch.worker',message:'批次调度中断',code:error instanceof AuditError ? error.code : 'batch_worker_failed'})).finally(() => {
       batchWorker = undefined;
       if (batchWake) { batchWake = false; kickBatches(); }
     });
@@ -349,6 +355,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   ]);
   let active = 0;
   let host = '';
+  const recovery = new RecoveryCodes(options.authMailer ?? smtpMailer(settings.mailEnvironment()), () => {
+    telemetry.record({level:'warn',action:'auth.mail',message:'验证码邮件发送失败',code:'mail_unavailable'});
+  });
+  let savingConfiguration=false;
   let auth: WorkbenchAuth;
   const server = createServer(async (request, response) => {
     const runtime = liveConfig;
@@ -360,13 +370,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     let unitId: string | undefined;
     let started: number | undefined;
     let operator = false;
-    const record = (event: RunEvent) => {
-      const stage = runtimeActions[event.type];
-      if (!stage) return;
-      const [action, message] = stage;
-      telemetry.record({ level: event.ok === false || event.type === 'failure' ? 'error' : 'info', action, message,
-        trace_id: traceId, unit_id: unitId, code: event.code, input_tokens: event.usage?.input, output_tokens: event.usage?.output });
-    };
+    const record = (event: RunEvent) => {if(traceId) telemetry.runtime('rule.agent',event,traceId,unitId);};
     try {
       if (request.headers.host !== host || (request.headers.origin && request.headers.origin !== `http://${host}`)) {
         return json(response, 403, { code: 'origin_denied', message: '仅允许本机 Agent 访问' });
@@ -509,11 +513,26 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
         return json(response,405,{code:'method_not_allowed',message:'无法执行这个清单操作。'});
       }
-      const batchId = /^\/api\/audit-batches\/([a-f0-9-]+)$/.exec(path)?.[1];
-      if (path === '/api/audit-batches' || batchId) {
+      const batchRoute = /^\/api\/audit-batches\/([a-f0-9-]+)(?:\/(cancel|retry))?$/.exec(path);
+      const batchId = batchRoute?.[1];
+      if (path === '/api/audit-batches' || batchRoute) {
         if (operator) return json(response,403,{code:'employee_required',message:'批量审核在员工工作台运行。'});
-        if (request.method === 'GET') {
-          if (batchId && !uuid.test(batchId)) throw new AuditError('bad_request','批次编号无效。');
+        if (batchId && !uuid.test(batchId)) throw new AuditError('bad_request','批次编号无效。');
+        if (request.method === 'POST' && batchId && batchRoute?.[2]) {
+          if (!await store.batch(batchWorkspace,dataKey,batchId)) return json(response,404,{code:'batch_missing',message:'找不到这批商品。'});
+          if (batchRoute[2]==='cancel') {
+            for (const id of await store.cancelBatch(batchWorkspace,dataKey,batchId)) activeAudits.get(id)?.controller.abort();
+            return json(response,202,{id:batchId});
+          }
+          const items = await store.retryBatchItems(batchWorkspace,dataKey,batchId);
+          if (!items.length) throw new AuditError('bad_request','这批商品没有可重试的任务。');
+          const id = randomUUID();
+          await store.createBatch(batchWorkspace,dataKey,id,items.map(item=>({...item,run_id:randomUUID()})));
+          kickBatches();
+          return json(response,202,{id});
+        }
+        if (request.method === 'GET' && !batchRoute?.[2]) {
+          if (!batchId && !address.searchParams.has('latest')) return json(response,200,await store.batches(batchWorkspace,dataKey));
           const batch = await store.batch(batchWorkspace,dataKey,batchId);
           return json(response,batchId && !batch ? 404 : 200,batch);
         }
@@ -643,13 +662,20 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           }));
         }
         if (request.method === 'POST') return json(response, 201, await auth.createStaff(await requestBody(request)));
-        if (request.method === 'PATCH') {
-          const input = await requestBody(request);
-          return json(response, 200, await auth.updateStaff(input.username, input.enabled, input));
-        }
-        if (request.method === 'DELETE') {
-          const input = await requestBody(request);
-          return json(response, 200, await auth.updateStaff(input.username, undefined, {}, true));
+        if (request.method==='PATCH' || request.method==='DELETE') {
+          const remove=request.method==='DELETE';
+          const input=await requestBody(request);
+          const updated=await auth.updateStaff(input.username,remove?undefined:input.enabled,remove?{}:input,remove);
+          if (!updated.enabled) {
+            const staff=await auth.staffIdentity(updated.username,true);
+            const cancelled=await store.cancelStaffBatches(batchWorkspace,staff.dataKey).catch(error=>{
+              telemetry.record({level:'warn',action:'batch.disable_employee',message:'已停用员工，批次将在下一轮调度停止',
+                code:error instanceof AuditError ? error.code : 'postgres_unavailable'});
+              return [];
+            });
+            for (const run of cancelled) activeAudits.get(run)?.controller.abort();
+          }
+          return json(response,200,updated);
         }
       }
       const employeeId = /^\/api\/employees\/([a-z0-9_.-]+)$/.exec(path)?.[1];
@@ -675,8 +701,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           return json(response, 200, await releases.setPlugin(body.id, body.enabled));
         }
         if (action === '/validation-set' && request.method === 'POST') {
-          const { labels } = await requestBody(request, 4 * 1024 * 1024);
-          return json(response, 200, await releases.saveReferences(labels));
+          return json(response, 200, await releases.saveDataset(await requestBody(request, 64 * 1024 * 1024)));
         }
         if (action === '/compare' && request.method === 'POST') {
           const body = await requestBody(request, 2 * 1024 * 1024);
@@ -705,11 +730,15 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
         if ((action === '/check' || action === '/verify') && request.method === 'POST') {
           const body = await requestBody(request);
-          return json(response, 202, await releases.check(runtime, body.id, body.scope, action === '/verify'));
+          return json(response, 202, await releases.check(runtime, body.id, body.scope));
+        }
+        if ((action === '/cancel' || action === '/resume') && request.method === 'POST') {
+          const body = await requestBody(request);
+          return json(response, 202, action === '/cancel' ? await releases.cancel(body.id) : await releases.resume(runtime,body.id));
         }
         if (action === '/active' && request.method === 'PATCH') {
           const body = await requestBody(request);
-          const switched = await releases.switch(body.id, body.notify === true, { id: body.confirm_integrity, actor: user.username });
+          const switched = await releases.switch(body.id, body.notify === true);
           telemetry.record({ level: 'info', action: 'release.switch', message: '已切换线上规则版本' });
           return json(response, 200, switched);
         }
@@ -806,23 +835,23 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           response.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'content-disposition': 'attachment; filename="o2-predictions.jsonl"' });
           return response.end(jsonl(predictions));
         }
-        if (path === '/api/metrics') return json(response, 200, telemetry.metrics(address.searchParams.get('range') === '7d' ? 168 : 24));
+        if (path === '/api/metrics') return json(response, 200, await telemetry.metrics(address.searchParams.get('range') === '7d' ? 168 : 24));
         if (path === '/api/overview/queue') {
           const [feedback, versions, failed] = await Promise.all([store.pendingFeedbackCount(), releases?.paged({ page: 1, pageSize: 20 }, '', 'ready'), store.recentFailures()]);
           return json(response, 200, { feedback, ready: versions?.ready ?? 0, failed });
         }
         if (path === '/api/logs') {
           const paging = page();
-          return json(response, 200, paginate(telemetry.logs(address.searchParams.get('level') ?? undefined, query, paging ? Infinity : undefined,
+          return json(response, 200, paginate(await telemetry.logs(address.searchParams.get('level') ?? undefined, query, paging ? Infinity : undefined,
             address.searchParams.get('trace') || undefined), paging));
         }
         if (path === '/api/traces') {
           const paging = page();
-          if (!paging) return json(response, 200, telemetry.traces());
+          if (!paging) return json(response, 200, await telemetry.traces());
           const kind = address.searchParams.get('kind');
           const state = address.searchParams.get('state');
           const order = address.searchParams.get('order');
-          const rows = telemetry.traces(Infinity).filter(row => (!state || row.state === state) &&
+          const rows = (await telemetry.traces(Infinity)).filter(row => (!state || row.state === state) &&
             (!kind || row.action.startsWith(kind + '.')) && (!query || [row.trace_id, row.unit_id, row.action, row.message].some(value => value?.toLowerCase().includes(query.toLowerCase()))));
           if (order === 'oldest') rows.reverse();
           if (order === 'duration') rows.sort((a, b) => (b.duration_ms ?? -1) - (a.duration_ms ?? -1));
@@ -830,8 +859,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
         const traceKey = path.slice('/api/traces/'.length);
         if (path.startsWith('/api/traces/') && uuid.test(traceKey)) {
-          const events = telemetry.trace(traceKey);
-          return json(response, events.length ? 200 : 404, events.length ? events : { code: 'trace_missing', message: '这条链路可能已轮转，或从未记录。' });
+          const events = await telemetry.trace(traceKey);
+          return json(response, events.length ? 200 : 404, events.length ? events : { code: 'trace_missing', message: '找不到这条运行链路。' });
         }
         if (path === '/api/memory') {
           let rules = await projectRules(query);
@@ -969,12 +998,19 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
       }
       if (request.method === 'POST' && path === '/api/settings/test') {
-        const { service, values } = await requestBody(request);
+        const { service, values, recipient } = await requestBody(request);
+        if (service==='mail') {
+          const to=emailAddress(recipient);
+          const mail=options.authMailer ?? smtpMailer(settings.mailEnvironment(values));
+          if (!mail) return json(response,200,{ok:false,message:'请填写 SMTP 地址和发件邮箱。'});
+          try { await mail(to,'test',''); return json(response,200,{ok:true,message:'测试邮件已发送。'}); }
+          catch { return json(response,200,{ok:false,message:'无法发送测试邮件，请核对 SMTP 地址和凭据。'}); }
+        }
         if (service === 'database') {
           const pending = settings.databaseProbe(values);
           const { reachable: ok } = await (pending ? databaseStatus(undefined, pending) : store.status());
           return json(response, 200, { ok,
-            message: !ok ? '无法连接数据库，请检查地址和密码。' : pending ? '新连接可用，重启服务后生效。' : '数据库连接成功。' });
+            message: !ok ? '无法连接数据库，请检查地址和密码。' : pending ? '新连接可用。保存后将切换数据库。' : '数据库连接成功。' });
         }
         if (service !== 'model') throw new AuditError('bad_request', '请选择要测试的服务。');
         if (!runtime.model.key) return json(response, 200, { ok: false, message: '请先保存模型密钥。' });
@@ -991,10 +1027,38 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
       }
       if (request.method === 'PATCH' && path === '/api/settings') {
-        const updated = settings.save(liveConfig, await requestBody(request));
-        liveConfig = updated.live;
-        telemetry.record({ level: 'info', action: 'settings.save', message: '已保存 Agent 配置' });
-        return json(response, 200, updated.response);
+        if (savingConfiguration) throw new AuditError('settings_conflict','配置正在保存，请稍后重试。');
+        savingConfiguration=true;
+        let nextRuns:Awaited<ReturnType<PgRuns['prepareDatabase']>>|undefined;
+        let nextChat:Awaited<ReturnType<EmployeeChat['prepareDatabase']>>|undefined;
+        try {
+          const payload=await requestBody(request);
+          const database=settings.databaseCandidate(payload.values);
+          if (database) {
+            if (payload.revision!==settings.read(liveConfig).revision) throw new AuditError('settings_conflict','配置已更新，请刷新。');
+            const [runs,conversations]=await Promise.allSettled([store.prepareDatabase(database),chat.prepareDatabase(database)]);
+            if (runs.status==='fulfilled') nextRuns=runs.value;
+            if (conversations.status==='fulfilled') nextChat=conversations.value;
+            if (!nextRuns || !nextChat) throw new AuditError('postgres_unavailable','无法初始化新的数据库连接，当前连接仍可用。');
+            if (activeAudits.size || chat.busy || batchWorker || workflow.busy || releases?.busy)
+              throw new AuditError('check_busy','有审核任务正在运行，请结束任务后切换数据库。');
+          }
+          const updated=settings.save(liveConfig,payload);
+          if (database && nextRuns && nextChat) {
+            store.reconfigure(nextRuns);
+            chat.reconfigure(nextChat);
+            settings.markDatabaseActive(database);
+            nextRuns=undefined;
+            nextChat=undefined;
+          }
+          liveConfig=updated.live;
+          recovery.setMailer(options.authMailer ?? smtpMailer(settings.mailEnvironment()));
+          telemetry.record({level:'info',action:'settings.save',message:'服务配置已生效。'});
+          return json(response,200,settings.read(liveConfig));
+        } finally {
+          savingConfiguration=false;
+          await Promise.allSettled([nextRuns?.close(),nextChat?.close()]);
+        }
       }
       const draftId = path.slice('/api/drafts/'.length);
       const draftHistory = /^\/api\/drafts\/([a-f0-9-]+)\/history$/.exec(path)?.[1];
@@ -1168,7 +1232,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         account_disabled: 403, account_missing: 404, operator_protected: 403, invite_invalid: 403, refresh_reused: 401,
         mail_unconfigured: 503, mail_unavailable: 503, mail_code_invalid: 400, current_password_invalid: 400,
         artifact_version_missing: 404, candidate_missing: 404, report_missing: 404,
-        revision_conflict: 409, integrity_confirmation_required: 409, chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
+        revision_conflict: 409, chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
       json(response, codes[failure.code] ?? 422,
         { code: failure.code, message: failure.message, trace_id: operator ? traceId : undefined });
     }
@@ -1178,16 +1242,15 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Agent 监听失败');
   host = `${cfg.webHost}:${address.port}`;
-  auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`, options.captchaCode,
-    new RecoveryCodes(options.authMailer ?? smtpMailer(process.env), () => {
-      telemetry.record({ level: 'warn', action: 'auth.mail', message: '验证码邮件发送失败', code: 'mail_unavailable' });
-    }));
+  auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`, options.captchaCode,recovery);
+  await store.reconcileRuns().catch(() => telemetry.record({level:'warn',action:'postgres.reconcile',message:'暂时无法恢复审单记录',code:'postgres_unavailable'}));
   telemetry.record({ level: 'info', action: 'workbench.start', message: 'Agent 服务已启动' });
   workflow.kick();
   kickBatches();
   const batchTick = setInterval(kickBatches,5000).unref();
   const closed = once(server, 'close').then(async () => {
     await Promise.all([workflow.close(), releases?.close(), chat.close(), batchWorker]);
+    await telemetry.flush();
     await store.close();
   });
   const close = () => {

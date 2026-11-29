@@ -34,6 +34,11 @@ test('employee conversations preserve history, branches, private uploads, and en
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
     const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!Array.isArray(payload.messages)) {
+      response.writeHead(200,{'content-type':'application/json'});
+      response.end(JSON.stringify({output:{choices:[{message:{content:[{text:'可见商品材料'}]}}]}}));
+      return;
+    }
     calls.push(payload);
     const last = payload.messages.at(-1);
     const foundTool = last?.role === 'tool';

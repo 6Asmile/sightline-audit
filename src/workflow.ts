@@ -31,6 +31,7 @@ export class CompetitionWorkflow {
   private readonly telemetry: Telemetry;
   private readonly workspace: string;
   private worker?: Promise<void>;
+  get busy() {return Boolean(this.worker);}
   private wake = false;
   private stopping = false;
 
@@ -131,7 +132,7 @@ export class CompetitionWorkflow {
     const { vision, ocr, ocrTask } = runtime.model;
     const jobs = rules.map((rule) => {
       const previousInput = { rule, general, supplement, vision, ocr, ocrTask };
-      const { capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata);
+      const { capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, true);
       const versions = Object.fromEntries(dependencyOrder(capabilities).map(id => [id,capability_versions?.[id] ?? engine[id].version]));
       const input: BuildJob['input'] = { ...previousInput, executor: currentExecutor, capability_versions:versions };
       return { id: randomUUID(), rule_id: rule.rule_id, signature: sha256(JSON.stringify(input)), input,

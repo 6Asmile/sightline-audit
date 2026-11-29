@@ -10,7 +10,10 @@ import { config, projectDir } from '../src/config.ts';
 import { availablePlugins, runPlugin } from '../src/plugins.ts';
 import { atomicWrite, jsonl, official, packagePath, sha256, type Prediction, type Task } from '../src/protocol.ts';
 import { compileRulePlan, evaluateApplicability } from '../src/rule-plan.ts';
-import { literalFieldValues } from '../src/ocr-verification.ts';
+import { compileVerification } from '../src/verification.ts';
+import { evaluateObservation } from '../src/observations.ts';
+import { modelCost } from '../src/costs.ts';
+import { anchorTranscriptions, literalFieldValues } from '../src/ocr-verification.ts';
 
 test('A-INCR-02 rebuilds transitive date dependencies and preserves unrelated policy hashes', {skip:!process.env.AUDIT_PACKAGE_DIR}, async t => {
   const cfg = config();
@@ -41,6 +44,34 @@ test('A-INCR-02 rebuilds transitive date dependencies and preserves unrelated po
   assert.throws(() => loadArtifacts(second).resolve('DATES','1.0'),{code:'artifact_hash_mismatch'});
 });
 
+test('all 60 official rules compile to a typed check or source-backed observation strategy',{skip:!process.env.AUDIT_PACKAGE_DIR}, () => {
+  const cfg=config();
+  const rules=official<{rule_id:string;rule_text:string}[]>(cfg,'rows',[packagePath(cfg,'01_规则包','进阶规则60条.jsonl')]);
+  assert.equal(new Set(rules.map(rule=>rule.rule_id)).size,60);
+  for(const rule of rules) {
+    const {plan}=compileRulePlan(rule.rule_text,[],true);
+    assert.ok(plan.strategy || plan.observation || compileVerification(rule.rule_text,true,true),rule.rule_id);
+    assert.ok(plan.source_quotes.every(quote=>rule.rule_text.includes(quote)),rule.rule_id);
+    if(plan.observation) assert.ok(rule.rule_text.includes(plan.observation.source_quote),rule.rule_id);
+  }
+});
+
+test('triangular marks reject a clearly missing dot even when another observation is unknown', () => {
+  const {plan}=compileRulePlan('“三角点标”由闭合三角形边框与框内一个实心点组成。',[],true);
+  const file={material_id:'photo',page_index:1,media_type:'image/png',relative_path:'a.png',role:'package_photos'} as const;
+  const task:Task={audit_unit_id:'a',sample_id:'s',rule_id:'T',rule_version:'1.0',review_date:'2026-11-29',metadata:{},materials:[file]};
+  const observations=[{field:'outline',value:true,fact:'三条边首尾闭合。'},
+    {field:'internalDots',value:0,fact:'清楚可见的三角形内部为空白。'}, {field:'allDots',value:null,fact:'图形组外部被裁切。'}]
+    .map(row=>({...row,evidence:[{image_index:1,fact:row.fact}]}));
+  assert.equal(evaluateObservation(plan.observation!,{observations},task)?.label,'reject');
+});
+
+test('usage applies only the requested versioned rate', () => {
+  const rates=JSON.stringify({version:'fixture-1',models:{vision:{input_per_million:3,output_per_million:6}}});
+  assert.deepEqual(modelCost('vision',{input:1000,output:500},rates),{version:'fixture-1',units:.006});
+  assert.equal(modelCost('other',{input:1000,output:500},rates),undefined);
+});
+
 test('explicit applicability is evaluated before visual judgment and accepts unknown as a separate state', () => {
   const power = compileRulePlan('仅当 category 为“桌面灯”且 power_mode 为“可充电”时，包装须包含“充电前阅读说明”。').plan;
   const task: Task = {audit_unit_id:'power-test',sample_id:'test',rule_id:'R055',rule_version:'3.0',
@@ -65,6 +96,15 @@ test('OCR fields resolve adjacent table cells and reject unrelated decoration', 
   assert.deepEqual(literalFieldValues(rows,'主型号',/^EDU-\d{3}$/)[0].line.bbox,[.1,.1,.4,.15]);
   const inline = [{...page,text:'主型号：edu 753 兼容型号：EDU-268',bbox:[.1,.1,.7,.15]}];
   assert.equal(literalFieldValues(inline,'主型号',/^[A-Za-z][A-Za-z0-9 -]+$/,8)[0].value,'edu 753');
+});
+
+test('same-page OCR anchors a quoted field independently from a cross-source conclusion', () => {
+  const source = {material_id:'document',page_index:1};
+  const fact = { ...source, fact:'证明文件含「覆盖型号：A-107」，与申报型号一致；但包装字段无法确认。' };
+  const printed = {...source,text:'覆盖型号：A-107',bbox:[.1,.2,.4,.25]};
+  assert.deepEqual(anchorTranscriptions([fact],[printed]),[{...source,fact:'覆盖型号：A-107',bbox:printed.bbox}]);
+  assert.deepEqual(anchorTranscriptions([fact],[{...printed,page_index:2}]),[fact]);
+  assert.deepEqual(anchorTranscriptions([fact],[{...printed,text:'覆盖型号：A-108'}]),[fact]);
 });
 
 test('L-FUNC-01–09 quality vectors and L-FUNC-16 comparison use the published denominator', {skip:!process.env.AUDIT_PACKAGE_DIR}, async t => {
@@ -155,7 +195,7 @@ test('L-STRUCT dynamic plugins, original file hashes, process crashes, timeout a
   const expected = 'sha256:' + sha256(await readFile(files[0]));
   const registry = join(root,'registry');
   await mkdir(registry);
-  const report = "({plugin_id:context.manifest.plugin_id,plugin_version:context.manifest.plugin_version,input_schema_version:'1.3.1',metrics:{copiesReadOnly:locked,noLabels:references.length===0&&!context.files.references},diagnostics:[],errors:[]})";
+  const report = "({plugin_id:context.manifest.plugin_id,plugin_version:context.manifest.plugin_version,input_schema_version:'1.3.1',metrics:{copiesReadOnly:locked,noLabels:references.length===0&&!context.files.references,narrowContext:!context.cfg&&!context.modelRuntime},diagnostics:[],errors:[]})";
   const entries = {
     healthy: "import {writeFile} from 'node:fs/promises'; export async function evaluate(inputs,outputs,references,context){let locked=false;try{await writeFile(context.files.outputs,'temporary mutation')}catch{locked=true}return "+report+"}",
     crash: 'export function evaluate(){process.exit(23)}',
@@ -186,7 +226,7 @@ test('L-STRUCT dynamic plugins, original file hashes, process crashes, timeout a
   assert.equal(healthy.plugin_version,'2.3.4');
   assert.equal(healthy.input_schema_version,'1.3.1');
   if (healthy.errors.length) assert.deepEqual(healthy.errors,[{code:'plugin_input_changed'}]);
-  else assert.deepEqual(healthy.metrics,{copiesReadOnly:true,noLabels:true});
+  else assert.deepEqual(healthy.metrics,{copiesReadOnly:true,noLabels:true,narrowContext:true});
   for (const file of files) assert.equal('sha256:'+sha256(await readFile(file)),expected);
   assert.ok(availablePlugins().some(plugin=>plugin.id==='quality'));
 });

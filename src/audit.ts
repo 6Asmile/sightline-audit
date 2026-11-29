@@ -8,11 +8,13 @@ import { b001Applicability, b001Instructions } from './b001-sop.ts';
 import { recognizeImage } from './models.ts';
 import { runAgent, type RunEvent } from './runtime.ts';
 import { checkEvidence, checkSchema, readContained, type Material, type Prediction, type Task, type Verdict } from './protocol.ts';
+import { modelCost } from './costs.ts';
+import { evaluateObservation, observationPrompt } from './observations.ts';
 import { evaluateApplicability } from './rule-plan.ts';
 import { reviewChecks, type ReviewCheck } from './review-checks.ts';
 import { restoreSources, verifyReadings, verificationPrompt, type Verification } from './verification.ts';
 import { nativeBox, textLines } from './annotation-box.ts';
-import { b001OtherFieldsMatch, certificateCoversDeclaredModel, checkCarrierReadings, checkSupplementIdentity, extractLiteralFields, literalFieldValues, sourceText } from './ocr-verification.ts';
+import { anchorTranscriptions, b001OtherFieldsMatch, certificateCoversDeclaredModel, checkCarrierReadings, checkSupplementIdentity, extractLiteralFields, literalFieldValues, sourceText } from './ocr-verification.ts';
 import { carrierObservation, labelEdgeObservation, labelObservation, modelFieldObservation, observePackaging, occludedModelInstructions, occludedModelVerdict,
   packagingObservation, reviewB001, reviewLabel, reviewOtherB001Checks } from './visual-review.ts';
 
@@ -47,11 +49,11 @@ export function renderMaterial(bytes: Buffer, mediaType: string, pageIndex = 1):
   return { type: 'image', mimeType: mediaType, data: bytes.toString('base64') };
 }
 
-function checkApplicability(task: Task, conditions = b001Applicability): Verdict | undefined {
-  if (task.rule_id !== 'B001') return;
+function checkApplicability(task: Task, conditions?:typeof b001Applicability): Verdict | undefined {
+  if (!conditions && task.rule_id!=='B001') return;
   const missing: string[] = [];
   const mismatch: string[] = [];
-  for (const [name, expected] of Object.entries(conditions)) {
+  for (const [name, expected] of Object.entries(conditions ?? b001Applicability)) {
     const value = task.metadata[name];
     if (typeof value !== 'string' || !value.trim()) missing.push(name);
     else if (value.normalize('NFKC').trim() !== expected) mismatch.push(name);
@@ -95,8 +97,12 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
   let sessionId: string | undefined;
   let policyChecks: ReviewCheck[] | undefined;
   let verification: Verification['kind'] | undefined;
-  const base = () => ({ audit_unit_id: task.audit_unit_id, rule_id: task.rule_id, rule_version: task.rule_version,
-    trace_id: traceId, artifact_version: artifactVersion, latency_ms: performance.now() - started, cost_units: null });
+  const base = () => {
+    const calls=events.filter(event=>event.type==='model_end' || event.type==='tool_end' && event.tool==='ocr_material' && event.usage);
+    const costs=calls.map(event=>modelCost(event.model_id,event.usage));
+    return {audit_unit_id:task.audit_unit_id,rule_id:task.rule_id,rule_version:task.rule_version,trace_id:traceId,artifact_version:artifactVersion,
+      latency_ms:performance.now()-started,cost_units:costs.length && costs.every(Boolean) ? costs.reduce((sum,item)=>sum+item!.units,0) : null};
+  };
 
   let prediction: Prediction;
   try {
@@ -114,10 +120,19 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       const modelCfg = { ...cfg, model: { ...cfg.model, ...policy.models } };
       const cached = tracking?.ocr ?? new Map<number, ReturnType<typeof recognizeImage>>();
       const runOcr = (index: number, toolSignal?: AbortSignal) => {
-        if (!cached.has(index)) cached.set(index, recognizeImage(modelCfg, images[index], toolSignal).catch((error) => {
+        if (!cached.has(index)) {
+          const recognized=recognizeImage(modelCfg,images[index],toolSignal).catch(error=>{
+            if (policy.executor==='pi-visual-15' && error instanceof AuditError && error.code==='ocr_transport_error' && !toolSignal?.aborted && !signal?.aborted) {
+              report({type:'tool_start',time:new Date().toISOString(),tool:'ocr_material',code:'retry_transport'});
+              return recognizeImage(modelCfg,images[index],toolSignal);
+            }
+            throw error;
+          });
+          cached.set(index,recognized.catch((error) => {
           cached.delete(index);
-          throw error instanceof AuditError ? error : new AuditError('ocr_failed', 'OCR 执行失败');
-        }));
+            throw error instanceof AuditError ? error : new AuditError('ocr_failed', 'OCR 执行失败');
+          }));
+        }
         return cached.get(index)!;
       };
       let ocrFailure: AuditError | undefined;
@@ -128,8 +143,9 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           const imageIndex = (params as { image_index: number }).image_index - 1;
           if (!images[imageIndex]) throw new Error('材料序号超出范围');
           try {
+            const reused=cached.has(imageIndex);
             const result = await runOcr(imageIndex, toolSignal);
-            return { content: [{ type: 'text' as const, text: JSON.stringify(result.content) }], details: { model: result.model, usage: result.usage } };
+            return { content: [{ type: 'text' as const, text: JSON.stringify(result.content) }], details: { model: result.model, usage: reused ? undefined : result.usage } };
           } catch (error) {
             ocrFailure ??= error instanceof AuditError ? error : new AuditError('ocr_failed', 'OCR 执行失败');
             throw ocrFailure;
@@ -140,10 +156,16 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       const materials = task.materials.map(({ relative_path: _, ...ref }, index) => ({ ...ref, image_index: index + 1 }));
       const run = async (system: string, prompt: string, observationImages?: ImageContent[]) => {
         try {
-          return await runAgent(modelCfg, {
-            role: 'vision', images: observationImages ?? images, tools: observationImages ? [] : tools,
-            signal, onEvent: report, system, prompt,
+          const request = () => runAgent(modelCfg, {
+            role:'vision',images:observationImages ?? images,tools:observationImages ? [] : tools,
+            signal,onEvent:report,system,prompt,
           });
+          try {return await request();}
+          catch(error) {
+            if (policy.executor!=='pi-visual-15' || ocrFailure || signal?.aborted ||
+                !(error instanceof AuditError) || error.code!=='model_failed') throw error;
+            return await request();
+          }
         } finally {
           // Pi can pass a tool error back to the model and continue the turn.
           if (ocrFailure) throw ocrFailure;
@@ -164,10 +186,13 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       const modern = literalOcr || policy.executor === 'pi-visual-3';
       const refined = policy.executor !== 'pi-visual-1';
       const preReadOcr = async (index: number) => {
+        const existing=cached.get(index);
+        if (existing) return existing;
+        const ocrStarted=performance.now();
         report({ type: 'tool_start', time: new Date().toISOString(), tool: 'ocr_material' });
         try {
           const result = await runOcr(index, signal);
-          report({ type: 'tool_end', time: new Date().toISOString(), tool: 'ocr_material', ok: true, usage: result.usage });
+          report({ type: 'tool_end', time: new Date().toISOString(), tool: 'ocr_material', ok: true, usage: result.usage,model_id:result.model,duration_ms:performance.now()-ocrStarted });
           return result;
         } catch (error) {
           report({ type: 'tool_end', time: new Date().toISOString(), tool: 'ocr_material', ok: false,
@@ -184,8 +209,8 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           return sourceText(images[index], result.value.content, task, index);
         });
       };
-      const supplemental = policy.rule.rule_text.includes('同一字段无遮挡的补充视图');
-      const sameLabel = policy.rule.rule_text.includes('同一张具有可辨认边界的标签');
+      const supplemental = plan?.strategy === 'supplement_identity' || policy.rule.rule_text.includes('同一字段无遮挡的补充视图');
+      const sameLabel = plan?.strategy === 'label_boundaries' || policy.rule.rule_text.includes('同一张具有可辨认边界的标签');
       const packageIndexes = task.materials.flatMap((material, index) => material.role === 'package_photos' ? [index] : []);
       const singlePackage = packageIndexes.length === 1 ? packageIndexes[0] : undefined;
       const inspect = async (question: string, selected: ImageContent[]) => {
@@ -262,7 +287,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         if (observation) verdict = reviewLabel(observation, task.materials[singlePackage], policy.rule.rule_text);
       }
       const useOcrHints = policy.models.ocrTask === 'advanced_recognition'
-        && ((preRead && (policy.sop || supplemental || sameLabel)) || (focused && supplemental));
+        && ((preRead && (policy.sop || supplemental || sameLabel)) || (focused && supplemental) || (executorVersion >= 15 && policy.sop));
       const ocrHints = useOcrHints ? await readPages() : [];
       const contextualReadings = ocrHints.length ? `逐页 OCR 原文（作为资料斟酌）：${JSON.stringify(materials.map((material) => ({
         image_index: material.image_index,
@@ -297,7 +322,8 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       );
       const prompt = [policy.general, policy.supplement, `指定规则 ${task.rule_id}@${task.rule_version}`, policy.rule.rule_text,
         plan?.metadata_fields.length ? '根据原文核对这些上下文字段：' + plan.metadata_fields.join('、') + '。是否适用按原文字义判断。' : '',
-        ...(plan?.clarifications.map(({quote,action}) => (action === 'verify' ? '用材料逐项核对原文：' : '说明这一原文条件具体缺少什么：') + quote) ?? []),
+        ...(plan?.clarifications.filter(item=>item.action!=='extract').map(({quote,action}) =>
+          (action === 'verify' ? '用材料逐项核对原文：' : '说明这一原文条件具体缺少什么：') + quote) ?? []),
           ...(policyChecks ?? []).map((check) => reviewChecks[check].instruction),
           ...(refined ? policy.guidance ?? [] : []),
           ...(policy.sop ? b001Instructions(policy.sop) : []),
@@ -306,14 +332,15 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           ...visualHints,
           `按附件顺序对应 image_index。只输出 JSON 对象，字段为 label、applicability、reason_code、reason、evidence${confirmOcclusion && supplemental ? '、occluded_image_index' : ''}。`,
           'evidence 数组元素包含 material_id、page_index 和 fact，可包含按源图宽高归一化的 bbox。没有可靠定位时可省略 bbox。',
+          executorVersion >= 15 ? '每条 fact 只写指定源页的一项可见事实。比较、申报值或推断放在 reason。两页比较分别引两页。字段证据抄录可见字段名和完整值，每个字段独立写一条。' : '',
           modern ? '能在原图定位时，优先用 bbox_2d 给出目标区域的整数 [左,上,右,下]，宽高各以 1000 为标度。只框支撑事实的区域。非视觉推断、无法可靠定位或需要整页时省略。' : '',
           '适用性取 applicable、not_applicable、unknown。不适用输出 pass 及 rule_not_applicable。适用性未知输出 ambiguous。',
           refined ? '先完成判断再写 JSON。reason 用一到两句说明决定性依据，最多 150 字，不重复演算或自我纠结。图片字段存在但看不清与确认字段缺失分开。' : '',
-          task.rule_id === 'B001' ? '本审核单元已确认适用。' : '',
+          policy.sop ? '本审核单元已确认适用。' : '',
         ].filter(Boolean).join('\n\n');
       const scenario = task.metadata.scenario as { is_practice_box?: boolean } | undefined;
       const carrier = modern && (executorVersion >= 14 || policyChecks?.includes('threshold_gap')) && scenario?.is_practice_box === true &&
-        policy.rule.rule_text.includes('其他练习盒须把型号放在外包装');
+        (plan?.strategy === 'threshold_carrier' || policy.rule.rule_text.includes('其他练习盒须把型号放在外包装'));
       const check: Verification | undefined = carrier ? { kind: 'threshold_carrier' } : refined ? policy.verification : undefined;
       if (check && images.length) {
         const lines: ReturnType<typeof sourceText> = [];
@@ -373,6 +400,15 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         }
         if (verdict) verification = check.kind;
       }
+      if (!verdict && plan?.observation && images.length) {
+        const priority = new Set(plan.clarifications.flatMap(item=>item.action==='extract'?item.fields:[]));
+        const observedPlan = {...plan.observation,fields:[...plan.observation.fields].sort((a,b)=>Number(priority.has(b.name))-Number(priority.has(a.name)))};
+        const result = await run(auditSystem,[policy.rule.rule_text,taskData,observationPrompt(observedPlan)].join('\n\n'),images);
+        modelId = result.modelId;
+        sessionId = result.sessionId;
+        try { verdict = evaluateObservation(plan.observation, parseModelJson(result.text), task); }
+        catch (error) { if (!(error instanceof AuditError) || error.code !== 'model_json_invalid') throw error; }
+      }
       if (!verdict) {
         const system = precise && packaging?.model === 'occluded' ? auditSystem + '\n' + occludedModelInstructions : auditSystem;
         let result = await run(system, prompt);
@@ -412,7 +448,9 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           }
         }
       }
-      if (task.rule_id === 'B001' && verdict.applicability !== 'applicable') {
+      if (executorVersion >= 15 && ocrHints.length && verdict.evidence?.length)
+        verdict.evidence = anchorTranscriptions(verdict.evidence,ocrHints);
+      if (policy.sop && verdict.applicability !== 'applicable') {
         throw new AuditError('applicability_mismatch', 'B001 的模型适用性与申报字段核验不一致');
       }
     }

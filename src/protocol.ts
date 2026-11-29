@@ -23,16 +23,16 @@ export type Evidence = { material_id: string; page_index: number; fact: string; 
 export type Verdict = { label: Label; applicability: Applicability; reason_code: string; reason: string; evidence: Evidence[] };
 export type Prediction = Omit<Verdict, 'label' | 'applicability'> & {
   audit_unit_id: string; rule_id: string; rule_version: string; trace_id: string; artifact_version: string;
-  latency_ms: number; cost_units: null; execution_status: 'completed' | 'error';
+  latency_ms: number; cost_units: number | null; execution_status: 'completed' | 'error';
   label: Label | null; applicability: Applicability | null; error_code?: string;
 };
 
-export function packagePath(cfg: Config, ...parts: string[]) {
+export function packagePath(cfg: Pick<Config, 'pack'>, ...parts: string[]) {
   if (!cfg.pack) throw new AuditError('package_missing', '请配置 AUDIT_PACKAGE_DIR');
   return join(cfg.pack, ...parts);
 }
 
-export function official<T>(cfg: Config, command: string, args: string[], timeout = cfg.pluginTimeout): T {
+export function official<T>(cfg: Pick<Config, 'pack' | 'pluginTimeout'>, command: string, args: string[], timeout = cfg.pluginTimeout): T {
   const validator = packagePath(cfg, '02_协议与评分', '校验工具');
   const python = process.platform === 'win32' ? 'python' : 'python3';
   const result = spawnSync(python, ['-I', '-B', join(projectDir, 'scripts', 'protocol.py'), validator, command, ...args], {
