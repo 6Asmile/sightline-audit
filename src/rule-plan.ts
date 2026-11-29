@@ -40,9 +40,9 @@ const observationCapabilities = {
   covered:['visual_matrix'],conditionalShape:['visual_matrix'],
 } as const satisfies Record<ObservationPlan['test']['operator'],readonly Capability[]>;
 
-function boundCapabilities(text:string, observation:ObservationPlan|undefined, strategy:RulePlan['strategy']) {
+function boundCapabilities(text:string, observation:ObservationPlan|undefined, strategy:RulePlan['strategy'], parameterized:boolean) {
   const capabilities=new Set<Capability>(['applicability','text_exact']);
-  const check=compileVerification(text,true,true);
+  const check=compileVerification(text,true,true,parameterized);
   const add=(ids:readonly Capability[])=>ids.forEach(id=>capabilities.add(id));
   if (check) add(check.kind==='exact' ? exactCapabilities[check.program] : verificationCapabilities[check.kind]);
   if (observation) {
@@ -95,7 +95,7 @@ const contextual: [RegExp, string[]][] = [
   [/练习盒/, ['scenario.is_practice_box', 'scenario.declared_color_version']],
 ];
 
-export function compileRulePlan(text: string, required: string[] = [], programs = false, dependencyMode: DependencyMode = programs?'bound':'legacy'): { plan: RulePlan; capabilities: Capability[] } {
+export function compileRulePlan(text: string, required: string[] = [], programs = false, dependencyMode: DependencyMode = programs?'bound':'legacy', parameterized = false): { plan: RulePlan; capabilities: Capability[] } {
   const clauses = text.match(/[^。；\n]+[。；]?/gu)?.map(clause => clause.trim()).filter(Boolean) ?? [text];
   const additional = programs ? [
     {phrase:'标为双语版的包装', conditions:[{field:'language_mode',operator:'equals' as const,expected:'双语'}]},
@@ -106,6 +106,14 @@ export function compileRulePlan(text: string, required: string[] = [], programs 
   ] : [];
   const applicability = [...applicable,...additional].flatMap(({phrase,conditions}) => text.includes(phrase)
     ? conditions.map(condition => ({...condition, quote:phrase})) : []);
+  if (parameterized) {
+    const statement=/仅当\s*([a-z][a-z_.]*\s*为[“「"][^”」"]+[”」"](?:\s*且\s*[a-z][a-z_.]*\s*为[“「"][^”」"]+[”」"])+)\s*时/iu.exec(text);
+    if (statement && !applicability.some(item=>item.quote===statement[0])) {
+      for (const [,field,expected] of statement[1].matchAll(/([a-z][a-z_.]*)\s*为[“「"]([^”」"]+)[”」"]/giu)) {
+        applicability.push({field,expected,operator:'equals',quote:statement[0]});
+      }
+    }
+  }
   let capabilities: Capability[] = ['applicability', 'text_exact'];
   const specialized: [Capability, RegExp][] = [
     ['model_norm', /型号|model/], ['date_calendar', /日期|有效期|撤回日|自然日|截止日/],
@@ -114,7 +122,7 @@ export function compileRulePlan(text: string, required: string[] = [], programs 
     ['carrier_threshold', /未定义“较小”/],
   ];
   if (dependencyMode!=='bound') for (const [id, pattern] of specialized) if (pattern.test(text)) capabilities.push(id);
-  const observation = programs ? compileObservation(text) : undefined;
+  const observation = programs ? compileObservation(text,parameterized) : undefined;
   if (dependencyMode==='v16') {
     const check = compileVerification(text, true, true);
     const add = (...ids: Capability[]) => { for (const id of ids) if (!capabilities.includes(id)) capabilities.push(id); };
@@ -132,7 +140,7 @@ export function compileRulePlan(text: string, required: string[] = [], programs 
   const strategy = !programs ? undefined : text.includes('同一字段无遮挡的补充视图') ? 'supplement_identity' as const
     : text.includes('同一张具有可辨认边界的标签') ? 'label_boundaries' as const
     : text.includes('本规则及任务附件未定义“较小”') ? 'threshold_carrier' as const : undefined;
-  if (dependencyMode==='bound') capabilities=boundCapabilities(text,observation,strategy);
+  if (dependencyMode==='bound') capabilities=boundCapabilities(text,observation,strategy,parameterized);
   return {
     capabilities,
     plan: {

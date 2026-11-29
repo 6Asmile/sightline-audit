@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { AuditError, type Config } from './config.ts';
 import { compileB001, type B001Sop } from './b001-sop.ts';
 import { atomicWrite, official, readContained, sha256 } from './protocol.ts';
@@ -10,10 +10,10 @@ import { compileVerification, reviewGuidance, type Verification } from './verifi
 
 export const ruleIdentifier = /^[A-Z][A-Z0-9-]{0,31}$/;
 export type Rule = { rule_id: string; version: string; title: string; rule_text: string; required_metadata?: string[]; material_role_candidates?: unknown };
-export const currentExecutor = 'pi-visual-17' as const;
-const dependencyMode = (executor:unknown):DependencyMode => executor===currentExecutor?'bound':executor==='pi-visual-16'?'v16':'legacy';
-const hasObservationPlan = (executor: unknown) => executor === 'pi-visual-15' || executor === 'pi-visual-16' || executor === currentExecutor;
-const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', 'pi-visual-13', 'pi-visual-14', 'pi-visual-15', 'pi-visual-16', currentExecutor] as const;
+export const currentExecutor = 'pi-visual-18' as const;
+const dependencyMode = (executor:unknown):DependencyMode => executor===currentExecutor || executor==='pi-visual-17'?'bound':executor==='pi-visual-16'?'v16':'legacy';
+const hasObservationPlan = (executor: unknown) => executor === 'pi-visual-15' || executor === 'pi-visual-16' || executor === 'pi-visual-17' || executor === currentExecutor;
+const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', 'pi-visual-13', 'pi-visual-14', 'pi-visual-15', 'pi-visual-16', 'pi-visual-17', currentExecutor] as const;
 const hasPolicyPlan = (executor: unknown) => executor === 'pi-visual-14' || hasObservationPlan(executor);
 export type BuildExecutor = typeof buildExecutors[number];
 export type RulePolicy = {
@@ -59,7 +59,7 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
   const structured = executor !== 'pi-visual-4';
   const root = resolve(output);
   await mkdir(dirname(root), { recursive: true });
-  const staging = await mkdtemp(`${root}.build-`);
+  const staging = await mkdtemp(toNamespacedPath(`${root}.build-`));
   const entries: Entry[] = [];
   const seen = new Set<string>();
   const previous = options.previous ? loadArtifacts(options.previous) : undefined;
@@ -93,12 +93,12 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
         supplement: typeof settings.supplement === 'string' ? settings.supplement : '',
         models: { vision: settings.model || cfg.model.vision, ocr: cfg.model.ocr, ocrTask: cfg.model.ocrTask },
         executor,
-        verification: compileVerification(rule.rule_text, true, hasPolicyPlan(executor)),
+        verification: compileVerification(rule.rule_text, true, hasPolicyPlan(executor),executor===currentExecutor),
         guidance: reviewGuidance(rule.rule_text, structured),
         sop: structured && (hasObservationPlan(executor) || rule.rule_id==='B001') ? compileB001(rule.version,rule.rule_text) : undefined,
       };
       if (hasPolicyPlan(executor)) {
-        const { plan, capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, hasObservationPlan(executor), dependencyMode(executor));
+        const { plan, capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, hasObservationPlan(executor), dependencyMode(executor),executor===currentExecutor);
         policy.plan = await writeAsset(manifestFile('sop', rule.rule_id + '-' + rule.version, plan));
         policy.atomic_capabilities = capabilities;
         const dependencyFiles = new Map<Capability, Dependency>();
@@ -200,7 +200,7 @@ export function loadArtifacts(root: string, allowEmpty = false) {
       const structured = buildExecutors.some((executor) => executor === policy.executor && executor !== 'pi-visual-4');
       if (!['pi-visual-1', 'pi-visual-2', 'pi-visual-3', ...buildExecutors].includes(policy.executor) || policy.rule.rule_id !== ruleId || policy.rule.version !== version
         || sha256(policy.rule.rule_text) !== policy.ruleSourceSha) throw new AuditError('artifact_policy_mismatch', '规则内容与所选版本不一致，请重新构建。');
-      if (policy.executor !== 'pi-visual-1' && (JSON.stringify(policy.verification) !== JSON.stringify(compileVerification(policy.rule.rule_text, policy.executor !== 'pi-visual-2', hasPolicyPlan(policy.executor)))
+      if (policy.executor !== 'pi-visual-1' && (JSON.stringify(policy.verification) !== JSON.stringify(compileVerification(policy.rule.rule_text, policy.executor !== 'pi-visual-2', hasPolicyPlan(policy.executor),policy.executor===currentExecutor))
         || JSON.stringify(policy.guidance) !== JSON.stringify(reviewGuidance(policy.rule.rule_text, structured)))) {
         throw new AuditError('artifact_policy_mismatch', '核验要点与规则正文不一致，请重新解析规则。');
       }
@@ -214,7 +214,7 @@ export function loadArtifacts(root: string, allowEmpty = false) {
       if (hasPolicyPlan(policy.executor)) {
         if (!policy.plan || !policy.dependencies?.length || !policy.atomic_capabilities?.length)
           throw new AuditError('artifact_policy_mismatch', '规则缺少执行计划或共享依赖。');
-        const expected = compileRulePlan(policy.rule.rule_text, policy.rule.required_metadata, hasObservationPlan(policy.executor), dependencyMode(policy.executor));
+        const expected = compileRulePlan(policy.rule.rule_text, policy.rule.required_metadata, hasObservationPlan(policy.executor), dependencyMode(policy.executor),policy.executor===currentExecutor);
         const stored = JSON.parse(dependencyBytes(root, policy.plan));
         if (JSON.stringify(stored) !== JSON.stringify(expected.plan) ||
             JSON.stringify(policy.atomic_capabilities) !== JSON.stringify(expected.capabilities))

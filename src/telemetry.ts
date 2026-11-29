@@ -19,6 +19,7 @@ type EventFields = {
   model_id?: string;
   cost_units?: number;
   cost_rate_version?: string;
+  cost_currency?:string;
   state?: 'completed' | 'error' | 'cancelled' | 'interrupted';
   entrypoint?: string;
 };
@@ -57,7 +58,7 @@ export class Telemetry {
     const cost=modelCost(event.model_id,event.usage,this.rates());
     this.record({level:event.ok===false || event.type==='failure'?'error':'info',action,
       message:event.tool ?? scope,trace_id,unit_id,model_id:event.model_id,code:event.code,duration_ms:event.duration_ms,
-      input_tokens:event.usage?.input,output_tokens:event.usage?.output,...(cost && {cost_units:cost.units,cost_rate_version:cost.version})});
+      input_tokens:event.usage?.input,output_tokens:event.usage?.output,...(cost && {cost_units:cost.units,cost_rate_version:cost.version,cost_currency:cost.currency})});
   }
 
   record(event: EventFields) {
@@ -104,7 +105,8 @@ export class Telemetry {
       const start = group[0];
       const finish = group.findLast((event) => event.state);
       return { trace_id: start.trace_id, unit_id: start.unit_id, action: start.action, time: start.time, message: start.message,
-        duration_ms: finish?.duration_ms, state: finish?.state ?? 'running', count: group.length,
+        duration_ms: finish?.duration_ms, state: finish?.state ??
+          (group.some(event=>/\.(?:start|queued|running)$/.test(event.action))?'running':start.level==='error'?'error':'completed'), count: group.length,
         entrypoint: start.entrypoint ?? start.action.split('.')[0], usage:this.usage(group) };
     });
   }
@@ -119,7 +121,8 @@ export class Telemetry {
     };
     const costs=Object.fromEntries([...Map.groupBy(calls.filter(row=>row.cost_rate_version && row.cost_units!==undefined),row=>row.cost_rate_version!).entries()]
       .map(([version,events])=>[version,events.reduce((total,row)=>total+row.cost_units!,0)]));
-    return { input:sum('input_tokens'), output:sum('output_tokens'), costs,
+    const currencies=Object.fromEntries(calls.flatMap(row=>row.cost_rate_version && row.cost_currency ? [[row.cost_rate_version,row.cost_currency]]:[]));
+    return { input:sum('input_tokens'), output:sum('output_tokens'), costs,currencies,
       model_calls:calls.filter(row=>row.action==='model.end').length, ocr_calls:calls.filter(row=>row.action==='ocr.end').length };
   }
 

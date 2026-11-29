@@ -370,10 +370,9 @@ export class Releases {
         items: [{ packet_id: randomUUID(), audit_unit_id: task.audit_unit_id,
           teacher_proposal: '请替换为实际遇到的误判和正确判法。', teacher_source: '请填写提出人' }] };
     }
-    const unit = this.units.find(([task]) => this.initial.entries.some(entry => ruleKey(task) === ruleKey(entry)))?.[0];
-    if (!unit) {
-      throw new AuditError('public_coverage_missing', '找不到纠偏示例对应的规则。');
-    }
+    const {units}=await this.dataset();
+    const unit=units.find(([task])=>this.initial.entries.some(entry=>ruleKey(task)===ruleKey(entry)))?.[0];
+    if (!unit) throw new AuditError('task_missing','请添加一件匹配基线规则的验证商品。');
     const { state } = await this.state();
     return { schema_version: '1.3.1', feedback_id: '规则修订', base_artifact_sha256: state.baseline,
       items: [{ packet_id: randomUUID(), audit_unit_id: unit.audit_unit_id,
@@ -795,8 +794,7 @@ export class Releases {
       if (sha256(raw) !== verification.report_sha256) throw new AuditError('report_digest_changed', '检查结果已更新，请重新测试。');
       const report = JSON.parse(raw);
       const verified = verification.mode === 'trial' ? report.version_id === next.id &&
-        (report.source === 'rule_validation' && report.errors === 0 ||
-         report.source === 'rule_integrity' && current.state.switches.some(event=>event.to===next.id))
+        report.source === 'rule_validation' && report.errors === 0
         : report.comparison?.gate?.promotion_eligible === true;
       if (!verified || report.baseline !== next.parent || report.candidate !== next.digest ||
         this.digest(this.candidate(next.id)) !== next.digest) throw new AuditError('release_digest_changed', '规则版本已更新，请重新测试。');

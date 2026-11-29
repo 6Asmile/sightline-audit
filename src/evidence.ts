@@ -4,6 +4,7 @@ import { mapConcurrent, parseModelJson, readImage } from './audit.ts';
 import { official, type Evidence, type Material, type Prediction, type Task } from './protocol.ts';
 import { pluginVersions } from './plugins.ts';
 import { runAgent } from './runtime.ts';
+import { retryModel, retriableModelError } from './model-retry.ts';
 import { recognizeImage } from './models.ts';
 import { textLines } from './annotation-box.ts';
 
@@ -17,8 +18,7 @@ function judgment(value: unknown): Judgment {
     throw new AuditError('evidence_response_invalid', '证据插件输出无效');
   }
   const reason = check.reason.trim();
-  const explicit = [...reason.matchAll(/(?:\bgrounded\s*[:=]|应为|改为)\s*(true|false)\b/gi)].at(-1)?.[1]?.toLowerCase();
-  if (explicit !== undefined && (explicit === 'true') !== check.grounded || reason.length > 450)
+  if (reason.length > 450 || /\b(?:true|false|grounded|supported|unsupported)\b/iu.test(reason))
     throw new AuditError('evidence_response_invalid', '证据复核的结论与理由不一致或理由过长。');
   return { grounded: check.grounded, reason };
 }
@@ -66,11 +66,11 @@ export async function evaluateEvidence(cfg: NonNullable<import('./plugins.ts').P
       page_index: material.page_index, evidence_index: index, fact: evidence.fact, bbox: evidence.bbox }));
     const literalFields=/(主型号|兼容型号|覆盖型号|型号|材料编号|签发日期?|有效起始日期?|有效截止日期?)\s*(?:[:：]|为)?\s*([A-Za-z0-9][A-Za-z0-9 -]{0,63})/gu;
     const readings=(fact:string) => {
-      const text=fact.normalize('NFKC').trim().replace(/^(?:证明文件|包装正面标签)(?:上|中)(?:可见|标示)?[\u2018\u2019\u201c\u201d「」]?/u,'')
-        .replace(/([\p{Script=Han}])(?:[\u2019\u201d」])?字段(?:的)?值(?:为)?\s*[:：]?/u,'$1:');
+      const text=fact.normalize('NFKC').trim().replace(/[“”’「」]/gu,'')
+        .replace(/^\p{Script=Han}{0,24}?(?:可见|显示|标示|标明|印有)\s*/u,'')
+        .replace(/(\p{Script=Han})字段(?:的)?值(?:为)?\s*[:：]?/gu,'$1:');
       const matches=[...text.matchAll(literalFields)];
-      const rest=text.replace(literalFields,'').replace(/^(?:可见(?:证明文件|包装正面标签)?|(?:证明文件|包装正面标签)(?:可见|显示)|(?:主图|补图)的)/u,'')
-        .replace(/\s|[,，；;。.:：]/gu,'');
+      const rest=text.replace(literalFields,'').replace(/\s|[,，；;。.:：]/gu,'');
       if (!matches.length || rest) return [];
       return matches.map(([,field,value])=>field.replace(/日期$/u,'日')+':'+value.replace(/\s/g,''));
     };
@@ -82,7 +82,7 @@ export async function evaluateEvidence(cfg: NonNullable<import('./plugins.ts').P
       let ocrCalls=0;
       if (cfg.model.ocrTask==='advanced_recognition' && claims.some(row=>readings(row.evidence.fact).length)) {
         ocrCalls++;
-        const ocr=await recognizeImage(cfg,images[0],signal).catch(()=>undefined);
+        const ocr=await retryModel(()=>recognizeImage(cfg,images[0],signal),{signal}).catch(()=>undefined);
         if (ocr) {
           const lines=textLines(images[0],ocr.content);
           for (const {index,evidence} of claims) {
@@ -139,17 +139,22 @@ export async function evaluateEvidence(cfg: NonNullable<import('./plugins.ts').P
         return value ? [{...entry, ...value}] : [];
       });
       const errors: (typeof entries[number] & {code:string})[]=[];
+      const retryable=(error:unknown)=>retriableModelError(error) ||
+        error instanceof AuditError && ['model_json_invalid','evidence_response_invalid'].includes(error.code);
+      const checkedVersion=(selected:Claim[],repair=false,verbatim=false)=>retryModel(()=>check(selected,repair,verbatim),{
+        signal,retry:retryable,attempts:2,onRetry:()=>{retries++;},
+      });
       const collect=async(selected:Claim[]) => {
         if (!selected.length) return;
-        try { diagnostics.push(...await check(selected)); }
+        try { diagnostics.push(...await checkedVersion(selected)); }
         catch(error) {
-          if (signal?.aborted || !(error instanceof AuditError) || !['model_json_invalid','evidence_response_invalid','model_failed','model_timeout'].includes(error.code))
+          if (signal?.aborted || !retryable(error))
             throw error;
           for (const item of selected) {
-            try { retries++; diagnostics.push(...await check([item],true)); }
+            try { retries++; diagnostics.push(...await checkedVersion([item],true)); }
             catch(first) {
-              if (first instanceof AuditError && ['model_json_invalid','evidence_response_invalid','model_failed'].includes(first.code) && !signal?.aborted) {
-                try { retries++;diagnostics.push(...await check([item],true,true));continue; }
+              if (retryable(first) && !signal?.aborted) {
+                try { retries++;diagnostics.push(...await checkedVersion([item],true,true));continue; }
                 catch { /* Preserve the original check error if the alternate format is also invalid. */ }
               }
               errors.push({...entries.find(row=>row.evidence_index===item.index)!,

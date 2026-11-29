@@ -13,6 +13,14 @@ function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number, max
 }
 
 export function config(env: NodeJS.ProcessEnv = process.env) {
+  const compatibleUrl=env.OPENAI_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+  const nativeUrl=env.DASHSCOPE_BASE_URL || 'https://dashscope.aliyuncs.com/api/v1';
+  const defaultCostRates=compatibleUrl.startsWith('https://dashscope.aliyuncs.com/') && nativeUrl.startsWith('https://dashscope.aliyuncs.com/') ?
+    JSON.stringify({version:'dashscope-cn-beijing-20261129-lowest-tier-cny',currency:'CNY',models:{
+      'qwen3-vl-plus':{input_per_million:1,output_per_million:10},
+      'qwen-plus':{input_per_million:.8,output_per_million:2},
+      'qwen3.5-ocr':{input_per_million:.5,output_per_million:2},
+    }}) : undefined;
   return {
     pack: env.AUDIT_PACKAGE_DIR ? resolve(env.AUDIT_PACKAGE_DIR) : undefined,
     data: resolve(projectDir, env.AUDIT_DATA_DIR || './var'),
@@ -21,15 +29,15 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
     pluginTimeout: positiveInt(env, 'AUDIT_PLUGIN_TIMEOUT_SECONDS', 30, 1800) * 1000,
     webHost: '127.0.0.1',
     webPort: positiveInt(env, 'AUDIT_WEB_PORT', 8792, 65535),
-    costRates: env.AUDIT_COST_RATES,
+    costRates: env.AUDIT_COST_RATES ?? defaultCostRates,
     chatModels: {
       vision: env.AUDIT_CHAT_VISION_MODEL?.trim(),
       rule: env.AUDIT_CHAT_RULE_MODEL?.trim(),
     },
     model: {
       key: env.DASHSCOPE_API_KEY?.trim(),
-      compatibleUrl: env.OPENAI_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-      nativeUrl: env.DASHSCOPE_BASE_URL || 'https://dashscope.aliyuncs.com/api/v1',
+      compatibleUrl,
+      nativeUrl,
       vision: env.AUDIT_VISION_MODEL || 'qwen3-vl-plus-2025-12-19',
       rule: env.AUDIT_RULE_MODEL || 'qwen-plus-2025-07-28',
       ocr: env.AUDIT_OCR_MODEL || 'qwen3.5-ocr',

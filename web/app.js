@@ -393,6 +393,22 @@ async function overview() {
   ]);
 }
 
+function usageCost(costs={},currencies={}) {
+  const entries=Object.entries(costs).filter(([,amount])=>Number.isFinite(amount));
+  if (!entries.length) return '—';
+  const totals=new Map();
+  for (const [version,amount] of entries) {
+    const currency=currencies[version] ?? (/(?:^|-)cny$/i.test(version)?'CNY':null);
+    totals.set(currency,(totals.get(currency)??0)+amount);
+  }
+  const display=[...totals].map(([currency,amount])=>currency ? new Intl.NumberFormat('zh-CN',{
+    style:'currency',currency,minimumFractionDigits:6,maximumFractionDigits:6,
+  }).format(amount):amount.toFixed(6)).join(' / ');
+  const span=element('span',display,'usage-cost');
+  span.title=entries.map(([version,amount])=>version+'  '+amount.toFixed(6)).join('\n');
+  return span;
+}
+
 async function loadMetrics() {
   const range = $('range').value;
   const ticket = ++metricsRequest;
@@ -417,9 +433,9 @@ async function loadMetrics() {
     const usage = $('trend-note');
     usage.hidden = !next.model_calls && !next.ocr_calls;
     if (!usage.hidden) {
-      const costs=Object.entries(next.usage.costs ?? {}).map(([version,amount])=>version+' '+Number(amount).toFixed(6));
-      usage.textContent=`视觉与语言模型 ${next.model_calls} 次 · OCR ${next.ocr_calls} 次 · Token 输入 ${next.usage.input ?? '—'} / 输出 ${next.usage.output ?? '—'}`+
-        (costs.length?' · 估算成本 '+costs.join('、'):'');
+      usage.textContent=`视觉与语言模型 ${next.model_calls} 次 · OCR ${next.ocr_calls} 次 · Token 输入 ${next.usage.input ?? '—'} / 输出 ${next.usage.output ?? '—'}`;
+      const cost=usageCost(next.usage.costs,next.usage.currencies);
+      if (typeof cost!=='string') usage.append(' · 估算成本 ',cost);
     }
     let split=$('metrics-by-entrypoint');
     if (!split) {
@@ -430,7 +446,7 @@ async function loadMetrics() {
     table(split,['运行入口','执行数','异常率','P95','模型 / OCR','输入 / 输出 Token','估算成本'],
       next.sources.map(row=>[entryNames[row.entrypoint] ?? row.entrypoint,row.total,(row.failed*100/row.total).toFixed(1)+'%',
         duration(row.p95_ms),row.model_calls+' / '+row.ocr_calls,(row.input??'—')+' / '+(row.output??'—'),
-        Object.entries(row.costs).map(([version,value])=>version+' '+Number(value).toFixed(6)).join('、')||'—']),
+        usageCost(row.costs,row.currencies)]),
       {title:'暂无各入口运行记录'});
     drawTrend();
   } catch (error) {
@@ -1236,7 +1252,7 @@ function renderTraceThread(events, id) {
   const target = $('trace-detail');
   const start = events[0];
   const finish = events.findLast((row) => row.state && row.state !== 'running');
-  const status = finish?.state ?? 'running';
+  const status=finish?.state ?? (events.some(row=>/\.(?:start|queued|running)$/.test(row.action))?'running':start.level==='error'?'error':'completed');
   const previous = traceSnapshot?.id === id ? traceSnapshot : undefined;
   const last = events.at(-1).id;
   if (previous && previous.first === start.id && previous.last === last && previous.count === events.length) return;
@@ -1264,9 +1280,11 @@ function renderTraceThread(events, id) {
     element('code', start.unit_id || id, 'mono'));
   const summary = element('dl', '', 'trace-metrics');
   const tokens = (field) => usage.some((row) => row[field] != null) ? number.format(usage.reduce((sum, row) => sum + (row[field] ?? 0), 0)) : '—';
-  const costs=new Map();
-  for (const event of events) if (event.cost_rate_version && Number.isFinite(event.cost_units))
+  const costs=new Map(), currencies={};
+  for (const event of events) if (event.cost_rate_version && Number.isFinite(event.cost_units)) {
     costs.set(event.cost_rate_version,(costs.get(event.cost_rate_version)??0)+event.cost_units);
+    if (event.cost_currency) currencies[event.cost_rate_version]=event.cost_currency;
+  }
   const counters=events.reduce((counts,event)=>{
     if(event.action==='model.end') counts[0]++;
     if(event.action==='ocr.end') counts[1]++;
@@ -1275,7 +1293,7 @@ function renderTraceThread(events, id) {
   for (const [label, value] of [['状态', pill(status)], ['耗时', duration(finish?.duration_ms)], ['事件', number.format(events.length)],
     ['模型 / OCR',counters.join(' / ')],
     ['Token', `${tokens('input_tokens')} / ${tokens('output_tokens')}`],
-    ['估算成本',[...costs].map(([version,total])=>version+' '+total.toFixed(6)).join('、')||'—']]) {
+    ['估算成本',usageCost(Object.fromEntries(costs),currencies)]]) {
     const stat = element('div');
     const detail = element('dd');
     detail.append(value);
@@ -1307,7 +1325,7 @@ function renderTraceThread(events, id) {
   const result = element('div', '', 'trace-result');
   result.dataset.state = status;
   result.toggleAttribute('data-trace-pulse', Boolean(finish) && previous?.status === 'running');
-  result.append(pill(status), element('strong', finish?.message || '执行中'));
+  result.append(pill(status), element('strong', finish?.message || (status==='running'?'执行中':start.message)));
   if (finish?.code) {
     const diagnostic = element('details');
     diagnostic.append(element('summary', '排查信息'), element('code', finish.code));

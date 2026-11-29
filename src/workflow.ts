@@ -55,7 +55,7 @@ export class CompetitionWorkflow {
       id, version:versions[id as Capability] ?? row.version, requires:row.requires,
     }));
     const rows = rules.map(rule => {
-      const dependencies = dependencyOrder(compileRulePlan(rule.rule_text, rule.required_metadata, true).capabilities);
+      const dependencies = dependencyOrder(compileRulePlan(rule.rule_text, rule.required_metadata, true,'bound',true).capabilities);
       return {rule_id:rule.rule_id, version:rule.version, title:rule.title, dependencies,
         affected: capability !== undefined ? dependencies.includes(capability as Capability) : rule.rule_id === ruleId,
         sha256:ledger.get(rule.rule_id)?.result?.sha256 ?? null };
@@ -158,7 +158,7 @@ export class CompetitionWorkflow {
     const importId = randomUUID();
     await this.store.recordImport(this.workspace, importId, result);
     this.telemetry.record({ level: result.errors.length ? 'warn' : 'info', action: 'competition.import', trace_id: importId,
-      message: `新增 ${result.imported} · 已有 ${result.reused} · 错误 ${result.errors.length}` });
+      state:result.errors.length && !result.imported && !result.reused ? 'error':'completed',message: `新增 ${result.imported} · 已有 ${result.reused} · 错误 ${result.errors.length}` });
     return { ...result, id: importId };
   }
 
@@ -183,7 +183,7 @@ export class CompetitionWorkflow {
     const { vision, ocr, ocrTask } = runtime.model;
     const jobs = rules.map((rule) => {
       const previousInput = { rule, general, supplement, vision, ocr, ocrTask };
-      const { capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, true);
+      const { capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, true,'bound',true);
       const versions = Object.fromEntries(dependencyOrder(capabilities).map(id => [id,(override ?? configured)[id] ?? engine[id].version]));
       const input: BuildJob['input'] = { ...previousInput, executor: currentExecutor, capability_versions:versions };
       return { id: randomUUID(), rule_id: rule.rule_id, signature: sha256(JSON.stringify(input)), input,

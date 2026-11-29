@@ -10,10 +10,10 @@ export const conflictObservation = (certificate: boolean, paged = false) => [
     : '每个标签只取明确标为材料编号的字段，型号、序列号、物流记录、档案号和批次备注均排除。只记录当前商品或包装的印贴标签及固定附签，能确认属于当前包装时 linked 为 true。',
   '看见明确作废标记填 void 为 true，完整可见且无作废标记填 false，无法确定填 null。不要把旧年份当作作废。',
   '只输出 JSON，键 records 为数组。每条含 number（材料编号原文或 null）、void、linked、start、end（原文日期或 null）、bbox_2d（该对象位置或 null，左上右下 0 至 1000）。',
-  ...(certificate && paged?['另外输出 page_void：全页清楚可见且没有作废标记填 false；有作废填 true；页面遮挡或不可读到无法判断时填 null。即使本页没有材料编号，也必须填写 page_void。']:[]),
+  ...(certificate && paged?['若同一页有多条记录，每条另填可逐字抄写的证书或证明编号 record_id；没有则置 null。另填页内印刷页码 printed_page，无则填 null。', '另外输出 page_void：全页清楚可见且没有作废标记填 false；有作废填 true；页面遮挡或不可读到无法判断时填 null。即使本页没有材料编号，也必须填写 page_void。']:[]),
 ].join('\n');
 
-type RecordOnPage = { material: Material; number?: string; start?: string; end?: string; bbox?: number[];
+type RecordOnPage = { material: Material; printedPage?:number; number?: string; start?: string; end?: string; bbox?: number[];
   numberBox?: number[]; startBox?: number[]; endBox?: number[] };
 type Certificate = { number: string; start: string; end: string; evidence: Evidence[] };
 const date = (value: unknown): string | undefined => {
@@ -63,17 +63,16 @@ export function aggregateConflicts(sop: B001Sop, pages: { material: Material; ob
   for (const { material, observed } of pages) {
     const response=observed as { records?:unknown; page_void?:unknown }|null;
     const certificate=material.role==='certificate_pages';
-    const group=certificate ? documentKey(material,task) : undefined;
+    const document=certificate ? documentKey(material,task) : undefined;
     const source=confirmed?.filter(line=>line.material_id===material.material_id && line.page_index===material.page_index);
     let rows=Array.isArray(response?.records) ? response.records : [];
-    if (group && response?.page_void===true) { blocked.add(group); continue; }
-    if (source && group && paged.has(group) && response?.page_void===false && rows.length<=1 &&
+    if (document && response?.page_void===true && !rows.length) blocked.add(document);
+    if (source && document && paged.has(document) && response?.page_void===false && rows.length<=1 &&
         !rows.some(row=>row?.void===true) && !source.some(line=>/作废|\bvoid\b/iu.test(line.text))) {
       rows=[{void:false,...completeFromOcr(source)}];
     }
     for (const row of rows) {
       if (!row) continue;
-      if (group && (row.void !== false || rows.length > 1)) blocked.add(group);
       if (row.void !== false || !certificate && row.linked !== true) continue;
       const raw = typeof row.number === 'string' ? row.number.normalize('NFKC').trim() : '';
       const number = raw && raw.length <= 72 && (confirmed || /^QLAB-/u.test(raw)) ? raw : undefined;
@@ -86,11 +85,13 @@ export function aggregateConflicts(sop: B001Sop, pages: { material: Material; ob
       const numberLine=source && number ? field('材料编号',number) : undefined;
       const startLine=source && start ? field('有效起始日',start) : undefined;
       const endLine=source && end ? field('有效截止日',end) : undefined;
-      if (source && (number && !numberLine || certificate && (start && !startLine || end && !endLine))) {
-        if (group) blocked.add(group);
-        continue;
-      }
-      const item = { material, number, start, end, bbox: area, numberBox:numberLine?.line.bbox,
+      if (source && (number && !numberLine || certificate && (start && !startLine || end && !endLine))) continue;
+      const recordId=typeof row.record_id==='string' && /^[A-Za-z0-9][A-Za-z0-9-]{1,71}$/.test(row.record_id) && source &&
+        (field('证书编号',row.record_id) || field('证明编号',row.record_id)) ? row.record_id : undefined;
+      const printedPage=Number.isSafeInteger(row.printed_page) && source?.some(line=>
+        new RegExp('第\\s*'+row.printed_page+'\\s*页','u').test(line.text)) ? Number(row.printed_page) : undefined;
+      const group=recordId ? (document ?? 'printed')+':'+recordId : rows.length<=1 && response?.page_void!==true ? document : undefined;
+      const item = { material, printedPage, number, start, end, bbox: area, numberBox:numberLine?.line.bbox,
         startBox:startLine?.line.bbox,endBox:endLine?.line.bbox };
       if (certificate) {
         if (number && start && end) addCertificate(item,item,item);
@@ -99,7 +100,7 @@ export function aggregateConflicts(sop: B001Sop, pages: { material: Material; ob
     }
   }
   for (const [group,rows] of partial) {
-    if (blocked.has(group) || new Set(rows.map(row=>row.material.page_index)).size < 2 || rows.some(row=>row.number && row.start && row.end)) continue;
+    if (blocked.has(group) || new Set(rows.map(row=>row.printedPage ?? row.material.page_index)).size < 2 || rows.some(row=>row.number && row.start && row.end)) continue;
     const numbers=rows.filter(row=>row.number), starts=rows.filter(row=>row.start), ends=rows.filter(row=>row.end);
     if (numbers.length && starts.length && ends.length && new Set(numbers.map(row=>row.number)).size===1 &&
       new Set(starts.map(row=>row.start)).size===1 && new Set(ends.map(row=>row.end)).size===1)

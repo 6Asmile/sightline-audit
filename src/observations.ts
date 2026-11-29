@@ -94,11 +94,20 @@ const specs: Spec[] = [
   ['或“固定附签上可见且连接关系明确”两种方案','alternatives',['outerNumber','tagNumber']],
   ['蓝色练习盒正面不得出现空心圆','conditionalShape',['colorVersion','hollowFront'],'蓝版'],
 ];
-export function compileObservation(source: string): ObservationPlan | undefined {
-  const spec = specs.find(([quote]) => source.includes(quote));
+export function compileObservation(source: string, parameterized = false): ObservationPlan | undefined {
+  const threshold=/package_longest_edge_mm\s*小于\s*(\d+(?:\.\d+)?)\s*(?:毫米|mm)?\s*时[，,]\s*材料编号可位于固定附签[；;]\s*大于或等于\s*(\d+(?:\.\d+)?)\s*(?:毫米|mm)?\s*时须在外包装/u.exec(source);
+  const ratio=/练习标志高度须不小于同组型号文字字符高度的\s*(\d+(?:\.\d+)?)\s*倍/u.exec(source);
+  const conflict=/同一包装若出现[“「"]([^”」"]+)[”」"][，,]\s*不得同时出现[“「"]([^”」"]+)[”」"]/u.exec(source);
+  const spec:Spec|undefined =
+    parameterized && threshold && Number(threshold[1])===Number(threshold[2]) ? [threshold[0],'numberCarrier',['outerSize','outerNumber','tagNumber'],Number(threshold[1])] :
+    parameterized && ratio ? [ratio[0],'heightRatio',['symbolBounds','modelBounds'],Number(ratio[1])] :
+    parameterized && conflict ? [conflict[0],'conflict',['indoor','outdoor'],[conflict[1],conflict[2]]] :
+    specs.find(([quote,operator,operands])=>source.includes(quote) && (!parameterized ||
+      !['heightRatio','numberCarrier'].includes(operator) && !(operator==='conflict' && operands.includes('indoor'))));
   if (!spec) return;
   const [source_quote,operator,operands,parameter] = spec;
-  return { source_quote, fields: operands.map(name => ({ name, description: captions[name] ?? name, ...(meta[name] && {metadata:meta[name]}) })),
+  const descriptions = parameterized && operator==='conflict' && conflict ? {indoor:'包装上清楚可见 '+conflict[1],outdoor:'同一包装清楚可见 '+conflict[2]} : {};
+  return { source_quote, fields: operands.map(name => ({ name, description: (descriptions as Record<string,string>)[name] ?? captions[name] ?? name, ...(meta[name] && {metadata:meta[name]}) })),
     test: {operator,operands,...(parameter !== undefined && {parameter})} };
 }
 
@@ -158,14 +167,17 @@ function tests(spec: Test, values: unknown[], task: Task, sources: Map<string,Ev
     case 'unique': return texts(a) && a.length ? a.every(x=>normalize(x)) && new Set(a.map(normalize)).size===a.length : undefined;
     case 'leftOf': return typeof a==='number' && typeof b==='number' && a>=0 && a<=1 && b>=0 && b<=1 ? a<b : undefined;
     case 'heightRatio': {
-      if (!box(a) || typeof b!=='number' || b<=0 || b>1 || typeof p!=='number') return;
-      const pixels = (v:number) => Math.round(v*1_000_000);
-      return BigInt(pixels(a[3])-pixels(a[1]))*10n >= BigInt(pixels(b))*BigInt(p*10);
+      const textHeight=box(b) ? b[3]-b[1] : b;
+      if (!box(a) || typeof textHeight!=='number' || textHeight<=0 || textHeight>1 || typeof p!=='number') return;
+      const symbolSource=sources.get(spec.operands[0])?.[0], textSource=sources.get(spec.operands[1])?.[0];
+      if (box(b) && (!symbolSource || !textSource || symbolSource.material_id!==textSource.material_id ||
+         symbolSource.page_index!==textSource.page_index)) return;
+      return a[3]-a[1]+1e-9 >= textHeight*p;
     }
     case 'upperHalf': return box(a) && box(b) && b[1]>=a[1] && b[3]<=a[3] ? b[1]+b[3]<=a[1]+a[3]+Number.EPSILON : undefined;
     case 'alternatives': return a===true || b===true ? true : a===false && b===false ? false : undefined;
     case 'conflict':
-      if (p===0) return a===false || b===false ? true : a===true && b===true ? false : undefined;
+      if (p===0 || Array.isArray(p)) return a===false || b===false ? true : a===true && b===true ? false : undefined;
       if (!texts(a) || !texts(b) || a.length!==b.length || !a.every(Boolean) || !b.every(Boolean) || a.length<2) return;
       return a.some((id,index)=>a.some((other,i)=>i>index && normalize(id)===normalize(other) && normalize(b[index])!==normalize(b[i]))) ? undefined : true;
     case 'numberCarrier':
@@ -231,7 +243,7 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
     if (boxFields.has(field) && Array.isArray(value) && !bboxOk(value)) value=nativeBox(value)??null;
     if (!(value===null || typeof value==='string' || typeof value==='boolean' || typeof value==='number' && Number.isFinite(value) || texts(value) || numbers(value))) return;
     const proof: Evidence[] = [];
-    for (const item of evidence.slice(0,12)) {
+    for (const item of evidence.slice(0,Math.max(12,task.materials.length))) {
       const index=typeof item?.image_index==='string' && /^\d+$/.test(item.image_index)?Number(item.image_index):item?.image_index;
       const material=Number.isSafeInteger(index)?task.materials[index-1]:task.materials.find(source=>
         source.material_id===item?.material_id && source.page_index===Number(item?.page_index));
