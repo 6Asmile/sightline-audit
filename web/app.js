@@ -1,7 +1,7 @@
-import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, motionReduced, updateMetricValue } from './motion.js';
+import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
 import { adminPortal, api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
 import { createThemeTransition } from './theme.js';
-import { pageControls, pageQuery } from './pagination.js';
+import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installAccount } from './account.js';
 import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
@@ -9,7 +9,7 @@ import { installReleases } from './releases.js';
 import { auditImportKey, matchAuditItem, parseAuditList } from './audit-list.js';
 
 const $ = (id) => document.getElementById(id);
-const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'analysis', 'employees', 'settings', 'profile', 'not-found']);
+const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'settings', 'profile', 'not-found']);
 const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onSessions: renderRecentSessions, onReply: playReplySound });
 const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, button, panel, notify });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
@@ -17,8 +17,6 @@ const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结�
 const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
 const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
-let sessionId;
-let sessionKey;
 let operator = false;
 let area = 'agent';
 let page = 'audit';
@@ -236,27 +234,27 @@ async function panel(id, load, render) {
   renderRequests.set(id, ticket);
   const target = $(id);
   target.setAttribute('aria-busy', 'true');
-  const loading = !operator || !target.querySelector('table,.memory-list') ? setTimeout(() => {
-    if (ticket === renderRequests.get(id)) workbenchLoading(target);
-  }, 125) : undefined;
+  const finish = beginPageLoad(target);
+  const loading = finish ? undefined : setTimeout(() => {
+    if (ticket === renderRequests.get(id)) stateView(target, 'loading');
+  }, 125);
+  let changed = false;
   try {
     const data = await load();
-    if (ticket === renderRequests.get(id)) render(data);
+    if (ticket === renderRequests.get(id)) {
+      render(data);
+      changed = true;
+    }
   } catch (error) {
-    if (ticket === renderRequests.get(id)) errorView(target, error, { retry: () => panel(id, load, render) });
+    if (ticket === renderRequests.get(id)) {
+      errorView(target, error, { retry: () => panel(id, load, render) });
+      changed = true;
+    }
   } finally {
     clearTimeout(loading);
+    finish?.(changed);
     if (ticket === renderRequests.get(id)) target.setAttribute('aria-busy', 'false');
   }
-}
-function workbenchLoading(target) {
-  const columns = { 'employees-data': 5, 'history-data': 8, 'workflow-data': 4, 'logs-data': 6, 'rules-data': 1 }[target.id];
-  if (!operator || !columns) { stateView(target, 'loading'); return; }
-  const skeleton = element('div', '', 'ops-grid-skeleton');
-  skeleton.style.setProperty('--grid-columns', columns);
-  skeleton.setAttribute('aria-hidden','true');
-  skeleton.append(...Array.from({ length: columns * 4 }, () => element('i')));
-  target.replaceChildren(skeleton);
 }
 function table(target, headings, rows, empty) {
   if (!rows.length) { stateView(target, 'empty', typeof empty === 'string' ? { detail: empty } : empty); return; }
@@ -962,7 +960,13 @@ function drawer(title) {
   set('drawer-title', title);
   stateView($('drawer-body'), 'loading');
   if (!$('inspector').open) $('inspector').showModal();
-  return (render) => { if ($('inspector').open && ticket === drawerRequest) { $('drawer-body').setAttribute('aria-busy', 'false'); render($('drawer-body')); } };
+  return (render) => {
+    const body = $('drawer-body');
+    if (!$('inspector').open || $('inspector').classList.contains('closing') || ticket !== drawerRequest) return;
+    body.setAttribute('aria-busy', 'false');
+    render(body);
+    animateDamped(body, [{ opacity: .5 }, { opacity: 1 }], 180);
+  };
 }
 const drawerPanel = $('inspector');
 const closeDrawer = () => dismissDialog(drawerPanel, 'drawer-out');
@@ -1254,7 +1258,8 @@ async function traces(force = false) {
   if (traceRows && !force) { selectTrace(); return; }
   const ticket = ++traceListRead;
   const list = $('traces-data');
-  if (!traceRows) stateView(list, 'loading');
+  const finish = beginPageLoad(list);
+  let changed = false;
   try {
     const query = pageQuery('traces-data', { q: $('trace-filter').value.trim(), state: traceState, kind: $('trace-kind').value, order: $('trace-order').value });
     list.setAttribute('aria-busy','true');
@@ -1264,13 +1269,20 @@ async function traces(force = false) {
     set('trace-count', number.format(result.total));
     renderTraceList(!traceSelected);
     pageControls(list, result, filterTraces);
+    changed = true;
     connectionNotice('trace-connection', '');
   } catch (error) {
     if (ticket === traceListRead && page === 'traces') {
-      if (!traceRows) errorView(list, error, { retry: () => traces(true), compact: true });
+      if (!traceRows) {
+        errorView(list, error, { retry: () => traces(true), compact: true });
+        changed = true;
+      }
       else connectionNotice('trace-connection','链路列表未能更新。', () => traces(true));
     }
-  } finally { if (ticket === traceListRead) list.setAttribute('aria-busy','false'); }
+  } finally {
+    finish?.(changed);
+    if (ticket === traceListRead) list.setAttribute('aria-busy','false');
+  }
 }
 async function runDetail(id) {
   const show = drawer(inOperations() ? '审核执行详情' : '审单详情');
@@ -1279,7 +1291,7 @@ async function runDetail(id) {
 }
 async function history() {
   const inspect = inOperations();
-  set('history-title', '审单记录');
+  set('history-title', inspect ? '审单台账' : '审单记录');
   const verdict = historyVerdict;
   const filtered = Boolean($('history-filter').value || $('history-state').value || verdict || $('history-employee').value || $('history-rule').value);
   const params = new URLSearchParams(location.hash.split('?')[1]);
@@ -1360,7 +1372,8 @@ async function logs(refreshing = false) {
   const target = $('logs-data');
   const trace = new URLSearchParams(location.hash.split('?')[1]).get('trace') || '';
   $('clear-log-trace').hidden = !trace;
-  if (!refreshing && !target.querySelector('table')) stateView(target, 'loading');
+  const finish = !refreshing || !target.querySelector('table') ? beginPageLoad(target) : undefined;
+  let changed = false;
   if (!refreshing) target.setAttribute('aria-busy','true');
   try {
     const result = await api('/api/logs?' + pageQuery('logs-data', { q: filter, level, trace }));
@@ -1377,12 +1390,17 @@ async function logs(refreshing = false) {
       button('查看详情', () => logDetail(row)),
      ]), { title: filter || level || trace ? '没有匹配的日志' : '暂无系统日志' });
     pageControls(target, result, logs);
+    changed = true;
   } catch (error) {
     if (ticket !== logsRead || page !== 'logs') return;
     logFailures++;
     connectionNotice('logs-connection', '日志未能更新。', () => logs(true));
-    if (!target.querySelector('table')) errorView(target, error, { retry: () => logs(true), compact: true });
+    if (!target.querySelector('table')) {
+      errorView(target, error, { retry: () => logs(true), compact: true });
+      changed = true;
+    }
   } finally {
+    finish?.(changed);
     if (ticket === logsRead) target.setAttribute('aria-busy','false');
     if (ticket === logsRead && page === 'logs' && $('log-live').checked && !document.hidden)
       logsTimer = setTimeout(() => void logs(true), logFailures ? Math.min(30_000, 2000 * 2 ** logFailures) : 4000);
@@ -1572,7 +1590,7 @@ function draftForm(target, entry = {}) {
   }, 'text-link draft-remove') : null;
   if (remove) actions.append(button('草稿历史', () => draftHistory(entry)), remove);
   if (entry.status === 'review') {
-    const candidate = button('提交到待发布', event => stageCandidate(event.currentTarget, 'draft', entry), 'button primary');
+    const candidate = button('提交到版本发布', event => stageCandidate(event.currentTarget, 'draft', entry), 'button primary');
     actions.prepend(candidate);
     form.addEventListener('input', () => { candidate.disabled = true; });
   }
@@ -1636,7 +1654,7 @@ async function stageCandidate(control, kind, source) {
   busy(control, true);
   try {
     const result = await api('/api/releases/' + kind + '-candidate', { id: source.id, revision: source.revision });
-    notify('已提交到待发布，可开始测试');
+    notify('已提交到版本发布，可开始验证');
     location.hash = '#releases?candidate=' + encodeURIComponent(result.id);
   } catch (error) { notify(error.message, 'error'); }
   finally { busy(control, false); }
@@ -2053,7 +2071,7 @@ $('operator-feedback-state').addEventListener('change', () => { operatorRuleSele
 
 const parsedCheckNames = { primary_model:'主型号对照', batch_date:'批次编号和日期', weight_tolerance:'重量差核对',
   withdrawal:'有效期与撤回日期', component_pairs:'组件和型号匹配', language_phrase:'包装声明文字', threshold_carrier:'包装与附签对照' };
-const buildStates = { not_built: '待解析', queued: '等待解析', running: '解析中', built: '已就绪（可发布）', error: '解析失败' };
+const buildStates = { not_built: '待解析', queued: '等待解析', running: '解析中', built: '已就绪', error: '解析失败' };
 let buildPoll;
 let lastBuildRows = '';
 let workflowRequest = 0;
@@ -2131,7 +2149,8 @@ async function workflowPage(force = false) {
   clearTimeout(buildPoll);
   const ticket = ++workflowRequest;
   const target = $('workflow-data');
-  const loading = lastBuildRows ? undefined : setTimeout(() => workbenchLoading(target), 125);
+  const finish = force || !lastBuildRows ? beginPageLoad(target) : undefined;
+  let changed = false;
   try {
     const state = $('build-state').value;
     const filter = $('build-filter').value.trim().toLowerCase();
@@ -2170,7 +2189,7 @@ async function workflowPage(force = false) {
         });
         const actions = element('div', '', 'actions');
         if (!row.state || row.state === 'error') actions.append(button(row.state === 'error' ? '重新解析' : '开始解析', (event) => queueRules(event.currentTarget, row.rule_id)));
-        if (row.state === 'built') actions.append(button('提交到待发布', event => stageCandidate(event.currentTarget, 'build', row), 'button small'));
+        if (row.state === 'built') actions.append(button('提交到版本发布', event => stageCandidate(event.currentTarget, 'build', row), 'button small'));
         actions.append(button('编辑规则', () => workflowSource(row), 'text-link'));
         if (row.id && row.state !== 'running') actions.append(button(row.state === 'queued' ? '取消排队' : '删除任务', () => confirmAction(actions, '删除这条解析任务？', async () => {
           await api('/api/workflow/build', { id: row.id }, 'DELETE');
@@ -2190,6 +2209,7 @@ async function workflowPage(force = false) {
         return [selection, ruleVersionLabel(row.rule_id,row.version) + ' · ' + row.title, stateCell, attempts.childNodes.length ? attempts : '—', actions];
       }), { title: total ? '当前筛选下没有解析任务' : '尚未导入规则' });
       pageControls(target, result, () => workflowPage(true));
+      changed = true;
     }
     if (!document.hidden && result.active) buildPoll = setTimeout(workflowPage, 1500);
   } catch (error) {
@@ -2198,7 +2218,11 @@ async function workflowPage(force = false) {
     $('workflow-counts').replaceChildren();
     $('build-all').disabled = true;
     errorView(target, error, { retry: workflowPage });
-  } finally { clearTimeout(loading); if (ticket === workflowRequest) target.setAttribute('aria-busy','false'); }
+    changed = true;
+  } finally {
+    finish?.(changed);
+    if (ticket === workflowRequest) target.setAttribute('aria-busy','false');
+  }
 }
 let importActive = false;
 function importRules(control, files, directory = false) {
@@ -2262,23 +2286,6 @@ installFileDrop($('rule-drop'), (files, directory) => importRules($('import-fold
   (error) => errorView($('workflow-feedback'), error, { compact: true }), { folders: true });
 $('build-all').addEventListener('click', (event) => void queueRules(event.currentTarget));
 $('build-state').addEventListener('change', () => void workflowPage(true));
-
-function showSession() { $('session').hidden = !sessionId || !inOperations(); set('session', sessionId ? `会话 ${sessionId}` : ''); }
-$('new-session').addEventListener('click', () => {
-  sessionId = null; localStorage.removeItem(sessionKey); $('answer').replaceChildren(); showSession();
-});
-$('analysis').addEventListener('submit', async (event) => {
-  event.preventDefault(); busy($('send'), true); $('new-session').disabled = true;
-  stateView($('answer'), 'loading', { title: '正在分析规则', compact: true });
-  try {
-    const result = await api('/api/analyze', { prompt: $('question').value, session: sessionId || undefined });
-    sessionId = result.sessionId; localStorage.setItem(sessionKey, sessionId); showSession();
-    $('answer').setAttribute('aria-busy', 'false');
-    set('answer', result.text);
-    if (inOperations() && result.trace_id) $('answer').append(' ', button('查看分析链路', () => traceDetail(result.trace_id)));
-  } catch (error) { showFailure($('answer'), error); }
-  finally { busy($('send'), false); $('new-session').disabled = false; }
-});
 
 const settingsForm = $('service-settings');
 const settingInputs = [...settingsForm.querySelectorAll('input[name]')];
@@ -2464,7 +2471,7 @@ function profilePage() {
   }
   if (selected === 'settings') return settingsPage();
 }
-const handlers = { supplier: supplierPage, overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, analysis: showSession, employees, profile: profilePage, settings: renderEmployeeSettings,
+const handlers = { supplier: supplierPage, overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, employees, profile: profilePage, settings: renderEmployeeSettings,
   'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
 const mobile = matchMedia('(max-width: 760px)');
 function menuState(open) {
@@ -2532,8 +2539,12 @@ async function refresh() {
 function navigate(event) {
   if (document.body.classList.contains('locked')) return;
   const [route, query] = location.hash.slice(1).split('?');
-  const requested = route === 'memory' || operator && route === 'analysis' ? 'rules' : route;
+  const requested = route === 'analysis' ? (operator ? 'rules' : 'chat') : route === 'memory' ? 'rules' : route;
   const params = new URLSearchParams(query);
+  if (route === 'analysis') {
+    if (!operator) params.set('mode', 'rule');
+    window.history.replaceState(window.history.state, '', '#' + requested + (params.size ? '?' + params : ''));
+  }
   const previousPage = page;
   const previousArea = area;
   const focus = document.activeElement;
@@ -2544,10 +2555,9 @@ function navigate(event) {
     page = 'settings';
     window.history.replaceState(window.history.state, '', '#settings');
   }
-  if (!operator && (wantsOperations || page === 'analysis')) {
-    const analysis = page === 'analysis';
-    page = wantsSettings ? 'profile' : 'chat';
-    window.history.replaceState(window.history.state, '', '#' + page + (analysis ? '?mode=rule' : ''));
+  if (!operator && wantsOperations) {
+    page = 'chat';
+    window.history.replaceState(window.history.state, '', '#chat');
   }
   if (operator && ['chat','supplier'].includes(page)) page = 'audit';
   if (previousPage === 'chat' && page !== 'chat') chat.leave();
@@ -2813,19 +2823,20 @@ if (location.pathname === '/' && !location.hash) {
         });
       }
     } else {
+      set('run', '开始抽检');
+      set('audit-pick-label', '选择抽检商品');
+      $('task-filter').setAttribute('aria-label', '搜索抽检商品');
+      set('audit-pick-title', '抽检商品与材料');
+      set('audit-result-heading', '抽检结果');
+      $('employee-task-list').setAttribute('aria-label', '抽检商品');
       set('rules-title', '规则管理');
-      set('rules-intro', '日常改规则从这里开始。保存草稿后，提交到待发布列表测试。');
+      set('rules-intro', '日常改规则从这里开始。保存草稿后，提交到版本发布列表测试。');
       installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
     }
     const brand = document.querySelector('.topbar .brand');
     brand.href = operator ? '#overview' : '#chat';
     brand.lastElementChild.textContent = operator ? 'O2 运营工作台' : 'O2 审单工作台';
     for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
-    sessionKey = `analysis-session:${scope ?? `${user.role}:${user.username}`}`;
-    const legacyAdmin = operator && scope === user.username;
-    sessionId = localStorage.getItem(sessionKey) ?? (legacyAdmin ? localStorage.getItem('analysis-session') : null);
-    if (legacyAdmin) localStorage.removeItem('analysis-session');
-    if (sessionId) localStorage.setItem(sessionKey, sessionId);
     navigate();
     setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
   });

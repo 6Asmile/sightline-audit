@@ -1,6 +1,78 @@
 import { element } from './states.js';
+import { animateDamped, motionReduced, settleBlockSize } from './motion.js';
 
 const pages = new Map();
+const pageLoads = new WeakMap();
+const listColumns = {
+  'rules-data': 1, 'history-data': 6, 'traces-data': 1, 'workflow-data': 5,
+  'logs-data': 6, 'employees-data': 5, 'candidate-data': 3, 'comparison-results': 5,
+};
+
+export function beginPageLoad(target) {
+  const columns = listColumns[target?.id];
+  if (!columns) return;
+  pageLoads.get(target)?.(false);
+  for (const overlay of target.querySelectorAll(':scope > .page-skeleton')) overlay.remove();
+  target.dataset.pagedList = '';
+  const before = target.getBoundingClientRect().height;
+  let placeholder;
+  const timer = setTimeout(() => {
+    if (!target.getClientRects().length) return;
+    const bounds = target.getBoundingClientRect();
+    const scrollTop = target.scrollTop;
+    const scrollLeft = target.scrollLeft;
+    const candidates = target.querySelectorAll('th, td, .memory-list > li, .trace-card, .release-card');
+    const cells = [...candidates].map(cell => cell.getBoundingClientRect())
+      .filter(cell => cell.bottom > bounds.top && cell.top < bounds.bottom && cell.right > bounds.left && cell.left < bounds.right);
+    placeholder = element('div', '', 'page-skeleton');
+    placeholder.setAttribute('aria-hidden', 'true');
+    placeholder.style.translate = scrollLeft + 'px ' + scrollTop + 'px';
+    if (cells.length) {
+      for (const cell of cells) {
+        const part = element('span', '', 'page-skeleton-cell');
+        part.style.insetInlineStart = Math.max(cell.left - bounds.left, 0) + 'px';
+        part.style.insetBlockStart = Math.max(cell.top - bounds.top, 0) + 'px';
+        part.style.inlineSize = Math.min(cell.right, bounds.right) - Math.max(cell.left, bounds.left) + 'px';
+        part.style.blockSize = Math.min(cell.bottom, bounds.bottom) - Math.max(cell.top, bounds.top) + 'px';
+        placeholder.append(part);
+      }
+    } else {
+      placeholder.classList.add('page-skeleton-grid');
+      placeholder.style.setProperty('--skeleton-columns', columns);
+      for (let i = 0; i < columns * 4; i++) placeholder.append(element('span'));
+    }
+    target.style.minBlockSize = Math.max(before, cells.length ? 0 : 168) + 'px';
+    target.toggleAttribute('data-page-masked', true);
+    target.append(placeholder);
+  }, 125);
+
+  function finish(changed = false) {
+    if (pageLoads.get(target) !== finish) return;
+    const from = Math.max(before, parseFloat(target.style.minBlockSize) || 0);
+    clearTimeout(timer);
+    pageLoads.delete(target);
+    target.removeAttribute('data-page-masked');
+    target.style.removeProperty('min-block-size');
+    if (changed && target.scrollTop) target.scrollTop = 0;
+    if (!changed || motionReduced() || !target.getClientRects().length) {
+      placeholder?.remove();
+      return;
+    }
+    if (from) settleBlockSize(target, from);
+    for (const content of target.children) {
+      if (content !== placeholder) animateDamped(content, [{ opacity: .6 }, { opacity: 1 }], 200);
+    }
+    if (placeholder) {
+      placeholder.style.translate = '';
+      target.append(placeholder);
+      const fade = animateDamped(placeholder, [{ opacity: 1 }, { opacity: 0 }], 200);
+      if (fade) fade.finished.then(() => placeholder.remove(), () => placeholder.remove());
+      else placeholder.remove();
+    }
+  }
+  pageLoads.set(target, finish);
+  return finish;
+}
 
 export function pageQuery(id, filters = {}) {
   const signature = JSON.stringify(filters);
@@ -30,9 +102,6 @@ export function pageControls(target, result, reload) {
     if (target.getAttribute('aria-busy') === 'true') return;
     state.page = page;
     state.pageSize = pageSize;
-    if (target.getBoundingClientRect().top < 64 && target.id !== 'traces-data') {
-      target.scrollIntoView({ behavior: document.documentElement.dataset.motion === 'reduced' ? 'instant' : 'smooth', block: 'start' });
-    }
     void reload();
   }
   const size = element('select');
@@ -60,7 +129,4 @@ export function pageControls(target, result, reload) {
     step('‹ 上一页', 'previous', result.page <= 1, result.page - 1), status,
     step('下一页 ›', 'next', result.page >= count, result.page + 1));
   if (focusKey) (nav.querySelector(`[data-page-control="${focusKey}"]:not(:disabled)`) || status).focus({ preventScroll: true });
-  if (document.documentElement.dataset.motion !== 'reduced' && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    target.animate([{ opacity: .55 }, { opacity: 1 }], { duration: 200, easing: 'cubic-bezier(.22,1,.36,1)' });
-  }
 }

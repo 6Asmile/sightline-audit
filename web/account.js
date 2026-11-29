@@ -1,4 +1,5 @@
 import { adminPortal, api, apiPath, errorView, refreshSession, stateView } from './states.js';
+import { animateDamped, settleBlockSize } from './motion.js';
 
 export function installAccount(onReady) {
   const $ = (id) => document.getElementById(id);
@@ -16,6 +17,9 @@ export function installAccount(onReady) {
   const registerPassword = $('register-password');
   const confirmation = $('register-confirm');
   const feedback = $('auth-feedback');
+  const authPanel = screen.querySelector('.auth-panel');
+  const feedbackSlot = feedback.parentElement;
+  const forms = [loginForm, registerForm, resetRequest, resetConfirm];
   const switcher = $('auth-switch');
   const switchLink = switcher.querySelector('a');
   const otherPortal = $('auth-portal');
@@ -37,6 +41,14 @@ export function installAccount(onReady) {
   let submitting = false;
   let loadingCode = false;
   let checking;
+  let authRouteVersion = 0;
+  let feedbackSize = 0;
+  new ResizeObserver(() => {
+    const visibleSize = feedback.getBoundingClientRect().height;
+    if (visibleSize === feedbackSize) return;
+    settleBlockSize(feedbackSlot, feedbackSize);
+    feedbackSize = visibleSize;
+  }).observe(feedback);
   loginForm.action = apiPath('/api/auth/login');
   registerForm.action = apiPath('/api/auth/register');
   $('forgot-link').href = entry + '/forgot-password';
@@ -112,13 +124,13 @@ export function installAccount(onReady) {
       const issued = await api('/api/auth/challenge?mode=register');
       challenge = issued.id;
       image.src = issued.image;
-    } catch (error) { authError(error, refreshChallenge); }
+    } catch (error) { if (!registerForm.hidden) authError(error, refreshChallenge); }
     finally { loadingCode = false; syncControls(); }
   }
 
   image.addEventListener('load', syncControls);
   image.addEventListener('error', () => {
-    if (!challenge) return;
+    if (!challenge || registerForm.hidden) return;
     challenge = undefined;
     image.removeAttribute('src');
     syncControls();
@@ -141,12 +153,16 @@ export function installAccount(onReady) {
     });
   }
 
+  function activateForm(form) {
+    for (const candidate of forms) candidate.hidden = candidate !== form;
+    if (form) animateDamped(form, [{ opacity: .55, translate: '0 6px' }, { opacity: 1, translate: '0 0' }], 200);
+  }
+
   function showForm(register) {
     title.textContent = `${adminPortal ? '管理员' : '员工'}${register ? '注册' : '登录'}`;
     intro.textContent = register ? adminPortal ? '使用邀请码创建运营账号。' : '注册后开始审单。'
       : adminPortal ? '登录后查看审核运营与规则发布。' : '打开会话、规则库与供应商补拍记录。';
-    loginForm.hidden = register;
-    registerForm.hidden = !register;
+    activateForm(register ? registerForm : loginForm);
     switcher.querySelector('span').textContent = register ? '已有账号？' : '没有账号？';
     switchLink.textContent = register ? '返回登录' : adminPortal ? '邀请码注册' : '注册账号';
     switchLink.href = entry + (register ? '/login' : '/register') + location.hash;
@@ -161,8 +177,7 @@ export function installAccount(onReady) {
   function showForgot() {
     title.textContent = '找回密码';
     intro.textContent = `通过已绑定的邮箱重置${adminPortal ? '管理员' : '员工'}账号密码。`;
-    resetConfirm.hidden = true;
-    resetRequest.hidden = !recoveryConfigured;
+    activateForm(recoveryConfigured ? resetRequest : null);
     $('reset-user').value ||= sessionStorage.getItem(recoveryUsername) || '';
     $('reset-send').disabled = !recoveryConfigured;
     switcher.querySelector('span').textContent = '';
@@ -173,6 +188,52 @@ export function installAccount(onReady) {
       intro.textContent = '请联系工作台维护人员协助重置密码。';
     }
   }
+
+  function renderAuthRoute(animate = false) {
+    const before = authPanel.getBoundingClientRect().height;
+    authRouteVersion++;
+    clearInterval(resendTimer);
+    resetTicket = undefined;
+    resetConfirm.reset();
+    confirmation.setCustomValidity('');
+    $('reset-repeat').setCustomValidity('');
+    for (const button of screen.querySelectorAll('[data-password]')) {
+      if (button.getAttribute('aria-pressed') === 'true') button.click();
+      $(button.dataset.password).value = '';
+    }
+    for (const field of screen.querySelectorAll('[aria-invalid=true]')) {
+      field.removeAttribute('aria-invalid');
+      field.removeAttribute('data-shake');
+    }
+    feedback.replaceChildren();
+    feedbackSize = feedback.getBoundingClientRect().height;
+    settleBlockSize(feedbackSlot, feedbackSize);
+    feedback.removeAttribute('aria-busy');
+    if (location.pathname.endsWith('/forgot-password')) showForgot();
+    else {
+      showForm(location.pathname.endsWith('/register'));
+      if (new URLSearchParams(location.search).get('password') === 'changed') notice(feedback, '密码已更新，请重新登录。');
+    }
+    if (animate) settleBlockSize(authPanel, before);
+  }
+
+  screen.addEventListener('click', event => {
+    const link = event.target.closest('a[href]');
+    if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || !policy || screen.hidden) return;
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || !['/login', '/register', '/forgot-password'].some(path => url.pathname === entry + path)) return;
+    event.preventDefault();
+    if (submitting || checking) return;
+    if (url.pathname.endsWith('/forgot-password')) sessionStorage.setItem(recoveryUsername, $('login-user').value);
+    history.pushState(null, '', url.pathname + url.search + (url.hash || location.hash));
+    renderAuthRoute(true);
+    title.tabIndex = -1;
+    title.focus({ preventScroll: true });
+  });
+
+  window.addEventListener('popstate', () => {
+    if (!screen.hidden && policy && !checking) renderAuthRoute(true);
+  });
 
   function check() {
     if (checking) return checking;
@@ -200,13 +261,7 @@ export function installAccount(onReady) {
           screen.hidden = true;
           document.body.classList.remove('locked');
           onReady(user, scope);
-        } else {
-          if (location.pathname.endsWith('/forgot-password')) showForgot();
-          else {
-            showForm(location.pathname.endsWith('/register'));
-            if (new URLSearchParams(location.search).get('password') === 'changed') notice(feedback, '密码已更新，请重新登录。');
-          }
-        }
+        } else renderAuthRoute();
       } catch (error) { authError(error, check); }
       finally { checking = undefined; }
     })();
@@ -318,19 +373,24 @@ export function installAccount(onReady) {
     if (control.disabled) return;
     control.disabled = true;
     control.setAttribute('aria-busy', 'true');
+    const ticket = authRouteVersion;
     target.replaceChildren();
     try { await task(); }
-    catch (error) { errorView(target, error, { compact: true }); }
+    catch (error) { if (target !== feedback || ticket === authRouteVersion) errorView(target, error, { compact: true }); }
     finally { control.disabled = false; control.removeAttribute('aria-busy'); }
   }
 
   async function sendReset() {
-    resetTicket = await api('/api/auth/password/reset/request', { username: $('reset-user').value, email: $('reset-email').value });
-    resetRequest.hidden = true;
-    resetConfirm.hidden = false;
+    const ticket = authRouteVersion;
+    const received = await api('/api/auth/password/reset/request', { username: $('reset-user').value, email: $('reset-email').value });
+    if (ticket !== authRouteVersion) return;
+    resetTicket = received;
+    const before = authPanel.getBoundingClientRect().height;
+    activateForm(resetConfirm);
     $('reset-code').value = '';
     $('reset-code').focus();
     notice(feedback, '请查收绑定邮箱中的验证码。');
+    settleBlockSize(authPanel, before);
     clearInterval(resendTimer);
     const until = Date.now() + resetTicket.retry_after * 1000;
     const resend = $('reset-resend');
@@ -351,14 +411,14 @@ export function installAccount(onReady) {
   $('reset-resend').addEventListener('click', (event) => {
     const control = event.currentTarget;
     control.disabled = true;
-    void sendReset().catch((error) => { control.disabled = false; authError(error); });
+    const ticket = authRouteVersion;
+    void sendReset().catch((error) => { control.disabled = false; if (ticket === authRouteVersion) authError(error); });
   });
   $('reset-edit').addEventListener('click', () => {
     clearInterval(resendTimer);
     resetTicket = undefined;
     resetConfirm.reset();
-    feedback.replaceChildren();
-    showForgot();
+    renderAuthRoute(true);
     $('reset-user').focus();
   });
   const signInAgain = () => location.replace(entry + '/login?password=changed');

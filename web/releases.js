@@ -1,5 +1,5 @@
 import { api, apiPath, element, errorView, ruleVersionLabel, stateView } from './states.js';
-import { pageControls, pageQuery } from './pagination.js';
+import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installFileDrop, installSwipeDismiss } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
@@ -30,7 +30,7 @@ const issueText = (code) => ({
 }[code] ?? (/429|rate_limit/.test(code) ? '模型服务请求受限，请稍后重试' : '该项未完成核验'));
 const statusLabel = { accept: '已采纳', reject: '已拒绝', defer: '待补充' };
 const decisionTone = { accept: 'completed', reject: 'reject', defer: 'review' };
-const changeLabels = { fixed: '新版本判对（原版本判错）', error: '新版本判错（需注意）', unchanged: '结论一致', changed: '两次判定不同' };
+const changeLabels = { fixed: '新版本判对（原判错）', error: '新版本判错（需排查）', unchanged: '结论一致', changed: '两次判定不同' };
 const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 const versionTitle = version => version.source?.title || (version.correction && version.feedback_id)
   || (version.changes.length ? '规则修订 · ' + version.changes.map(change => change.rule_id).join('、') : '商品规则纠偏');
@@ -242,7 +242,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
         : version.integrity ? '完整性检查通过 · ' + (active ? '已人工确认上线' : version.historical ? '曾上线' : '待人工确认')
         : version.action === 'changed' ? '未测试' : '本次纠偏未改动规则';
       if (version.action === 'changed' && !active) {
-        const start = button(version.check || version.integrity ? '重新测试' : '发布前测试', event => act(event.currentTarget, async () => {
+        const start = button(version.check || version.integrity ? '重新验证' : '发布前验证', event => act(event.currentTarget, async () => {
           const result = await api('/api/releases/verify', { id: version.id, scope: $('regression-scope').value });
           if (result.method === 'integrity') notify('完整性检查通过，请阅读结果后确认');
           await load();
@@ -278,8 +278,8 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
   function renderIntegrity(report) {
     const section = element('section', '', 'section-body integrity-result');
     section.append(element('h3', '规则完整性检查通过'),
-      element('p', report.coverage === 'unavailable' ? '当前商品没有可用于测试的历史标注。'
-        : '已标注商品不足以完成这次效果对比。'),
+      element('p', report.coverage === 'unavailable' ? '暂无历史对照样本，仅完成规则完整性检查。'
+        : '历史对照样本不足，仅完成规则完整性检查。'),
       element('p', `已检查 ${report.checked_rules} 条待上线规则，其中 ${report.changed_rules} 条有改动。规则正文、核验步骤和版本文件均可读取。`),
       link('返回待发布版本', '#releases?candidate=' + encodeURIComponent(report.version_id)));
     $('comparison-data').replaceChildren(section);
@@ -300,8 +300,8 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     const meta = element('div', '', 'comparison-meta');
     if (report.samples) {
       meta.append(element('span', scopeLabel(report.scope)),
-        element('span', `本次改动规则涉及商品 ${report.samples.repair} 件`),
-        element('span', `其他未改动规则抽检商品 ${report.samples.protected} 件`),
+        element('span', `改动规则样本 ${report.samples.repair} 件`),
+        element('span', `防改坏抽检 ${report.samples.protected} 件`),
         element('strong', compare.gate?.promotion_eligible ? '发布前测试通过' : '发布前测试未通过'));
     } else meta.append(element('span', `本次比较 ${compare.baseline.all} 件已标注商品`));
     const counts = element('div', '', 'comparison-metrics');
@@ -434,6 +434,8 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       if (reportId !== id) stateView(comparison, 'loading', { compact: true });
       const results = $('comparison-results');
       results?.setAttribute('aria-busy', 'true');
+      const finish = beginPageLoad(results);
+      let changed = false;
       try {
         const report = await api(`/api/releases/report/${id}?${query}`);
         if (ticket !== request) return;
@@ -441,9 +443,16 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
         else renderComparison(report);
         reportId = id;
         loadedReportQuery = query;
+        changed = true;
       } catch (error) {
-        if (ticket === request) errorView(results ?? comparison, error, { retry: load });
-      } finally { if (ticket === request) results?.setAttribute('aria-busy', 'false'); }
+        if (ticket === request) {
+          errorView(results ?? comparison, error, { retry: load });
+          changed = true;
+        }
+      } finally {
+        finish?.(changed);
+        if (ticket === request) results?.setAttribute('aria-busy', 'false');
+      }
     } else if (tabsName === 'plugins') {
       if (!id) { stateView(plugins, 'empty', { title: '暂无插件报告' }); return; }
       if (lastPluginReport === id) return;
@@ -458,7 +467,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     }
   }
 
-  async function load() {
+  async function load(refreshing = false) {
     clearTimeout(poll);
     clearTimeout(loading);
     const ticket = ++request;
@@ -466,7 +475,10 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     for (const button of document.querySelectorAll('[data-release-tab]')) button.setAttribute('aria-pressed', String(button.dataset.releaseTab === tab));
     for (const name of tabs) $(`release-${name}`).hidden = name !== tab;
     if (!cachedState) loading = setTimeout(() => stateView($('active-release'), 'loading', { compact: true }), 120);
-    $('candidate-data').setAttribute('aria-busy', 'true');
+    const candidates = $('candidate-data');
+    candidates.setAttribute('aria-busy', 'true');
+    const finish = tab === 'versions' && !refreshing ? beginPageLoad(candidates) : undefined;
+    let changed = false;
     try {
       const params = new URLSearchParams(location.hash.split('?')[1]);
       const candidate = params.get('candidate') || '';
@@ -476,16 +488,21 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       if (ticket !== request || !isVisible()) return;
       lastCandidateLink = candidate;
       $('active-release').setAttribute('aria-busy', 'false');
-      if (JSON.stringify(cachedState) !== JSON.stringify(state)) renderState(state);
+      if (JSON.stringify(cachedState) !== JSON.stringify(state)) {
+        renderState(state);
+        changed = true;
+      }
+      finish?.(changed);
       cachedState = state;
       const requested = new URLSearchParams(location.hash.split('?')[1]).get('report');
       await loadReport(tab === 'plugins' ? requested ?? state.recentPluginReport : requested ?? state.last_comparison, tab, ticket);
-      if (state.job?.state === 'running') poll = setTimeout(() => { if (isVisible()) void load(); }, 1400);
+      if (state.job?.state === 'running') poll = setTimeout(() => { if (isVisible()) void load(true); }, 1400);
     } catch (error) { if (ticket === request) errorView(feedback, error, { retry: load, compact: true }); }
     finally {
+      finish?.(changed);
       if (ticket === request) {
         clearTimeout(loading);
-        $('candidate-data').setAttribute('aria-busy', 'false');
+        candidates.setAttribute('aria-busy', 'false');
       }
     }
   }
@@ -509,6 +526,12 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
   }
   for (const item of document.querySelectorAll('[data-release-tab]')) item.addEventListener('click', () => { feedback.replaceChildren(); location.hash = `releases?tab=${item.dataset.releaseTab}`; });
   const draft = $('feedback-draft');
+  const filesPanel = $('correction-files');
+  const toggleFiles = $('toggle-feedback-files');
+  toggleFiles.addEventListener('click', () => {
+    filesPanel.hidden = !filesPanel.hidden;
+    toggleFiles.setAttribute('aria-expanded', String(!filesPanel.hidden));
+  });
   function showDraft(next) {
     pendingFeedback = next;
     draft.hidden = !next;

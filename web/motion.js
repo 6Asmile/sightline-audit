@@ -3,10 +3,34 @@ import { adminPortal } from './states.js';
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const pointer = matchMedia('(hover: hover) and (pointer: fine)');
 const metricTransitions = new WeakMap();
+const blockTransitions = new WeakMap();
+const dampedAnimations = new Set();
 export const motionTiming = Object.freeze({ feedback: 170, detail: 220, slide: 240, pulse: 550 });
+export const dampedEase = 'cubic-bezier(.22, 1, .36, 1)';
 
 export function motionReduced() {
   return reduced.matches || document.documentElement.dataset.motion === 'reduced';
+}
+
+export function animateDamped(target, keyframes, duration) {
+  if (motionReduced()) return;
+  const animation = target.animate(keyframes, { duration, easing: dampedEase });
+  dampedAnimations.add(animation);
+  const clear = () => dampedAnimations.delete(animation);
+  animation.finished.then(clear, clear);
+  return animation;
+}
+
+export function settleBlockSize(target, previousSize, duration = 200) {
+  blockTransitions.get(target)?.cancel();
+  const nextSize = target.getBoundingClientRect().height;
+  if (motionReduced() || Math.abs(nextSize - previousSize) < 1) return;
+  const animation = animateDamped(target, [
+    { blockSize: previousSize + 'px' },
+    { blockSize: nextSize + 'px' },
+  ], duration);
+  if (animation) blockTransitions.set(target, animation);
+  return animation;
 }
 
 export function transitionView(update) {
@@ -106,6 +130,7 @@ export function installMotion({ revealThreshold } = {}) {
       control.title = reduced.matches ? '已遵循系统的减少动态效果设置' : '';
     }
     if (quiet) {
+      for (const animation of dampedAnimations) animation.cancel();
       for (const surface of reactive) delete surface.dataset.pointer;
       if (hideBeforeReveal) {
         for (const item of document.querySelectorAll('[data-reveal].is-visible')) item.classList.add('reveal-quiet');
@@ -254,6 +279,7 @@ export function dismissDialog(dialog, exitAnimation) {
   if (motionReduced()) { dialog.close(); return; }
   const reset = () => {
     dialog.removeEventListener('animationend', animationEnd);
+    dialog.removeEventListener('animationcancel', animationEnd);
     dialog.removeEventListener('close', reset);
     clearTimeout(timer);
     dialog.classList.remove('closing');
@@ -266,6 +292,7 @@ export function dismissDialog(dialog, exitAnimation) {
   const timer = setTimeout(finish, 245);
   dialog.addEventListener('close', reset, { once: true });
   dialog.addEventListener('animationend', animationEnd);
+  dialog.addEventListener('animationcancel', animationEnd);
   dialog.classList.add('closing');
 }
 
