@@ -12,10 +12,11 @@ import { atomicWrite, jsonl, official, packagePath, sha256, type Prediction, typ
 import { compileRulePlan, dependencyOrder, evaluateApplicability } from '../src/rule-plan.ts';
 import { aggregateConflicts } from '../src/b001-conflicts.ts';
 import { compileB001 } from '../src/b001-sop.ts';
-import { compileVerification } from '../src/verification.ts';
-import { evaluateObservation } from '../src/observations.ts';
+import { compileVerification, verifyReadings } from '../src/verification.ts';
+import { compileObservation, evaluateObservation } from '../src/observations.ts';
 import { modelCost } from '../src/costs.ts';
-import { anchorTranscriptions, literalFieldValues } from '../src/ocr-verification.ts';
+import { anchorTranscriptions, extractExactFields, literalFieldValues } from '../src/ocr-verification.ts';
+import { iterate } from '../src/operations.ts';
 
 test('A-INCR-02 rebuilds transitive date dependencies and preserves unrelated policy hashes', {skip:!process.env.AUDIT_PACKAGE_DIR}, async t => {
   const cfg = config();
@@ -155,6 +156,18 @@ test('B001 ties split certificate fields to the correct source pages only',{skip
     {material:second,observed:{page_void:false,records:[]}},split[2]];
   assert.equal(aggregateConflicts(sop,observed,ocr,task)?.reason_code,'material_conflict');
   assert.equal(aggregateConflicts(sop,[observed[0],{material:second,observed:{page_void:true}},split[2]],ocr,task),undefined);
+  const png=(material:typeof first)=>({...material,relative_path:material.material_id+'.png',media_type:'image/png',page_index:1});
+  const keyed=[{material:png(first),observed:{records:[
+    {...split[0].observed.records[0],record_id:'CERT-A',printed_page:1},
+    {number:'QLAB-654321',void:true,record_id:'CERT-B',printed_page:1},
+  ]}},{material:png(second),observed:{records:[{...split[1].observed.records[0],record_id:'CERT-A',printed_page:2}]}},split[2]];
+  const keyedOcr=[...ocr.map(row=>({...row,page_index:1})),...[first,second].flatMap((material,index)=>[
+    {material_id:material.material_id,page_index:1,text:'证明编号 CERT-A',bbox:[.3,.2,.5,.3]},
+    {material_id:material.material_id,page_index:1,text:'第 '+(index+1)+' 页',bbox:[.3,.2,.5,.3]},
+  ])];
+  assert.equal(aggregateConflicts(sop,keyed,keyedOcr,{...task,materials:keyed.map(row=>row.material)})?.reason_code,'material_conflict');
+  const missingProof=keyedOcr.filter(row=>row.material_id!=='second'||!row.text.includes('CERT-A'));
+  assert.equal(aggregateConflicts(sop,keyed,missingProof,{...task,materials:keyed.map(row=>row.material)}),undefined);
 });
 
 test('triangular marks reject a clearly missing dot even when another observation is unknown', () => {
@@ -165,6 +178,56 @@ test('triangular marks reject a clearly missing dot even when another observatio
     {field:'internalDots',value:0,fact:'清楚可见的三角形内部为空白。'}, {field:'allDots',value:null,fact:'图形组外部被裁切。'}]
     .map(row=>({...row,evidence:[{image_index:1,fact:row.fact}]}));
   assert.equal(evaluateObservation(plan.observation!,{observations},task)?.label,'reject');
+});
+
+test('rule text drives thresholds, quotes and date parameters, while OCR transcribes raw values', () => {
+  const material={material_id:'m',relative_path:'m.png',page_index:1,media_type:'image/png',role:'package_photos'};
+  const task:Task={audit_unit_id:'a',sample_id:'s',rule_id:'EDIT',rule_version:'2.0',review_date:'2026-08-16',
+    metadata:{declared_height_cm:15},materials:[material]};
+  const ocr=(text:string)=>({...material,text,bbox:[.2,.3,.7,.36]});
+  const verify=(text:string,lines:ReturnType<typeof ocr>[])=>{
+    const spec=compileVerification(text,true,true,true);
+    assert.ok(spec?.kind==='exact');
+    const raw=extractExactFields(spec,task,lines);
+    assert.ok(raw);
+    return verifyReadings(spec,raw,task,text)?.label;
+  };
+  const id='包装“材料编号”须为大写 QLAB- 后接恰好 6 位数字。';
+  assert.equal(verify(id,[ocr('材料编号 QLAB-004127')]),'pass');
+  assert.equal(verify(id,[ocr('材料编号 qlab-004127')]),'reject');
+  assert.equal(verify(id.replace('6 位','7 位'),[ocr('材料编号 QLAB-004127')]),'reject');
+  const elapsed='审核基准日期须不早于生产日且不晚于生产日加 15 个自然日。';
+  assert.equal(verify(elapsed,[ocr('生产日 2026-08-01')]),'pass');
+  assert.equal(verify(elapsed.replace('15','14'),[ocr('生产日 2026-08-01')]),'reject');
+  assert.equal(verify('包装须包含“保持通风”。',[ocr('保持通风')]),'pass');
+  const size='package_longest_edge_mm 小于 95 时，材料编号可位于固定附签；大于或等于 95 时须在外包装。';
+  assert.equal(compileObservation(size,true)?.test.parameter,95);
+  assert.equal(verify('包装声明的可调高度区间须包含 declared_height_cm。',[ocr('可调高度 10–20 cm')]),'pass');
+  const bilingual='同时提供“产品名称”和“Product Name”两个非空字段。';
+  const bilingualSpec=compileVerification(bilingual,true,true,true)!;
+  const readings=[{field:'zh_name',state:'readable',value:''},{field:'en_name',state:'readable',value:'Lamp'}]
+    .map(row=>({...material,...row,bbox:[.1,.2,.4,.24]}));
+  assert.equal(verifyReadings(bilingualSpec,{readings},task,bilingual)?.label,'reject');
+});
+
+test('artifact hashing uses full Windows deep paths',{skip:process.platform!=='win32'||!process.env.AUDIT_PACKAGE_DIR},async t=>{
+  const root=await mkdtemp(join(tmpdir(),'o2-deep-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const deep=join(root,...Array.from({length:7},(_,i)=>'layer-'+i+'-abcdefghijklmnopqrstuvwx'));
+  await mkdir(deep,{recursive:true});
+  const source=join(deep,'rule.jsonl'),configFile=join(deep,'config.json');
+  await atomicWrite(source,jsonl([{rule_id:'D',version:'1.0',title:'长路径',rule_text:'包装须包含“保持通风”。'}]));
+  await atomicWrite(configFile,JSON.stringify({general:'按规则核对包装。'}));
+  const project=config(), target=join(deep,'artifacts');
+  const built=await build(project,source,configFile,target);
+  assert.ok(join(target,loadArtifacts(target).entries[0].path).length>260);
+  assert.equal(official(project,'hash',[target]),built.digest);
+  const feedback=join(deep,'feedback.json');
+  await atomicWrite(feedback,JSON.stringify({schema_version:'1.3.1',base_artifact_sha256:built.digest,feedback_id:'deep-path',items:[]}));
+  const candidate=join(deep,'candidate');
+  const input=packagePath(project,'03_公开开发集','inputs','audit_inputs.jsonl');
+  assert.equal((await iterate(project,target,feedback,input,candidate)).action,'no_change');
+  assert.equal(loadArtifacts(candidate).entries[0].sha256,loadArtifacts(target).entries[0].sha256);
 });
 
 test('usage applies only the requested versioned rate', () => {

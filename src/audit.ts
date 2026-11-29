@@ -3,11 +3,13 @@ import { spawnSync } from 'node:child_process';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { AuditError, type Config } from './config.ts';
-import { loadArtifacts } from './artifacts.ts';
+import { currentExecutor, loadArtifacts } from './artifacts.ts';
 import { aggregateConflicts, conflictObservation, hasPagedCertificates } from './b001-conflicts.ts';
 import { b001Applicability, b001Instructions } from './b001-sop.ts';
 import { recognizeImage } from './models.ts';
 import { runAgent, type RunEvent } from './runtime.ts';
+import { retryModel, retriableModelError } from './model-retry.ts';
+import { readPageObservations } from './page-observations.ts';
 import { checkEvidence, checkSchema, readContained, type Material, type Prediction, type Task, type Verdict } from './protocol.ts';
 import { modelCost } from './costs.ts';
 import { evaluateObservation, observationPrompt } from './observations.ts';
@@ -15,7 +17,7 @@ import { evaluateApplicability } from './rule-plan.ts';
 import { reviewChecks, type ReviewCheck } from './review-checks.ts';
 import { restoreSources, verifyReadings, verificationPrompt, type Verification } from './verification.ts';
 import { nativeBox, textLines } from './annotation-box.ts';
-import { anchorTranscriptions, b001OtherFieldsMatch, certificateCoversDeclaredModel, checkCarrierReadings, checkSupplementIdentity, extractLiteralFields, literalFieldValues, sourceText } from './ocr-verification.ts';
+import { anchorTranscriptions, b001OtherFieldsMatch, certificateCoversDeclaredModel, checkCarrierReadings, checkSupplementIdentity, extractExactFields, extractLiteralFields, literalFieldValues, sourceText } from './ocr-verification.ts';
 import { carrierObservation, labelEdgeObservation, labelObservation, modelFieldObservation, observePackaging, occludedModelInstructions, occludedModelVerdict,
   packagingObservation, reviewB001, reviewLabel, reviewOtherB001Checks } from './visual-review.ts';
 
@@ -115,20 +117,36 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
     if (!verdict) {
       modelId = policy.models.vision;
       policyChecks = policy.review;
-      if (task.materials.length > 12) throw new AuditError('too_many_materials', '一件商品最多可审核 12 份材料，请减少本次提交的材料。');
-      const images: ImageContent[] = [];
-      for (const material of task.materials) images.push(tracking?.image ? await tracking.image(material) : readImage(inputRoot, material));
+      const current=policy.executor===currentExecutor;
+      const indexes=task.materials.map((_,index)=>index);
+      const imageCount=indexes.length;
+      const images=new Map<number,ImageContent>();
+      const getImage=async(index:number)=>{
+        const material=task.materials[index];
+        if (!material) throw new AuditError('material_missing','找不到引用的原页。');
+        let result=images.get(index);
+        if (!result) {
+          if (signal?.aborted) throw new AuditError('cancelled','审核已取消');
+          result=tracking?.image ? await tracking.image(material) : readImage(inputRoot,material);
+          if (images.size>=8) images.delete(images.keys().next().value!);
+          images.set(index,result);
+        }
+        return result;
+      };
+      const readImages=async(selected=indexes)=>{
+        const source:ImageContent[]=[];
+        for (const index of selected) source.push(await getImage(index));
+        return source;
+      };
       const modelCfg = { ...cfg, model: { ...cfg.model, ...policy.models } };
       const cached = tracking?.ocr ?? new Map<number, ReturnType<typeof recognizeImage>>();
       const runOcr = (index: number, toolSignal?: AbortSignal) => {
         if (!cached.has(index)) {
-          const recognized=recognizeImage(modelCfg,images[index],toolSignal).catch(error=>{
-            if (Number(policy.executor.slice('pi-visual-'.length))>=15 && error instanceof AuditError && error.code==='ocr_transport_error' && !toolSignal?.aborted && !signal?.aborted) {
-              report({type:'tool_start',time:new Date().toISOString(),tool:'ocr_material',code:'retry_transport'});
-              return recognizeImage(modelCfg,images[index],toolSignal);
-            }
-            throw error;
-          });
+          const combined=signal && toolSignal ? AbortSignal.any([signal,toolSignal]) : toolSignal ?? signal;
+          const recognized=getImage(index).then(image=>retryModel(()=>recognizeImage(modelCfg,image,combined),{
+            signal:combined,onRetry:error=>report({type:'tool_start',time:new Date().toISOString(),tool:'ocr_material',
+              code:error instanceof AuditError?'retry_'+error.code:'retry_transport'}),
+          }));
           cached.set(index,recognized.catch((error) => {
           cached.delete(index);
             throw error instanceof AuditError ? error : new AuditError('ocr_failed', 'OCR 执行失败');
@@ -137,12 +155,12 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         return cached.get(index)!;
       };
       let ocrFailure: AuditError | undefined;
-      const tools = images.length ? [defineTool({
+      const tools = imageCount ? [defineTool({
         name: 'ocr_material', label: '识别指定材料', description: '读取当前审核单元指定图片的 OCR。image_index 从 1 起。',
-        parameters: { type: 'object', properties: { image_index: { type: 'integer', minimum: 1, maximum: images.length } }, required: ['image_index'], additionalProperties: false },
+        parameters: { type: 'object', properties: { image_index: { type: 'integer', minimum: 1, maximum: imageCount } }, required: ['image_index'], additionalProperties: false },
         async execute(_id, params, toolSignal) {
           const imageIndex = (params as { image_index: number }).image_index - 1;
-          if (!images[imageIndex]) throw new Error('材料序号超出范围');
+          if (!task.materials[imageIndex]) throw new Error('材料序号超出范围');
           try {
             const reused=cached.has(imageIndex);
             const result = await runOcr(imageIndex, toolSignal);
@@ -157,16 +175,21 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       const materials = task.materials.map(({ relative_path: _, ...ref }, index) => ({ ...ref, image_index: index + 1 }));
       const run = async (system: string, prompt: string, observationImages?: ImageContent[]) => {
         try {
-          const request = () => runAgent(modelCfg, {
-            role:'vision',images:observationImages ?? images,tools:observationImages ? [] : tools,
-            signal,onEvent:report,system,prompt,
-          });
-          try {return await request();}
-          catch(error) {
-            if (Number(policy.executor.slice('pi-visual-'.length))<15 || ocrFailure || signal?.aborted ||
-                !(error instanceof AuditError) || error.code!=='model_failed') throw error;
-            return await request();
+          const send=(system:string,prompt:string,images:ImageContent[],withTools:boolean)=>retryModel(
+            ()=>runAgent(modelCfg,{role:'vision',images,tools:withTools?tools:[],signal,onEvent:report,system,prompt}),
+            {signal,retry:error=>!ocrFailure && retriableModelError(error)});
+          if (observationImages) return await send(system,prompt,observationImages,false);
+          if (imageCount<=8) return await send(system,prompt,await readImages(),true);
+          const pages:string[]=[];
+          for (let offset=0;offset<imageCount;offset+=6) {
+            const selected=indexes.slice(offset,offset+6);
+            const part=await send(auditSystem,[
+              policy.rule.rule_text,'只记录这批图的清晰事实和不确定项，保留关联的原材料 ID、页码、位置和框。禁止为图片推断整单结论。',
+              '本轮图片的全局引用：'+JSON.stringify(selected.map(index=>materials[index])),
+            ].join('\n'),await readImages(selected),false);
+            pages.push(part.text);
           }
+          return await send(system,prompt+'\n\n以上附件分批读取，逐批来源与观察如下。按引用合并，必要时用 OCR 核对原图：\n'+pages.join('\n'),[],true);
         } finally {
           // Pi can pass a tool error back to the model and continue the turn.
           if (ocrFailure) throw ocrFailure;
@@ -201,19 +224,23 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           throw error;
         }
       };
-      const readPages = async (indexes = images.map((_, index) => index)) => {
-        // Finish recording all in-flight pages before returning the audit trace.
-        const results = await Promise.allSettled(indexes.map((index) => preReadOcr(index)));
-        return results.flatMap((result, offset) => {
-          if (result.status === 'rejected') throw result.reason;
-          const index = indexes[offset];
-          return sourceText(images[index], result.value.content, task, index);
-        });
+      const readPages = async (selected=indexes) => {
+        const lines:ReturnType<typeof sourceText>=[];
+        for (let offset=0;offset<selected.length;offset+=4) {
+          const batch=selected.slice(offset,offset+4);
+          const results=await Promise.allSettled(batch.map(async index=>sourceText(await getImage(index),
+            (await preReadOcr(index)).content,task,index)));
+          for (const result of results) {
+            if (result.status==='rejected') throw result.reason;
+            lines.push(...result.value);
+          }
+        }
+        return lines;
       };
       const supplemental = plan?.strategy === 'supplement_identity' || policy.rule.rule_text.includes('同一字段无遮挡的补充视图');
       const sameLabel = plan?.strategy === 'label_boundaries' || policy.rule.rule_text.includes('同一张具有可辨认边界的标签');
       const packageIndexes = task.materials.flatMap((material, index) => material.role === 'package_photos' ? [index] : []);
-      const singlePackage = packageIndexes.length === 1 ? packageIndexes[0] : undefined;
+      let selectedPackage = packageIndexes.length === 1 ? packageIndexes[0] : undefined;
       const inspect = async (question: string, selected: ImageContent[]) => {
         const result = await run(auditSystem, question, selected);
         modelId = result.modelId;
@@ -226,41 +253,69 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         const pages = [];
         for (const [index, material] of task.materials.entries()) {
           if (!['package_photos','tag_photos','certificate_pages'].includes(material.role)) continue;
-          pages.push({material, observed: await inspect(conflictObservation(material.role === 'certificate_pages',crossPage), [images[index]])});
+          pages.push({material, observed: await inspect(conflictObservation(material.role === 'certificate_pages',crossPage), [await getImage(index)])});
         }
         const possible = aggregateConflicts(policy.sop, pages, undefined, executorVersion >= 17 ? task : undefined);
-        if (possible || crossPage) {
+        const loosePages=current && !crossPage && !possible && pages.filter(row=>row.material.role==='certificate_pages').length>1 &&
+          pages.some(({material,observed})=>{
+            if (material.role!=='certificate_pages') return false;
+            const records=(observed as {records?:unknown}|undefined)?.records;
+            return Array.isArray(records) && records.some(row=>row && (!row.number || !row.start || !row.end));
+          });
+        if (loosePages) {
+          for (const row of pages.filter(item=>item.material.role==='certificate_pages')) {
+            const index=task.materials.indexOf(row.material);
+            row.observed=await inspect(conflictObservation(true,true),[await getImage(index)]) ?? row.observed;
+          }
+        }
+        if (possible || crossPage || loosePages) {
           verdict = policy.models.ocrTask==='advanced_recognition' ? aggregateConflicts(policy.sop,pages,await readPages(),executorVersion >= 17 ? task : undefined) : possible;
           if (verdict) verification = 'material_conflict';
         }
       }
       let packaging: ReturnType<typeof observePackaging> | undefined;
-      if (!verdict && focused && policy.sop && singlePackage !== undefined) {
+      const packageObservations:{image_index:number;observation:object}[]=[];
+      if (!verdict && focused && policy.sop) {
         const framing = '如确认是固定附签，请将外包装轮廓、连线和附签都纳入 carrier_bbox_2d；只能圈到卡片时省略该框。';
-        const observation = await inspect(precise ? packagingObservation + '\n' + framing : packagingObservation, [images[singlePackage]]);
-        if (observation) packaging = observePackaging(observation, task.materials[singlePackage]);
+        const selected=current ? packageIndexes : selectedPackage===undefined?[]:[selectedPackage];
+        const readings=[];
+        for (const index of selected) {
+          const observation=await inspect(precise ? packagingObservation + '\n' + framing : packagingObservation,[await getImage(index)]);
+          if (!observation) continue;
+          packageObservations.push({image_index:index+1,observation});
+          const row=observePackaging(observation,task.materials[index]);
+          if (row) readings.push({index,row});
+        }
+        const recognized=readings.filter(({row})=>row.carrier!=='unknown');
+        const signatures=new Set(recognized.map(({row})=>[row.carrier,row.model,row.outerLabel].join(':')));
+        const picked=readings.length===1?readings[0]:signatures.size===1?recognized[0]:undefined;
+        if (picked) {
+          selectedPackage=picked.index;
+          packaging=picked.row;
+        }
       }
-      if (confirmModelField && policy.sop && singlePackage !== undefined && packaging &&
+      if (confirmModelField && policy.sop && selectedPackage !== undefined && packaging &&
         (packaging.model === 'occluded' || executorVersion >= 14 && packaging.model !== 'absent')
         && policy.models.ocrTask === 'advanced_recognition') {
-        const packageLines = await readPages([singlePackage]);
+        const packageLines = await readPages([selectedPackage]);
         const observedField = packageLines.some(({text}) => /^型号(?:\s*[:：]|\s|$)/.test(text.normalize('NFKC').trim()));
         if (packageLines.length && !observedField) {
-          const field = await inspect(modelFieldObservation, [images[singlePackage]]) as { state?: string; bbox_2d?: unknown } | undefined;
+          const field = await inspect(modelFieldObservation, [await getImage(selectedPackage)]) as { state?: string; bbox_2d?: unknown } | undefined;
           if (field?.state === 'absent' || field?.state === 'readable') {
             packaging = { ...packaging, model: field.state, modelBox: nativeBox(field.bbox_2d) };
           }
         }
       }
       if (confirmSources && policy.sop && packaging?.model === 'occluded' && packaging.carrier === 'outer'
-        && packaging.carrierBox && singlePackage !== undefined && images.length === 2 && policy.models.ocrTask === 'advanced_recognition') {
-        const certificate = singlePackage === 0 ? 1 : 0;
-        if (task.materials[certificate].role === 'certificate_pages') {
-          const lines = await readPages([singlePackage, certificate]);
-          const fromPage = (index: number) => lines.filter((line) => line.material_id === task.materials[index].material_id
-            && line.page_index === task.materials[index].page_index);
-          if (b001OtherFieldsMatch(fromPage(singlePackage), fromPage(certificate), task, packaging.carrierBox)) {
-            verdict = occludedModelVerdict(policy.sop, packaging);
+        && packaging.carrierBox && selectedPackage !== undefined && (current || imageCount===2) && policy.models.ocrTask === 'advanced_recognition') {
+        const certificates=indexes.filter(index=>task.materials[index].role==='certificate_pages');
+        if (certificates.length) {
+          const stamped=await readPages([selectedPackage]);
+          const whole=await readPages(certificates);
+          const fromPage=(index:number)=>whole.filter(line=>line.material_id===task.materials[index].material_id &&
+            line.page_index===task.materials[index].page_index);
+          if (certificates.some(index=>b001OtherFieldsMatch(stamped,fromPage(index),task,packaging!.carrierBox!))) {
+            verdict=occludedModelVerdict(policy.sop,packaging);
           }
         }
       }
@@ -268,7 +323,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         const coverageCode = 'certificate_model_coverage';
         const raw = await run(auditSystem, [reviewOtherB001Checks(policy.sop), taskData, ...(corroborate ? [
           `仅证明的覆盖型号不符而无其他独立违规时，reason_code 取 ${coverageCode}。覆盖型号和申报型号都读成同一完整字符串时，这一项满足。多项独立违规时逐项列证据，使用其他原因码。`,
-        ] : [])].join('\n\n'), images);
+        ] : [])].join('\n\n'));
         modelId = raw.modelId;
         sessionId = raw.sessionId;
         try {
@@ -279,26 +334,39 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           if (corroborate && verdict?.label === 'reject' && [coverageCode, 'model_mismatch'].includes(other.reason_code)
             && policy.models.ocrTask === 'advanced_recognition') {
             const certificate = task.materials.flatMap((material, index) => material.role === 'certificate_pages' ? [index] : []);
-            if (certificate.length === 1 && certificateCoversDeclaredModel(await readPages(certificate), metadata.declared_model)) {
+            if (certificate.length && (current || certificate.length===1) && certificateCoversDeclaredModel(await readPages(certificate), metadata.declared_model)) {
               verdict = occludedModelVerdict(policy.sop, packaging);
             }
           }
         } catch (error) { if (!(error instanceof AuditError) || error.code !== 'model_json_invalid') throw error; }
       }
-      const pageObservations = [];
-      if (!verdict && executorVersion >= 14 && (policy.sop || sameLabel) && (packageIndexes.length > 1 || sameLabel && images.length > 1)) {
+      const pageObservations = [...packageObservations];
+      if (!current && !verdict && executorVersion >= 14 && (policy.sop || sameLabel) && (packageIndexes.length > 1 || sameLabel && imageCount > 1)) {
         for (const index of packageIndexes) {
-          const observation = await inspect(policy.sop ? packagingObservation : labelObservation, [images[index]]);
+          const observation = await inspect(policy.sop ? packagingObservation : labelObservation, [await getImage(index)]);
           if (observation) pageObservations.push({ image_index: index + 1, observation });
         }
       }
-      if (focused && sameLabel && images.length === 1 && singlePackage !== undefined) {
-        let observation = await inspect(labelObservation, images);
-        if (precise && (observation as { relation?: string } | undefined)?.relation === 'same') {
-          const outline = await inspect(labelEdgeObservation, images) as { edge_obscured?: boolean; bbox_2d?: unknown } | undefined;
-          if (outline?.edge_obscured === true) observation = { relation: 'unknown', bbox_2d: outline.bbox_2d };
+      if (!verdict && focused && sameLabel) {
+        const selected=current ? packageIndexes : imageCount===1 && selectedPackage!==undefined?[selectedPackage]:[];
+        const findings:Verdict[]=[];
+        for (const index of selected) {
+          const image=[await getImage(index)];
+          let observation=await inspect(labelObservation,image);
+          if (precise && (observation as {relation?:string}|undefined)?.relation==='same') {
+            const outline=await inspect(labelEdgeObservation,image) as {edge_obscured?:boolean;bbox_2d?:unknown}|undefined;
+            if (outline?.edge_obscured===true) observation={relation:'unknown',bbox_2d:outline.bbox_2d};
+          }
+          if (observation) {
+            const finding=reviewLabel(observation,task.materials[index],policy.rule.rule_text);
+            if (finding) findings.push(finding);
+          }
         }
-        if (observation) verdict = reviewLabel(observation, task.materials[singlePackage], policy.rule.rule_text);
+        if (findings.length) {
+          const outcome=new Set(findings.map(item=>item.label));
+          if (outcome.size===1 || findings.length===1) verdict=findings[0];
+          else if (!outcome.has('reject')) verdict=findings.find(item=>item.label==='pass');
+        }
       }
       const useOcrHints = policy.models.ocrTask === 'advanced_recognition'
         && ((preRead && (policy.sop || supplemental || sameLabel)) || (focused && supplemental) || (executorVersion >= 15 && policy.sop));
@@ -356,13 +424,14 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       const carrier = modern && (executorVersion >= 14 || policyChecks?.includes('threshold_gap')) && scenario?.is_practice_box === true &&
         (plan?.strategy === 'threshold_carrier' || policy.rule.rule_text.includes('其他练习盒须把型号放在外包装'));
       const check: Verification | undefined = carrier ? { kind: 'threshold_carrier' } : refined ? policy.verification : undefined;
-      if (check && images.length) {
+      if (!verdict && check && imageCount) {
         const lines: ReturnType<typeof sourceText> = [];
+        if (current && check.kind==='exact' && policy.models.ocrTask==='advanced_recognition') {
+          const exact=extractExactFields(check,task,await readPages());
+          if (exact) verdict=verifyReadings(check,exact,task,policy.rule.rule_text);
+        }
         if (literalOcr && policy.models.ocrTask === 'advanced_recognition' && ['primary_model', 'language_phrase', 'threshold_carrier'].includes(check.kind)) {
-          for (const [index, image] of images.entries()) {
-            const result = await preReadOcr(index);
-            lines.push(...sourceText(image, result.content, task, index));
-          }
+          lines.push(...await readPages());
           const extracted = extractLiteralFields(check, task, lines, executorVersion >= 14);
           if (extracted) verdict = verifyReadings(check, extracted, task, policy.rule.rule_text);
         }
@@ -384,9 +453,9 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
             const {line,value} = candidates[0];
             verdict = verifyReadings(check,{readings:[{...line, field:'batch_code', state:'readable', value}]},task,policy.rule.rule_text);
           }
-        } else if (modern && check.kind === 'batch_date' && images.length === 1 && policy.models.ocrTask === 'advanced_recognition') {
+        } else if (modern && check.kind === 'batch_date' && imageCount === 1 && policy.models.ocrTask === 'advanced_recognition') {
           const recognized = await preReadOcr(0);
-          const hits = textLines(images[0], recognized.content).flatMap((line) => {
+          const hits = textLines(await getImage(0), recognized.content).flatMap((line) => {
             const value = /^批次号\s*[:：]\s*(\S+)\s*$/.exec(line.text)?.[1];
             return value ? [{ field: 'batch_code', state: 'readable', value, bbox: line.bbox,
               material_id: task.materials[0].material_id, page_index: task.materials[0].page_index }] : [];
@@ -403,7 +472,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
             ? [carrierObservation, '源图按附件顺序对应 image_index。', ocrContext, ...(compareFacts ? [
               '有多张源图时，各自解释显示了哪个载体。注意只有附签细节的视图内，画出的箱体轮廓可能只用于展示连接，不能用这处空轮廓覆盖另一个清晰外包装视图的明确读数或遮挡。引用实际显示对应载体和字段状态的源图。'] : [])].join('\n\n')
             : [policy.rule.rule_text, taskData, '按附件顺序对应 image_index。', verificationPrompt(check, modern), ocrContext, carrierContext].join('\n\n'),
-          focused && carrier ? images : undefined);
+          focused && carrier && imageCount<=8 ? await readImages() : undefined);
           modelId = extracted.modelId;
           sessionId = extracted.sessionId;
           try {
@@ -416,7 +485,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       }
       if (!verdict && executorVersion >= 16 && policy.models.ocrTask==='advanced_recognition') {
         if (policy.verification?.kind==='exact' && policy.verification.program==='six_chars') {
-          const title='仅供练习使用';
+          const title=policy.verification.parameters?.phrase ?? '仅供练习使用';
           for (const index of packageIndexes) {
             const lines=(await readPages([index])).sort((a,b)=>a.bbox[1]-b.bbox[1]);
             for (let start=0;start<lines.length && !verdict;start++) {
@@ -434,8 +503,10 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         if (plan?.observation?.test.operator==='conflict' && plan.observation.test.operands.includes('indoor')) {
           for (const index of packageIndexes) {
             const lines=await readPages([index]);
-            const indoor=lines.find(line=>/^仅供室内使用[。！!]?$/u.test(line.text.replace(/\s/g,'')));
-            const outdoor=lines.find(line=>/^适合室外长期放置[。！!]?$/u.test(line.text.replace(/\s/g,'')));
+            const [insideText,outsideText]=Array.isArray(plan.observation.test.parameter)?plan.observation.test.parameter:['仅供室内使用','适合室外长期放置'];
+            const matches=(line:typeof lines[number],phrase:string)=>line.text.replace(/\s/g,'').replace(/[。！!]$/u,'')===phrase;
+            const indoor=lines.find(line=>matches(line,insideText));
+            const outdoor=lines.find(line=>matches(line,outsideText));
             if (!indoor || !outdoor) continue;
             verdict=evaluateObservation(plan.observation,{observations:[{field:'indoor',line:indoor},{field:'outdoor',line:outdoor}].map(({field,line})=>({
               field,value:true,evidence:[{image_index:index+1,fact:line.text,bbox:line.bbox}],
@@ -470,18 +541,23 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           }]},task);
         }
       }
-      if (!verdict && plan?.observation && images.length) {
+      if (!verdict && current && plan?.observation && imageCount) {
+        verdict=await readPageObservations({task,plan:plan.observation,image:getImage,
+          inspect:async(index,question)=>inspect(question,[await getImage(index)]),
+          ocr:index=>policy.models.ocrTask==='advanced_recognition'?readPages([index]):Promise.resolve([])});
+      }
+      if (!verdict && plan?.observation && imageCount) {
         const priority = new Set(plan.clarifications.flatMap(item=>item.action==='extract'?item.fields:[]));
         const observedPlan = {...plan.observation,fields:[...plan.observation.fields].sort((a,b)=>Number(priority.has(b.name))-Number(priority.has(a.name)))};
         const size = metadata.package_longest_edge_mm;
         const boundary=observedPlan.test.parameter;
-        if (executorVersion>=17 && policy.review?.includes('large_package_number') && observedPlan.test.operator==='numberCarrier' &&
-            typeof size==='number' && typeof boundary==='number' && size>=boundary && packageIndexes.length===1 && images.length===1) {
+        if (!current && executorVersion>=17 && policy.review?.includes('large_package_number') && observedPlan.test.operator==='numberCarrier' &&
+            typeof size==='number' && typeof boundary==='number' && size>=boundary && packageIndexes.length===1 && imageCount===1) {
           const carrier=await inspect([
             '只查图上可读的材料编号实际位于哪里。外包装表面实际带编号填 outer_surface；编号只在包装面外经吊绳、连线或固定件相连的独立签上，并能看到外包装面的编号区域为空，填 separate_tag。',
             '包装面完整清楚且没有编号、也没找到附签编号则填 absent。有遮挡或无法确定是同一表面，就填 unclear。保持图中标注的物理分界。',
             '只回 JSON，键 placement（上述四个词之一）、bbox_2d（给出对应编号或已查包装范围的紧贴坐标，左上右下 0..1000）、fact（描述图中所见）。',
-          ].join('\n'),images) as {placement?:string;bbox_2d?:unknown;fact?:unknown}|undefined;
+          ].join('\n'),await readImages()) as {placement?:string;bbox_2d?:unknown;fact?:unknown}|undefined;
           const location=nativeBox(carrier?.bbox_2d);
           if (location && typeof carrier?.fact==='string' && carrier.fact.trim() &&
               ['outer_surface','separate_tag','absent'].includes(carrier.placement ?? '')) {
@@ -493,18 +569,18 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           }
         }
         if (!verdict) {
-          const result = await run(auditSystem,[policy.rule.rule_text,taskData,observationPrompt(observedPlan)].join('\n\n'),images);
+          const result = await run(auditSystem,[policy.rule.rule_text,taskData,observationPrompt(observedPlan)].join('\n\n'));
           modelId = result.modelId;
           sessionId = result.sessionId;
           try { verdict = evaluateObservation(plan.observation, parseModelJson(result.text), task); }
           catch (error) { if (!(error instanceof AuditError) || error.code !== 'model_json_invalid') throw error; }
         }
-        if (executorVersion >= 17 && policy.review?.includes('detached_tag') &&
+        if (!current && executorVersion >= 17 && policy.review?.includes('detached_tag') &&
             task.materials.length===1 && observedPlan.test.operands.includes('attached') && (!verdict || verdict.label==='ambiguous')) {
           const detached=await inspect([
             '逐页核对是否只拍了独立的附签。只在附签整张清楚、四周可见、没有固定件和相连载体时确认 detached。被裁、模糊、或可能有连接件时保留未知。',
             '只输出 JSON，键 detached_image_index（从 1 开始或 null）和 bbox_2d（独立附签的左上右下整数坐标，0..1000）。',
-          ].join('\n'),images) as {detached_image_index?:number; bbox_2d?:unknown}|undefined;
+          ].join('\n'),await readImages()) as {detached_image_index?:number; bbox_2d?:unknown}|undefined;
           const material=detached?.detached_image_index ? task.materials[detached.detached_image_index-1] : undefined;
           const bbox=nativeBox(detached?.bbox_2d);
           if (material && bbox) verdict={label:'reject',applicability:'applicable',reason_code:'detached_tag',
@@ -531,15 +607,20 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           verdict = checkSupplementIdentity(checked, occluded_image_index, task, ocrHints, policy.rule.rule_text, corroborate, confirmSources);
           if (confirmOcclusion && verdict === checked && checked.label !== 'pass' && ocrHints.length
             && packageIndexes.length >= (executorVersion >= 17 ? 1 : 2) && typeof metadata.target_field === 'string') {
-            const observed = await inspect([
-              `逐图只观察字段 ${JSON.stringify(metadata.target_field)}，依序从 1 编号。`,
-              '若有一张图的目标字段名可见，但其值被物体、遮挡块或覆盖条挡住，填该图序号。字段仍可读或只是没有读到值时不要填序号。',
-              '只输出 JSON 对象，键为 occluded_image_index 和 bbox_2d。前者为序号或 null，后者为实际遮挡区域左上右下 0..1000 坐标或 null。不要核对补图身份。',
-            ].join('\n'), packageIndexes.map((index) => images[index])) as { occluded_image_index?: number; bbox_2d?:unknown } | undefined;
-            const ordinal = observed?.occluded_image_index;
-            const sourceIndex = Number.isInteger(ordinal) ? packageIndexes[ordinal! - 1] : undefined;
-            if (sourceIndex !== undefined) {
-              const location = nativeBox(observed?.bbox_2d);
+            let occluded: {index:number;location?:number[]} | undefined;
+            for (let offset=0;offset<packageIndexes.length && !occluded;offset+=8) {
+              const group=packageIndexes.slice(offset,offset+8);
+              const observed=await inspect([
+                `逐图只观察字段 ${JSON.stringify(metadata.target_field)}，依序从 1 编号。`,
+                '若有一张图的目标字段名可见，但其值被物体、遮挡块或覆盖条挡住，填该图序号。字段仍可读或只是没有读到值时不要填序号。',
+                '只输出 JSON 对象，键为 occluded_image_index 和 bbox_2d。前者为序号或 null，后者为实际遮挡区域左上右下 0..1000 坐标或 null。不要核对补图身份。',
+              ].join('\n'),await readImages(group)) as {occluded_image_index?:number;bbox_2d?:unknown}|undefined;
+              const ordinal=observed?.occluded_image_index;
+              const sourceIndex=Number.isInteger(ordinal)?group[ordinal!-1]:undefined;
+              if (sourceIndex!==undefined) occluded={index:sourceIndex,location:nativeBox(observed?.bbox_2d)};
+            }
+            if (occluded) {
+              const {index:sourceIndex,location}=occluded;
               const material = task.materials[sourceIndex];
               if (executorVersion >= 17 && packageIndexes.length === 1 && location) {
                 verdict = { label:'reject',applicability:'applicable',reason_code:'supplement_missing',

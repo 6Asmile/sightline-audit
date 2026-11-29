@@ -109,7 +109,7 @@ async function workspace(t: TestContext) {
 
 type ChatRequest = { model: string; messages: { role: string; content: string | { text?: string; type: string }[] }[]; tools?: { function: { name: string } }[] };
 
-async function fakeDashScope(t: TestContext, handler: (request: ChatRequest) => object | undefined, ocrStatus = 200) {
+async function fakeDashScope(t: TestContext, handler: (request: ChatRequest) => object | undefined, ocrStatus: number|((attempt:number)=>number) = 200,ocrText=(attempt:number)=>'型号 EDU-9') {
   let ocrCalls = 0;
   const chats: ChatRequest[] = [];
   const server = createServer(async (request, response) => {
@@ -120,9 +120,10 @@ async function fakeDashScope(t: TestContext, handler: (request: ChatRequest) => 
     if (request.url?.endsWith('/multimodal-generation/generation')) {
       ++ocrCalls;
       if (message.parameters.ocr_options.task !== 'advanced_recognition') { response.writeHead(400).end(); return; }
-      if (ocrStatus !== 200) { response.writeHead(ocrStatus).end(); return; }
+      const status=typeof ocrStatus==='function'?ocrStatus(ocrCalls):ocrStatus;
+      if (status!==200) { response.writeHead(status).end(); return; }
       response.setHeader('content-type', 'application/json');
-      response.end(JSON.stringify({ output: { choices: [{ message: { content: [{ text: '型号 EDU-9' }] } }] }, usage: { input_tokens: 2, output_tokens: 3 } }));
+      response.end(JSON.stringify({ output: { choices: [{ message: { content: [{text:ocrText(ocrCalls),ocr_result:{words_info:[{text:ocrText(ocrCalls),location:[.1,.1,.8,.1,.8,.8,.1,.8]}]}}] } }] }, usage: { input_tokens: 2, output_tokens: 3 } }));
       return;
     }
     if (request.url !== '/v1/chat/completions' || message.stream !== true || message.enable_thinking !== false) {
@@ -225,6 +226,28 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
   assert.equal((await iterate(cfg, artifactRoot, feedback, tasksFile, candidate)).action, 'no_change');
   assert.equal(official(cfg, 'hash', [artifactRoot]), initial.digest);
   assert.equal(loadArtifacts(candidate).resolve('B001', '3.0').entry.sha256, artifacts.resolve('B001', '3.0').entry.sha256);
+});
+
+test('the audit reads 13 certificate pages and retries an OCR 429 without truncating the batch',
+  {skip:!process.env.AUDIT_PACKAGE_DIR},async t=>{
+  const {cfg,root}=await workspace(t);
+  const gateway=await fakeDashScope(t,()=>({content:'{}'}),attempt=>attempt===1?429:200,attempt=>'第 '+(attempt-1)+' 页');
+  cfg.model.compatibleUrl=gateway.url+'/v1';cfg.model.nativeUrl=gateway.url;
+  cfg.model.ocrTask='advanced_recognition';
+  const rules=join(root,'rules.jsonl'),settings=join(root,'settings.json'),artifact=join(root,'artifacts');
+  await writeFile(rules,JSON.stringify({rule_id:'PAGES',version:'1.0',title:'检查页码',rule_text:'证明文件须提交第 1 至 N 页且每页页码可核对。'})+'\n');
+  await writeFile(settings,JSON.stringify({general:'按已提交的页码核对。'}));
+  await build(cfg,rules,settings,artifact);
+  const task:Task={audit_unit_id:'pages',sample_id:'sample',rule_id:'PAGES',rule_version:'1.0',review_date:'2026-11-29',
+    metadata:{expected_page_count:13},materials:Array.from({length:13},(_,index)=>({material_id:'p'+(index+1),relative_path:'page.png',
+      media_type:'image/png',role:'certificate_pages',page_index:index+1}))};
+  const outcome=await auditUnit(cfg,task,true,root,loadArtifacts(artifact),undefined,{
+    image:async()=>({type:'image',mimeType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF1sAAAAASUVORK5CYII='}),
+  });
+  assert.equal(outcome.prediction.execution_status,'completed');
+  assert.equal(outcome.prediction.label,'pass');
+  assert.equal(outcome.prediction.evidence.length,13);
+  assert.ok(outcome.trace.events.some(event=>event.code==='retry_ocr_http_429'));
 });
 
 test('OCR pre-read failure is an execution error even if vision can return a conclusion', async (t) => {

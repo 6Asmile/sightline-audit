@@ -769,7 +769,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         if (action === '/active' && request.method === 'PATCH') {
           const body = await requestBody(request);
           const switched = await releases.switch(body.id, body.notify === true);
-          telemetry.record({ level: 'info', action: 'release.switch', message: '已切换线上规则版本' });
+          telemetry.record({ level: 'info', action: 'release.switch',trace_id:randomUUID(),state:'completed',message:'已切换线上规则版本' });
           return json(response, 200, switched);
         }
         const candidate = /^\/candidate\/([a-f0-9-]+)(\/diff)?$/.exec(action);

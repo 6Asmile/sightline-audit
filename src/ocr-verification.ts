@@ -1,7 +1,7 @@
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { textLines } from './annotation-box.ts';
 import type { Evidence, Task, Verdict } from './protocol.ts';
-import { dateParts, normalizeModel, type Verification } from './verification.ts';
+import { dateParts, normalizeModel, requiredFields, type Field, type Verification } from './verification.ts';
 
 type Line = { text: string; bbox: number[]; material_id: string; page_index: number };
 
@@ -62,6 +62,72 @@ export function literalFieldValues(lines: Line[], field: string, valid: RegExp, 
     }
   }
   return results;
+}
+
+const exactFieldLabels: Partial<Record<Field,string[]>> = {
+  material_number:['材料编号'], count:['件数','数量'], support_url:['支持地址'],
+  zh_name:['产品名称'], en_name:['Product Name'], capacity:['容量','标称容量'],
+  net:['净重'], gross:['总重','毛重'], min_height:['可调高度最小值','最小高度'],
+  max_height:['可调高度最大值','最大高度'], fill_a:['填充物 1','练习填充物 1'],
+  fill_b:['填充物 2','练习填充物 2'], fill_c:['填充物 3','练习填充物 3'],
+  production:['生产日期','生产日'], document_version:['版本','文件版本'],
+  batch:['数字批次号','批次号'], batch_min:['范围起点','批次范围起点'],
+  batch_max:['范围终点','批次范围终点'], model:['型号','主型号'],
+};
+const dateValue=/^\d{4}-\d{1,2}-\d{1,2}$/u;
+const quantityValue=/^[+-]?\d+(?:\.\d+)?\s*(?:件|m[lL]|[lL]|[kK]?[gG]|cm|mm|毫升|升|克|千克|厘米|毫米|%)?$/u;
+const numericFields=new Set<Field>(['count','capacity','net','gross','min_height','max_height','fill_a','fill_b','fill_c']);
+const lineSpan=(items:Line[]):number[]=>[
+  Math.min(...items.map(line=>line.bbox[0])),Math.min(...items.map(line=>line.bbox[1])),
+  Math.max(...items.map(line=>line.bbox[2])),Math.max(...items.map(line=>line.bbox[3])),
+];
+export function extractExactFields(check: Extract<Verification,{kind:'exact'}>, task:Task, all: Line[]) {
+  const certificate=['validity','version'].includes(check.program);
+  const role=(line:Line)=>task.materials.find(page=>page.material_id===line.material_id&&page.page_index===line.page_index)?.role;
+  const lines=all.filter(line=>check.program==='batch_range' || (certificate?role(line)==='certificate_pages':role(line)==='package_photos'));
+  if (!lines.length) return;
+  const unique=(hits:{value:string;line:Line}[])=>new Set(hits.map(hit=>hit.value)).size===1 ? hits[0] : undefined;
+  const read=(field:Field)=>{
+    const labels=field==='start'?(certificate?['有效起始日']:['启用日']):field==='end'?(certificate?['有效截止日']:['截止日']):exactFieldLabels[field];
+    if (field==='wording') {
+      const phrase=check.parameters?.phrase;
+      if (!phrase) return;
+      for (const page of Map.groupBy(lines,line=>line.material_id+':'+line.page_index).values()) {
+        const sorted=[...page].sort((a,b)=>a.bbox[1]-b.bbox[1]);
+        for (let i=0;i<sorted.length;i++) {
+          const nearby=[sorted[i]];
+          for (let count=0;count<3;count++) {
+            if (nearby.map(line=>line.text.normalize('NFKC').replace(/\s/gu,'')).join('').includes(phrase)) {
+              return {value:phrase,line:{...nearby[0],bbox:lineSpan(nearby)}};
+            }
+            const next=sorted[i+count+1], last=nearby.at(-1)!;
+            if (check.program!=='six_chars'||!next||next.bbox[1]-last.bbox[3]>.07||
+              Math.min(next.bbox[2],last.bbox[2])-Math.max(next.bbox[0],last.bbox[0])<=0) break;
+            nearby.push(next);
+          }
+        }
+      }
+      return;
+    }
+    const scope=check.program!=='batch_range'?lines:lines.filter(line=>role(line)===(field==='batch'?'package_photos':'certificate_pages'));
+    if (check.program==='height' && (field==='min_height'||field==='max_height')) {
+      const ranges=scope.flatMap(line=>{
+        const matched=/(?:可调高度(?:区间|范围)?|高度范围)[\s:：]+([0-9]+(?:\.\d+)?)\s*(mm|cm|厘米|毫米)?\s*(?:[—–~-]|至)\s*([0-9]+(?:\.\d+)?)\s*(mm|cm|厘米|毫米)/iu.exec(line.text.normalize('NFKC'));
+        return matched ? [{line,value:field==='min_height'?matched[1]+(matched[2]??matched[4]):matched[3]+matched[4]}]:[];
+      });
+      const range=unique(ranges);
+      if (range) return range;
+    }
+    if (!labels) return;
+    const pattern=numericFields.has(field) ? quantityValue : ['start','end','production'].includes(field) ? dateValue
+      : field==='material_number'?/^[\p{L}\d]+(?:[-_][\p{L}\d]+)*$/u : /^\S.{0,119}$/u;
+    return unique(labels.flatMap(name=>literalFieldValues(scope,name,pattern,numericFields.has(field)?2:field==='zh_name'||field==='en_name'?6:1)));
+  };
+  const readings=requiredFields(check).map(field=>{
+    const hit=read(field);
+    return hit ? {field,state:'readable',value:hit.value,...hit.line}:undefined;
+  });
+  return readings.every(Boolean)?{readings}:undefined;
 }
 
 export function extractLiteralFields(check: Verification, task: Task, lines: Line[], layoutAware = false) {

@@ -1,6 +1,6 @@
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, toNamespacedPath } from 'node:path';
 import { cp, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
-import { setTimeout as delay } from 'node:timers/promises';
+import { retryModel } from './model-retry.ts';
 import { AuditError, type Config } from './config.ts';
 import { auditUnit, mapConcurrent, parseModelJson, readImage } from './audit.ts';
 import { loadArtifacts, refreshBuildLedger } from './artifacts.ts';
@@ -21,15 +21,8 @@ type Feedback = {
   items: { packet_id: string; audit_unit_id: string; teacher_proposal: string; teacher_source: string }[];
 };
 
-async function requestModel(cfg:Config, options:Parameters<typeof runAgent>[1]) {
-  for (const wait of [400,1200]) {
-    try { return await runAgent(cfg,options); }
-    catch (error) {
-      if (options.signal?.aborted || !(error instanceof AuditError) || !['model_failed','model_rate_limited','model_timeout'].includes(error.code)) throw error;
-      await delay(wait,undefined,{signal:options.signal});
-    }
-  }
-  return runAgent(cfg,options);
+function requestModel(cfg:Config, options:Parameters<typeof runAgent>[1]) {
+  return retryModel(()=>runAgent(cfg,options),{signal:options.signal});
 }
 
 export function auditInputs(cfg: Config, input: string) {
@@ -189,7 +182,7 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
     throw new AuditError('invalid_candidate_path', '请为修订选择新的保存位置。');
   }
   await mkdir(dirname(target), { recursive: true });
-  const staging = await mkdtemp(`${target}.candidate-`);
+  const staging = await mkdtemp(toNamespacedPath(`${target}.candidate-`));
   try {
     const snapshot = join(staging, 'snapshot');
     await cp(baseline, snapshot, { recursive: true, force: false, errorOnExist: true });

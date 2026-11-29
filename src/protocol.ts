@@ -35,8 +35,9 @@ export function packagePath(cfg: Pick<Config, 'pack'>, ...parts: string[]) {
 export function official<T>(cfg: Pick<Config, 'pack' | 'pluginTimeout'>, command: string, args: string[], timeout = cfg.pluginTimeout): T {
   const validator = packagePath(cfg, '02_协议与评分', '校验工具');
   const python = process.platform === 'win32' ? 'python' : 'python3';
-  const paths = process.platform==='win32' ? args.map(path=>toNamespacedPath(resolve(path))) : args;
-  const result = spawnSync(python, ['-I', '-B', '-X', 'utf8', join(projectDir, 'scripts', 'protocol.py'), validator, command, ...paths], {
+  const nativePath=(path:string)=>process.platform==='win32'?toNamespacedPath(resolve(path)):path;
+  const result = spawnSync(python, ['-I', '-B', '-X', 'utf8', nativePath(join(projectDir,'scripts','protocol.py')),
+    nativePath(validator),command,...args.map(nativePath)], {
     encoding: 'utf8', timeout, maxBuffer: 128 * 1024 * 1024,
     env: { PATH: process.env.PATH, LANG: 'en_US.UTF-8', PYTHONIOENCODING: 'utf-8' },
   });

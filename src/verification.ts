@@ -9,9 +9,10 @@ export type Verification =
   | { kind: 'component_pairs' }
   | { kind: 'language_phrase' }
   | { kind: 'threshold_carrier' }
-  | { kind: 'exact'; program: ExactProgram };
+  | { kind: 'exact'; program: ExactProgram; parameters?: ExactParameters };
 
-type Field = 'primary_model' | 'batch_code' | 'front_weight' | 'back_weight' | 'issued' | 'valid_from' | 'valid_until'
+type ExactParameters = { phrase?:string; days?:number; cutoff?:string; before?:string; from?:string; prefix?:string; digits?:number };
+export type Field = 'primary_model' | 'batch_code' | 'front_weight' | 'back_weight' | 'issued' | 'valid_from' | 'valid_until'
   | 'chinese_phrase' | 'english_phrase' | 'outer_model' | 'tag_model'
   | 'material_number' | 'count' | 'support_url' | 'start' | 'end' | 'zh_name' | 'en_name' | 'wording'
   | 'capacity' | 'net' | 'gross' | 'min_height' | 'max_height' | 'fill_a' | 'fill_b' | 'fill_c'
@@ -57,9 +58,28 @@ const exactPrograms = {
   model_prefix: ['早于 2026-01-01 时型号前缀要求 OLD-', ['model']],
 } as const satisfies Record<string, readonly [string, readonly Field[]]>;
 export type ExactProgram = keyof typeof exactPrograms;
-const requiredFields = (spec: Verification): readonly Field[] => spec.kind === 'exact' ? exactPrograms[spec.program][1] : fields[spec.kind];
+export const requiredFields = (spec: Verification): readonly Field[] => spec.kind === 'exact' ? exactPrograms[spec.program][1] : fields[spec.kind];
 
-export function compileVerification(text: string, modern = true, advanced = false): Verification | undefined {
+function compileExactParameters(text: string): {program:ExactProgram;parameters:ExactParameters}|undefined {
+  const quoted='[“「"]([^”」"\\n]+)[”」"]';
+  const wording: [ExactProgram,RegExp][]=[
+    ['six_chars',new RegExp('包装须完整出现\\s*'+quoted+'\\s*(?:[0-9一二三四五六七八九十]+个汉字|[，。；])','u')],
+    ['warning',new RegExp('需要\\s*'+quoted+'\\s*的包装','u')],
+    ['power',new RegExp('包装须包含\\s*'+quoted,'u')],
+  ];
+  for (const [program,pattern] of wording) {
+    const match=pattern.exec(text);
+    if (match) return {program,parameters:{phrase:match[1]}};
+  }
+  const elapsed=/审核基准日期须不早于生产日且不晚于生产日\s*(?:加|\+)\s*(\d{1,6})\s*个?自然日/u.exec(text);
+  if (elapsed) return {program:'elapsed',parameters:{days:Number(elapsed[1])}};
+  const prefix=/生产日期早于\s*(\d{4}-\d{2}-\d{2})\s*时型号前缀要求\s*([A-Za-z0-9-]+)\s*[，,]\s*当天及之后要求\s*([A-Za-z0-9-]+)/u.exec(text);
+  if (prefix && isoDate(prefix[1])) return {program:'model_prefix',parameters:{cutoff:prefix[1],before:prefix[2],from:prefix[3]}};
+  const id=/材料编号[”」"]?\s*须为大写\s*([A-Z][A-Z0-9]*-)\s*后接恰好\s*([1-9]\d?)\s*位(?:十进制)?数字/u.exec(text);
+  if (id) return {program:'qlab',parameters:{prefix:id[1],digits:Number(id[2])}};
+}
+
+export function compileVerification(text: string, modern = true, advanced = false, parameterized = false): Verification | undefined {
   if (text.includes('declared_model 必须与“主型号”字段匹配') && text.includes('“兼容型号”列表')) return { kind: 'primary_model' };
   if (text.includes('真实公历日期 YYYYMMDD、一个半角连字符、3 位数字流水号')) return { kind: 'batch_date' };
   const percent = /包装正面与背面标称重量换算为 g 后，相差不得超过较大值的 (\d+(?:\.\d+)?)%/.exec(text)?.[1];
@@ -70,7 +90,10 @@ export function compileVerification(text: string, modern = true, advanced = fals
     return { kind: 'language_phrase' };
   }
   if (advanced) {
-    const program = (Object.keys(exactPrograms) as ExactProgram[]).find(key => text.includes(exactPrograms[key][0]));
+    const dynamic=parameterized ? compileExactParameters(text) : undefined;
+    if (dynamic) return {kind:'exact',...dynamic};
+    const program = (Object.keys(exactPrograms) as ExactProgram[]).find(key => text.includes(exactPrograms[key][0]) &&
+      (!parameterized || !['qlab','six_chars','warning','power','elapsed','model_prefix'].includes(key)));
     if (program) return {kind:'exact', program};
   }
 }
@@ -151,7 +174,7 @@ function readings(value: object, spec: Verification, task: Task) {
   const parsed = new Map<Field, Reading>();
   for (const raw of incoming) {
     if (!raw || !required.includes(raw.field) || parsed.has(raw.field) || !['readable', 'missing', 'unreadable'].includes(raw.state)) return undefined;
-    if (raw.state === 'readable' && (typeof raw.value !== 'string' || !raw.value.trim() || raw.value.length > 128)) return undefined;
+    if (raw.state === 'readable' && (typeof raw.value !== 'string' || raw.value.length > 128)) return undefined;
     if (!task.materials.some((material) => material.material_id === raw.material_id && material.page_index === raw.page_index)) return undefined;
     const field = raw.field as Field;
     const label = fieldNames[field];
@@ -217,7 +240,8 @@ function verifyPairs(value: object, task: Task, rule: string): Verdict | undefin
   return { label: 'pass', applicability: 'applicable', reason_code: 'component_pairs_match', reason: '证明文件与申报的组件编号及型号逐项一致。', evidence };
 }
 
-function checkExact(program: ExactProgram, task: Task, rule: string, get: (field: Field) => string | undefined): Verdict['label'] | undefined {
+function checkExact(spec: Extract<Verification,{kind:'exact'}>, task: Task, rule: string, get: (field: Field) => string | undefined): Verdict['label'] | undefined {
+  const {program,parameters}=spec;
   const keys = exactPrograms[program][1];
   const values = keys.map(get);
   if (values.some(value => value === undefined)) return;
@@ -233,7 +257,11 @@ function checkExact(program: ExactProgram, task: Task, rule: string, get: (field
   const declared = (key: string) => typeof catalog[key] === 'number' && Number.isFinite(catalog[key]) ? decimal(String(catalog[key])) : undefined;
   const compare = (one: NonNullable<ReturnType<typeof decimal>>, two: NonNullable<ReturnType<typeof decimal>>) => one.n * two.d - two.n * one.d;
   switch (program) {
-    case 'qlab': return label(/^QLAB-[0-9]{6}$/.test(a));
+    case 'qlab': {
+      const prefix=parameters?.prefix ?? 'QLAB-';
+      const suffix=a.slice(prefix.length);
+      return label(a.startsWith(prefix) && /^\d+$/.test(suffix) && suffix.length===(parameters?.digits ?? 6));
+    }
     case 'count': return label(/^[0-9]+\s*件$/.test(a) && BigInt(a.replace(/件$/, '').trim()) > 0n);
     case 'url': {
       try { return label(a.startsWith('https://') && !/\s/.test(a) && new URL(a).hostname); }
@@ -241,9 +269,9 @@ function checkExact(program: ExactProgram, task: Task, rule: string, get: (field
     }
     case 'dates': return label(isoDate(a) && isoDate(b) && a <= b);
     case 'bilingual': return label(a && b);
-    case 'six_chars': return label(a.replace(/\r?\n\s*/g, '').includes('仅供练习使用'));
-    case 'warning': return label(a.includes('请勿倒置'));
-    case 'power': return label(a.includes('充电前阅读说明'));
+    case 'six_chars': return label(a.replace(/\r?\n\s*/g, '').includes(parameters?.phrase ?? '仅供练习使用'));
+    case 'warning': return label(a.includes(parameters?.phrase ?? '请勿倒置'));
+    case 'power': return label(a.includes(parameters?.phrase ?? '充电前阅读说明'));
     case 'capacity': {
       const expected = declared('declared_capacity_ml');
       const observed = quantity(a, {ml:1n,'毫升':1n,l:1000n,'升':1000n});
@@ -258,7 +286,8 @@ function checkExact(program: ExactProgram, task: Task, rule: string, get: (field
     case 'height': {
       const expected = declared('declared_height_cm');
       const units = {cm:10n,mm:1n,'厘米':10n,'毫米':1n};
-      const min = quantity(a,units);
+      const unit=b.match(/(mm|cm|毫米|厘米)$/i)?.[0];
+      const min = quantity(unit && /^[+-]?\d+(?:\.\d+)?$/.test(a) ? a+unit:a,units);
       const max = quantity(b,units);
       const height = expected && { n:expected.n * 10n, d:expected.d };
       return height ? label(min && max && compare(min,height) <= 0n && compare(max,height) >= 0n) : 'ambiguous';
@@ -275,7 +304,7 @@ function checkExact(program: ExactProgram, task: Task, rule: string, get: (field
       if (!review) return 'ambiguous';
       if (!isoDate(a)) return 'reject';
       const days = (Date.parse(review) - Date.parse(a)) / 86400000;
-      return label(days >= 0 && days <= 30);
+      return label(days >= 0 && days <= (parameters?.days ?? 30));
     }
     case 'validity': {
       const review = isoDate(task.review_date);
@@ -290,7 +319,8 @@ function checkExact(program: ExactProgram, task: Task, rule: string, get: (field
     case 'model_prefix': {
       const cutoff = /早于 (\d{4}-\d{2}-\d{2}) 时型号前缀要求 ([A-Z]+-)，当天及之后要求 ([A-Z]+-)/.exec(rule);
       const date = isoDate(catalog.production_date);
-      return cutoff && date ? label(a.startsWith(date < cutoff[1] ? cutoff[2] : cutoff[3])) : 'ambiguous';
+      const limit=parameters?.cutoff ?? cutoff?.[1], before=parameters?.before ?? cutoff?.[2], from=parameters?.from ?? cutoff?.[3];
+      return limit && date && before && from ? label(a.startsWith(date < limit ? before : from)) : 'ambiguous';
     }
   }
 }
@@ -342,7 +372,7 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
   }
 
   if (type.kind === 'exact') {
-    const result = checkExact(type.program, task, rule, field => {
+    const result = checkExact(type, task, rule, field => {
       const value = raw(field);
       return value?.normalize('NFKC').trim();
     });
@@ -368,7 +398,7 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
     return conclude(valid ? 'pass' : 'reject', valid ? 'batch_date_valid' : 'batch_date_invalid', `读到批次号 ${observed}，日期和批次格式${valid ? '均合法' : '至少一项不合法'}。`);
   }
   if (type.kind === 'exact') {
-    const valid = checkExact(type.program, task, rule, field => raw(field)?.normalize('NFKC').trim());
+    const valid = checkExact(type, task, rule, field => raw(field)?.normalize('NFKC').trim());
     if (!valid) return undefined;
     return conclude(valid, valid === 'pass' ? 'verified_fields_match' : 'declared_condition_unknown',
       valid === 'pass' ? '材料所示字段逐项符合规则原文。' : '申报中的必要字段无法确认。');
