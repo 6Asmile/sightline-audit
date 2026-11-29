@@ -3,11 +3,11 @@ import { cp, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { AuditError, type Config } from './config.ts';
-import { build, loadArtifacts, type Rule } from './artifacts.ts';
+import { build, copyRuleDependencies, loadArtifacts, refreshBuildLedger, type Rule } from './artifacts.ts';
 import { auditUnit, mapConcurrent } from './audit.ts';
 import { iterate, type IterationReport } from './operations.ts';
 import { atomicWrite, jsonl, official, packagePath, readContained, sha256, type Task } from './protocol.ts';
-import { pluginIds, runPlugin, type PluginId, type PluginReport } from './plugins.ts';
+import { availablePlugins, pluginIds, pluginSettings, runPlugin, type PluginId, type PluginReport } from './plugins.ts';
 import type { PgRuns } from './store.ts';
 import type { Telemetry } from './telemetry.ts';
 
@@ -53,7 +53,9 @@ function comparableScope(rows: Batch, changed: Set<string>, full: boolean) {
 }
 
 export class Releases {
-  private readonly cfg: Config;
+  private readonly live: () => Config;
+  private readonly configuredReferences?: string;
+  private get cfg() { return this.live(); }
   private readonly input: string;
   private readonly baselineRoot: string;
   private readonly units: Batch;
@@ -66,15 +68,17 @@ export class Releases {
   private readonly loaded = new Map<string, VersionSnapshot>();
   private worker?: Promise<void>;
 
-  constructor(cfg: Config, input: string, baseline: string, initial: VersionSnapshot, units: Batch, store: PgRuns, telemetry: Telemetry) {
-    this.cfg = cfg;
-    this.input = input;
+  constructor(cfg: Config, input: string | undefined, baseline: string, initial: VersionSnapshot, units: Batch, store: PgRuns, telemetry: Telemetry,
+    live = () => cfg, configuredReferences?: string) {
+    this.live = live;
+    this.configuredReferences = configuredReferences;
+    this.input = input ?? join(cfg.data, 'workspace-inputs.jsonl');
     this.baselineRoot = resolve(baseline);
     this.initial = initial;
     this.units = units;
     this.store = store;
     this.telemetry = telemetry;
-    this.key = sha256(JSON.stringify([cfg.data, this.baselineRoot, input]));
+    this.key = sha256(JSON.stringify([cfg.data, this.baselineRoot, this.input]));
     this.root = join(cfg.data, 'releases', this.key);
   }
 
@@ -85,10 +89,13 @@ export class Releases {
 
   private async state(): Promise<Stored> {
     const current = await this.get();
-    if (current) return current;
+    if (current) {
+      current.state.plugins = { ...pluginSettings(), ...current.state.plugins };
+      return current;
+    }
     const baseline = this.digest(this.baselineRoot);
     await atomicWrite(join(this.root, 'initialized'), baseline);
-    await this.store.saveReleaseState(this.key, { baseline, initialized_at: new Date().toISOString(), active: 'baseline', candidates: [], plugins: { quality: true, evidence: true }, switches: [] });
+    await this.store.saveReleaseState(this.key, { baseline, initialized_at: new Date().toISOString(), active: 'baseline', candidates: [], plugins: pluginSettings(), switches: [] });
     const created = await this.get();
     if (!created) throw new AuditError('release_state_missing', '暂时无法打开版本发布，请重试。');
     return created;
@@ -102,7 +109,7 @@ export class Releases {
 
   async list() {
     const { state } = await this.state();
-    return { ...state, candidates: state.candidates.filter(version => !version.discarded_at), job: state.job?.state === 'running' && !this.worker
+    return { ...state, plugin_catalog: availablePlugins(), candidates: state.candidates.filter(version => !version.discarded_at), job: state.job?.state === 'running' && !this.worker
       ? { ...state.job, state: 'error', code: 'check_interrupted', message: '校验已中断，可重新运行' } : state.job };
   }
 
@@ -268,8 +275,9 @@ export class Releases {
     const pending = await mkdtemp(join(tmpdir(), 'o2-rule-draft-'));
     try {
       const template = parent.snapshot.entries[0];
-      const inherited = original ?? parent.snapshot.resolve(template.rule_id, template.rule_version);
-      const settings = { general: inherited.policy.general, supplement: inherited.policy.supplement,
+      const inherited = original ?? (template && parent.snapshot.resolve(template.rule_id, template.rule_version));
+      const defaults = inherited ? inherited.policy : JSON.parse(await readFile(packagePath(runtime,'04_最小对接样例','config.json'),'utf8'));
+      const settings = { general: defaults.general, supplement: defaults.supplement,
         ...(original && { model: original.policy.models.vision }) };
       const model = original ? { ...runtime.model, ...original.policy.models } : runtime.model;
       const source = join(pending, 'rule.jsonl');
@@ -304,11 +312,13 @@ export class Releases {
       await cp(parent.root, target, { recursive:true, errorOnExist:true, force:false });
       // A copied snapshot may include the parent feedback report, which belongs to that version.
       await rm(join(target, 'iteration_report.json'), { force:true });
+      await copyRuleDependencies(root, target, policy);
       await atomicWrite(join(target, entry.path), readContained(root, entry.path, 1024 * 1024).toString('utf8'));
       const entries = [...parent.snapshot.entries.filter(r => ruleKey(r) !== ruleKey(entry)), entry];
       entries.sort((a,b) => a.path.localeCompare(b.path, 'en'));
       await atomicWrite(join(target, 'artifact_manifest.json'), JSON.stringify({ entries }, null, 2) + '\n');
       loadArtifacts(target).resolve(entry.rule_id, entry.rule_version);
+      await refreshBuildLedger(target);
       const change = { rule_id:entry.rule_id, rule_version:entry.rule_version, before_sha256:previous?.sha256 ?? '',
         after_sha256:entry.sha256, checks:policy.review ?? [] };
       const version: Version = { id, digest:this.digest(target), created_at:new Date().toISOString(), parent:parent.digest,
@@ -351,16 +361,14 @@ export class Releases {
         items: [{ packet_id: randomUUID(), audit_unit_id: task.audit_unit_id,
           teacher_proposal: '请替换为实际遇到的误判和正确判法。', teacher_source: '请填写提出人' }] };
     }
-    await this.references();
-    const unit = this.units.find(([task]) => task.rule_id === 'R060')?.[0];
-    const quote = '本规则及任务附件未定义“较小”的尺寸范围或判别方法。';
-    if (!unit || !this.initial.resolve(unit.rule_id, unit.rule_version).policy.rule.rule_text.includes(quote)) {
+    const unit = this.units.find(([task]) => this.initial.entries.some(entry => ruleKey(task) === ruleKey(entry)))?.[0];
+    if (!unit) {
       throw new AuditError('public_coverage_missing', '找不到纠偏示例对应的规则。');
     }
     const { state } = await this.state();
-    return { schema_version: '1.3.1', feedback_id: 'public-r060-threshold', base_artifact_sha256: state.baseline,
-      items: [{ packet_id: 'public-r060-threshold-gap', audit_unit_id: unit.audit_unit_id,
-        teacher_proposal: '引用原规则：' + quote, teacher_source: '规则复核示例' }] };
+    return { schema_version: '1.3.1', feedback_id: '规则修订', base_artifact_sha256: state.baseline,
+      items: [{ packet_id: randomUUID(), audit_unit_id: unit.audit_unit_id,
+        teacher_proposal: '请填写误判原因及原文依据。', teacher_source: '请填写提出人' }] };
   }
 
   private async version(id: unknown) {
@@ -405,9 +413,31 @@ export class Releases {
   }
 
   private async references() {
-    const publicInput = packagePath(this.cfg, '03_公开开发集', 'inputs', 'audit_inputs.jsonl');
-    if (await realpath(this.input) !== await realpath(publicInput)) throw new AuditError('public_input_required', '当前商品没有可用于此项测试的历史标注。');
-    return packagePath(this.cfg, '03_公开开发集', 'references', 'audit_gold.jsonl');
+    const uploaded = join(this.root, 'validation-labels.jsonl');
+    try { await realpath(uploaded); return uploaded; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    if (this.configuredReferences) return this.configuredReferences;
+    const standard = packagePath(this.cfg, '03_公开开发集', 'inputs', 'audit_inputs.jsonl');
+    const canonical = (path: string) => realpath(path).catch(() => undefined);
+    const [input, expected] = await Promise.all([canonical(this.input), canonical(standard)]);
+    if (input && input === expected) return packagePath(this.cfg, '03_公开开发集', 'references', 'audit_gold.jsonl');
+    throw new AuditError('validation_labels_missing', '请上传这批商品的验证标注。');
+  }
+
+  async saveReferences(labels: unknown) {
+    if (this.worker) throw new AuditError('check_busy', '请等本轮验证结束再更新标注。');
+    if (typeof labels !== 'string' || !labels.trim() || !this.units.length)
+      throw new AuditError('bad_request', '请选择与已载入商品对应的标注 JSONL。');
+    const temp = await mkdtemp(join(tmpdir(),'o2-labels-'));
+    try {
+      const file = join(temp,'labels.jsonl');
+      const noPredictions = join(temp,'predictions.jsonl');
+      await Promise.all([atomicWrite(file,labels), atomicWrite(noPredictions,'')]);
+      const {all} = official<{all:number}>(this.cfg,'quality',[this.input,noPredictions,file]);
+      if (!all) throw new AuditError('bad_request', '标注文件没有商品记录。');
+      await atomicWrite(join(this.root,'validation-labels.jsonl'), labels);
+      return { count: all };
+    } finally { await rm(temp,{recursive:true,force:true}); }
   }
 
   async compareFiles(baseline: unknown, candidate: unknown) {
@@ -440,17 +470,21 @@ export class Releases {
     const parent = this.releaseParent(current.state, version.parent_release ?? 'baseline');
     if (parent.digest !== version.parent || this.digest(parent.root) !== parent.digest)
       throw new AuditError('release_digest_changed', '本次测试对应的线上版本已变化。');
-    let reference: string;
+    let labelRows: {audit_unit_id:string}[];
     let scopeRows: ReturnType<typeof comparableScope>;
     try {
-      reference = await this.references();
-      scopeRows = comparableScope(this.units, new Set(version.changes.map(ruleKey)), scope === 'full');
+      const reference = await this.references();
+      labelRows = official<{audit_unit_id:string}[]>(runtime,'rows',[reference]);
+      const labels = new Set(labelRows.map(row => row.audit_unit_id));
+      scopeRows = comparableScope(this.units.filter(([task]) => labels.has(task.audit_unit_id)), new Set(version.changes.map(ruleKey)), scope === 'full');
     } catch (error) {
-      if (!forOperations || !(error instanceof AuditError) || !['public_coverage_missing', 'public_input_required'].includes(error.code)) throw error;
-      return this.checkIntegrity(current, version, error.code);
+      if (!forOperations || !(error instanceof AuditError) || !['public_coverage_missing', 'validation_labels_missing'].includes(error.code)) throw error;
+      return this.checkIntegrity(runtime, current, version, parent, scope === 'full');
     }
     const job: Job = { id: randomUUID(), version: version.id, scope, state: 'running' };
     const plugins = { ...current.state.plugins };
+    const reference = join(this.evaluation(job.id), 'labels.jsonl');
+    await atomicWrite(reference, jsonl(labelRows));
     current.state.job = job;
     version.check = undefined;
     version.integrity = undefined;
@@ -463,31 +497,51 @@ export class Releases {
     return job;
   }
 
-  private async checkIntegrity(current: Stored, version: Version, reason: string) {
-    if (version.check) {
-      throw new AuditError('regression_blocked', '这个版本已有历史商品测试结果，请按该结果处理。');
-    }
+  private async checkIntegrity(runtime: Config, current: Stored, version: Version,
+    parent: ReturnType<Releases['releaseParent']>, full: boolean) {
+    if (version.check) throw new AuditError('regression_blocked', '请按此版本已有的标注验证结果处理。');
     const snapshot = loadArtifacts(this.candidate(version.id));
     for (const entry of snapshot.entries) snapshot.resolve(entry.rule_id, entry.rule_version);
     for (const change of version.changes) {
-      if (snapshot.resolve(change.rule_id, change.rule_version).entry.sha256 !== change.after_sha256) {
+      if (snapshot.resolve(change.rule_id, change.rule_version).entry.sha256 !== change.after_sha256)
         throw new AuditError('release_digest_changed', '待发布规则已发生变更，请重新提交。');
-      }
     }
     const id = randomUUID();
-    const job: Job = { id, version: version.id, scope: 'structure', method: 'integrity', state: 'done' };
-    const report = {
-      id, source: 'rule_integrity', version_id: version.id, baseline: version.parent, candidate: version.digest,
-      coverage: reason === 'public_input_required' ? 'unavailable' : 'insufficient',
-      checked_rules: snapshot.entries.length, changed_rules: version.changes.length, created_at: new Date().toISOString(),
-    };
-    const body = JSON.stringify(report);
-    await atomicWrite(join(this.evaluation(id), 'report.json'), body);
-    version.integrity = { id, report_sha256: sha256(body) };
+    const job: Job = { id, version: version.id, scope: full ? 'full' : 'focused', method: 'integrity', state: 'running' };
+    const changed = new Set(version.changes.map(ruleKey));
+    const available = new Set(snapshot.entries.map(ruleKey));
+    const tasks = this.units.filter(([task]) => available.has(ruleKey(task)) && (full || changed.has(ruleKey(task))));
     current.state.job = job;
-    current.state.last_comparison = id;
+    version.integrity = undefined;
     await this.save(current);
-    this.telemetry.record({ level: 'info', action: 'release.integrity.finish', message: '规则完整性检查通过，等待人工确认', trace_id: id });
+
+    const run = async () => {
+      const oldKeys = new Set(parent.snapshot.entries.map(ruleKey));
+      const rows = await mapConcurrent(tasks, runtime.modelConcurrency, async ([task, visual]) => {
+        const inspect = (artifacts: VersionSnapshot) => auditUnit(runtime, task, visual, dirname(this.input), artifacts, this.stop.signal);
+        const old = oldKeys.has(ruleKey(task)) ? (await inspect(parent.snapshot)).prediction : undefined;
+        const next = (await inspect(snapshot)).prediction;
+        return { unit: task.audit_unit_id, rule: ruleKey(task), before: old?.label, after: next.label, state: next.execution_status,
+          before_applicability:old?.applicability,after_applicability:next.applicability,error_code: next.error_code };
+      });
+      if (this.stop.signal.aborted) throw new AuditError('check_interrupted','规则验证已中断。');
+      const failed = rows.filter(row => row.state === 'error').length;
+      const report = { id, source: 'rule_validation', version_id: version.id, baseline: version.parent, candidate: version.digest,
+        checked_rules: snapshot.entries.length, changed_rules: version.changes.length, samples: rows, errors: failed,
+        created_at: new Date().toISOString() };
+      const body = JSON.stringify(report);
+      await atomicWrite(join(this.evaluation(id), 'report.json'), body);
+      for (let attempt=0;attempt<4;attempt++) {
+        const latest = await this.version(version.id);
+        if (latest.current.state.job?.id !== id) return;
+        latest.version.integrity = failed ? undefined : {id,report_sha256:sha256(body)};
+        latest.current.state.job = failed ? {...job,state:'error',code:'validation_run_failed',message:'部分商品执行失败。'} : {...job,state:'done'};
+        latest.current.state.last_comparison = id;
+        if (await this.store.saveReleaseState(this.key,latest.current.state,latest.current.revision)) return;
+      }
+      throw new AuditError('release_conflict','规则验证报告保存冲突。');
+    };
+    this.worker = run().catch(error => this.complete(job,undefined,undefined,error)).catch(() => {}).finally(() => { this.worker = undefined; });
     return job;
   }
 
@@ -570,8 +624,6 @@ export class Releases {
     if (target !== 'baseline') {
       const integrity = next?.check ? undefined : next?.integrity;
       if (!next || !next.check?.eligible && !integrity) throw new AuditError('regression_blocked', '请先通过发布前测试。');
-      if (integrity && confirmation?.id !== integrity.id)
-        throw new AuditError('integrity_confirmation_required', '请阅读完整性检查结果，再确认上线。');
       const parent = this.releaseParent(current.state, next.parent_release ?? 'baseline');
       if (parent.digest !== next.parent || this.digest(parent.root) !== parent.digest)
         throw new AuditError('release_digest_changed', '对照版本已更改。');
@@ -582,7 +634,8 @@ export class Releases {
       const raw = await this.reportBody(verification.id);
       if (sha256(raw) !== verification.report_sha256) throw new AuditError('report_digest_changed', '检查结果已更新，请重新测试。');
       const report = JSON.parse(raw);
-      const verified = integrity ? report.source === 'rule_integrity' && report.version_id === next.id
+      const verified = integrity ? report.version_id === next.id && (report.source === 'rule_validation' && report.errors === 0 ||
+          report.source === 'rule_integrity' && (confirmation?.id === integrity.id || current.state.switches.some(event => event.to === next.id)))
         : report.comparison?.gate?.promotion_eligible === true;
       if (!verified || report.baseline !== next.parent || report.candidate !== next.digest ||
         this.digest(this.candidate(next.id)) !== next.digest) throw new AuditError('release_digest_changed', '规则版本已更新，请重新测试。');

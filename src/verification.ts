@@ -8,23 +8,58 @@ export type Verification =
   | { kind: 'withdrawal' }
   | { kind: 'component_pairs' }
   | { kind: 'language_phrase' }
-  | { kind: 'threshold_carrier' };
+  | { kind: 'threshold_carrier' }
+  | { kind: 'exact'; program: ExactProgram };
 
 type Field = 'primary_model' | 'batch_code' | 'front_weight' | 'back_weight' | 'issued' | 'valid_from' | 'valid_until'
-  | 'chinese_phrase' | 'english_phrase' | 'outer_model' | 'tag_model';
+  | 'chinese_phrase' | 'english_phrase' | 'outer_model' | 'tag_model'
+  | 'material_number' | 'count' | 'support_url' | 'start' | 'end' | 'zh_name' | 'en_name' | 'wording'
+  | 'capacity' | 'net' | 'gross' | 'min_height' | 'max_height' | 'fill_a' | 'fill_b' | 'fill_c'
+  | 'production' | 'document_version' | 'batch' | 'batch_min' | 'batch_max' | 'model';
 type Reading = { field: Field; state: 'readable' | 'missing' | 'unreadable'; value?: string; evidence: Evidence };
 const fields: Record<Verification['kind'], readonly Field[]> = {
   primary_model: ['primary_model'], batch_date: ['batch_code'], weight_tolerance: ['front_weight', 'back_weight'],
   withdrawal: ['issued', 'valid_from', 'valid_until'],
   component_pairs: [],
-  language_phrase: ['chinese_phrase', 'english_phrase'], threshold_carrier: ['outer_model', 'tag_model'],
+  language_phrase: ['chinese_phrase', 'english_phrase'], threshold_carrier: ['outer_model', 'tag_model'], exact: [],
 };
 const fieldNames: Record<Field, string> = { primary_model: '包装主型号（排除兼容型号）', batch_code: '包装批次号原始字符',
   front_weight: '包装正面标称重量（含单位）', back_weight: '包装背面标称重量（含单位）', issued: '证明文件签发日',
   valid_from: '有效起始日', valid_until: '有效截止日', chinese_phrase: '中文干燥提示原文', english_phrase: '英文干燥提示原文',
-  outer_model: '外包装上的型号字段', tag_model: '附签上的型号字段' };
+  outer_model: '外包装上的型号字段', tag_model: '附签上的型号字段',
+  material_number: '材料编号原样值（排除档案号及页脚编号）', count: '包装件数（完整数字和单位）',
+  support_url: '包装上印刷的支持地址', start: '完整起始日期', end: '完整截止日期', zh_name: '产品名称字段的值',
+  en_name: 'Product Name 字段的值', wording: '从指定载体逐字抄录针对该条要求的实际可见文案',
+  capacity: '包装容量（数字和单位）', net: '净重（数字和单位）', gross: '总重（数字和单位）',
+  min_height: '可调高度最小值（数字和单位）', max_height: '可调高度最大值（数字和单位）',
+  fill_a: '第一类填充物的百分比数值', fill_b: '第二类填充物的百分比数值', fill_c: '第三类填充物的百分比数值',
+  production: '包装显示的生产日期', document_version: '证明文件版本（保留原始写法）',
+  batch: '包装数字批次号（排除档案号或批次备注）', batch_min: '证明文件合法批次范围起点', batch_max: '证明文件合法批次范围终点',
+  model: '包装目标型号原样值', };
 
-export function compileVerification(text: string, modern = true): Verification | undefined {
+const exactPrograms = {
+  qlab: ['大写 QLAB- 后接恰好 6 位数字', ['material_number']],
+  count: ['不带小数点的正整数，后接“件”', ['count']],
+  url: ['须以 https:// 开头并具有非空主机名', ['support_url']],
+  dates: ['须为合法日期且启用日不晚于截止日', ['start','end']],
+  bilingual: ['“产品名称”和“Product Name”两个非空字段', ['zh_name','en_name']],
+  six_chars: ['“仅供练习使用”六个汉字', ['wording']],
+  warning: ['需要“请勿倒置”的包装', ['wording']],
+  capacity: ['允许 1 L 等于 1000 mL 的换算', ['capacity']],
+  weights: ['净重不大于总重', ['net','gross']],
+  height: ['可调高度区间须包含 declared_height_cm', ['min_height','max_height']],
+  fill: ['练习填充物百分比须均在 0 至 100 之间', ['fill_a','fill_b','fill_c']],
+  elapsed: ['不晚于生产日加 30 个自然日', ['production']],
+  validity: ['审核基准日期须位于闭区间内', ['start','end']],
+  version: ['“版本”须与 required_document_version 完全一致', ['document_version']],
+  batch_range: ['包装数字批次号须位于证明给出的数字闭区间内', ['batch','batch_min','batch_max']],
+  power: ['包装须包含“充电前阅读说明”', ['wording']],
+  model_prefix: ['早于 2026-01-01 时型号前缀要求 OLD-', ['model']],
+} as const satisfies Record<string, readonly [string, readonly Field[]]>;
+type ExactProgram = keyof typeof exactPrograms;
+const requiredFields = (spec: Verification): readonly Field[] => spec.kind === 'exact' ? exactPrograms[spec.program][1] : fields[spec.kind];
+
+export function compileVerification(text: string, modern = true, advanced = false): Verification | undefined {
   if (text.includes('declared_model 必须与“主型号”字段匹配') && text.includes('“兼容型号”列表')) return { kind: 'primary_model' };
   if (text.includes('真实公历日期 YYYYMMDD、一个半角连字符、3 位数字流水号')) return { kind: 'batch_date' };
   const percent = /包装正面与背面标称重量换算为 g 后，相差不得超过较大值的 (\d+(?:\.\d+)?)%/.exec(text)?.[1];
@@ -33,6 +68,10 @@ export function compileVerification(text: string, modern = true): Verification |
   if (text.includes('component_id 与型号配对须和申报清单逐项一致')) return { kind: 'component_pairs' };
   if (modern && text.includes('“保持干燥”') && text.includes('“Keep dry”') && text.includes('英文大小写按原文精确比较')) {
     return { kind: 'language_phrase' };
+  }
+  if (advanced) {
+    const program = (Object.keys(exactPrograms) as ExactProgram[]).find(key => text.includes(exactPrograms[key][0]));
+    if (program) return {kind:'exact', program};
   }
 }
 
@@ -45,11 +84,12 @@ export function verificationPrompt(verification: Verification, modern = false) {
     location, '只输出这些字段，不推导结论、不输出解释或 Markdown。',
   ].join('\n');
   return ['只提取图像中可核对的字段，规则判定由程序执行。',
-    ...fields[verification.kind].map((field) => `${field} 表示${fieldNames[field]}`),
+    ...requiredFields(verification).map((field) => `${field} 表示${fieldNames[field]}`),
     `输出 JSON 对象 readings 数组，每个字段各一项。每项 keys 为 field、state、value、${modern ? 'image_index' : 'material_id、page_index，可选 bbox'}。`,
     '保留字段原样字符，日期不要替换或推算。state 为 readable、missing、unreadable。清楚完整的检查范围中不存在才标 missing，出现但看不清或载体身份无法确认标 unreadable。非 readable 时省略 value。未提交任何图片时输出空 readings。',
     ...(verification.kind === 'threshold_carrier' ? ['型号字段身份可确认即可，不要求读出具体型号。分别记录外包装与通过卡片/连接关系辨明的附签。同一附件是盒还是附签无法确认时填 unreadable。只在可见范围完整地排除某位置的字段时填 missing。'] : []),
     ...(verification.kind === 'language_phrase' ? ['如读到近似的英文提示，逐字保留大小写，不替换成规范文本。'] : []),
+    ...(verification.kind === 'exact' ? ['忽略档案号、运输记录、批次备注。不可读与明确缺失分别标记。多个有效来源有不同值时保留冲突，返回空 readings 交由后续复核。'] : []),
     location, '只输出读取结果，不要输出结论、解释、计算过程或 Markdown。',
   ].join('\n');
 }
@@ -104,12 +144,13 @@ function grams(raw: string) {
   return quantity;
 }
 
-function readings(value: object, type: Verification['kind'], task: Task) {
+function readings(value: object, spec: Verification, task: Task) {
+  const required = requiredFields(spec);
   const incoming = (value as { readings?: unknown }).readings;
-  if (!Array.isArray(incoming) || incoming.length !== fields[type].length) return undefined;
+  if (!Array.isArray(incoming) || incoming.length !== required.length) return undefined;
   const parsed = new Map<Field, Reading>();
   for (const raw of incoming) {
-    if (!raw || !fields[type].includes(raw.field) || parsed.has(raw.field) || !['readable', 'missing', 'unreadable'].includes(raw.state)) return undefined;
+    if (!raw || !required.includes(raw.field) || parsed.has(raw.field) || !['readable', 'missing', 'unreadable'].includes(raw.state)) return undefined;
     if (raw.state === 'readable' && (typeof raw.value !== 'string' || !raw.value.trim() || raw.value.length > 128)) return undefined;
     if (!task.materials.some((material) => material.material_id === raw.material_id && material.page_index === raw.page_index)) return undefined;
     const field = raw.field as Field;
@@ -169,11 +210,89 @@ function verifyPairs(value: object, task: Task, rule: string): Verdict | undefin
   return { label: 'pass', applicability: 'applicable', reason_code: 'component_pairs_match', reason: '证明文件与申报的组件编号及型号逐项一致。', evidence };
 }
 
+function checkExact(program: ExactProgram, task: Task, rule: string, get: (field: Field) => string | undefined): Verdict['label'] | undefined {
+  const keys = exactPrograms[program][1];
+  const values = keys.map(get);
+  if (values.some(value => value === undefined)) return;
+  const [a,b,c] = values as string[];
+  const catalog = task.metadata;
+  const label = (condition: unknown) => condition ? 'pass' as const : 'reject' as const;
+  const quantity = (text: string, units: Record<string, bigint>) => {
+    const match = /^([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+|毫升|升|克|千克|毫米|厘米)$/.exec(text);
+    const value = match && decimal(match[1]);
+    const factor = match && units[match[2].toLowerCase()];
+    return value && factor ? { n:value.n * factor, d:value.d } : undefined;
+  };
+  const declared = (key: string) => typeof catalog[key] === 'number' && Number.isFinite(catalog[key]) ? decimal(String(catalog[key])) : undefined;
+  const compare = (one: NonNullable<ReturnType<typeof decimal>>, two: NonNullable<ReturnType<typeof decimal>>) => one.n * two.d - two.n * one.d;
+  switch (program) {
+    case 'qlab': return label(/^QLAB-[0-9]{6}$/.test(a));
+    case 'count': return label(/^[0-9]+\s*件$/.test(a) && BigInt(a.replace(/件$/, '').trim()) > 0n);
+    case 'url': {
+      try { return label(a.startsWith('https://') && !/\s/.test(a) && new URL(a).hostname); }
+      catch { return 'reject'; }
+    }
+    case 'dates': return label(isoDate(a) && isoDate(b) && a <= b);
+    case 'bilingual': return label(a && b);
+    case 'six_chars': return label(a.replace(/\r?\n\s*/g, '').includes('仅供练习使用'));
+    case 'warning': return label(a.includes('请勿倒置'));
+    case 'power': return label(a.includes('充电前阅读说明'));
+    case 'capacity': {
+      const expected = declared('declared_capacity_ml');
+      const observed = quantity(a, {ml:1n,'毫升':1n,l:1000n,'升':1000n});
+      return expected ? label(observed && compare(observed,expected) === 0n) : 'ambiguous';
+    }
+    case 'weights': {
+      const units = {g:1n,kg:1000n,'克':1n,'千克':1000n};
+      const net = quantity(a,units);
+      const gross = quantity(b,units);
+      return label(net && gross && net.n > 0n && gross.n > 0n && compare(net,gross) <= 0n);
+    }
+    case 'height': {
+      const expected = declared('declared_height_cm');
+      const units = {cm:10n,mm:1n,'厘米':10n,'毫米':1n};
+      const min = quantity(a,units);
+      const max = quantity(b,units);
+      const height = expected && { n:expected.n * 10n, d:expected.d };
+      return height ? label(min && max && compare(min,height) <= 0n && compare(max,height) >= 0n) : 'ambiguous';
+    }
+    case 'fill': {
+      const parts = [a,b,c].map(value => decimal(value.replace(/%$/, '').trim()));
+      if (parts.some(part => !part || part.n < 0n || part.n > 100n * part.d)) return 'reject';
+      const numbers = parts as NonNullable<ReturnType<typeof decimal>>[];
+      const denominator = numbers.reduce((product, item) => product * item.d, 1n);
+      return label(numbers.reduce((sum,item) => sum + item.n * (denominator / item.d), 0n) === 100n * denominator);
+    }
+    case 'elapsed': {
+      const review = isoDate(task.review_date);
+      if (!review) return 'ambiguous';
+      if (!isoDate(a)) return 'reject';
+      const days = (Date.parse(review) - Date.parse(a)) / 86400000;
+      return label(days >= 0 && days <= 30);
+    }
+    case 'validity': {
+      const review = isoDate(task.review_date);
+      return review ? label(isoDate(a) && isoDate(b) && a <= review && review <= b) : 'ambiguous';
+    }
+    case 'version': {
+      const expected = catalog.required_document_version;
+      return typeof expected === 'string' && expected.trim() ? label(a === expected.normalize('NFKC').trim()) : 'ambiguous';
+    }
+    case 'batch_range':
+      return label(/^\d+$/.test(a) && /^\d+$/.test(b) && /^\d+$/.test(c) && BigInt(b) <= BigInt(a) && BigInt(a) <= BigInt(c));
+    case 'model_prefix': {
+      const cutoff = /早于 (\d{4}-\d{2}-\d{2}) 时型号前缀要求 ([A-Z]+-)，当天及之后要求 ([A-Z]+-)/.exec(rule);
+      const date = isoDate(catalog.production_date);
+      return cutoff && date ? label(a.startsWith(date < cutoff[1] ? cutoff[2] : cutoff[3])) : 'ambiguous';
+    }
+  }
+}
+
 export function verifyReadings(type: Verification, value: object, task: Task, rule: string): Verdict | undefined {
   if (type.kind === 'component_pairs') return verifyPairs(value, task, rule);
-  const parsed = readings(value, type.kind, task);
+  const parsed = readings(value, type, task);
   if (!parsed) return undefined;
-  const conclude = (label: Verdict['label'], reason_code: string, reason: string, keys = fields[type.kind]): Verdict => ({ label, applicability: 'applicable',
+  const conclude = (label: Verdict['label'], reason_code: string, reason: string, keys = requiredFields(type)): Verdict => ({ label, applicability: 'applicable',
     reason_code, reason, evidence: keys.map((key) => ({ ...parsed.get(key)!.evidence, rule_quote: rule })) });
   const raw = (field: Field) => parsed.get(field)?.value;
 
@@ -215,6 +334,14 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
     return conclude(valid ? 'pass' : 'reject', valid ? 'validity_period_ok' : 'invalid_validity_period', `审核基准日 ${review}${valid ? '位于' : '不在合法的'}有效期间 ${from} 至 ${until}。`);
   }
 
+  if (type.kind === 'exact') {
+    const result = checkExact(type.program, task, rule, field => {
+      const value = raw(field);
+      return value?.normalize('NFKC').trim();
+    });
+    if (result === 'reject') return conclude('reject', 'verified_rule_mismatch', '读到的字段不符合规则原文。');
+    if (result === 'ambiguous') return conclude('ambiguous', 'declared_condition_unknown', '申报中的必要字段无法确认。');
+  }
   const missing = [...parsed.values()].filter((item) => item.state === 'missing');
   if (missing.length) return conclude('reject', 'required_field_missing', '完整清晰的检查范围内未见必需字段。', missing.map((item) => item.field));
   const unreadable = [...parsed.values()].filter((item) => item.state === 'unreadable');
@@ -232,6 +359,12 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
     const match = /^(\d{4})(\d{2})(\d{2})-[0-9]{3}$/.exec(observed.trim());
     const valid = !!match && dateParts(Number(match[1]), Number(match[2]), Number(match[3]));
     return conclude(valid ? 'pass' : 'reject', valid ? 'batch_date_valid' : 'batch_date_invalid', `读到批次号 ${observed}，日期和批次格式${valid ? '均合法' : '至少一项不合法'}。`);
+  }
+  if (type.kind === 'exact') {
+    const valid = checkExact(type.program, task, rule, field => raw(field)?.normalize('NFKC').trim());
+    if (!valid) return undefined;
+    return conclude(valid, valid === 'pass' ? 'verified_fields_match' : 'declared_condition_unknown',
+      valid === 'pass' ? '材料所示字段逐项符合规则原文。' : '申报中的必要字段无法确认。');
   }
   const front = grams(raw('front_weight')!);
   const back = grams(raw('back_weight')!);

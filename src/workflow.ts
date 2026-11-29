@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { build, currentExecutor, loadArtifacts, ruleIdentifier, type Rule, type RulePolicy } from './artifacts.ts';
 import { AuditError, type Config } from './config.ts';
+import { compileRulePlan, dependencyOrder, engine, type Capability } from './rule-plan.ts';
 import { atomicWrite, jsonl, packagePath, sha256 } from './protocol.ts';
 import type { BuildJob, PgRuns } from './store.ts';
 import type { Telemetry } from './telemetry.ts';
@@ -24,7 +25,8 @@ function parsedSummary(policy: RulePolicy) {
 }
 
 export class CompetitionWorkflow {
-  private readonly cfg: Config;
+  private readonly live: () => Config;
+  private get cfg() { return this.live(); }
   private readonly store: PgRuns;
   private readonly telemetry: Telemetry;
   private readonly workspace: string;
@@ -32,8 +34,8 @@ export class CompetitionWorkflow {
   private wake = false;
   private stopping = false;
 
-  constructor(cfg: Config, store: PgRuns, telemetry: Telemetry) {
-    this.cfg = cfg;
+  constructor(cfg: Config, store: PgRuns, telemetry: Telemetry, live = () => cfg) {
+    this.live = live;
     this.store = store;
     this.telemetry = telemetry;
     this.workspace = sha256(cfg.data);
@@ -123,11 +125,15 @@ export class CompetitionWorkflow {
 
   private async enqueue(runtime: Config, rules: Rule[]) {
     if (!rules.length) throw new AuditError('build_rules_missing', '请先导入规则。');
-    const { general, supplement } = JSON.parse(await readFile(packagePath(runtime, '04_最小对接样例', 'config.json'), 'utf8'));
+    const { general, supplement, capability_versions } = JSON.parse(await readFile(packagePath(runtime, '04_最小对接样例', 'config.json'), 'utf8')) as {
+      general: string; supplement: string; capability_versions?: Partial<Record<Capability,string>>;
+    };
     const { vision, ocr, ocrTask } = runtime.model;
     const jobs = rules.map((rule) => {
       const previousInput = { rule, general, supplement, vision, ocr, ocrTask };
-      const input: BuildJob['input'] = { ...previousInput, executor: currentExecutor };
+      const { capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata);
+      const versions = Object.fromEntries(dependencyOrder(capabilities).map(id => [id,capability_versions?.[id] ?? engine[id].version]));
+      const input: BuildJob['input'] = { ...previousInput, executor: currentExecutor, capability_versions:versions };
       return { id: randomUUID(), rule_id: rule.rule_id, signature: sha256(JSON.stringify(input)), input,
         legacy_signature: sha256(JSON.stringify(previousInput)) };
     });
@@ -154,7 +160,7 @@ export class CompetitionWorkflow {
   async close() { this.stopping = true; await this.worker; }
 
   private async execute(job: BuildJob) {
-    const { rule, general, supplement, vision, ocr, ocrTask, executor = 'pi-visual-4' } = job.input;
+    const { rule, general, supplement, vision, ocr, ocrTask, capability_versions, executor = 'pi-visual-4' } = job.input;
     const directory = join(this.cfg.data, 'competition-builds', job.id);
     const source = join(directory, 'source.jsonl');
     const config = join(directory, 'config.json');
@@ -164,7 +170,7 @@ export class CompetitionWorkflow {
     let result = null;
     let failure;
     try {
-      await Promise.all([atomicWrite(source, jsonl([rule])), atomicWrite(config, JSON.stringify({ general, supplement, model: vision, executor }))]);
+      await Promise.all([atomicWrite(source, jsonl([rule])), atomicWrite(config, JSON.stringify({ general, supplement, model: vision, executor, capability_versions }))]);
       const built = await build({ ...this.cfg, model: { ...this.cfg.model, ocr, ocrTask } }, source, config, target);
       const { entry, policy } = loadArtifacts(target).resolve(rule.rule_id, rule.version);
       result = { artifact_version: entry.artifact_version, sha256: entry.sha256, digest: built.digest,

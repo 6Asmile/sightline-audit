@@ -223,7 +223,7 @@ test('employee conversations preserve history, branches, private uploads, and en
 
     await send('读取夹具，请确认', 'llm', 'rule', [fileId]);
     const waiting = await wait(route, (result) => result.approvals.length === 1);
-    assert.equal(waiting.approvals[0].tool, '读取会话附件');
+    assert.equal(waiting.approvals[0].tool, 'read_chat_attachment');
     assert.equal(calls.at(-1)?.model, cfg.chatModels.rule);
     assert.ok(JSON.stringify(calls.at(-1)?.messages).includes('已读取夹具材料'));
     assert.equal((await call(route + '/approval', { id: waiting.approvals[0].id, allow: true }, { cookie: other })).status, 404);
@@ -233,7 +233,7 @@ test('employee conversations preserve history, branches, private uploads, and en
 
     await send('查找夹具', 'manual');
     const manual = await wait(route, (result) => result.approvals.length === 1);
-    assert.equal(manual.approvals[0].tool, '查找审核单元');
+    assert.equal(manual.approvals[0].tool, 'find_audit_units');
     await value(route + '/approval', { id: manual.approvals[0].id, allow: true });
     assert.equal((await done()).turns[2].state, 'completed');
     await send('查找夹具，允许自动检索', 'llm');
@@ -287,7 +287,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     supplierArgs = {unit:unit.audit_unit_id,artifact_version:taskDetails.version,material:source.material_id,page:source.page_index,issue:'blurred',note:'外箱标签型号末位'};
     await send('开补证夹具','llm');
     const opening = await wait(route,r=>r.approvals.length===1);
-    assert.equal(opening.approvals[0].tool,'建立供应商补证单');
+    assert.equal(opening.approvals[0].tool,'open_supplier_case');
     await value(route+'/approval',{id:opening.approvals[0].id,allow:true});
     const completed = await done();
     supplierId = completed.turns.at(-1).steps.find((s:{kind:string})=>s.kind==='supplier_case').detail;
@@ -365,7 +365,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     const photoRule = loadArtifacts(artifacts).resolve('R001','3.0').entry;
     const photoPolicy = {version:photoRule.artifact_version};
     const audited = resultOf(await invoke('audit_uploaded_product',{rule:photoRule.rule_id,version:photoRule.rule_version,
-      artifact:photoPolicy.version,metadata:{},files:[{id:label.id,role:'package_photos'}]},[label.id]));
+      artifact:photoPolicy.version,metadata:{scenario:{has_outer_package:true}},files:[{id:label.id,role:'package_photos'}]},[label.id]));
     assert.equal(audited.label,'pass',JSON.stringify(audited));
     assert.equal(audited.evidence[0].material_id,label.id);
     const opened = await invoke('open_supplier_case',{...supplierArgs,unit:audited.id,artifact_version:photoPolicy.version,material:label.id,page:1});

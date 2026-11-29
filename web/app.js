@@ -6,7 +6,7 @@ import { installAccount } from './account.js';
 import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
 import { installReleases } from './releases.js';
-import { auditImportKey, matchAuditItem, parseAuditList } from './audit-list.js';
+import { matchAuditItem, parseAuditList } from './audit-list.js';
 
 const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'settings', 'profile', 'not-found']);
@@ -36,6 +36,10 @@ let taskRead = 0;
 let activeTaskId = '';
 let employeeSidebarOpen = true;
 let employeeScope;
+let employeeWorkspace = {};
+let workspaceWrites = Promise.resolve();
+let importedProducts = [];
+let batchTimer;
 let historyVerdict = '';
 let selectedRule;
 let favoriteRulesOnly = false;
@@ -70,12 +74,44 @@ function duration(value) {
 }
 function qs(values) { return new URLSearchParams(values).toString(); }
 function short(value) { return value?.slice(0, 12) || '—'; }
-function employeeStorage(name, fallback) {
+function legacyEmployeeStorage(name, fallback) {
   try { return JSON.parse(localStorage.getItem('o2:' + employeeScope + ':' + name)) ?? fallback; }
   catch { return fallback; }
 }
+
+function employeeStorage(name, fallback) {
+  return employeeWorkspace[name] ?? fallback;
+}
+
 function saveEmployeeStorage(name, value) {
-  localStorage.setItem('o2:' + employeeScope + ':' + name, JSON.stringify(value));
+  employeeWorkspace[name] = value;
+  workspaceWrites = workspaceWrites.then(() => api('/api/preferences', { [name]: value }, 'PATCH'))
+    .catch(error => notify('设置未保存。' + error.message, 'error'));
+}
+
+async function loadEmployeeWorkspace() {
+  const initial = await api('/api/preferences');
+  const migration = {};
+  for (const name of ['preferences','templates','favorite-rules']) {
+    if (Object.hasOwn(initial, name)) continue;
+    const value = legacyEmployeeStorage(name, undefined);
+    if (value !== undefined) migration[name] = name === 'preferences'
+      ? { model: 'vision', mode: 'llm', dot: true, sound: false, ...value } : value;
+  }
+  employeeWorkspace = Object.keys(migration).length
+    ? await api('/api/preferences', { ...migration, migrate: true }, 'PATCH') : initial;
+  const key = 'o2-inbox:' + employeeScope;
+  let previous = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || '[]');
+    if (Array.isArray(saved)) previous = saved.filter(value => typeof value === 'string');
+  } catch {}
+  if (previous.length) {
+    const { inbox } = await api('/api/inbox/read', { keys: previous });
+    employeeWorkspace.inbox = inbox;
+  }
+  localStorage.removeItem(key);
+  for (const name of ['preferences','templates','favorite-rules']) localStorage.removeItem('o2:' + employeeScope + ':' + name);
 }
 function employeePreferences() {
   return { model: 'vision', mode: 'llm', dot: true, sound: false, ...employeeStorage('preferences', {}) };
@@ -408,9 +444,9 @@ function resetFilters(ids, render) {
 function auditCatalog() {
   if (operator) return tasks;
   const combined = new Map(tasks.map(task => [task.audit_unit_id, task]));
-  for (const row of employeeStorage('audit-import', [])) {
-    const task = matchAuditItem(row, tasks);
-    if (task && row.product_name) combined.set(task.audit_unit_id, { ...task, product_name: row.product_name });
+  for (const row of importedProducts) {
+    const task = row.task ?? matchAuditItem(row, tasks);
+    if (task) combined.set(task.audit_unit_id, { ...task, ...(row.product_name && {product_name:row.product_name}) });
   }
   return [...combined.values()];
 }
@@ -452,13 +488,13 @@ function populateTasks() {
       row.append(choice);
       return row;
     }));
-    const pendingRows = (operator ? [] : employeeStorage('audit-import', [])).filter(row => !matchAuditItem(row, tasks)
+    const pendingRows = (operator ? [] : importedProducts).filter(row => !row.task && !matchAuditItem(row, tasks)
       && [row.audit_unit_id, row.sku, row.product_name, row.rule_id].join(' ').toLowerCase().includes(query));
     const pending = $('employee-import-pending');
     pending.hidden = !pendingRows.length;
     pending.replaceChildren(...pendingRows.map(row => {
       const item = element('div', '', 'employee-import-pending-row');
-      item.append(element('strong', row.product_name || row.sku || row.audit_unit_id), pill('info', '待关联原件'));
+      item.append(element('strong', row.product_name || row.sku || row.audit_unit_id), button('添加原件', () => void prepareProduct(row), 'button small'));
       return item;
     }));
   }
@@ -666,11 +702,12 @@ async function auditPage() {
   const wait = setTimeout(() => stateView($('audit-status'), 'loading', { title: '正在读取待审商品', compact: true }), 125);
   try {
     tasks = await api('/api/tasks');
-    const loaded = new Set(tasks.map(task => task.audit_unit_id));
+    const loaded = new Set(auditCatalog().map(task => task.audit_unit_id));
     for (const unit of selectedUnits) if (!loaded.has(unit)) selectedUnits.delete(unit);
     batchButton();
     populateTasks();
     void selectedTask();
+    if (!operator) void watchBatch();
   } catch (error) {
     tasks = []; activeTaskId = ''; $('employee-task-list').replaceChildren();
     errorView($('audit-status'), error, { retry: auditPage, compact: true });
@@ -679,6 +716,87 @@ async function auditPage() {
     setRunControls(false);
   }
 }
+
+async function loadCatalog() {
+  const previous = legacyEmployeeStorage('audit-import', []);
+  if (!previous.length) { importedProducts = await api('/api/catalog'); return; }
+  for (let index=0;index<previous.length;index+=500)
+    importedProducts = await api('/api/catalog', {rows:previous.slice(index,index+500)});
+  localStorage.removeItem('o2:' + employeeScope + ':audit-import');
+}
+
+async function prepareProduct(row) {
+  const show = drawer('补齐商品材料');
+  try {
+    const rules = await api('/api/memory');
+    if (!rules.length) throw new Error('请先发布这件商品适用的规则。');
+    show(target => {
+      const form = element('form','','form-stack');
+      const rulesByVersion = new Map(rules.map(item=>[item.rule_id+'@'+item.rule_version,item]));
+      const rule = element('select');
+      for (const [key,item] of rulesByVersion)
+        rule.append(new Option(item.rule_id + ' · ' + item.rule_version + ' · ' + item.title,key));
+      const match = [...rulesByVersion].find(([key,item]) => row.rule_id === key || row.rule_id === item.rule_id);
+      if (match) rule.value = match[0];
+      const dateField = element('input');
+      dateField.type = 'date';
+      dateField.required = true;
+      dateField.value = new Date().toISOString().slice(0,10);
+      const metadata = element('textarea');
+      metadata.value = '{}';
+      metadata.rows = 4;
+      const submit = element('button','保存商品材料','button primary');
+      submit.type = 'submit';
+      const message = element('p','','response');
+      message.setAttribute('role','status');
+      const label = (text,input) => { const node=element('label',text,'form-field'); node.append(input); return node; };
+      form.append(label('适用规则',rule),label('审核日期',dateField),label('申报字段（JSON）',metadata));
+      const saved = new Map();
+      const sources = [['package_photos','包装照片'],['product_photos','商品照片'],['label_photos','附签照片'],['certificate_pages','证明文件']]
+        .map(([role,title])=>{
+          const input = element('input');
+          input.type = 'file';
+          input.multiple = true;
+          input.accept = '.png,.jpg,.jpeg,.webp,.bmp,.pdf,.zip,.7z,.rar,.tar,.tgz,.gz,.bz2,.xz';
+          form.append(label(title,input));
+          return {role,input};
+        });
+      form.append(submit,message);
+      form.addEventListener('submit',async event => {
+        event.preventDefault();
+        submit.disabled = true;
+        try {
+          const values = JSON.parse(metadata.value);
+          if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('请填写 JSON 对象。');
+          const endpoint = '/api/catalog/' + row.id;
+          const materials = [];
+          for (const {role,input} of sources) for (const file of input.files) {
+            const key = role+'|'+file.name+'|'+file.size+'|'+file.lastModified;
+            if (!saved.has(key)) {
+              const path = apiPath(endpoint+'/upload?'+qs({name:file.name}));
+              let response = await fetch(path,{method:'POST',body:file});
+              if (response.status === 401 && await refreshSession()) response = await fetch(path,{method:'POST',body:file});
+              const body = await response.json();
+              if (!response.ok) throw new Error(body.message || '上传失败。');
+              saved.set(key,body.files);
+            }
+            materials.push(...saved.get(key).map(item=>({id:item.id,role})));
+          }
+          if (!materials.length) throw new Error('请添加至少一份原件。');
+          const item = rulesByVersion.get(rule.value);
+          importedProducts = await api(endpoint,{rule:item.rule_id,version:item.rule_version,review_date:dateField.value,metadata:values,materials},'PATCH');
+          closeDrawer();
+          activeTaskId = 'product-'+row.id;
+          populateTasks();
+          await selectedTask();
+        } catch (error) { message.textContent = error.message; }
+        finally { submit.disabled = false; }
+      });
+      target.replaceChildren(form);
+    });
+  } catch (error) { show(target=>errorView(target,error,{retry:()=>prepareProduct(row)})); }
+}
+
 function importAuditList() {
   const scope = employeeScope;
   drawer('批量导入商品')(target => {
@@ -734,17 +852,18 @@ function importAuditList() {
     }
     installFileDrop(drop, read, rejected);
     input.addEventListener('change', () => void read([...input.files]));
-    form.addEventListener('submit', event => {
+    form.addEventListener('submit', async event => {
       event.preventDefault();
       if (!rows.length || confirm.disabled || scope !== employeeScope) return;
-      const merged = new Map(employeeStorage('audit-import', []).map(row => [auditImportKey(row), row]));
-      rows.forEach(row => merged.set(auditImportKey(row), row));
-      if (merged.size > 1500) { message.textContent = '待审清单最多可导入 1,500 件商品。'; return; }
-      saveEmployeeStorage('audit-import', [...merged.values()]);
-      closeDrawer();
-      populateTasks();
-      if (!lastAuditRun) void selectedTask();
-      notify('已导入 ' + rows.length + ' 件商品');
+      confirm.disabled = true;
+      try {
+        importedProducts = await api('/api/catalog',{rows});
+        closeDrawer();
+        populateTasks();
+        if (!lastAuditRun) void selectedTask();
+        notify('已导入 ' + rows.length + ' 件商品');
+      } catch (error) { message.textContent = error.message; }
+      finally { confirm.disabled = false; }
     });
     form.append(drop, message, preview, actions);
     target.replaceChildren(form);
@@ -758,6 +877,39 @@ function setMultiSelect(enabled) {
   populateTasks();
 }
 $('employee-multi').addEventListener('click', () => setMultiSelect(!multiSelect));
+let batchFetch = 0;
+async function watchBatch(id) {
+  clearTimeout(batchTimer);
+  const ticket = ++batchFetch;
+  try {
+    const batch = await api('/api/audit-batches' + (id ? '/' + id : ''));
+    if (ticket !== batchFetch || page !== 'audit') return;
+    $('employee-batch-panel').hidden = !batch;
+    if (!batch) return;
+    const list = element('ol','','employee-batch-list');
+    const done = batch.items.filter(item=>['completed','error'].includes(item.state)).length;
+    for (const row of batch.items) {
+      const item = element('li');
+      const state = row.state === 'running' ? '审单中' : row.state === 'queued' ? '排队中'
+        : row.state === 'error' ? '执行失败' : labels[row.prediction?.label] ?? '已完成';
+      item.append(element('strong',productName(auditCatalog().find(item=>item.audit_unit_id===row.audit_unit_id) || row)),
+        pill(row.prediction?.label || row.state,state));
+      const actions = element('div','','actions');
+      if (row.prediction) actions.append(button('查看结论',()=>runDetail(row.run_id)));
+      if (row.prediction?.execution_status === 'completed') actions.append(button('导出报告',()=>downloadAuditReport(row)));
+      item.append(actions);
+      list.append(item);
+    }
+    set('employee-batch-progress',done+' / '+batch.items.length);
+    $('employee-batch-results').replaceChildren(list);
+    if (done<batch.items.length) batchTimer=setTimeout(()=>void watchBatch(batch.id),1400);
+  } catch (error) {
+    if (ticket !== batchFetch || page !== 'audit') return;
+    $('employee-batch-panel').hidden = false;
+    errorView($('employee-batch-results'),error,{retry:()=>watchBatch(id),compact:true});
+  }
+}
+
 $('employee-batch').addEventListener('click', async () => {
   if (auditBusy) return;
   if (!selectedUnits.size) {
@@ -765,41 +917,12 @@ $('employee-batch').addEventListener('click', async () => {
     $('employee-task-list').querySelector('input[type=checkbox]')?.focus();
     return;
   }
-  const queue = auditCatalog().filter(task => selectedUnits.has(task.audit_unit_id));
-  if (!queue.length) return;
   setRunControls(true);
-  $('employee-batch-panel').hidden = false;
-  set('employee-batch-progress', '0 / ' + queue.length);
-  const list = element('ol', '', 'employee-batch-list');
-  $('employee-batch-results').replaceChildren(list);
-  const lines = queue.map(task => {
-    const item = element('li');
-    const outcome = pill('info', '排队中');
-    item.append(element('strong', productName(task)), outcome, element('div', '', 'actions'));
-    list.append(item);
-    return { task, item, outcome };
-  });
   try {
-    for (const [index, { task, item, outcome }] of lines.entries()) {
-      item.setAttribute('aria-busy', 'true');
-      outcome.replaceWith(pill('running', '审单中'));
-      const actions = item.querySelector('.actions');
-      try {
-        const result = await api('/api/runs', { run_id: crypto.randomUUID(), audit_unit_id: task.audit_unit_id });
-        const prediction = result.prediction;
-        const verdict = prediction?.execution_status === 'error' ? 'error' : prediction?.label;
-        item.querySelector('.pill').replaceWith(pill(verdict || 'info', verdict === 'error' ? '审单中断' : labels[verdict] || '等待结果'));
-        if (result.run_id) actions.append(button('查看结论', () => runDetail(result.run_id)));
-        if (prediction && verdict !== 'error') actions.append(button('导出报告', () => downloadAuditReport(result)));
-      } catch (error) {
-        item.querySelector('.pill').replaceWith(pill('error', '提交失败'));
-        actions.append(element('span', error.message, 'muted'));
-      } finally {
-        item.setAttribute('aria-busy', 'false');
-        set('employee-batch-progress', (index + 1) + ' / ' + queue.length);
-      }
-    }
-  } finally { setRunControls(false); }
+    const {id} = await api('/api/audit-batches',{units:[...selectedUnits]});
+    await watchBatch(id);
+  } catch (error) { notify(error.message,'error'); }
+  finally { setRunControls(false); }
 });
 
 function downloadAuditReport(row) {
@@ -914,6 +1037,18 @@ async function executeAudit(unit, id, approval) {
     set('audit-status', '正在审核…');
     stateView(result, 'loading', { title: '正在执行审核' });
   }
+  const stop = button('取消审单', async event => {
+    const control = event.currentTarget;
+    control.disabled = true;
+    try {
+      await api('/api/runs/' + id + '/cancel', {});
+      control.textContent = '正在取消';
+    } catch (error) {
+      notify(error.message, 'error');
+      control.disabled = false;
+    }
+  }, 'button small');
+  (activity?.body ?? result).append(stop);
   lastAuditRun = undefined;
   const retry = () => $('audit').requestSubmit();
   try {
@@ -2411,7 +2546,8 @@ for (const control of settingsForm.querySelectorAll('[data-test-service]')) cont
   status.textContent = '正在测试已生效的配置…';
   status.removeAttribute('data-tone');
   try {
-    const detail = await api('/api/settings/test', { service });
+    const values = service === 'database' ? Object.fromEntries(settingInputs.filter(field => field.name.startsWith('PG')).map(field => [field.name,field.value])) : undefined;
+    const detail = await api('/api/settings/test', { service, values });
     status.textContent = detail.message;
     status.dataset.tone = detail.ok ? 'ok' : 'error';
   } catch (error) {
@@ -2723,8 +2859,7 @@ let inboxItems = [];
 let inboxBusy = false;
 let inboxLoaded = false;
 function inboxRead() {
-  try { return new Set(JSON.parse(localStorage.getItem('o2-inbox:' + employeeScope) || '[]')); }
-  catch { return new Set(); }
+  return new Set(employeeWorkspace.inbox ?? []);
 }
 function paintInbox() {
   const read = inboxRead();
@@ -2752,8 +2887,13 @@ function paintInbox() {
 function markInboxRead(keys) {
   const read = inboxRead();
   keys.forEach(key => read.add(key));
-  localStorage.setItem('o2-inbox:' + employeeScope, JSON.stringify([...read].slice(-150)));
+  employeeWorkspace.inbox = [...read].slice(-300);
   paintInbox();
+  workspaceWrites = workspaceWrites.then(async () => {
+    const { inbox } = await api('/api/inbox/read', { keys });
+    employeeWorkspace.inbox = [...new Set([...inbox, ...(employeeWorkspace.inbox ?? [])])].slice(-300);
+    paintInbox();
+  }).catch(error => notify('已读状态未保存。' + error.message, 'error'));
 }
 async function loadEmployeeNotices() {
   if (document.hidden || inboxBusy) return;
@@ -2801,7 +2941,7 @@ if (location.pathname === '/' && !location.hash) {
   stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
   updateSettingsControls();
   menuState(!mobile.matches);
-  installAccount((user, scope) => {
+  installAccount(async (user, scope) => {
     operator = user.role === 'operator';
     document.body.dataset.role = user.role;
     $('operator-navigation').hidden = !operator;
@@ -2816,6 +2956,10 @@ if (location.pathname === '/' && !location.hash) {
       set('audit-pick-title', '商品清单');
       set('audit-result-heading', '审单进度与结论');
       set('rules-title', '合规规则库');
+      try { await loadEmployeeWorkspace(); }
+      catch (error) { notify('工作台设置暂时无法同步。' + error.message, 'error'); }
+      try { await loadCatalog(); }
+      catch (error) { notify('商品清单暂时无法同步。' + error.message, 'error'); }
       startEmployeeNotices();
       if (location.hash && !location.hash.startsWith('#chat')) {
         void api('/api/chat').then(renderRecentSessions).catch(() => {
@@ -2823,12 +2967,12 @@ if (location.pathname === '/' && !location.hash) {
         });
       }
     } else {
-      set('run', '开始抽检');
-      set('audit-pick-label', '选择抽检商品');
-      $('task-filter').setAttribute('aria-label', '搜索抽检商品');
-      set('audit-pick-title', '抽检商品与材料');
-      set('audit-result-heading', '抽检结果');
-      $('employee-task-list').setAttribute('aria-label', '抽检商品');
+      set('run', '开始审核');
+      set('audit-pick-label', '选择商品');
+      $('task-filter').setAttribute('aria-label', '搜索商品');
+      set('audit-pick-title', '商品与材料');
+      set('audit-result-heading', '审核结果');
+      $('employee-task-list').setAttribute('aria-label', '审核商品');
       set('rules-title', '规则管理');
       set('rules-intro', '日常改规则从这里开始。保存草稿后，提交到版本发布列表测试。');
       installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
@@ -2841,8 +2985,3 @@ if (location.pathname === '/' && !location.hash) {
     setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
   });
 }
-
-// 待联调：通知已读、导入清单与常用指令跨端同步。
-// 待联调：未关联商品及原件的导入接口、后台批次队列。
-// 待联调：POST /api/runs/:id/cancel。
-// 待联调：会话级同类读取授权；单件审单后台接管与按阶段推送。

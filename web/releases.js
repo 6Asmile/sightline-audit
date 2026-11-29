@@ -50,7 +50,8 @@ const link = (label, href, className = 'button') => {
 
 export function installReleases({ table, button, drawer, notify, busy, isVisible }) {
   const feedback = $('release-feedback');
-  const controls = [...document.querySelectorAll('[data-plugin]')];
+  const switches = $('plugin-switches');
+  const controls = () => [...switches.querySelectorAll('[data-plugin]')];
   const activeView = () => new URLSearchParams(location.hash.split('?')[1]).get('tab');
   const reportLink = (reportId) => `#releases?tab=compare&report=${encodeURIComponent(reportId)}`;
   let cachedState;
@@ -69,35 +70,28 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
 
   const confirm = $('release-confirm');
   const slider = $('confirm-range');
-  const acknowledgement = $('confirm-integrity');
-  const confirmButton = $('confirm-publish');
   function sliderFill() { slider.style.setProperty('--confirm-progress', slider.value + '%'); }
-  function acknowledged() { return $('confirm-integrity-ack').hidden || acknowledgement.checked; }
-  acknowledgement.addEventListener('change', () => { confirmButton.disabled = !acknowledged(); });
   slider.addEventListener('input', sliderFill);
-  slider.addEventListener('change', () => { if (Number(slider.value) === 100 && acknowledged()) confirm.close('confirmed'); });
+  slider.addEventListener('change', () => { if (Number(slider.value) === 100) confirm.close('confirmed'); });
   slider.addEventListener('pointercancel', () => { slider.value = '0'; sliderFill(); });
   confirm.addEventListener('click', (event) => { if (event.target === confirm) confirm.close('cancel'); });
-  function confirmRelease(title, version, integrity) {
+  function confirmRelease(title, version) {
     if (confirm.open) return Promise.resolve(false);
     $('confirm-title').textContent = title;
     $('confirm-versions').replaceChildren(element('span', cachedState?.currentRelease.title || '初始上线版本'),
       element('span', '→'), element('strong', version));
     confirm.returnValue = 'cancel';
     slider.value = '0';
-    acknowledgement.checked = false;
-    $('confirm-integrity-ack').hidden = !integrity;
-    confirmButton.disabled = !acknowledged();
     $('confirm-notify').checked = false;
     sliderFill();
     return new Promise((resolve) => {
-      confirm.addEventListener('close', () => resolve(confirm.returnValue === 'confirmed' && acknowledged()), { once: true });
+      confirm.addEventListener('close', () => resolve(confirm.returnValue === 'confirmed'), { once: true });
       confirm.showModal();
     });
   }
 
   async function publish(control, id, name, label, integrity, message) {
-    if (!(await confirmRelease(label, name, integrity))) return;
+    if (!(await confirmRelease(label, name))) return;
     await act(control, async () => {
       await api('/api/releases/active', { id, notify: $('confirm-notify').checked,
         ...(integrity && { confirm_integrity: integrity.id }) }, 'PATCH');
@@ -213,12 +207,22 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     const checking = state.job?.state === 'running';
     $('rollback-release').disabled = state.active === 'baseline' || checking;
     $('rollback-previous').disabled = !state.rollback || checking;
-    for (const control of controls) control.checked = state.plugins[control.dataset.plugin];
+    const catalog = state.plugin_catalog ?? [];
+    switches.replaceChildren(...catalog.map(({ id, title }) => {
+      const input = element('input');
+      input.type = 'checkbox';
+      input.setAttribute('role', 'switch');
+      input.dataset.plugin = id;
+      input.checked = state.plugins[id] === true;
+      const label = element('label', title);
+      label.append(input);
+      return label;
+    }));
     const job = $('release-job');
     job.replaceChildren();
     if (checking) stateView(job, 'loading', { title: '正在测试已标注商品', compact: true });
     else if (state.job?.state === 'error') stateView(job, 'error', { title: '本次测试未完成', detail: state.job.message, compact: true });
-    else if (state.job?.state === 'done') job.append(link('查看最近测试结果', reportLink(state.job.id), 'text-link'));
+    else if (state.job?.state === 'done') job.append(link('查看最近验证结果', reportLink(state.job.id), 'text-link'));
     const candidates = $('candidate-data');
     const cards = element('div', '', 'release-cards');
     const selectedCandidate = new URLSearchParams(location.hash.split('?')[1]).get('candidate');
@@ -238,13 +242,13 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       more.append(element('summary', '更多操作'), button('编辑备注', () => manageCandidate(version), 'button small'));
       if (version.removable) more.append(button('废弃版本', () => manageCandidate(version, true), 'button small'));
       const accuracy = Number.isFinite(version.check?.accuracy) ? ' · 准确率 ' + ratio(version.check.accuracy) : '';
-      const status = version.check ? (version.check.eligible ? '已通过测试' : '测试未通过') + accuracy
-        : version.integrity ? '完整性检查通过 · ' + (active ? '已人工确认上线' : version.historical ? '曾上线' : '待人工确认')
-        : version.action === 'changed' ? '未测试' : '本次纠偏未改动规则';
+      const status = version.check ? (version.check.eligible ? '验证通过' : '验证未通过') + accuracy
+        : version.integrity ? '规则与依赖已验证'
+        : version.action === 'changed' ? '未验证' : '本次纠偏未改动规则';
       if (version.action === 'changed' && !active) {
         const start = button(version.check || version.integrity ? '重新验证' : '发布前验证', event => act(event.currentTarget, async () => {
           const result = await api('/api/releases/verify', { id: version.id, scope: $('regression-scope').value });
-          if (result.method === 'integrity') notify('完整性检查通过，请阅读结果后确认');
+          if (result.method === 'integrity') notify('已开始验证规则和可用商品');
           await load();
         }), canPublish ? 'button small' : 'button small primary');
         start.disabled = checking;
@@ -277,11 +281,17 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
 
   function renderIntegrity(report) {
     const section = element('section', '', 'section-body integrity-result');
-    section.append(element('h3', '规则完整性检查通过'),
-      element('p', report.coverage === 'unavailable' ? '暂无历史对照样本，仅完成规则完整性检查。'
-        : '历史对照样本不足，仅完成规则完整性检查。'),
-      element('p', `已检查 ${report.checked_rules} 条待上线规则，其中 ${report.changed_rules} 条有改动。规则正文、核验步骤和版本文件均可读取。`),
-      link('返回待发布版本', '#releases?candidate=' + encodeURIComponent(report.version_id)));
+    const rows = report.samples ?? [];
+    const label = value => ({pass:'通过',reject:'驳回',ambiguous:'待确认'})[value] ?? '—';
+    section.append(element('h3', '规则与依赖校验报告'),
+      element('p', `已检查 ${report.checked_rules} 条规则 · ${report.changed_rules} 条有改动 · 试运行 ${rows.length} 件商品`));
+    if (rows.length) {
+      const results = element('div');
+      table(results, ['商品','规则','当前版本','待发布版本','执行状态'], rows.map(row =>
+        [row.unit,row.rule,label(row.before),label(row.after),row.state === 'error' ? '执行失败' : '已完成']));
+      section.append(results);
+    }
+    section.append(link('返回待发布版本', '#releases?candidate=' + encodeURIComponent(report.version_id)));
     $('comparison-data').replaceChildren(section);
     $('download-comparison').hidden = true;
     $('comparison-plugin-link').hidden = true;
@@ -302,7 +312,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       meta.append(element('span', scopeLabel(report.scope)),
         element('span', `改动规则样本 ${report.samples.repair} 件`),
         element('span', `防改坏抽检 ${report.samples.protected} 件`),
-        element('strong', compare.gate?.promotion_eligible ? '发布前测试通过' : '发布前测试未通过'));
+        element('strong', compare.gate?.promotion_eligible ? '发布前测试通过' : '发布前验证未通过'));
     } else meta.append(element('span', `本次比较 ${compare.baseline.all} 件已标注商品`));
     const counts = element('div', '', 'comparison-metrics');
     table(counts, ['指标', '当前版本', '待发布版本'], [
@@ -354,7 +364,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       const section = element('section', '', 'plugin-report');
       const body = entry.report;
       const heading = element('header', '', 'plugin-report-heading');
-      heading.append(element('h3', pluginLabels[entry.id]),
+      heading.append(element('h3', cachedState?.plugin_catalog?.find(plugin => plugin.id === entry.id)?.title || pluginLabels[entry.id] || entry.id),
         element('span', !entry.enabled ? '本次关闭' : body?.errors.length ? '部分结果待核验' : '评估完成',
           'pill ' + (!entry.enabled ? 'history' : body?.errors.length ? 'warn' : 'completed')));
       section.append(heading);
@@ -439,7 +449,7 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
       try {
         const report = await api(`/api/releases/report/${id}?${query}`);
         if (ticket !== request) return;
-        if (report.source === 'rule_integrity') renderIntegrity(report);
+        if (['rule_integrity','rule_validation'].includes(report.source)) renderIntegrity(report);
         else renderComparison(report);
         reportId = id;
         loadedReportQuery = query;
@@ -525,6 +535,17 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     return load();
   }
   for (const item of document.querySelectorAll('[data-release-tab]')) item.addEventListener('click', () => { feedback.replaceChildren(); location.hash = `releases?tab=${item.dataset.releaseTab}`; });
+  $('choose-validation-labels').addEventListener('click', () => $('validation-labels').click());
+  $('validation-labels').addEventListener('change', async event => {
+    const [file] = event.target.files;
+    event.target.value = '';
+    if (!file) return;
+    await act($('choose-validation-labels'), async () => {
+      if (file.size > 3 * 1024 * 1024) throw new Error('验证标注文件最多 3 MB。');
+      const result = await api('/api/releases/validation-set', { labels: await file.text() });
+      notify('已导入 ' + result.count + ' 条验证标注');
+    });
+  });
   const draft = $('feedback-draft');
   const filesPanel = $('correction-files');
   const toggleFiles = $('toggle-feedback-files');
@@ -650,14 +671,15 @@ export function installReleases({ table, button, drawer, notify, busy, isVisible
     const previous = cachedState?.rollback;
     if (previous) return publish(event.currentTarget, previous.id, previous.title, '回滚到上一版本', previous.integrity, '已回滚到上一版本');
   });
-  for (const control of controls) control.addEventListener('change', async () => {
+  switches.addEventListener('change', async ({ target: control }) => {
+    if (!control.matches('[data-plugin]')) return;
     if (actionActive) { if (cachedState) control.checked = cachedState.plugins[control.dataset.plugin]; return; }
-    for (const toggle of controls) toggle.disabled = true;
+    for (const toggle of controls()) toggle.disabled = true;
     await act(control, async () => {
       await api('/api/releases/plugins', { id: control.dataset.plugin, enabled: control.checked }, 'PATCH');
       await load();
     });
-    for (const toggle of controls) {
+    for (const toggle of controls()) {
       toggle.disabled = false;
       if (cachedState) toggle.checked = cachedState.plugins[toggle.dataset.plugin];
     }
