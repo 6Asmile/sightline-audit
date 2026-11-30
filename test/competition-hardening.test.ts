@@ -15,7 +15,7 @@ import { compileB001 } from '../src/b001-sop.ts';
 import { compileVerification, verifyReadings } from '../src/verification.ts';
 import { compileObservation, evaluateObservation } from '../src/observations.ts';
 import { modelCost } from '../src/costs.ts';
-import { anchorTranscriptions, extractExactFields, literalFieldValues } from '../src/ocr-verification.ts';
+import { anchorTranscriptions, checkCarrierReadings, extractExactFields, literalFieldValues } from '../src/ocr-verification.ts';
 import { iterate } from '../src/operations.ts';
 
 test('A-INCR-02 rebuilds transitive date dependencies and preserves unrelated policy hashes', {skip:!process.env.AUDIT_PACKAGE_DIR}, async t => {
@@ -269,6 +269,20 @@ test('same-page OCR anchors a quoted field independently from a cross-source con
   assert.deepEqual(anchorTranscriptions([fact],[printed]),[{...source,fact:'覆盖型号：A-107',bbox:printed.bbox}]);
   assert.deepEqual(anchorTranscriptions([fact],[{...printed,page_index:2}]),[fact]);
   assert.deepEqual(anchorTranscriptions([fact],[{...printed,text:'覆盖型号：A-108'}]),[fact]);
+  const comparison = {...source,fact:'证明文件中‘覆盖型号：A-107’与申报型号一致，‘材料编号：QLAB-123456’匹配包装编号，审核基准日处于有效期内。'};
+  const identifier = {...source,text:'材料编号：QLAB-123456',bbox:[.1,.3,.45,.35]};
+  assert.deepEqual(anchorTranscriptions([comparison],[printed,identifier],true),[
+    {...source,fact:'覆盖型号：A-107',bbox:printed.bbox},
+    {...source,fact:'材料编号：QLAB-123456',bbox:identifier.bbox},
+  ]);
+  assert.deepEqual(anchorTranscriptions([comparison],[printed,{...identifier,page_index:2}],true),[comparison]);
+  const obscured={...comparison,fact:comparison.fact+'另有一处字段被遮挡。'};
+  assert.deepEqual(anchorTranscriptions([obscured],[printed,identifier],true),[obscured]);
+  const missing={...source,field:'outer_model',state:'missing',bbox:[.06,.19,.5,.3]};
+  const covered={...source,text:'型号：',bbox:[.1,.2,.2,.25]};
+  assert.deepEqual(checkCarrierReadings({readings:[missing]},[covered]),{readings:[{...missing,state:'unreadable',value:undefined}]});
+  assert.deepEqual(checkCarrierReadings({readings:[missing]},[{...covered,page_index:2}]),{readings:[missing]});
+  assert.deepEqual(checkCarrierReadings({readings:[missing]},[{...covered,bbox:[.6,.2,.7,.25]}]),{readings:[missing]});
 });
 
 test('L-FUNC-01–09 quality vectors and L-FUNC-16 comparison use the published denominator', {skip:!process.env.AUDIT_PACKAGE_DIR}, async t => {

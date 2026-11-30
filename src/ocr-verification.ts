@@ -1,20 +1,23 @@
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { textLines } from './annotation-box.ts';
-import type { Evidence, Task, Verdict } from './protocol.ts';
+import { bboxOk, type Evidence, type Task, type Verdict } from './protocol.ts';
 import { dateParts, normalizeModel, requiredFields, type Field, type Verification } from './verification.ts';
 
 type Line = { text: string; bbox: number[]; material_id: string; page_index: number };
 
 // Re-anchor only literal transcriptions whose contents are present on the same page.
-export function anchorTranscriptions(evidence: Evidence[], lines: Line[]) {
+export function anchorTranscriptions(evidence: Evidence[], lines: Line[], separateComparisons = false) {
   const compact = (value:string) => value.normalize('NFKC').replace(/\s+/g,'');
   const fields = /(?:主型号|兼容型号|覆盖型号|型号|材料编号|签发日|有效起始日|有效截止日)\s*[:：]\s*[A-Za-z0-9][A-Za-z0-9 -]{0,63}/gu;
   const result = evidence.flatMap(item => {
     const page = lines.filter(line=>line.material_id===item.material_id && line.page_index===item.page_index);
     const localClause = item.fact.match(/^(?:证明文件|包装正面标签)(?:中)?(?:可见|含|显示)[^，,；;。]+(?=[，,；;。](?:与申报|但包装|但证明|与另一页))/u)?.[0];
-    const factText = localClause ?? item.fact;
+    const comparison = separateComparisons && /申报|审核基准日|包装编号/.test(item.fact) &&
+      /一致|匹配|相符|涵盖|包含|覆盖|归一化|区间/.test(item.fact) &&
+      !/遮挡|裁切|反光|未见|缺失|作废|不可读|连接|边框|边界|同一标签/.test(item.fact);
+    const factText = comparison ? item.fact.replace(/[“”‘’「」『』]/gu,'') : localClause ?? item.fact;
     const readings = [...factText.matchAll(fields)].map(match=>match[0].trim());
-    if (!readings.length || /不一致|比对|申报|推测|遮挡|未见|缺失|作废/.test(factText)) return [item];
+    if (!readings.length || !comparison && /不一致|比对|申报|推测|遮挡|未见|缺失|作废/.test(factText)) return [item];
     const anchored = readings.map(fact=>({fact, hits:page.filter(line=>compact(line.text)===compact(fact))}));
     if (anchored.some(row=>row.hits.length!==1)) return [item];
     return anchored.map(({fact,hits:[line]})=>({...item,fact,bbox:line.bbox}));
@@ -162,10 +165,17 @@ export function checkCarrierReadings(raw: object, lines: Line[]) {
   const readings = (raw as { readings?: unknown }).readings;
   if (!Array.isArray(readings)) return raw;
   return { readings: readings.map((row) => {
-    if (row?.state !== 'readable') return row;
+    if (!row || !['readable','missing'].includes(row.state)) return row;
     const page = lines.filter((line) => line.material_id === row.material_id && line.page_index === row.page_index);
     // OCR can corroborate the text. It cannot determine which enclosure carries it.
-    if (!page.length || page.some((line) => /^型号\s*[:：]/.test(line.text))) return row;
+    const model = page.filter(line=>/^型号\s*(?:[:：]|$)/u.test(line.text.normalize('NFKC').trim()));
+    if (row.state==='missing') {
+      const area = row.bbox;
+      if (!bboxOk(area) || !model.some(({bbox:[left,top,right,bottom]})=>{
+        const x=(left+right)/2, y=(top+bottom)/2;
+        return x>=area[0] && x<=area[2] && y>=area[1] && y<=area[3];
+      })) return row;
+    } else if (!page.length || model.length) return row;
     return { ...row, state: 'unreadable', value: undefined };
   }) };
 }
