@@ -72,8 +72,8 @@ export class AuthSessions {
     this.logout(previous, identity.role);
     const now = this.now();
     for (const session of this.sessions) if (session.expires <= now) this.revoke(session);
-    const activeInPortal = [...this.sessions].filter((session) => session.role === identity.role);
-    if (activeInPortal.length >= 64) this.revoke(activeInPortal[0]);
+    const activeForAccount = [...this.sessions].filter(session => session.role === identity.role && session.username === identity.username);
+    if (activeForAccount.length >= 64) this.revoke(activeForAccount[0]);
     const session: Session = { ...identity, expires: now + refreshSeconds * 1000, accessExpires: 0,
       access: '', refresh: '', refreshKeys: new Set() };
     this.sessions.add(session);

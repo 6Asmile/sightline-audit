@@ -22,6 +22,7 @@ const issues = {
 } as const;
 export type SupplierBrief = {
   unit: string;
+  product?: string;
   rule: string;
   version: string;
   artifact: string;
@@ -32,6 +33,7 @@ export type SupplierBrief = {
   role: string;
   issue: string;
   note: string;
+  noteEn?: string;
   letter: string;
 };
 export function supplierBrief(
@@ -54,6 +56,8 @@ export function supplierBrief(
   }
   const [issue, cn, en] = issues[args.issue as keyof typeof issues];
   const note = args.note.trim();
+  const noteEn = typeof args.note_en === 'string' ? args.note_en.trim() : '';
+  if (noteEn.length > 1200) throw new AuditError('bad_request','英文补拍要求最多 1200 字。');
   const names: Record<string, string> = {
     package_photos:'包装照片 / Packaging photo', certificate_pages:'证明文件 / Supporting document',
     product_photos:'商品照片 / Product photo', label_photos:'标签照片 / Label photo', tag_photos:'附签照片 / Hang tag photo',
@@ -65,10 +69,11 @@ export function supplierBrief(
     '',
     ...(product ? ['商品 / Product: ' + product] : []),
     (names[source.role] ?? '商品材料 / Product material') + ' · 第 ' + source.page_index + ' 页 / Page ' + source.page_index,
-    '请核对 / Please check: ' + note,
+    '需要补充：' + note,
+    '请提供：' + cn,
     '',
-    cn,
-    en,
+    ...(noteEn ? ['What we need: ' + noteEn] : []),
+    'Please provide: ' + en,
   ].join('\n');
   return {
     unit: task.audit_unit_id,
@@ -82,6 +87,7 @@ export function supplierBrief(
     role: source.role,
     issue,
     note,
+    ...(noteEn && {noteEn}),
     letter,
   };
 }

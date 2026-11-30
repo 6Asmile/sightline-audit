@@ -62,7 +62,7 @@ export async function annotate(cfg: Config, input: string, targetsFile: string, 
       const { prediction } = await audits.get(ref.audit_unit_id)!;
       if (prediction.execution_status !== 'completed') throw new AuditError(prediction.error_code!, prediction.reason);
       const { policy } = artifacts.resolve(unit[0].rule_id, unit[0].rule_version);
-      const image = readImage(dirname(input), material);
+      const image = await readImage(dirname(input), material);
       const matrix = /交叉格|单元格|矩阵格/.test(target.target);
       const matrixPrompt = matrix ? '按图中真实行列标题和图例定位交叉格。黑点为有记录，空白为无记录，斜纹遮挡为 unreadable 且 value=null。value 只能为“有记录”“无记录”或 null。只框该单元格。' : '';
       const result = await requestModel(cfg, {

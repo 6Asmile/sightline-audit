@@ -15,6 +15,19 @@ const formats: Record<string, string> = {
   '.yaml': 'text/yaml', '.yml': 'text/yaml',
 };
 export const textMedia = new Set(Object.values(formats).filter(type => !type.startsWith('image/') && type !== 'application/pdf'));
+function decodeText(bytes:Buffer) {
+  if (bytes[0]===0xff && bytes[1]===0xfe) return new TextDecoder('utf-16le',{fatal:true}).decode(bytes);
+  if (bytes[0]===0xfe && bytes[1]===0xff) return new TextDecoder('utf-16be',{fatal:true}).decode(bytes);
+  if (bytes.includes(0)) throw new Error('Unexpected binary data');
+  try {return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}
+  catch {return new TextDecoder('gb18030',{fatal:true}).decode(bytes);}
+}
+
+function readableText(bytes:Buffer) {
+  try {return Boolean(decodeText(bytes).length);}
+  catch {return false;}
+}
+
 const archive = /\.(zip|7z|rar|tar|tgz|tbz2|txz|gz|bz2|xz)$/i;
 let unpacking = 0;
 
@@ -27,7 +40,7 @@ function check(name: string, bytes: Buffer): IntakeFile {
   const correct = type === 'image/webp' ? bytes.toString('ascii',0,4) === 'RIFF' && bytes.toString('ascii',8,12) === 'WEBP'
     : type === 'image/bmp' ? bytes.toString('ascii',0,2) === 'BM' : type.startsWith('application/vnd.openxmlformats') ? bytes.subarray(0, 4).equals(Buffer.from('504b0304','hex')) : type === 'application/pdf' ? bytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))
     : type === 'image/png' ? bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
-    : type === 'image/jpeg' ? bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex')) : !bytes.includes(0);
+    : type === 'image/jpeg' ? bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex')) : readableText(bytes);
   if (!bytes.length || !correct) throw new AuditError('chat_file_type', name + ' 为空或内容与扩展名不符。');
   return { name, bytes, type };
 }
@@ -37,7 +50,7 @@ async function pythonOutput(script: string, args: string[], bytes: Buffer, maxBu
     const worker = execFile(process.platform === 'win32' ? 'python' : 'python3',
       ['-I', '-B', join(projectDir, 'scripts', script), ...args],
       { timeout: 20000, maxBuffer, windowsHide: true, encoding: 'utf8' },
-      (error, stdout) => error ? reject(new AuditError('chat_file_type', '材料读取失败，请检查 Python 环境或拆分文件。')) : resolve(stdout));
+      (error, stdout) => error ? reject(new AuditError('chat_file_type', '暂时无法打开这份材料，可以先上传需要审核的页面照片。')) : resolve(stdout));
     worker.stdin!.on('error', () => {});
     worker.stdin!.end(bytes);
   });
@@ -57,7 +70,7 @@ export async function readDeclaration(name: string, bytes: Buffer, offset: numbe
     if (result.error) throw new AuditError('chat_file_type', result.error);
     return { name, ...result };
   }
-  const text = bytes.toString('utf8').replace(/^\uFEFF/, '');
+  const text = decodeText(bytes);
   let end = Math.min(text.length, offset + 6000);
   if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
   return { name, text: text.slice(offset, end), next_offset: end < text.length ? end : null };

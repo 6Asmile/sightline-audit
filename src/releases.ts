@@ -29,7 +29,7 @@ type Version = { id: string; digest: string; created_at: string; parent: string;
   source?: CandidateSource; parent_release?: string;
   note?: string; discarded_at?: string;
   feedback_id: string; changes: IterationReport['changes'];
-  check?: { id: string; eligible: boolean; scope: string; mode?: 'labeled'|'trial'; report_sha256: string; accuracy?: number | null };
+  check?: { id: string; eligible: boolean; scope: string; mode?: 'labeled'|'trial'; coverage_checked?: boolean; report_sha256: string; accuracy?: number | null };
   correction?: boolean };
 type Job = { id: string; version: string; scope: string; mode?: 'labeled'|'trial'; state: 'running' | 'done' | 'error' | 'cancelled' | 'interrupted'; code?: string; message?: string };
 type ReleaseState = { initialized_at?: string; baseline: string; active: string; candidates: Version[]; plugins: Record<PluginId, boolean>;
@@ -129,10 +129,11 @@ export class Releases {
       : candidates.findLast(row => row.check)?.check?.id;
     const parents = new Set(candidates.map(row => row.parent_release));
     const published = new Set(state.switches.map(row => row.to));
-    const prepared = candidates.filter(row => row.id !== state.active && row.check?.eligible && !published.has(row.id));
+    const ready = (row: Version) => row.check?.eligible && (row.check.mode!=='trial' || row.check.coverage_checked);
+    const prepared = candidates.filter(row => row.id !== state.active && ready(row) && !published.has(row.id));
     const needle = query.toLowerCase();
     const matches = candidates.slice().reverse().filter(row =>
-      (!status || (status === 'ready' ? prepared.includes(row) : status === 'unchecked' ? !row.check && row.action === 'changed' : row.action === 'changed' && row.check && !row.check.eligible)) &&
+      (!status || (status === 'ready' ? prepared.includes(row) : status === 'unchecked' ? !row.check && row.action === 'changed' : row.action === 'changed' && row.check && !ready(row))) &&
       (!needle || [row.source?.title, row.feedback_id, row.note, ...row.changes.map(change => change.rule_id)].some(value => value?.toLowerCase().includes(needle))));
     const position = pinned && request.page === 1 ? matches.findIndex(row => row.id === pinned) : -1;
     const size = request.pageSize;
@@ -391,8 +392,10 @@ export class Releases {
     if (discard) {
       if (current.state.active === id || current.state.switches.some(event => event.to === id)
         || current.state.candidates.some(row => row.parent_release === id && !row.discarded_at)
-        || current.state.job?.version === id && current.state.job.state === 'running')
+        || current.state.job?.version === id && current.state.job.state === 'running' && this.worker)
         throw new AuditError('release_conflict', '只能废弃未发布、未被引用的版本。');
+      if (current.state.job?.version === id && current.state.job.state === 'running')
+        current.state.job = {...current.state.job,state:'cancelled'};
       version.discarded_at = new Date().toISOString();
     } else {
       if (typeof note !== 'string' || note.trim().length > 1000) throw new AuditError('bad_request', '备注最多 1000 字。');
@@ -611,14 +614,17 @@ export class Releases {
     const lab=new Set(truth.map(row=>row.audit_unit_id));
     const scoped=comparableScope(available.filter(([task])=>lab.has(task.audit_unit_id)),changed,scope==='full');
     const covered=new Set(scoped.repair.map(([task])=>ruleKey(task)));
-    const mode=covered.size && [...changed].every(key=>covered.has(key)) ? 'labeled' : 'trial';
     const trials=scope==='full' ? available : available.filter(([task])=>changed.has(ruleKey(task)));
+    const mode=covered.size && trials.every(([task])=>lab.has(task.audit_unit_id)) &&
+      [...changed].every(key=>covered.has(key)) ? 'labeled' : 'trial';
     const trialsMissing=[...changed].filter(key=>!trials.some(([task])=>ruleKey(task)===key));
     if (mode==='trial' && trialsMissing.length>0)
       throw new AuditError('validation_coverage_missing','有改动规则缺少验证商品，请补齐任务材料。');
     const job:Job={id:randomUUID(),version:version.id,scope,state:'running',mode};
     const folder=this.evaluation(job.id);
-    const selected=mode==='labeled' ? [...scoped.repair,...scoped.protectedRows.filter(([task])=>parentKeys.has(ruleKey(task)))] : trials;
+    const protectedRows=scoped.protectedRows.filter(([task])=>parentKeys.has(ruleKey(task)));
+    const selected=mode==='labeled' ? [...scoped.repair,...protectedRows]
+      : [...trials,...protectedRows.filter(([task])=>!trials.some(([trial])=>trial.audit_unit_id===task.audit_unit_id))];
     const selection:Selection={tasks:selected,repairIds:scoped.repair.map(([task])=>task.audit_unit_id),
       controlIds:scoped.protectedRows.filter(([task])=>parentKeys.has(ruleKey(task))).map(([task])=>task.audit_unit_id),
       materialRoot:dirname(data.input),switches:{...current.state.plugins}};
@@ -636,7 +642,7 @@ export class Releases {
   async cancel(id: unknown) {
     const current=await this.state();
     const active=current.state.job;
-    if (!active || active.id!==id || active.state!=='running') throw new AuditError('bad_request','找不到正在验证的任务。');
+    if (!active || active.id!==id || !['running','interrupted'].includes(active.state)) throw new AuditError('bad_request','找不到正在验证的任务。');
     if (this.jobStop) this.jobStop.abort();
     else {current.state.job={...active,state:'cancelled'};await this.save(current);}
     return {id:active.id};
@@ -727,20 +733,33 @@ export class Releases {
       report={...metadata,source:'public_regression',eligible,comparison,plugins:reports,samples:{repair:selection.repairIds.length,protected:selection.controlIds.length}};
     } else {
       const originals=new Map(old.map(row=>[row.prediction.audit_unit_id,row.prediction]));
+      const answers=new Map((await readFile(refs,'utf8')).split(/\r?\n/).filter(line=>line.trim()).map(line=>{
+        const answer=JSON.parse(line) as Pick<Prediction,'audit_unit_id'|'label'|'applicability'>;
+        return [answer.audit_unit_id,answer] as const;
+      }));
       const samples=fresh.map(({prediction:next})=>{
         const before=originals.get(next.audit_unit_id);
+        const answer=answers.get(next.audit_unit_id);
         return {unit:next.audit_unit_id,rule:ruleKey(next),before:before?.label,after:next.label,state:next.execution_status,
-          before_applicability:before?.applicability,after_applicability:next.applicability,error_code:next.error_code};
+          before_applicability:before?.applicability,after_applicability:next.applicability,error_code:next.error_code,
+          ...(answer && {expected:answer.label,expected_applicability:answer.applicability,
+            matches_answer:next.execution_status==='completed' && answer.label===next.label && answer.applicability===next.applicability})};
       });
       const errors=samples.filter(row=>row.state==='error').length;
-      eligible=errors===0 && samples.length>0 && samples.length===selection.tasks.length;
+      const mismatches=samples.filter(row=>row.matches_answer===false).map(row=>row.unit);
+      const changedRules=new Set(version.changes.map(ruleKey));
+      const blocked=samples.filter(row=>row.matches_answer===false &&
+        (changedRules.has(row.rule) || row.before===row.expected && row.before_applicability===row.expected_applicability)).map(row=>row.unit);
+      const trialIds=selection.tasks.filter(([task])=>!answers.has(task.audit_unit_id)).map(([task])=>task.audit_unit_id);
+      const coverage={labeled:answers.size,trial:trialIds.length,mismatch_ids:mismatches,blocking_ids:blocked,unlabeled_ids:trialIds};
+      eligible=errors===0 && !blocked.length && samples.length>0 && samples.length===selection.tasks.length;
       report={...metadata,source:'rule_validation',eligible,checked_rules:snapshot.entries.length,changed_rules:version.changes.length,
-        scope_rules:version.changes.map(ruleKey),samples,errors,created_at:new Date().toISOString()};
+        scope_rules:version.changes.map(ruleKey),coverage,samples,errors,created_at:new Date().toISOString()};
     }
     if (signal.aborted) throw new AuditError('check_interrupted','验证已停止。');
     const body=JSON.stringify(report);
     await atomicWrite(join(folder,'report.json'),body);
-    await this.complete(job,{id:job.id,scope:job.scope,mode:job.mode,eligible,report_sha256:sha256(body),accuracy},'done');
+    await this.complete(job,{id:job.id,scope:job.scope,mode:job.mode,coverage_checked:true,eligible,report_sha256:sha256(body),accuracy},'done');
   }
 
   private async complete(job:Job,check:Version['check'],state:Job['state'],error?:unknown) {
@@ -782,6 +801,8 @@ export class Releases {
     const next = current.state.candidates.find((row) => row.id === target && !row.discarded_at);
     if (this.digest(this.baselineRoot) !== current.state.baseline) throw new AuditError('baseline_changed', '初始版本已更改。');
     if (target !== 'baseline') {
+      if (next?.check?.mode==='trial' && !next.check.coverage_checked)
+        throw new AuditError('regression_blocked','请重新检查试审商品和已有人工结论。');
       if (!next?.check?.eligible) throw new AuditError('regression_blocked', '请先通过发布前验证。');
       const parent = this.releaseParent(current.state, next.parent_release ?? 'baseline');
       if (parent.digest !== next.parent || this.digest(parent.root) !== parent.digest)
@@ -795,6 +816,9 @@ export class Releases {
       const report = JSON.parse(raw);
       const verified = verification.mode === 'trial' ? report.version_id === next.id &&
         report.source === 'rule_validation' && report.errors === 0 && Array.isArray(report.samples) &&
+        Array.isArray(report.coverage?.blocking_ids) && report.coverage.blocking_ids.length === 0 &&
+        !report.samples.some((sample:{rule:string;matches_answer?:boolean})=>
+          sample.matches_answer===false && next.changes.some(change=>ruleKey(change)===sample.rule)) &&
         next.changes.every(change => report.samples.some((sample:{rule:string;state:string}) => sample.rule === ruleKey(change) && sample.state === 'completed'))
         : report.comparison?.gate?.promotion_eligible === true;
       if (!verified || report.baseline !== next.parent || report.candidate !== next.digest ||

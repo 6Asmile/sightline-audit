@@ -585,6 +585,8 @@ test('employee login limits and session capacity do not affect the administrator
   const access = (identity: typeof employee | typeof administrator) => sessions.start(identity)[0].split(';', 1)[0];
   const adminAccess = access(administrator);
   const oldestEmployeeAccess = access(employee);
+  for (let i = 0; i < 64; i++) access({...employee,username:'coworker-'+i});
+  assert.equal(await sessions.user(oldestEmployeeAccess,'employee',async identity=>identity.username),employee.username);
   for (let i = 0; i < 64; i++) access(employee);
   assert.equal(await sessions.user(oldestEmployeeAccess, 'employee', async (identity) => identity), undefined);
   assert.equal(await sessions.user(adminAccess, 'operator', async (identity) => identity.username), administrator.username);

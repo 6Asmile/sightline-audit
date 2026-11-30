@@ -227,6 +227,9 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     if (['interrupted','cancelled','error'].includes(state.job?.state)) {
       const status={interrupted:'验证已中断',cancelled:'验证已取消',error:'验证未完成'}[state.job.state];
       job.append(element('p',state.job.message || status));
+      if (state.job.state === 'interrupted') job.append(button('结束本次检查',event=>act(event.currentTarget,async()=>{
+        await api('/api/releases/cancel',{id:state.job.id}); await load();
+      }),'button small'));
       if (state.job.mode) job.append(button('继续验证',event => act(event.currentTarget,async()=>{
         await api('/api/releases/resume',{id:state.job.id}); await load();
       }),'button small'));
@@ -238,7 +241,8 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       const card = element('article', '', 'release-card');
       const active = version.id === state.active;
       const title = versionTitle(version);
-      const canPublish = version.check?.eligible;
+      const needsRecheck = version.check?.mode === 'trial' && !version.check.coverage_checked;
+      const canPublish = version.check?.eligible && !needsRecheck;
       card.toggleAttribute('data-active', active);
       card.toggleAttribute('data-selected', version.id === selectedCandidate);
       const head = element('div', '', 'release-card-head');
@@ -250,7 +254,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       more.append(element('summary', '更多操作'), button('编辑备注', () => manageCandidate(version), 'button small'));
       if (version.removable) more.append(button('废弃版本', () => manageCandidate(version, true), 'button small'));
       const accuracy = Number.isFinite(version.check?.accuracy) ? ' · 准确率 ' + ratio(version.check.accuracy) : '';
-      const status = version.check ? (version.check.eligible ? '验证通过' : '验证未通过') + accuracy
+      const status = needsRecheck ? '请重新检查商品结论' : version.check ? (version.check.eligible ? (version.check.mode === 'trial' ? '试审完成，可查看结论核对' : '结论核对通过') : '检查未通过') + accuracy
         : version.action === 'changed' ? '未验证' : '本次纠偏未改动规则';
       if (version.action === 'changed' && !active) {
         const start = button(version.check ? '重新验证' : '发布前验证', event => act(event.currentTarget, async () => {
@@ -290,12 +294,17 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     const section = element('section', '', 'section-body integrity-result');
     const rows = report.samples ?? [];
     const label = value => ({pass:'通过',reject:'驳回',ambiguous:'待确认'})[value] ?? '—';
-    section.append(element('h3', '规则与依赖校验报告'),
-      element('p', `已检查 ${report.checked_rules} 条规则 · ${report.changed_rules} 条有改动 · 试运行 ${rows.length} 件商品`));
+    section.append(element('h3', '商品试审结果'));
+    if (report.coverage) {
+      const {labeled,trial,mismatch_ids,blocking_ids} = report.coverage;
+      if (labeled) section.append(element('p','已核对 '+labeled+' 件有人工结论的商品，其中 '+mismatch_ids.length+' 件结论不符。'));
+      if (trial) section.append(element('p','另有 '+trial+' 件没有人工结论，已检查是否能完成审单。'));
+      if (blocking_ids?.length) section.append(element('p','请先查看结论不符的商品并修正规则。'));
+    }
     if (rows.length) {
       const results = element('div');
-      table(results, ['商品','规则','当前版本','待发布版本','执行状态'], rows.map(row =>
-        [row.unit,row.rule,label(row.before),label(row.after),row.state === 'error' ? '执行失败' : '已完成']));
+      table(results, ['商品','规则','当前版本','待发布版本','人工结论','核对结果'], rows.map(row =>
+        [row.unit,row.rule,label(row.before),label(row.after),label(row.expected),row.state === 'error' ? '试审未完成' : row.matches_answer === false ? '结论不符' : row.matches_answer === true ? '结论一致' : '试审完成']));
       section.append(results);
     }
     section.append(link('返回待发布版本', '#releases?candidate=' + encodeURIComponent(report.version_id)));

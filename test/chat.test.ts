@@ -29,6 +29,7 @@ test('employee conversations preserve history, branches, private uploads, and en
   let fileId = '';
   let supplierArgs: Record<string,unknown> = {};
   let supplierId = '';
+  let receiptEvidenceId: string | undefined;
   let requested: { name: string; arguments: Record<string, unknown> } | undefined;
   const fixture = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
@@ -48,7 +49,8 @@ test('employee conversations preserve history, branches, private uploads, and en
     const scripted = requested && JSON.stringify(last?.content).includes("业务链夹具") ? requested : undefined;
     const needsTool = scripted || openCase || readCase || local || JSON.stringify(last?.content).includes('读取夹具');
     const visualText = Array.isArray(last?.content) ? last.content.find((part: {type:string;text?:string}) => part.type === 'text' && part.text?.includes('任务数据：'))?.text : undefined;
-    const sourceId = visualText && /"material_id":"([^"]+)"/.exec(visualText)?.[1];
+    const sourceId = visualText && (receiptEvidenceId && visualText.includes(receiptEvidenceId)
+      ? receiptEvidenceId : /"material_id":"([^"]+)"/.exec(visualText)?.[1]);
     const verdict = sourceId ? JSON.stringify({label:'pass',applicability:'applicable',reason_code:'verified',reason:'测试网关确认包装主视图。',
       evidence:[{material_id:sourceId,page_index:1,fact:'测试图可定位'}]}) : undefined;
     const delta = needsTool && !foundTool
@@ -392,7 +394,50 @@ test('employee conversations preserve history, branches, private uploads, and en
     await invoke('review_supplier_receipt',{case_id:newCase,accept:true,run_id:latest.run_id,note:'已确认回件证据'});
     const closed = await value(inbox+'/'+newCase);
     assert.equal(closed.state,'closed');
-    assert.ok(closed.review_note.includes(latest.run_id));
+    assert.equal(closed.recheck_run_id,latest.run_id);
+
+    // Two requests start from the same product snapshot. A stale review must not replace the accepted page.
+    const multiProduct = (await value('/api/catalog',{rows:[{audit_unit_id:'',sku:'MULTI-01',product_name:'双页补拍',rule_id:'R001'}]}))[0];
+    async function productFile(name:string) {
+      const response = await fetch(app!.url+'/api/catalog/'+multiProduct.id+'/upload?name='+name,{method:'POST',headers:{cookie},body:pixel});
+      assert.equal(response.status,201);
+      return (await response.json()).files[0];
+    }
+    const [oldA,oldB] = await Promise.all([productFile('old-a.png'),productFile('old-b.png')]);
+    const productId = 'product-'+multiProduct.id;
+    await value('/api/catalog/'+multiProduct.id,{rule:photoRule.rule_id,version:photoRule.rule_version,review_date:'2026-11-30',
+      metadata:{scenario:{has_outer_package:true}},materials:[{id:oldA.id,role:'package_photos'},{id:oldB.id,role:'package_photos'}]},'PATCH');
+    const originalRun = await value('/api/runs',{audit_unit_id:productId,run_id:randomUUID()});
+    const startCase = (material:string) => value(inbox,{...supplierArgs,unit:productId,artifact_version:photoPolicy.version,material,request_id:randomUUID()});
+    const [firstCase,secondCase] = await Promise.all([startCase(oldA.id),startCase(oldB.id)]);
+    const uploadNew = async (id:string) => {
+      const response = await fetch(app!.url+inbox+'/'+id+'/receipt?name=supplier.png&revision=1',{method:'POST',headers:{cookie},body:pixel});
+      assert.equal(response.status,200);
+      return response.json();
+    };
+    const a = await uploadNew(firstCase.id);
+    const b = await uploadNew(secondCase.id);
+    const reviewPath = (id:string) => inbox+'/'+id+'/review?revision=2';
+    receiptEvidenceId = b.receipt.id;
+    const stale = await value(inbox+'/'+b.id+'/recheck?revision=2',{});
+    receiptEvidenceId = a.receipt.id;
+    const left = await value(inbox+'/'+a.id+'/recheck?revision=2',{});
+    assert.equal((await value(reviewPath(a.id),{accept:true,note:'第一页已补齐',run_id:left.run_id})).state,'closed');
+    assert.equal((await call(reviewPath(b.id),{accept:true,note:'第二页已补齐',run_id:stale.run_id})).status,409);
+    receiptEvidenceId = b.receipt.id;
+    const response = await call(inbox+'/'+b.id+'/recheck?revision=2&background=1',{});
+    assert.equal(response.status,202);
+    const ready = await wait(inbox+'/'+b.id,row=>!row.rechecking && row.recheck_run_id!==stale.run_id);
+    const right = await value('/api/runs/'+ready.recheck_run_id);
+    assert.deepEqual(right.materials.map((x:{material_id:string})=>x.material_id),[a.receipt.id,b.receipt.id]);
+    assert.equal((await value(reviewPath(b.id),{accept:true,note:'第二页已补齐',run_id:right.run_id})).state,'closed');
+    const originalRecord = await value('/api/runs/'+originalRun.run_id);
+    assert.deepEqual(originalRecord.materials.map((x:{material_id:string})=>x.material_id),[oldA.id,oldB.id]);
+    const currentProduct = await value('/api/task?unit='+productId);
+    assert.deepEqual(currentProduct.materials.map((x:{material_id:string})=>x.material_id),[a.receipt.id,b.receipt.id]);
+    const catalog = await value('/api/catalog');
+    assert.equal(catalog.find((row:{id:string})=>row.id===multiProduct.id).task.last_run_id,right.run_id);
+    receiptEvidenceId = undefined;
     const executable = await fetch(app.url + route + '/upload?name=installer.exe',
       { method:'POST', headers:{cookie}, body:'format validation fixture' });
     assert.equal(executable.status,415);
