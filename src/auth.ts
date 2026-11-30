@@ -106,7 +106,7 @@ export class WorkbenchAuth {
 
   get mailConfigured() { return this.recovery.configured; }
 
-  private throttle(role: Role, kind: LimitKind, max: number, subject = 'portal') {
+  private throttle(role: Role, kind: LimitKind, max: number, subject: string) {
     const now = Date.now();
     const key = role + ':' + subject.slice(0,128);
     for (const [id, entry] of this.limits) {
@@ -122,9 +122,9 @@ export class WorkbenchAuth {
     limit[kind]++;
   }
 
-  issue(mode: unknown, role: Role) {
+  issue(mode: unknown, role: Role, address = 'local') {
     if (mode !== 'register') throw new AuditError('bad_request', '请从注册页获取验证码。');
-    this.throttle(role, 'challenge', 60);
+    this.throttle(role, 'challenge', 60, 'address:'+address);
     const now = Date.now();
     const challenges = this.challenges[role];
     for (const [id, entry] of challenges) if (entry.expires <= now) challenges.delete(id);
@@ -143,8 +143,9 @@ export class WorkbenchAuth {
     return challenge && challenge.expires > Date.now() ? challenge.image : undefined;
   }
 
-  private verifyRegistration(input: Record<string, unknown>, role: Role) {
-    this.throttle(role, 'register', 25);
+  private verifyRegistration(input: Record<string, unknown>, role: Role, address: string) {
+    this.throttle(role, 'register', 100, 'address:'+address);
+    this.throttle(role, 'register', 10, 'account:'+username(input.username));
     const id = typeof input.challenge_id === 'string' ? input.challenge_id : '';
     const challenges = this.challenges[role];
     const challenge = challenges.get(id);
@@ -232,16 +233,17 @@ export class WorkbenchAuth {
   }
 
   async requestRecoveryEmail(cookie: string | undefined, role: Role, input: Record<string, unknown>) {
-    this.throttle(role, 'mail_send', 20);
     const found = await this.requireAccount(cookie, role);
     const email = emailAddress(input.email);
+    this.throttle(role,'mail_send',5,'bind:'+found.account.username);
+    this.throttle(role,'mail_send',10,'recipient:'+email);
     await this.requirePassword(found, input.password);
     return this.recovery.issue({ username: found.account.username, role, purpose: 'bind', email, revision: revision(found) }, 'bind');
   }
 
   async confirmRecoveryEmail(cookie: string | undefined, role: Role, input: Record<string, unknown>) {
-    this.throttle(role, 'mail_verify', 40);
     const found = await this.requireAccount(cookie, role);
+    this.throttle(role,'mail_verify',12,'bind:'+found.account.username);
     const claim = this.recovery.consume(input.id, input.code, 'bind', role, found.account.username);
     return this.serialize(role, claim.username, async () => {
       const current = await this.resolve(claim);
@@ -252,16 +254,20 @@ export class WorkbenchAuth {
     });
   }
 
-  async requestPasswordReset(role: Role, input: Record<string, unknown>) {
-    this.throttle(role, 'mail_send', 20);
+  async requestPasswordReset(role: Role, input: Record<string, unknown>, address = 'local') {
     const email = emailAddress(input.email);
-    const found = await this.find(username(input.username), role);
+    const login = username(input.username);
+    this.throttle(role,'mail_send',120,'reset-address:'+address);
+    this.throttle(role,'mail_send',5,'reset:'+login);
+    this.throttle(role,'mail_send',10,'recipient:'+email);
+    const found = await this.find(login,role);
     const match = found && found.access?.enabled !== false && found.account.recovery_email === email;
     return this.recovery.issue(match ? { username: found.account.username, role, purpose: 'reset', email, revision: revision(found) } : undefined, 'reset');
   }
 
-  async confirmPasswordReset(role: Role, input: Record<string, unknown>) {
-    this.throttle(role, 'mail_verify', 40);
+  async confirmPasswordReset(role: Role, input: Record<string, unknown>, address = 'local') {
+    this.throttle(role,'mail_verify',120,'confirm-address:'+address);
+    this.throttle(role,'mail_verify',12,'reset:'+String(input.id ?? ''));
     const secret = newPassword(input.password, input.password_confirm);
     const claim = this.recovery.consume(input.id, input.code, 'reset', role);
     await this.serialize(role, claim.username, async () => {
@@ -320,8 +326,8 @@ export class WorkbenchAuth {
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw invalid(); throw error; }
   }
 
-  async register(input: Record<string, unknown>, role: Role, previous?: string) {
-    this.verifyRegistration(input, role);
+  async register(input: Record<string, unknown>, role: Role, previous?: string, address = 'local') {
+    this.verifyRegistration(input, role,address);
     const login = username(input.username);
     if (!usernamePattern.test(login)) throw new AuditError('bad_request', '账号须为 3 至 32 位字母、数字、点、短横线或下划线。');
     const secret = newPassword(input.password, input.password_confirm);

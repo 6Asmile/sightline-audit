@@ -8,6 +8,8 @@ import type { Capability } from './rule-plan.ts';
 import { pageWindow, type PageRequest } from './pagination.ts';
 
 type RuleSource = { version: string; artifact: string };
+export type ReceiptReview = { id: string; revision: number; product: string; base: string | null };
+export type SavedAuditTask = { task: Task; artifact: string; receipt?: ReceiptReview; product?: string };
 export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review' };
 const competitionRows = `FROM competition_rules r
   LEFT JOIN LATERAL (SELECT id, state, attempt, result, error_code, error_message, retry_of, resumed FROM competition_builds
@@ -78,6 +80,10 @@ export class PgRuns {
     CREATE INDEX IF NOT EXISTS audit_runs_running_deadline_idx ON audit_runs (deadline) WHERE state='running';
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS actor text;
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS chat_task jsonb;
+    CREATE TABLE IF NOT EXISTS o2_product_material_heads (
+      owner text NOT NULL, product_unit text NOT NULL, run_id uuid NOT NULL REFERENCES audit_runs(run_id),
+      accepted_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(owner, product_unit)
+    );
     CREATE INDEX IF NOT EXISTS audit_runs_created_idx ON audit_runs (created_at DESC);
     CREATE INDEX IF NOT EXISTS audit_runs_actor_created_idx ON audit_runs (actor, created_at DESC);
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS test_run boolean NOT NULL DEFAULT false;
@@ -176,7 +182,7 @@ export class PgRuns {
   async chatTask(unit: string, actor: string) {
     if (!/^chat-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(unit)) return undefined;
     await this.ensureTable();
-    const { rows } = await this.pool.query<{ chat_task: { task: Task; artifact: string } }>(
+    const { rows } = await this.pool.query<{ chat_task: SavedAuditTask }>(
       'SELECT chat_task FROM audit_runs WHERE run_id=$1 AND actor=$2 AND audit_unit_id=$3', [unit.slice(5), actor, unit]);
     return rows[0]?.chat_task;
   }
@@ -197,12 +203,29 @@ export class PgRuns {
     return rows.map(row=>row.event);
   }
 
+  async productMaterials(owner: string, product: string) {
+    await this.ensureTable();
+    const { rows } = await this.pool.query<{run_id: string; snapshot: SavedAuditTask}>(
+      'SELECT h.run_id,r.chat_task AS snapshot FROM o2_product_material_heads h JOIN audit_runs r USING(run_id) WHERE h.owner=$1 AND h.product_unit=$2',
+      [owner,product]);
+    return rows[0];
+  }
+
   async latestProductRuns(owner: string, units: string[]) {
     await this.reconcileRuns();
-    const { rows } = await this.pool.query(`SELECT DISTINCT ON (audit_unit_id)
-      audit_unit_id,run_id,state,prediction->>'label' AS verdict FROM audit_runs
-      WHERE actor=$1 AND audit_unit_id=ANY($2::text[]) AND archived_at IS NULL AND NOT test_run
-      ORDER BY audit_unit_id,created_at DESC,run_id DESC`,[owner,units]);
+    const { rows } = await this.pool.query(`WITH product_runs AS (
+      SELECT coalesce(r.chat_task->>'product',r.audit_unit_id) AS product,r.run_id,r.state,r.prediction,r.created_at AS updated
+      FROM audit_runs r
+      LEFT JOIN o2_product_material_heads h ON h.owner=r.actor AND h.product_unit=coalesce(r.chat_task->>'product',r.audit_unit_id)
+      LEFT JOIN audit_runs accepted ON accepted.run_id=h.run_id
+      WHERE r.actor=$1 AND r.archived_at IS NULL AND NOT r.test_run AND r.chat_task->'receipt' IS NULL
+        AND coalesce(r.chat_task->>'product',r.audit_unit_id)=ANY($2::text[])
+        AND (h.run_id IS NULL OR r.chat_task->'task'->'materials'=accepted.chat_task->'task'->'materials')
+      UNION ALL
+      SELECT h.product_unit,r.run_id,r.state,r.prediction,h.accepted_at FROM o2_product_material_heads h
+        JOIN audit_runs r USING(run_id) WHERE h.owner=$1 AND h.product_unit=ANY($2::text[])
+    ) SELECT DISTINCT ON (product) product AS audit_unit_id,run_id,state,prediction->>'label' AS verdict
+      FROM product_runs ORDER BY product,updated DESC,run_id DESC`,[owner,units]);
     return rows;
   }
 
@@ -221,12 +244,12 @@ export class PgRuns {
       WHERE state='running' AND (coalesce(deadline,created_at+interval '30 minutes')<=now() OR (worker_host=$1 AND worker_pid=ANY($2::integer[])))`,[workerHost,abandoned]);
   }
 
-  async start(id: string, task: Task, actor?: string, chatArtifact?: string, receipt?: { id: string; revision: number }, testRun = false,
-    leaseMs = 30 * 60_000) {
+  async start(id: string, task: Task, actor?: string, chatArtifact?: string, receipt?: ReceiptReview, testRun = false,
+    leaseMs = 30 * 60_000, product?: string) {
     await this.ensureTable();
     const result = await this.pool.query(`INSERT INTO audit_runs (run_id, audit_unit_id, rule_id, rule_version, state, actor, chat_task, test_run, deadline, worker_host, worker_pid)
       VALUES ($1, $2, $3, $4, 'running', $5, $6,$7,now()+$8*interval '1 millisecond',$9,$10) ON CONFLICT (run_id) DO NOTHING`,
-    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null, chatArtifact ? JSON.stringify({ task, artifact: chatArtifact, receipt }) : null, testRun, leaseMs,workerHost,process.pid]);
+    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null, chatArtifact ? JSON.stringify({ task, artifact: chatArtifact, receipt, product }) : null, testRun, leaseMs,workerHost,process.pid]);
     return result.rowCount === 1;
   }
 
@@ -236,10 +259,10 @@ export class PgRuns {
       WHERE run_id=$1 AND state='running'`, [id, prediction.execution_status, JSON.stringify(prediction), JSON.stringify(trace)]);
   }
 
-  private async listPage(sql: string, order: string, values: unknown[], request?: PageRequest) {
+  private async listPage(sql: string, order: string, values: unknown[], request?: PageRequest, all = false) {
     await this.ensureTable();
     if (!request) {
-      const { rows } = await this.pool.query(`${sql} ORDER BY ${order} LIMIT 100`, values);
+      const { rows } = await this.pool.query(`${sql} ORDER BY ${order} ${all ? '' : 'LIMIT 100'}`, values);
       return { items: rows, total: rows.length };
     }
     const offset = values.length + 1;
@@ -393,15 +416,15 @@ export class PgRuns {
   }
 
   async competitionStatus(workspace: string) {
-    return (await this.competitionPage(workspace, '', '')).items;
+    return (await this.competitionPage(workspace, '', '',undefined,true)).items;
   }
 
-  async competitionPage(workspace: string, query: string, state: string, request?: PageRequest) {
+  async competitionPage(workspace: string, query: string, state: string, request?: PageRequest, all = false) {
     return this.listPage(`SELECT r.rule_id, r.source->>'title' AS title, r.source->>'version' AS version,
       b.id, b.state, b.attempt, b.result, b.error_code, b.error_message,b.retry_of,b.resumed
       ${competitionRows} AND ($2='' OR coalesce(b.state,'not_built')=$2)
         AND ($3='' OR strpos(lower(concat_ws(' ',r.rule_id,r.source->>'title',b.id)),lower($3))>0)`,
-      'rule_id', [workspace, state, query], request);
+      'rule_id', [workspace, state, query], request,all);
   }
 
   async readyCompetitionBuild(workspace: string, id: string) {
@@ -624,8 +647,8 @@ export class PgRuns {
 
   async restartBatchRun(id: string, actor: string, leaseMs: number) {
     await this.pool.query(`UPDATE audit_runs SET state='running',prediction=NULL,trace=NULL,finished_at=NULL,
-      deadline=now()+$3*interval '1 millisecond'
-      WHERE run_id=$1 AND actor=$2 AND (state='running' OR prediction->>'error_code' IN ('audit_interrupted','cancelled'))`,[id,actor,leaseMs]);
+      deadline=now()+$3*interval '1 millisecond',worker_host=$4,worker_pid=$5
+      WHERE run_id=$1 AND actor=$2 AND (state='running' OR prediction->>'error_code' IN ('audit_interrupted','cancelled'))`,[id,actor,leaseMs,workerHost,process.pid]);
   }
 
   async workspace(actor: string) {

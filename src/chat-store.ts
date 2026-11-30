@@ -20,8 +20,8 @@ export type ChatTurn = {
 };
 
 export type SupplierCase = { id: string; brief: SupplierBrief; state: 'to_send' | 'waiting' | 'review' | 'closed' | 'cancelled';
-  revision: number; receipt: ChatFile | null; review_note: string; recheck_run_id: string | null; updated_at: Date };
-const caseFields = 'id,brief,state,revision,receipt,review_note,recheck_run_id,updated_at';
+  revision: number; receipt: ChatFile | null; review_note: string; recheck_run_id: string | null; recheck_error: string | null; updated_at: Date };
+const caseFields = 'id,brief,state,revision,receipt,review_note,recheck_run_id,recheck_error,updated_at';
 
 async function logCaseTurn(client: PoolClient, id: string, prompt: string, answer: string, tool: string, files: ChatFile[] = []) {
   const at = new Date().toISOString();
@@ -77,7 +77,7 @@ export class ChatStore {
         brief jsonb NOT NULL, state text NOT NULL DEFAULT 'to_send', revision integer NOT NULL DEFAULT 1,
         receipt jsonb, review_note text NOT NULL DEFAULT '', updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(owner,request_key)
       );
-      ALTER TABLE o2_supplier_cases ADD COLUMN IF NOT EXISTS recheck_run_id uuid;
+      ALTER TABLE o2_supplier_cases ADD COLUMN IF NOT EXISTS recheck_run_id uuid, ADD COLUMN IF NOT EXISTS recheck_error text;
       ALTER TABLE o2_supplier_cases ALTER COLUMN state SET DEFAULT 'to_send';
       ALTER TABLE o2_chat_sessions ADD COLUMN IF NOT EXISTS read_grants text[] NOT NULL DEFAULT '{}';
       CREATE TABLE IF NOT EXISTS o2_chat_turns (
@@ -131,10 +131,18 @@ export class ChatStore {
     return session;
   }
 
+  async fileNames(owner: string, ids: string[]) {
+    if (!ids.length) return new Map<string,string>();
+    await this.open();
+    const result = await this.pool.query<{id:string;name:string}>(
+      'SELECT id,name FROM o2_chat_files WHERE owner=$1 AND id=ANY($2::uuid[])',[owner,ids]);
+    return new Map(result.rows.map(row=>[row.id,row.name]));
+  }
+
   async supplierCases(owner: string) {
     await this.open();
     return (await this.pool.query(`SELECT id,state,updated_at,
-      jsonb_build_object('unit',brief->>'unit','note',brief->>'note','rule',brief->>'rule','version',brief->>'version','issue',brief->>'issue') AS brief
+      jsonb_build_object('unit',brief->>'unit','product',brief->>'product','note',brief->>'note','rule',brief->>'rule','version',brief->>'version','issue',brief->>'issue') AS brief
       FROM o2_supplier_cases WHERE owner=$1 ORDER BY updated_at DESC,id`,[owner])).rows;
   }
 
@@ -168,11 +176,17 @@ export class ChatStore {
 
   async linkRecheck(owner: string, id: string, revision: number, runId: string, conclusion: string) {
     await this.transaction(async client => {
-      const saved = await client.query(`UPDATE o2_supplier_cases SET recheck_run_id=$4
+      const saved = await client.query(`UPDATE o2_supplier_cases SET recheck_run_id=$4,recheck_error=NULL
       WHERE owner=$1 AND id=$2 AND state='review' AND revision=$3`, [owner,id,revision,runId]);
       if (!saved.rowCount) throw new AuditError('revision_conflict','补拍记录已更新，本次结论仍在审单记录中。');
       await logCaseTurn(client,id,'核对供应商回件',conclusion,'recheck_supplier_receipt');
     });
+  }
+
+  async noteRecheckError(owner: string,id: string,revision: number,message: string) {
+    await this.open();
+    await this.pool.query("UPDATE o2_supplier_cases SET recheck_error=$4 WHERE owner=$1 AND id=$2 AND revision=$3 AND state='review'",
+      [owner,id,revision,message]);
   }
 
   async readGrants(owner: string, id: string): Promise<string[]> {
@@ -188,7 +202,7 @@ export class ChatStore {
   }
 
   async changeSupplierCase(owner: string, id: string, revision: number, change:
-    { name: string; type: string; bytes: Buffer } | { accept: boolean; note: string } | { action: 'sent' | 'cancel' }, actingTurn?: string) {
+    { name: string; type: string; bytes: Buffer } | { accept: boolean; note: string; verifiedRun?: string } | { action: 'sent' | 'cancel' }, actingTurn?: string) {
     return this.transaction(async client => {
       const current = (await client.query<SupplierCase>(`SELECT ${caseFields} FROM o2_supplier_cases WHERE id=$1 AND owner=$2 FOR UPDATE`,[id,owner])).rows[0];
       if (!current) throw missing();
@@ -214,11 +228,23 @@ export class ChatStore {
         await logCaseTurn(client,id,'登记供应商回件','已登记「' + change.name + '」。请对照原页及待核字段复核回件。','register_supplier_receipt',[receipt]);
       } else {
         if (current.state !== 'review' || !receipt) throw new AuditError('revision_conflict','请先登记回件，再填写复核意见。');
+        if (change.verifiedRun) {
+          if (current.recheck_run_id !== change.verifiedRun)
+            throw new AuditError('revision_conflict','复核结果已更新，请重新查看后确认。');
+          const product = current.brief.product ?? current.brief.unit;
+          await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[JSON.stringify([owner,product])]);
+          const {rows:[head]} = await client.query('SELECT run_id FROM o2_product_material_heads WHERE owner=$1 AND product_unit=$2',[owner,product]);
+          const {rows:[verified]} = await client.query("SELECT chat_task->'receipt' AS receipt FROM audit_runs WHERE run_id=$1 AND actor=$2",[change.verifiedRun,owner]);
+          if (!verified?.receipt || (verified.receipt.base ?? null) !== (head?.run_id ?? null))
+            throw new AuditError('revision_conflict','这件商品已有新材料，请用最新材料重新复核。');
+          await client.query(`INSERT INTO o2_product_material_heads(owner,product_unit,run_id) VALUES($1,$2,$3)
+            ON CONFLICT(owner,product_unit) DO UPDATE SET run_id=excluded.run_id,accepted_at=clock_timestamp()`,[owner,product,change.verifiedRun]);
+        }
         next = change.accept ? 'closed' : 'to_send';
         note = change.note;
         await logCaseTurn(client,id,'提交员工复核意见',(change.accept ? '员工已确认收件并结单。' : '员工要求重新补件。') + '\n' + note,'review_supplier_receipt');
       }
-      return (await client.query<SupplierCase>(`UPDATE o2_supplier_cases SET state=$3,receipt=$4,review_note=$5,recheck_run_id=CASE WHEN $3='closed' THEN recheck_run_id ELSE NULL END,revision=revision+1,updated_at=now()
+      return (await client.query<SupplierCase>(`UPDATE o2_supplier_cases SET state=$3,receipt=$4,review_note=$5,recheck_run_id=CASE WHEN $3='closed' THEN recheck_run_id ELSE NULL END,revision=revision+1,updated_at=now(),recheck_error=NULL
         WHERE id=$1 AND owner=$2 RETURNING ${caseFields}`,[id,owner,next,JSON.stringify(receipt),note])).rows[0];
     });
   }

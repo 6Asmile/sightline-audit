@@ -1,3 +1,4 @@
+import { fieldNames } from './chat-materials.ts';
 import { sha256, type Task, type Verdict } from './protocol.ts';
 import { compileObservation, type ObservationPlan } from './observations.ts';
 import { compileVerification, type ExactProgram, type Verification } from './verification.ts';
@@ -202,9 +203,9 @@ export function evaluateApplicability(task: Task, plan: RulePlan): Verdict | und
     const actual = typeof value === 'string' ? value.normalize('NFKC').trim() : value;
     if (condition.operator === 'equals' ? actual !== condition.expected : Number(actual) <= Number(condition.expected)) {
       return {label:'pass', applicability:'not_applicable', reason_code:'rule_not_applicable',
-        reason:'申报信息不符合本条适用条件。', evidence:[]};
+        reason:'本条要求'+(fieldNames[condition.field] ?? '该项商品信息')+(condition.operator==='equals'?'为「':'大于「')+condition.expected+'」，当前填写的是「'+actual+'」，因此本条无需审核。', evidence:[]};
     }
   }
   if (unknown.length) return {label:'ambiguous', applicability:'unknown', reason_code:'applicability_unknown',
-    reason:'缺少或无法使用的申报条件：' + unknown.join('、'), evidence:[]};
+    reason:'缺少或无法使用的申报条件：' + unknown.map(key=>fieldNames[key] ?? '商品信息').join('、')+'。请补充后再审单。', evidence:[]};
 }

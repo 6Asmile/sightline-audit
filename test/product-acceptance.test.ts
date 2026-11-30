@@ -529,6 +529,38 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.ok(!('packet_id' in correction[0]));
       assert.equal((await get('/api/releases/active', { id: live.rollback.id }, 'PATCH')).active, staged.parent_release);
     });
+    await t.test('部分商品没有人工结论时，已有人工结论仍决定能否上线',async()=>{
+      const another = tasks.find(row=>row.rule_id!==unit.rule_id && row.materials.length>0)!;
+      const byPath = new Set([...unit.materials,...another.materials].map(material=>material.relative_path));
+      const assets = await Promise.all([...byPath].map(async path=>({path,data:(await readFile(join(dirname(input),path))).toString('base64')})));
+      const known = official<Prediction[]>(cfg,'rows',[references]).find(row=>row.audit_unit_id===unit.audit_unit_id)!;
+      const wrong = {...known,label:known.label==='reject'?'pass':'reject'};
+      await get('/api/releases/validation-set',{inputs:jsonl([unit,another]),labels:jsonl([wrong]),assets});
+      const source = (await versions()).candidates.find((row:{id:string})=>row.id===candidate.id);
+      const extra = loadArtifacts(artifacts).resolve(another.rule_id,another.rule_version).entry;
+      const amended = [...source.changes,{rule_id:extra.rule_id,rule_version:extra.rule_version,
+        before_sha256:extra.sha256,after_sha256:extra.sha256,checks:[]}];
+      const same = await db.query('SELECT workspace,state FROM '+schema+'.competition_releases');
+      const state = same.rows[0].state;
+      const version = state.candidates.find((row:{id:string})=>row.id===source.id);
+      version.changes = amended;
+      await db.query('UPDATE '+schema+'.competition_releases SET state=$2,revision=revision+1 WHERE workspace=$1',[same.rows[0].workspace,state]);
+      try {
+        const job = await get('/api/releases/check',{id:source.id,scope:'focused'},'POST',202);
+        assert.equal(job.mode,'trial');
+        await wait(versions,row=>row.job?.id===job.id && row.job.state==='done');
+        const report = await get('/api/releases/report/'+job.id);
+        assert.equal(report.coverage.labeled,1);
+        assert.equal(report.coverage.trial,1);
+        assert.deepEqual(report.coverage.mismatch_ids,[unit.audit_unit_id]);
+        assert.equal(report.eligible,false);
+        assert.equal((await get('/api/releases/active',{id:source.id},'PATCH',422)).code,'regression_blocked');
+      } finally {
+        const data = (await db.query('SELECT workspace,state FROM '+schema+'.competition_releases')).rows[0];
+        data.state.candidates.find((row:{id:string})=>row.id===source.id).changes=source.changes;
+        await db.query('UPDATE '+schema+'.competition_releases SET state=$2,revision=revision+1 WHERE workspace=$1',[data.workspace,data.state]);
+      }
+    });
     await t.test('上传单条验证材料后可以取消和继续，无需额外对照样本',async()=>{
       const original=official<Prediction[]>(cfg,'rows',[references]).find(row=>row.audit_unit_id===unit.audit_unit_id);
       assert.ok(original);

@@ -413,7 +413,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     } else if (step.kind === 'audit_result') {
       try {
         const result = JSON.parse(step.detail);
-        row.append(element('strong', labels[result.label] ?? (result.error ? '审核失败 · ' + result.error : '审核结束'), 'chat-verdict'));
+        row.append(element('strong', labels[result.label] ?? (result.error ? '本次审单未完成，可在记录里查看' : '审核结束'), 'chat-verdict'));
         for (const proof of result.evidence || []) {
           row.append(button(proofPage(proof) + (proof.fact ? ' · ' + proof.fact : ''), () => showProof(result.id, proof), 'chat-evidence-link'));
         }
@@ -529,7 +529,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
 
   function proofPage(proof) {
     const names = {package_photos:'包装照片',certificate_pages:'证明文件',label_photos:'标签照片',product_photos:'商品实拍',tag_photos:'附签照片'};
-    return (names[proof.role] || '商品材料') + ' · 第 ' + proof.page_index + ' 页';
+    return [names[proof.role] || '商品材料',proof.name,'第 '+proof.page_index+' 页'].filter(Boolean).join(' · ');
   }
 
   function showProof(unit, proof) {
@@ -978,7 +978,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   async function send() {
     if ($('chat-send').disabled) return;
     const currentDraft = draft();
-    const outgoing = { prompt: prompt.value, files: currentDraft.files.flatMap(({ id }) => id ? [id] : []), mode: mode.value, model: model.value };
+    const outgoing = { prompt: prompt.value, product:currentDraft.product, files: currentDraft.files.flatMap(({ id }) => id ? [id] : []), mode: mode.value, model: model.value };
     sending = true;
     controls();
     message();
@@ -1223,12 +1223,14 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
               /^[0-9a-f-]{36}$/i.test(run) ? api('/api/runs/' + run).catch(() => null) : null,
             ]);
             if (!shown || expected !== visit) return;
-            const previous = record?.prediction?.audit_unit_id === unit ? record.prediction : null;
-            const context = ['商品 ' + unit, rule?.title && '适用规则《' + rule.title + '》',
+            const previous = record?.product_unit === unit || record?.prediction?.audit_unit_id === unit ? record.prediction : null;
+            draft().product = unit;
+            const product = [rule?.product_name,rule?.sku].filter(Boolean).join(' · ') || '当前所选商品';
+            const context = ['商品：' + product, rule?.title && '适用规则《' + rule.title + '》',
               previous?.reason && '上次结论：' + previous.reason].filter(Boolean).join('\n');
             prompt.value = context + '\n\n想继续核对：' + prompt.value;
             prompt.dispatchEvent(new Event('input'));
-            message(previous ? '已带入商品和上次结论。' : '已带入商品编号。');
+            message(previous ? '已带入商品和上次结论。' : '已带入所选商品。');
           }
           const template = getTemplate(params.get('template'));
           if (template) {

@@ -48,6 +48,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
   let visit = 0;
   let retryKey;
   let previousInput;
+  let recheckTimer;
   const content = $('supplier-content');
   const alert = $('supplier-alert');
 
@@ -170,6 +171,18 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     issue.value = params.get('issue') || '';
     note.value = params.get('note') || '';
     note.placeholder = '例如：请拍清 B 组件型号的最后一位和包装上的商品编号';
+    const english = element('textarea');
+    english.maxLength = 1200;
+    english.rows = 2;
+    const translation = button('翻译成英文', async ()=>{
+      if (!note.value.trim()) {note.focus();return;}
+      translation.disabled = true;
+      try {
+        const result = await api(root+'/translate',{note:note.value.trim()});
+        if (expected===visit) english.value = result.note_en;
+      } catch (error) { if (expected===visit) errorView(alert,error,{compact:true}); }
+      finally { translation.disabled = false; }
+    },'button small');
     find.oninput = filter;
     unit.onchange = load;
     material.onchange = paintSource;
@@ -183,6 +196,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       preview,
       field('补拍原因', issue),
       field('给供应商的补充说明', note),
+      field('英文说明（可编辑）',english),translation,
       submit,
     );
     form.onsubmit = (e) => {
@@ -196,6 +210,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         page: m.page_index,
         issue: issue.value,
         note: note.value.trim(),
+        note_en:english.value.trim(),
       };
       if (!args.note) {
         note.focus();
@@ -288,11 +303,11 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     if (row.review_note) content.append(element('p', '核验意见 · ' + row.review_note, 'case-note'));
     if (row.receipt) {
       const href = '/api/chat/files/' + encodeURIComponent(row.receipt.id);
-      if (row.state === 'review' && imageTypes.has(row.receipt.media_type)) {
+      if (['review','closed'].includes(row.state) && imageTypes.has(row.receipt.media_type)) {
         const comparison = element('section', '', 'receipt-comparison');
         comparison.setAttribute('aria-label', '原图与供应商新图对照');
         const source = element('div', '', 'receipt-compare-item');
-        const originalFigure=sourceImage(b.unit,b.material,'第 '+b.page+' 页',undefined,true,b.page);
+        const originalFigure=sourceImage(b.unit,b.material,(roles[b.role] || '商品材料')+' · 第 '+b.page+' 页',undefined,true,b.page);
         const originalCaption=originalFigure.querySelector('figcaption');
         if(originalCaption) originalFigure.append(originalCaption);
         source.append(element('h3','原图'),originalFigure);
@@ -332,7 +347,21 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         content.append(comparison);
       } else content.append(link('查看新图 · ' + row.receipt.name, href, 'case-file'));
     }
+    const record = row.recheck_run_id && row.receipt ? await reviewResult(row,expected) : undefined;
+    if (expected!==visit || !location.hash.startsWith('#supplier')) return;
     if (row.state === 'closed' || row.state === 'cancelled') return;
+    if (row.rechecking) {
+      content.append(element('p','新材料已保存，正在复核。你可以先处理其他商品。','response'));
+      recheckTimer = setTimeout(async()=>{
+        if (expected!==visit || !location.hash.startsWith('#supplier')) return;
+        try {
+          const next = await api(root+'/'+row.id);
+          if (expected===visit && location.hash.startsWith('#supplier')) await display(next,expected);
+        } catch (error) { if (expected===visit) errorView(alert,error,{compact:true,retry:enter}); }
+      },1800);
+      return;
+    }
+    if (row.recheck_error) alert.textContent=row.recheck_error;
     const progress = (action) => act(actions, () => api(root + '/' + row.id + '/' + action + '?revision=' + row.revision, {}), expected);
     if (row.state === 'to_send') actions.prepend(button('我已发给供应商', () => void progress('sent'), 'button primary'));
     actions.append(button('取消补拍', () => {
@@ -377,35 +406,15 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
           control.disabled = true;
           alert.replaceChildren(element('p','正在按原规则核验新图。','muted'));
           try {
-            const result = await api(path + '/recheck' + revision, {});
+            await api(path + '/recheck' + revision + '&background=1', {});
             if (expected !== visit) return;
-            if (result.execution_status === 'error') notify(result.reason, 'error');
-            else notify('重审完成');
             await enter();
           } catch (error) { errorView(alert,error,{compact:true}); }
           finally { control.disabled = false; }
         }, 'button');
         content.append(check);
       }
-      if (row.recheck_run_id) {
-        try {
-          const run = await api('/api/runs/' + row.recheck_run_id);
-          if (expected !== visit) return;
-          const prediction = run.prediction;
-          if (prediction) {
-            const record = element('div','','supplier-preview');
-            record.append(element('h3','回件审核结论'),element('p',prediction.reason),
-              link('查看审单记录','#history?run=' + encodeURIComponent(row.recheck_run_id)));
-            for (const item of prediction.evidence ?? []) {
-              if (item.material_id === row.receipt.id) record.append(sourceImage(prediction.audit_unit_id,item.material_id,
-                item.fact,item.bbox,true,item.page_index));
-            }
-            content.append(record);
-            if (['pass','reject'].includes(prediction.label) && prediction.applicability === 'applicable' &&
-                (prediction.evidence ?? []).some(item => item.material_id === row.receipt.id)) form.dataset.run = row.recheck_run_id;
-          }
-        } catch (error) { if (expected === visit) errorView(alert,error,{compact:true}); }
-      }
+      if (record?.eligible) form.dataset.run = row.recheck_run_id;
       const note = remark();
       note.placeholder = '写明你核对的原页和字段，或记录需要补拍的位置';
       const accept = element('button', '确认已收到所需材料，结束补拍', 'button primary'),
@@ -422,7 +431,27 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     content.append(form);
   }
 
+  async function reviewResult(row,expected) {
+    try {
+      const run = await api('/api/runs/' + row.recheck_run_id);
+      if (expected!==visit || !location.hash.startsWith('#supplier') || !run.prediction) return;
+      const result = run.prediction;
+      const record = element('section','','supplier-preview');
+      const labels = {pass:'通过',reject:'驳回',ambiguous:'待确认'};
+      record.append(element('h3','回件审核结论 · '+(labels[result.label] || '审单未完成')),
+        element('p',result.reason),link('查看审单记录','#history?run='+encodeURIComponent(row.recheck_run_id)));
+      const evidence = result.evidence.filter(item=>item.material_id===row.receipt.id);
+      for (const item of evidence) record.append(sourceImage(result.audit_unit_id,item.material_id,
+        (roles[row.brief.role] || '商品材料')+' · '+row.receipt.name+' · 第 '+item.page_index+' 页',item.bbox,true,item.page_index));
+      content.append(record);
+      return {eligible:['pass','reject'].includes(result.label) && result.applicability==='applicable' && Boolean(evidence.length)};
+    } catch (error) {
+      if (expected===visit) errorView(alert,error,{compact:true});
+    }
+  }
+
   async function enter() {
+    clearTimeout(recheckTimer);
     const expected = ++visit;
     const params = new URLSearchParams(location.hash.split('?')[1]);
     alert.replaceChildren();

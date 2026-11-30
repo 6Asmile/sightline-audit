@@ -199,13 +199,13 @@ function verifyPairs(value: object, task: Task, rule: string): Verdict | undefin
   for (const entry of declarations) {
     const id = token(entry?.component_id); const model = token(entry?.model);
     if (!id || !model || expected.has(id)) return undefined;
-    expected.set(id, normalizeModel(model));
+    expected.set(id, model);
   }
   const seen = new Set<string>();
   const modelUnknown = new Set<string>();
   const evidence: Evidence[] = [];
   let complete = true;
-  let mismatch = false;
+  const mismatches: string[] = [];
   for (const table of tables) {
     if (!table || typeof table.complete !== 'boolean' || !Array.isArray(table.pairs) || !Array.isArray(table.unreadable)) return undefined;
     if (!task.materials.some((item) => item.material_id === table.material_id && item.page_index === table.page_index)) return undefined;
@@ -215,7 +215,12 @@ function verifyPairs(value: object, task: Task, rule: string): Verdict | undefin
       const id = token(pair?.component_id); const model = token(pair?.model);
       if (!id || !model) return undefined;
       seen.add(id);
-      mismatch ||= expected.get(id) !== normalizeModel(model);
+      const submitted = expected.get(id);
+      if (!submitted || normalizeModel(submitted)!==normalizeModel(model)) {
+        const where = '证明文件第 '+table.page_index+' 页';
+        mismatches.push(submitted ? where+'的组件「'+id+'」写的是「'+model+'」，申报填写的是「'+submitted+'」。'
+          : where+'出现组件「'+id+'」，申报中没有这一项。');
+      }
       facts.set(`组件表中，${id} 对应 ${model}。`,nativeBox(pair.bbox_2d) ?? (bboxOk(pair.bbox)?pair.bbox:undefined));
     }
     for (const item of table.unreadable) {
@@ -231,12 +236,14 @@ function verifyPairs(value: object, task: Task, rule: string): Verdict | undefin
     }
   }
   const absent = [...expected.keys()].filter((id) => !seen.has(id) && !modelUnknown.has(id));
-  if (mismatch || (complete && !modelUnknown.has('') && absent.length)) {
+  if (mismatches.length || (complete && !modelUnknown.has('') && absent.length)) {
     return { label: 'reject', applicability: 'applicable', reason_code: 'component_pair_mismatch',
-      reason: '证明文件的组件编号与型号配对存在已确认的缺项、额外项或错配。', evidence };
+      reason: mismatches.slice(0,3).join('') + (complete && absent.length ? '证明文件缺少组件「'+absent.slice(0,3).join('、')+'」。' : '') +
+        '请核对申报或换传对应的证明页。', evidence };
   }
   if (!complete || modelUnknown.size) return { label: 'ambiguous', applicability: 'applicable',
-    reason_code: 'component_pair_unreadable', reason: '部分组件配对无法从证明材料确认。', evidence };
+    reason_code: 'component_pair_unreadable', reason: (modelUnknown.has('') || !modelUnknown.size ? '有组件的编号或型号未能确认。' :
+      '看不清组件「'+[...modelUnknown].slice(0,3).join('、')+'」的型号。') + '请补拍对应行，同时拍到组件编号和完整型号。', evidence };
   return { label: 'pass', applicability: 'applicable', reason_code: 'component_pairs_match', reason: '证明文件与申报的组件编号及型号逐项一致。', evidence };
 }
 
@@ -348,7 +355,10 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
     if (!required.length) return undefined;
     const wrong = required.filter(([key, expected]) => parsed.get(key)!.state === 'missing' ||
       (parsed.get(key)!.state === 'readable' && raw(key)!.normalize('NFKC').trim() !== expected));
-    if (wrong.length) return conclude('reject', 'required_phrase_mismatch', '可读检查范围中的提示语缺失或与指定文案不一致。', wrong.map(([key]) => key));
+    if (wrong.length) return conclude('reject', 'required_phrase_mismatch', wrong.map(([key,expected])=> {
+      const actual = raw(key);
+      return (actual ? '材料写的是「'+actual+'」。' : '材料上未找到该提示语。') + '本条要求「'+expected+'」。';
+    }).join('')+'请按要求修改后补交照片。', wrong.map(([key]) => key));
     const unknown = required.filter(([key]) => parsed.get(key)!.state === 'unreadable');
     if (unknown.length) return conclude('ambiguous', 'required_phrase_unreadable', '指定语言的提示语无法读取。', unknown.map(([key]) => key));
     return conclude('pass', 'required_phrase_exact', '指定语言的提示语逐字匹配。', required.map(([key]) => key));
@@ -396,13 +406,14 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
     const observed = raw('primary_model')!;
     const same = normalizeModel(observed) === normalizeModel(expected);
     return conclude(same ? 'pass' : 'reject', same ? 'primary_model_matched' : 'primary_model_mismatch',
-      `包装主型号 ${observed} 和申报型号 ${expected} 归一化后${same ? '一致' : '不同'}。`);
+      same ? '包装型号与申报型号一致。' : '包装型号是「'+observed+'」，申报型号是「'+expected+'」。请核对后修改申报，或换传这件商品的包装照片。');
   }
   if (type.kind === 'batch_date') {
     const observed = raw('batch_code')!;
     const match = /^(\d{4})(\d{2})(\d{2})-[0-9]{3}$/.exec(observed.trim());
     const valid = !!match && dateParts(Number(match[1]), Number(match[2]), Number(match[3]));
-    return conclude(valid ? 'pass' : 'reject', valid ? 'batch_date_valid' : 'batch_date_invalid', `读到批次号 ${observed}，日期和批次格式${valid ? '均合法' : '至少一项不合法'}。`);
+    const reason = valid ? '批次号「'+observed+'」符合要求。' : match ? '批次号中的日期「'+match.slice(1,4).join('')+'」不存在，请核对原标签。' : '批次号读到「'+observed+'」。请核对原标签是否为 8 位日期、一个短横线和 3 位序号。';
+    return conclude(valid ? 'pass' : 'reject', valid ? 'batch_date_valid' : 'batch_date_invalid', reason);
   }
   if (type.kind === 'exact') {
     const valid = checkExact(type, task, rule, field => raw(field)?.normalize('NFKC').trim());

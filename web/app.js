@@ -464,6 +464,7 @@ function setRunControls(busy = auditBusy) {
   auditBusy = busy;
   const selected = Boolean(activeTaskId);
   $('task-filter').disabled = busy;
+  $('employee-status-filter').disabled = busy;
   $('run').disabled = busy || !selected || (inOperations() && status?.postgres?.reachable === false);
   $('preflight').disabled = busy || !selected;
   for (const choice of $('employee-task-list').querySelectorAll('button,input')) choice.disabled = busy;
@@ -629,12 +630,15 @@ async function selectedTask() {
   selectedAudit = undefined;
   $('operator-audit-rule').disabled = true;
   $('audit-supplier').hidden = operator || !unit;
-  $('audit-supplier').href = '#supplier?' + qs({new:'1',unit});
+  const product = auditCatalog().find(task=>task.audit_unit_id===unit);
+  const supplement = $('audit-supplier');
+  supplement.href = '#supplier?' + qs(product?.supplier_case_id ? {id:product.supplier_case_id} : {new:'1',unit});
+  supplement.textContent = product?.supplier_case_id ? '查看正在跟进的补拍' : '发起供应商补拍';
   for (const choice of $('employee-task-list').querySelectorAll('button')) {
     choice.setAttribute('aria-pressed', String(choice.dataset.unit === unit));
   }
   if (lastAuditRun?.prediction?.audit_unit_id !== unit) lastAuditRun = undefined;
-  if (!lastAuditRun && !auditBusy) auditReady();
+  if (!lastAuditRun || !unit) auditReady();
   $('task-detail').hidden = true;
   $('task-rule-full').open = false;
   $('employee-audit-source').hidden = true;
@@ -655,16 +659,34 @@ async function selectedTask() {
     $('task-materials-title').hidden = !detail.materials.length;
     $('materials').replaceChildren(...detail.materials.map((material) => {
       const item = element('li');
-      const caption = `${materialNames[material.role] || material.role} · 第 ${material.page_index} 页`;
+      const caption = [materialNames[material.role] || '商品材料',material.name,'第 '+material.page_index+' 页'].filter(Boolean).join(' · ');
       item.append(sourceImage(unit, material.material_id, caption, undefined, true, material.page_index, true));
       return item;
     }));
     $('task-detail').hidden = false;
     $('employee-audit-source').hidden = false;
-    if (!operator) void refreshAuditApprovals(unit);
-    if (!operator && !auditBusy && !lastAuditRun) auditReady(selectedAudit);
+    if (!operator) {
+      const runId = product?.last_run_id;
+      if (runId) void restoreProductRun(runId,request);
+      else if (!auditBusy) auditReady(selectedAudit);
+    }
   } catch (error) {
     if (request === taskRead) errorView($('audit-status'), error, { retry: selectedTask, compact: true, missingTitle: '未找到该商品' });
+  }
+}
+
+async function restoreProductRun(id, request) {
+  try {
+    const row = await api('/api/runs/'+id);
+    if (request!==taskRead || page!=='audit') return;
+    renderRun($('audit-result'),row);
+    if (row.state==='running') {
+      setTimeout(()=>{if (request===taskRead && page==='audit') void restoreProductRun(id,request);},1800);
+    } else if (row.created_at) {
+      $('audit-result').prepend(element('p','上次审单 · '+time(row.created_at),'muted'));
+    }
+  } catch (error) {
+    if (request===taskRead && page==='audit') errorView($('audit-result'),error,{compact:true,retry:()=>restoreProductRun(id,request)});
   }
 }
 $('operator-audit-rule').addEventListener('click', () => {
@@ -721,11 +743,11 @@ function renderRun(target, row) {
     links.append(primary, secondary);
     if (target.id === 'audit-result') {
       links.append(button('重新审单', () => {
-        if (activeTaskId === unit) $('audit').requestSubmit();
+        if (activeTaskId === (row.product_unit ?? unit)) $('audit').requestSubmit();
       }));
     }
     const more = element('div', '', 'actions audit-result-more');
-    more.append(ruleLink, button('导出 Markdown 报告', () => downloadAuditReport(row), 'text-link'),
+    more.append(ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'text-link'),
       ruleAction('反馈问题', 'feedback', () => showRuleFeedback(prediction)));
     heading.append(more);
   }
@@ -743,7 +765,9 @@ function renderRun(target, row) {
     const gallery = element('div', '', 'evidence-gallery');
     for (const items of Map.groupBy(evidence,item=>item.material_id+'@'+item.page_index).values()) {
       const first=items[0];
-      const pageView=sourceImage(unit,first.material_id,(materialNames[roleOf(first)] || '商品材料')+' · 第 '+first.page_index+' 页',items.map(item=>item.bbox),true,first.page_index);
+      const source = materials.find(item=>item.material_id===first.material_id && item.page_index===first.page_index);
+      const caption = [materialNames[roleOf(first)] || '商品材料',source?.name,'第 '+first.page_index+' 页'].filter(Boolean).join(' · ');
+      const pageView=sourceImage(unit,first.material_id,caption,items.map(item=>item.bbox),true,first.page_index);
       const claims=element('ol','','inspection-claims');
       items.forEach((item,index)=>{
         const entry=element('li');
@@ -814,35 +838,78 @@ async function prepareProduct(row) {
       dateField.type = 'date';
       dateField.required = true;
       dateField.value = new Date().toISOString().slice(0,10);
-      const metadata = element('textarea');
-      metadata.value = '{}';
-      metadata.rows = 4;
+      const declarations = element('div','','form-stack');
+      let fields = [];
+      let request = 0;
       const submit = element('button','保存商品材料','button primary');
       submit.type = 'submit';
       const message = element('p','','response');
       message.setAttribute('role','status');
       const label = (text,input) => { const node=element('label',text,'form-field'); node.append(input); return node; };
-      form.append(label('适用规则',rule),label('审核日期',dateField),label('申报字段（JSON）',metadata));
+      async function loadFields() {
+        const expected = ++request;
+        const item = rulesByVersion.get(rule.value);
+        submit.disabled = true;
+        try {
+          const detail = await api('/api/rule?' + qs({id:item.rule_id,version:item.rule_version}));
+          if (expected!==request) return;
+          fields = (detail.requirements ?? []).filter(field=>field.key!=='review_date').map(field=>{
+            const input = element(field.type==='boolean'?'select':'input');
+            if (field.type==='boolean') input.append(new Option('请选择',''),new Option('是','true'),new Option('否','false'));
+            else if (field.type==='number') {input.type='number';input.step='any';}
+            else if (field.type==='date') input.type='date';
+            else if (field.type==='list') input.placeholder='多项之间用逗号分隔';
+            const existing = field.key.split('.').reduce((value,key)=>value?.[key],row.declaration);
+            if (existing != null) input.value = String(existing);
+            return {...field,input};
+          });
+          declarations.replaceChildren(...fields.map(field=>label(field.label,field.input)));
+          submit.disabled = false;
+        } catch (error) { if (expected===request) message.textContent=error.message; }
+      }
+      rule.addEventListener('change',()=>void loadFields());
+      form.append(label('适用规则',rule),label('审核日期',dateField),declarations);
+      void loadFields();
       const saved = new Map();
-      const sources = [['package_photos','包装照片'],['product_photos','商品照片'],['label_photos','附签照片'],['certificate_pages','证明文件']]
+      const sources = [['package_photos','包装照片'],['product_photos','商品照片'],['tag_photos','附签照片'],['label_photos','标签照片'],['certificate_pages','证明文件']]
         .map(([role,title])=>{
           const input = element('input');
           input.type = 'file';
           input.multiple = true;
           input.accept = '.png,.jpg,.jpeg,.webp,.bmp,.pdf,.zip,.7z,.rar,.tar,.tgz,.gz,.bz2,.xz';
-          form.append(label(title,input));
-          return {role,input};
+          const pagePicker = element('div','','form-stack');
+          const byFile = new Map();
+          input.addEventListener('change',()=>{
+            byFile.clear();
+            pagePicker.replaceChildren();
+            for (const file of input.files) {
+              if (!/\.pdf$/i.test(file.name)) continue;
+              const pages = element('input');
+              pages.placeholder = '例如 1, 3-5，留空审核全部';
+              pagePicker.append(label(file.name+' · 选择 PDF 页码',pages));
+              byFile.set(file,pages);
+            }
+          });
+          form.append(label(title,input),pagePicker);
+          return {role,input,byFile};
         });
       form.append(submit,message);
       form.addEventListener('submit',async event => {
         event.preventDefault();
         submit.disabled = true;
         try {
-          const values = JSON.parse(metadata.value);
-          if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('请填写 JSON 对象。');
+          const values = Object.create(null);
+          for (const {key,input,type} of fields) {
+            if (!input.value.trim()) continue;
+            const parts = key.split('.');
+            const parent = parts.slice(0,-1).reduce((object,name)=>object[name] ??= Object.create(null),values);
+            const text = input.value.trim();
+            parent[parts.at(-1)] = type==='number' ? Number(text) : type==='boolean' ? text==='true' :
+              type==='list' ? text.split(/[,，、]+/).map(value=>value.trim()).filter(Boolean) : text;
+          }
           const endpoint = '/api/catalog/' + row.id;
           const materials = [];
-          for (const {role,input} of sources) for (const file of input.files) {
+          for (const {role,input,byFile} of sources) for (const file of input.files) {
             const key = role+'|'+file.name+'|'+file.size+'|'+file.lastModified;
             if (!saved.has(key)) {
               const path = apiPath(endpoint+'/upload?'+qs({name:file.name}));
@@ -852,7 +919,18 @@ async function prepareProduct(row) {
               if (!response.ok) throw new Error(body.message || '上传失败。');
               saved.set(key,body.files);
             }
-            materials.push(...saved.get(key).map(item=>({id:item.id,role})));
+            const pages = [];
+            const pageList = byFile.get(file)?.value.trim();
+            if (pageList) for (const range of pageList.split(/[,，、\s]+/)) {
+              const match = /^(\d+)(?:-(\d+))?$/.exec(range);
+              const from = Number(match?.[1]), to = Number(match?.[2] ?? match?.[1]);
+              if (!from || to<from || to-from>11 || to>2000) throw new Error('请输入有效的 PDF 页码，例如 1, 3-5。');
+              for (let page=from;page<=to;page++) if (!pages.includes(page)) pages.push(page);
+            }
+            for (const item of saved.get(key)) {
+              if (pages.length) materials.push(...pages.map(page=>({id:item.id,role,page})));
+              else materials.push({id:item.id,role});
+            }
           }
           if (!materials.length) throw new Error('请添加至少一份原件。');
           const item = rulesByVersion.get(rule.value);
@@ -1026,7 +1104,8 @@ function downloadAuditReport(row) {
   const literal = value => String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/[\\`*_\[\]<>]/g, '\\$&');
   const evidence = (prediction.evidence || []).map(proof => {
     const source = new URL('/api/material?' + qs({ unit: prediction.audit_unit_id, id: proof.material_id, page: proof.page_index }), location.origin);
-    return '- 第 ' + proof.page_index + ' 页 · ' + literal(proof.fact) + ' · [查看原件](' + source.href + ')';
+    const material = row.materials?.find(item=>item.material_id===proof.material_id && item.page_index===proof.page_index);
+    return '- ' + literal(materialNames[material?.role] || '商品材料') + ' · ' + (material?.name ? literal(material.name) + ' · ' : '') + '第 ' + proof.page_index + ' 页 · ' + literal(proof.fact) + ' · [查看原件](' + source.href + ')';
   });
   const report = [
     '# 商品审单报告', '', '- 商品：' + literal(title), '- 规则：' + literal(ruleVersionLabel(prediction.rule_id, prediction.rule_version)),
@@ -1075,43 +1154,11 @@ async function refreshAuditApprovals(unit) {
     target.replaceChildren(button('重试读取审批记录', () => refreshAuditApprovals(unit)));
   }
 }
-function requestAuditApproval(unit) {
-  const details = selectedAudit;
-  if (details?.task?.audit_unit_id !== unit) return;
-  const id = crypto.randomUUID();
-  drawer('确认商品初审')(target => {
-    const pages = element('ul', '', 'audit-approval-pages');
-    pages.append(...approvalMaterials(details.materials).map(page => element('li', page)));
-    const message = element('p', '', 'response');
-    message.setAttribute('role', 'alert');
-    const actions = element('div', '', 'actions');
-    async function decide(decision) {
-      if (auditBusy) return;
-      allow.disabled = skip.disabled = true;
-      setRunControls(true);
-      try {
-        const approval = await api('/api/audit-approvals', { id, unit, decision });
-        closeDrawer();
-        void refreshAuditApprovals(unit);
-        if (decision === 'allowed') { await executeAudit(unit, id, approval); return; }
-      } catch (error) {
-        message.textContent = error.message;
-        allow.disabled = skip.disabled = false;
-      } finally { setRunControls(false); }
-    }
-    const skip = button('跳过', () => decide('skipped'), 'button');
-    const allow = button('允许并开始', () => decide('allowed'), 'button primary');
-    actions.append(skip, allow);
-    target.replaceChildren(element('h3', productName(details.task)), element('p', ruleVersionLabel(details.task.rule_id, details.task.rule_version), 'muted'),
-      element('p', '核对以下材料，生成审单结论。'), pages, actions, message);
-  });
-}
 $('audit').addEventListener('submit', event => {
   event.preventDefault();
   const unit = activeTaskId;
-  if (auditBusy || !unit) return;
-  if (operator) void executeAudit(unit, crypto.randomUUID());
-  else requestAuditApproval(unit);
+  if (auditBusy || !unit || selectedAudit?.task?.audit_unit_id !== unit) return;
+  void executeAudit(unit,crypto.randomUUID());
 });
 async function executeAudit(unit, id, approval) {
   setRunControls(true); busy($('run'), true);
@@ -1123,10 +1170,9 @@ async function executeAudit(unit, id, approval) {
     const source = selectedAudit;
     activity.update(2, 'running', source ? source.materials.length + ' 页材料 · 正在核对原件' : '正在读取规则与原件');
     activity.time(duration(0));
-    const authorization = element('p', '已允许执行商品初审', 'audit-approval-note');
     const inChat = element('a', '在会话中逐步审单', 'text-link');
     inChat.href = '#chat?' + qs({ unit, approval: 'manual' });
-    activity.body.append(authorization, inChat);
+    activity.body.append(inChat);
     result.setAttribute('aria-busy', 'true');
     result.replaceChildren(activity.region);
   } else {
@@ -1155,7 +1201,12 @@ async function executeAudit(unit, id, approval) {
     if (current) {
       if (!current.supplier_case_id) current.workflow_status = row.prediction?.execution_status === 'error' ? 'error' : 'done';
       current.last_verdict = row.prediction?.label;
+      current.last_run_id = row.run_id;
       populateTasks();
+      if (activeTaskId !== unit || page !== 'audit') {
+        if (page === 'audit') void selectedTask();
+        return;
+      }
     }
     renderRun(result, row);
     if (activity) {
@@ -1994,6 +2045,13 @@ function employeeRuleView(rule, item, versions, current, openHistory, openVersio
   if (!operator) actions.append(ruleFavorite(rule), ruleAction('反馈问题', 'feedback', () => showRuleFeedback({ ...rule, artifact_version: item.artifactVersion })));
   content.append(head);
   if (!operator) content.append(actions);
+  if (item.requirements?.length) {
+    const section = element('section','','employee-rule-checks');
+    const list = element('ul');
+    for (const field of item.requirements) list.append(element('li',field.label));
+    section.append(element('h3','需要准备的商品信息'),list);
+    content.append(section);
+  }
   if (item.checks?.length) {
     const checks = element('section', '', 'employee-rule-checks');
     const list = element('ul');
@@ -2069,7 +2127,7 @@ async function ruleDetail(rule, inline = false, openHistory = false) {
     show(target => {
       const selected = versions.find(version => version.artifact_version === item.artifactVersion);
       const current = selected?.active ?? true;
-      const execution=ruleExecution(rule,item.execution,button,operator);
+      const execution=operator && ruleExecution(rule,item.execution,button,true);
       if (!operator || inline || page === 'audit') {
         target.replaceChildren(employeeRuleView(rule, item, versions, current, openHistory, version => ruleDetail(version, inline, true)));
         if (execution) target.append(execution);

@@ -77,7 +77,7 @@ export async function evaluateEvidence(cfg: NonNullable<import('./plugins.ts').P
     let calls = 0;
     let retries = 0;
     try {
-      const images = [readImage(materialRoot, material)];
+      const images = [await readImage(materialRoot, material)];
       const anchored = new Map<number,Judgment>();
       let ocrCalls=0;
       if (cfg.model.ocrTask==='advanced_recognition' && claims.some(row=>readings(row.evidence.fact).length)) {

@@ -9,6 +9,15 @@ export const fieldNames: Record<string,string> = {
   package_photos:'包装照片',certificate_pages:'证明文件',label_photos:'标签照片',tag_photos:'附签照片',product_photos:'商品实拍',
   market:'销售市场',category:'商品类别',power_mode:'供电方式',declared_model:'申报型号',review_date:'审核日期',
   package_longest_edge_mm:'包装最长边（毫米）',declared_material_number:'申报材料编号',
+  declared_capacity_ml:'申报容量（毫升）',declared_height_cm:'申报高度（厘米）',declared_quantity:'申报件数',
+  declared_component_models:'申报组件型号',expected_page_count:'证明应有页数',image_color_mode:'图片色彩',
+  language_mode:'标注语言',old_model:'原型号',production_date:'生产日期',required_document_version:'要求的证明版本',
+  required_faces:'应拍摄的包装面',withdrawal_date:'撤回日期',opening_cut_lines:'开封切线位置',
+  'material_context.face_id':'所拍摄的包装面','material_context.source_type':'图片来源',
+  'material_context.is_standard_front_view':'是否为标准正视图',
+  'scenario.can_disassemble_in_storage':'能否拆开存放','scenario.declared_color_version':'申报颜色',
+  'scenario.declared_mark_type':'申报标志类型','scenario.has_outer_package':'是否有外包装',
+  'scenario.independent_sale':'是否独立销售','scenario.is_practice_box':'是否为本条所指包装盒','scenario.uses_tag':'是否使用附签',
 };
 export async function chatMaterials(selections: Selection[], file: (id: string) => Promise<ChatFile & { bytes: Buffer }>) {
   const materials: Material[] = [];
