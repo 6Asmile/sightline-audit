@@ -338,7 +338,7 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
     const tag = parsed.get('tag_model')!.state;
     if (outer === 'readable') return conclude('pass', 'outer_model_present', '外包装已有型号字段，符合可判定的位置要求。', ['outer_model']);
     if (outer === 'missing' && tag === 'missing') return conclude('reject', 'model_absent_all_carriers', '可核对的外包装和附签范围均无型号字段。');
-    return conclude('ambiguous', 'carrier_or_threshold_unknown', '证据不足或结论依赖未定义的小盒阈值。');
+    return conclude('ambiguous', 'carrier_or_threshold_unknown', '外包装和附签的型号位置仍无法确定是否合规。请核对外包装上的型号；如只印在附签上，还需确认规则允许的包装尺寸。');
   }
 
   if (type.kind === 'language_phrase') {
@@ -376,13 +376,20 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
       const value = raw(field);
       return value?.normalize('NFKC').trim();
     });
-    if (result === 'reject') return conclude('reject', 'verified_rule_mismatch', '读到的字段不符合规则原文。');
-    if (result === 'ambiguous') return conclude('ambiguous', 'declared_condition_unknown', '申报中的必要字段无法确认。');
+    if (result === 'reject') {
+      const values = requiredFields(type).map(field => fieldNames[field].split('（')[0] + '「' + (raw(field) ?? '未读到') + '」');
+      return conclude('reject','verified_rule_mismatch',values.join('、') + '。请对照本项要求核对原页：' + (type.parameters ? rule : exactPrograms[type.program][0]));
+    }
+    if (result === 'ambiguous') {
+      const conditions: Partial<Record<ExactProgram,string>> = {capacity:'申报容量（毫升）',height:'申报高度（厘米）',
+        version:'要求的证明文件版本',model_prefix:'生产日期和对应的型号前缀',validity:'审核日期',elapsed:'审核日期'};
+      return conclude('ambiguous','declared_condition_unknown','请核对并补充'+(conditions[type.program] ?? '本项要求的申报信息')+'，再重新审核。');
+    }
   }
   const missing = [...parsed.values()].filter((item) => item.state === 'missing');
-  if (missing.length) return conclude('reject', 'required_field_missing', '完整清晰的检查范围内未见必需字段。', missing.map((item) => item.field));
+  if (missing.length) return conclude('reject', 'required_field_missing', '请补交能看到'+missing.map(item=>fieldNames[item.field].split('（')[0]).join('、')+'的完整原页。', missing.map((item) => item.field));
   const unreadable = [...parsed.values()].filter((item) => item.state === 'unreadable');
-  if (unreadable.length) return conclude('ambiguous', 'required_field_unreadable', '必需字段或所在载体无法确认。', unreadable.map((item) => item.field));
+  if (unreadable.length) return conclude('ambiguous', 'required_field_unreadable', '请重新拍清'+unreadable.map(item=>fieldNames[item.field].split('（')[0]).join('、')+'所在的位置。', unreadable.map((item) => item.field));
   if (type.kind === 'primary_model') {
     const expected = task.metadata.declared_model;
     if (typeof expected !== 'string' || !normalizeModel(expected)) return conclude('ambiguous', 'declared_model_missing', '申报型号缺失。');

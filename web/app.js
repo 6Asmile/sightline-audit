@@ -15,7 +15,7 @@ const chat = installChat({ preferences: employeePreferences, getTemplate: employ
 const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, button, panel, notify });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
-const materialNames = { package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
+const materialNames = { label_photos:'标签照片', package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
 const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 let operator = false;
@@ -46,7 +46,7 @@ let selectedRule;
 let favoriteRulesOnly = false;
 let employeeRuleRequest = 0;
 let replyAudio;
-const employeePages = { chat:'智能审单', audit:'待审商品', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'个人中心', settings:'设置' };
+const employeePages = { chat:'智能审单', audit:'商品清单', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'个人中心', settings:'设置' };
 let lastAuditRun;
 let approvalRead = 0;
 let drawerRequest = 0;
@@ -490,7 +490,10 @@ function batchButton() {
 function populateTasks() {
   const query = $('task-filter').value.trim().toLowerCase();
   const previous = activeTaskId;
-  const filtered = auditCatalog().filter(task => [productName(task), task.sku, task.rule_id, task.rule_version, task.audit_unit_id].join(' ').toLowerCase().includes(query));
+  const filter = operator ? '' : $('employee-status-filter').value;
+  const matchesState = task => !filter || filter === (task.workflow_status || 'pending') || filter === task.last_verdict ||
+    filter === 'supplier' && ['need_send_supplier','waiting_supplier','need_review_receipt'].includes(task.workflow_status);
+  const filtered = auditCatalog().filter(matchesState).filter(task => [productName(task), task.sku, task.rule_id, task.rule_version, task.audit_unit_id].join(' ').toLowerCase().includes(query));
   activeTaskId = filtered.some((task) => task.audit_unit_id === previous) ? previous : filtered[0]?.audit_unit_id || '';
   {
     $('employee-task-list').replaceChildren(...filtered.map(task => {
@@ -504,6 +507,11 @@ function populateTasks() {
       const sub = element('span', '', 'employee-task-meta');
       sub.append(element('small', task.rule_id + ' · ' + task.rule_version));
       if (task.material_pages != null) sub.append(element('span', task.material_pages + ' 页', 'pill info'));
+      if (!operator) {
+        const stages = {pending:'待审',running:'审单中',done:'已审',error:'审单中断',need_send_supplier:'待发补拍',waiting_supplier:'等供应商回件',need_review_receipt:'回件待复核'};
+        sub.append(element('span', stages[task.workflow_status] || '待审', 'pill info'));
+        if (task.last_verdict) sub.append(pill(task.last_verdict));
+      }
       choice.append(element('strong', productName(task)), sub);
       if (!operator && multiSelect) {
         const check = element('input');
@@ -520,7 +528,7 @@ function populateTasks() {
       row.append(choice);
       return row;
     }));
-    const pendingRows = (operator ? [] : importedProducts).filter(row => !row.task && !matchAuditItem(row, tasks)
+    const pendingRows = (operator ? [] : importedProducts).filter(row => !row.task && !matchAuditItem(row, tasks) && (!filter || filter === 'pending')
       && [row.audit_unit_id, row.sku, row.product_name, row.rule_id].join(' ').toLowerCase().includes(query));
     const pending = $('employee-import-pending');
     pending.hidden = !pendingRows.length;
@@ -578,7 +586,7 @@ function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex
   const heading = element('figcaption', caption);
   const reference = element('code', short(materialId), 'image-ref');
   reference.title = materialId;
-  heading.append(reference);
+  if (operator) heading.append(reference);
   if (canExpand) {
     const expand = button(thumbnail ? '' : '放大', () => {
       openEvidenceViewer(sourceImage(unit, materialId, caption, box, false, pageIndex));
@@ -676,6 +684,8 @@ function renderRun(target, row) {
     return;
   }
   target.setAttribute('aria-busy', 'false');
+  const materials = row.materials ?? (selectedAudit?.task?.audit_unit_id === unit ? selectedAudit.materials : []) ?? [];
+  const roleOf = proof => materials.find(m => m.material_id === proof.material_id && m.page_index === proof.page_index)?.role;
   const links = element('div', '', 'actions audit-result-primary');
   const inspect = inOperations();
   const ruleLink = button('查看完整规则', () => ruleDetail(prediction));
@@ -696,8 +706,11 @@ function renderRun(target, row) {
     const follow = element('a', '转入对话追问');
     follow.href = '#chat?' + qs({ unit, run: row.run_id ?? '' });
     const supplement = element('a', '发起补拍');
-    const first = evidence[0];
-    supplement.href = '#supplier?' + qs({ new: '1', unit, ...(first ? { material: first.material_id, page: first.page_index } : {}) });
+    const conflict = /conflict|mismatch/.test(prediction.reason_code) || /不一致|对不上/.test(reason);
+    const issue = conflict ? 'conflict' : /missing|absent/.test(prediction.reason_code) ? 'missing' :
+      /unreadable|blur/.test(prediction.reason_code) ? 'blurred' : '';
+    const first = (conflict && evidence.find(item=>roleOf(item)==='certificate_pages')) || evidence[0];
+    supplement.href = '#supplier?' + qs({ new: '1', unit, issue, note:label === 'pass' ? '' : reason.slice(0,500), ...(first ? { material: first.material_id, page: first.page_index } : {}) });
     const needsSupplement = label === 'reject' || label === 'ambiguous' && !first;
     const primary = needsSupplement ? supplement : follow;
     const secondary = needsSupplement ? follow : supplement;
@@ -721,8 +734,8 @@ function renderRun(target, row) {
   const applicabilityNames={applicable:'适用',not_applicable:'不适用',unknown:'待确认'};
   const meta=element('details','','inspection-disclosure audit-execution-details');
   meta.append(element('summary','本次审单信息'),definitionList([
-    ['规则适用性',applicabilityNames[prediction.applicability]],['规则产物',artifact_version],
-    ['SHA-256',row.artifact_sha256 ?? row.trace?.artifact_sha256],
+    ['规则适用性',applicabilityNames[prediction.applicability]],
+    ...(inspect ? [['规则产物',artifact_version],['SHA-256',row.artifact_sha256 ?? row.trace?.artifact_sha256]] : []),
     ['耗时',duration(prediction.latency_ms)],['估算成本',prediction.cost_units==null?null:Number(prediction.cost_units).toFixed(6)],
   ]));
   target.append(meta);
@@ -730,7 +743,7 @@ function renderRun(target, row) {
     const gallery = element('div', '', 'evidence-gallery');
     for (const items of Map.groupBy(evidence,item=>item.material_id+'@'+item.page_index).values()) {
       const first=items[0];
-      const pageView=sourceImage(unit,first.material_id,'第 '+first.page_index+' 页',items.map(item=>item.bbox),true,first.page_index);
+      const pageView=sourceImage(unit,first.material_id,(materialNames[roleOf(first)] || '商品材料')+' · 第 '+first.page_index+' 页',items.map(item=>item.bbox),true,first.page_index);
       const claims=element('ol','','inspection-claims');
       items.forEach((item,index)=>{
         const entry=element('li');
@@ -759,6 +772,7 @@ async function auditPage() {
   setRunControls(true);
   const wait = setTimeout(() => stateView($('audit-status'), 'loading', { title: '正在读取待审商品', compact: true }), 125);
   try {
+    if (!operator) await loadCatalog();
     tasks = await api('/api/tasks');
     const loaded = new Set(auditCatalog().map(task => task.audit_unit_id));
     for (const unit of selectedUnits) if (!loaded.has(unit)) selectedUnits.delete(unit);
@@ -1026,6 +1040,7 @@ function downloadAuditReport(row) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
+$('employee-status-filter').addEventListener('change', () => { populateTasks(); void selectedTask(); });
 $('task-filter').addEventListener('input', () => { populateTasks(); void selectedTask(); });
 function approvalMaterials(materials) {
   const groups = new Map();
@@ -1136,6 +1151,12 @@ async function executeAudit(unit, id, approval) {
     const row = await api('/api/runs', { run_id: id, audit_unit_id: unit, ...(approval ? { confirmed: true } : {}),
     });
     lastAuditRun = row;
+    const current = tasks.find(t => t.audit_unit_id === unit) ?? importedProducts.find(t => t.task?.audit_unit_id === unit)?.task;
+    if (current) {
+      if (!current.supplier_case_id) current.workflow_status = row.prediction?.execution_status === 'error' ? 'error' : 'done';
+      current.last_verdict = row.prediction?.label;
+      populateTasks();
+    }
     renderRun(result, row);
     if (activity) {
       const failed = row.prediction?.execution_status === 'error';

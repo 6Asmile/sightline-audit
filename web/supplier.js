@@ -3,7 +3,7 @@ import { api, element, errorView, readableRuleReferences, refreshSession, ruleVe
 
 const $ = (id) => document.getElementById(id);
 const root = '/api/chat/supplier';
-const states = { waiting: '待重传', review: '待核验', closed: '已完成' };
+const states = { to_send: '待发送', cancelled: '已取消', waiting: '等供应商回件', review: '待核验', closed: '已完成' };
 const issues = {
   blurred: '文字模糊看不清', cropped: '画面被裁切不完整', mismatch: '无法对应到具体商品',
   '字段不可读': '文字模糊看不清', '页面不完整': '画面被裁切不完整', '型号关联待确认': '无法对应到具体商品',
@@ -15,7 +15,7 @@ function statusBadge(state) {
   return badge;
 }
 const roles = {
-  package_photos: '包装照片',
+  label_photos:'标签照片', package_photos: '包装照片',
   product_photos: '商品照片',
   tag_photos: '附签照片',
   certificate_pages: '证明文件',
@@ -25,6 +25,7 @@ const options = (select, values) =>
   select.replaceChildren(...values.map(([text, value]) => new Option(text, value)));
 function field(text, input) {
   const label = element('label', text, 'supplier-field');
+  input.setAttribute('aria-label',text);
   label.append(input);
   return label;
 }
@@ -104,7 +105,13 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         );
       submit.disabled = !item;
     }
+    let previousUnit;
     async function load() {
+      if (previousUnit !== undefined && previousUnit !== unit.value) {
+        note.value = unit.value === params.get('unit') ? params.get('note') || '' : '';
+        issue.value = unit.value === params.get('unit') ? params.get('issue') || '' : '';
+      }
+      previousUnit = unit.value;
       const seq = ++request;
       submit.disabled = true;
       sources = [];
@@ -125,7 +132,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         options(
           material,
           sources.map((m, i) => [
-            (roles[m.role] || m.role) + ' · 第 ' + m.page_index + ' 页 · ' + m.material_id.slice(-8),
+            (roles[m.role] || m.role) + ' · 第 ' + m.page_index + ' 页',
             i,
           ]),
         );
@@ -141,22 +148,27 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     }
     function filter() {
       const available = tasks.filter((t) =>
-        (t.rule_id + '@' + t.rule_version + ' ' + t.audit_unit_id)
+        ([t.rule_id + '@' + t.rule_version,t.audit_unit_id,t.sku,t.product_name].join(' '))
           .toLowerCase()
           .includes(find.value.trim().toLowerCase()),
       );
       options(
         unit,
-        available.map((t) => [ruleVersionLabel(t.rule_id, t.rule_version) + ' · ' + t.audit_unit_id, t.audit_unit_id]),
+        available.map((t) => [(t.product_name || t.sku || '商品 ' + t.audit_unit_id.slice(-8).toUpperCase()) + ' · ' + ruleVersionLabel(t.rule_id,t.rule_version), t.audit_unit_id]),
       );
       if (available.some((t) => t.audit_unit_id === params.get('unit'))) unit.value = params.get('unit');
       void load();
     }
     options(issue, [
+      ['选择补拍原因', ''],
+      ['两份材料的信息不一致','conflict'], ['缺少材料或字段','missing'],
       ['文字模糊看不清', 'blurred'],
       ['画面被裁切不完整', 'cropped'],
       ['无法对应到具体商品', 'mismatch'],
     ]);
+    issue.required = true;
+    issue.value = params.get('issue') || '';
+    note.value = params.get('note') || '';
     note.placeholder = '例如：请拍清 B 组件型号的最后一位和包装上的商品编号';
     find.oninput = filter;
     unit.onchange = load;
@@ -164,12 +176,12 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     form.append(
       element('h2', '填写补拍要求'),
       field('查找商品', find),
-      field('待审商品', unit),
+      field('商品', unit),
       rule,
       field('要重拍哪一页', material),
       sourceStatus,
       preview,
-      field('拍不清的原因', issue),
+      field('补拍原因', issue),
       field('给供应商的补充说明', note),
       submit,
     );
@@ -211,15 +223,15 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
   async function display(row, expected) {
     const b = row.brief;
     const problem = issues[b.issue] || b.issue;
-    const instructions = readableRuleReferences(b.letter);
+    const instructions = readableRuleReferences(b.letter) + (row.state === 'to_send' && row.review_note ? '\n\n请补充 / Please also check: ' + row.review_note : '');
     const summary = element('div', '', 'case-heading');
     summary.append(
       statusBadge(row.state),
       element('h2', b.note),
-      element('p', ruleVersionLabel(b.rule, b.version) + ' · ' + problem + ' · 第 ' + b.page + ' 页'),
+      element('p', ruleVersionLabel(b.rule, b.version) + ' · ' + (roles[b.role] || '商品材料') + ' · 第 ' + b.page + ' 页'),
     );
     const letter = element('details', '', 'supplier-rule');
-    letter.open = row.state === 'waiting';
+    letter.open = row.state === 'to_send' || row.state === 'waiting';
     letter.append(element('summary', '中英补拍话术'), element('pre', instructions));
     const original = element('details', '', 'supplier-rule');
     original.append(
@@ -229,7 +241,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     original.ontoggle = () => {
       if (original.open && !original.querySelector('figure'))
         original.append(
-          sourceImage(b.unit, b.material, problem + ' · 第 ' + b.page + ' 页', undefined, true, b.page),
+          sourceImage(b.unit, b.material, (roles[b.role] || '商品材料') + ' · 第 ' + b.page + ' 页', undefined, true, b.page),
         );
     };
     const download = button(
@@ -265,7 +277,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     content.replaceChildren(summary, actions, letterGroup, original);
     content.append(button('下载跟进单', () => {
       const lines = ['# 供应商补拍',row.brief.ruleTitle || row.brief.rule,'',row.brief.letter,
-        '',row.receipt ? '已收到 '+row.receipt.name : '等待供应商回传',
+        '',row.receipt ? '已收到 '+row.receipt.name : states[row.state],
         ...(row.review_note ? ['','核验意见 '+row.review_note] : [])];
       const href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/markdown;charset=utf-8'}));
       const download=link('',''+href);
@@ -320,9 +332,14 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         content.append(comparison);
       } else content.append(link('查看新图 · ' + row.receipt.name, href, 'case-file'));
     }
-    if (row.state === 'closed') return;
+    if (row.state === 'closed' || row.state === 'cancelled') return;
+    const progress = (action) => act(actions, () => api(root + '/' + row.id + '/' + action + '?revision=' + row.revision, {}), expected);
+    if (row.state === 'to_send') actions.prepend(button('我已发给供应商', () => void progress('sent'), 'button primary'));
+    actions.append(button('取消补拍', () => {
+      if (window.confirm('取消这次补拍？已收到的材料会保留。')) void progress('cancel');
+    }, 'text-link'));
     const form = element('form', '', 'supplier-form receipt-form');
-    if (row.state === 'waiting') {
+    if (row.state === 'waiting' || row.state === 'to_send') {
       const input = element('input');
       input.type = 'file';
       input.required = true;
@@ -384,14 +401,14 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
                 item.fact,item.bbox,true,item.page_index));
             }
             content.append(record);
-            if (prediction.label === 'pass' && prediction.applicability === 'applicable' &&
+            if (['pass','reject'].includes(prediction.label) && prediction.applicability === 'applicable' &&
                 (prediction.evidence ?? []).some(item => item.material_id === row.receipt.id)) form.dataset.run = row.recheck_run_id;
           }
         } catch (error) { if (expected === visit) errorView(alert,error,{compact:true}); }
       }
       const note = remark();
       note.placeholder = '写明你核对的原页和字段，或记录需要补拍的位置';
-      const accept = element('button', '核验通过，结束沟通', 'button primary'),
+      const accept = element('button', '确认已收到所需材料，结束补拍', 'button primary'),
         retry = element('button', '仍不清楚，退回重拍', 'button');
       accept.disabled = recheckable && !form.dataset.run;
       form.append(field('核验意见', note), accept, retry);
@@ -461,7 +478,13 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         } else {
           const load = async () => {
             try {
-              const tasks = await api('/api/tasks');
+              const [sampleTasks,catalog] = await Promise.all([api('/api/tasks'),api('/api/catalog')]);
+              const tasks = [...sampleTasks,...catalog.flatMap(item => item.task ? [item.task] : [])];
+              const unit = params.get('unit');
+              if (unit && !tasks.some(t=>t.audit_unit_id === unit)) {
+                const source = await api('/api/task?' + new URLSearchParams({unit}));
+                tasks.push({audit_unit_id:unit,rule_id:source.rule_id,rule_version:source.rule_version});
+              }
               if (expected === visit) draft(tasks, params, expected);
             } catch (error) {
               if (expected === visit) errorView(content, error, { retry: load });
@@ -487,9 +510,10 @@ export async function profileWork({ operator, panel, runDetail, button, time, re
         operator ? null : api('/api/runs/summary').catch(() => null)]),
     ([runs, cases, chats, stats]) => {
       const review = cases.filter(item => item.state === 'review');
+      const drafts = cases.filter(item => item.state === 'to_send');
       const waiting = cases.filter(item => item.state === 'waiting');
       const active = chats.filter(item => !item.archived_at);
-      if (!operator) renderStats(stats, review.length + waiting.length, active.length);
+      if (!operator) renderStats(stats, review.length + waiting.length + drafts.length, active.length);
       const failed = runs.filter(item => item.state === 'error');
       const caseHref = item => '#supplier?id=' + encodeURIComponent(item.id);
       const chatHref = item => '#chat?session=' + encodeURIComponent(item.id);
@@ -500,8 +524,8 @@ export async function profileWork({ operator, panel, runDetail, button, time, re
       const feed = element('section', '', 'work-feed');
       const primary = (label, href) => link(label, href, 'work-action');
       let title, detail, action;
-      if (review.length || waiting.length) {
-        const item = review[0] || waiting[0];
+      if (review.length || waiting.length || drafts.length) {
+        const item = review[0] || drafts[0] || waiting[0];
         title = review.length ? '核验供应商新图' : '跟进供应商补拍';
         detail = ruleVersionLabel(item.brief.rule, item.brief.version) + ' · ' + item.brief.note;
         action = primary(review.length ? '查看待核验新图' : '查看补拍要求', caseHref(item));
@@ -534,7 +558,8 @@ export async function profileWork({ operator, panel, runDetail, button, time, re
         [ '最近审单', runs, '#history', '近期审单'],
         ['执行错误', failed, '#history', '近期审单'],
       ] : [
-        ['等供应商重传', waiting, waiting.length ? caseHref(waiting[0]) : '#supplier', '补拍'],
+        ['待发送补拍', drafts, drafts.length ? caseHref(drafts[0]) : '#supplier', '补拍'],
+        ['等供应商回件', waiting, waiting.length ? caseHref(waiting[0]) : '#supplier', '补拍'],
         ['待核验新图', review, review.length ? caseHref(review[0]) : '#supplier', '新图'],
         ['当前会话', active, '#chat', '未归档'],
       ];

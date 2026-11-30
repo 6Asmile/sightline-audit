@@ -106,7 +106,11 @@ test('employee conversations preserve history, branches, private uploads, and en
     await build(cfg,sourceRules,packagePath(cfg,'04_最小对接样例','config.json'),artifacts);
     const input = packagePath(cfg,'03_公开开发集','inputs','audit_inputs.jsonl');
     const boot = () => startWorkbench(cfg, { port: 0, artifacts, input, captchaCode: testCaptcha });
+    const stoppedPid = spawnSync(process.execPath,['-e','']).pid;
+    await db.query('UPDATE '+schema+'.audit_runs SET worker_pid=$1 WHERE run_id=$2',[stoppedPid,legacyAdminRun]);
     app = await boot();
+    const recovered = await db.query('SELECT state FROM '+schema+'.audit_runs WHERE run_id=$1',[legacyAdminRun]);
+    assert.equal(recovered.rows[0].state,'error');
     async function signIn(account: typeof identity, register = false) {
       const route = register ? '/api/auth/register' : '/api/auth/login';
       const response = await fetch(app!.url + route, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -300,6 +304,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal((await value(inbox))[0].id,supplierId);
     let record = await value(inbox+'/'+supplierId);
     assert.equal(record.id,supplierId);
+    assert.equal(record.state,'to_send');
     assert.equal(record.brief.version,unit.rule_version);
     assert.match(record.brief.letter,/Please send/);
     assert.equal((await (await call(inbox,undefined,{cookie:other})).json()).length,0);
@@ -312,20 +317,25 @@ test('employee conversations preserve history, branches, private uploads, and en
     const ticket = inbox+'/'+supplierId;
     const uploadReceipt = (revision:number) => fetch(app!.url+ticket+'/receipt?name=label.txt&revision='+revision,
       {method:'POST',headers:{cookie},body:'Model AX-17, lot 4B'});
-    const races = await Promise.all([uploadReceipt(1),uploadReceipt(1)]);
+    assert.equal(pair[0].id,supplierId);
+    assert.equal((await value(ticket+'/sent?revision=1',{})).state,'waiting');
+    const stages = (await value('/api/tasks')).find((t:any)=>t.audit_unit_id===unit.audit_unit_id);
+    assert.equal(stages.supplier_case_id,supplierId);
+    assert.equal(stages.workflow_status,'waiting_supplier');
+    const races = await Promise.all([uploadReceipt(2),uploadReceipt(2)]);
     assert.deepEqual(races.map(r=>r.status).sort(),[200,409]);
     record=await races.find(r=>r.ok)!.json();
     assert.equal((await call('/api/chat/files/'+record.receipt.id,undefined,{cookie:other})).status,404);
-    assert.equal((await call(ticket+'/review?revision=2',{accept:true,note:'检查'}, {cookie:other})).status,404);
-    assert.equal((await value(ticket+'/review?revision=2',{accept:false,note:'缺少同框标识'})).state,'waiting');
-    assert.equal((await uploadReceipt(3)).status,200);
-    assert.equal((await value(ticket+'/review?revision=4',{accept:true,note:'已核对同框型号'})).state,'closed');
+    assert.equal((await call(ticket+'/review?revision=3',{accept:true,note:'检查'}, {cookie:other})).status,404);
+    assert.equal((await value(ticket+'/review?revision=3',{accept:false,note:'缺少同框标识'})).state,'to_send');
+    assert.equal((await uploadReceipt(4)).status,200);
+    assert.equal((await value(ticket+'/review?revision=5',{accept:true,note:'已核对同框型号'})).state,'closed');
     await send('回查补证夹具','llm');
     await done();
     assert.ok(calls.some(packet=>packet.messages.some(m=>m.role==='tool' && JSON.stringify(m.content).includes('已核对同框型号'))));
     const caseDetail = await value('/api/chat/'+supplierId);
-    assert.equal(caseDetail.turns.length,5);
-    assert.equal(caseDetail.turns[1].files[0].id,record.receipt.id);
+    assert.equal(caseDetail.turns.length,6);
+    assert.equal(caseDetail.turns[2].files[0].id,record.receipt.id);
 
     const packed = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c',
       "import io,zipfile,sys; b=io.BytesIO(); z=zipfile.ZipFile(b,'w'); z.writestr('pack/label.png',sys.stdin.buffer.read()); z.writestr('fields.tsv','sku\\tA17'); z.writestr('other.bin','skip'); z.close(); sys.stdout.buffer.write(b.getvalue())"], {input:pixel});
@@ -365,7 +375,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     await invoke('review_supplier_receipt',{case_id:privateTicket,accept:true,run_id:checked.run_id,note:'尝试结单'});
     assert.equal((await value(inbox+'/'+privateTicket)).state,'review');
     await invoke('review_supplier_receipt',{case_id:privateTicket,accept:false,note:'请补充商品申报字段'});
-    assert.equal((await value(inbox+'/'+privateTicket)).state,'waiting');
+    assert.equal((await value(inbox+'/'+privateTicket)).state,'to_send');
     await invoke('read_audit_records',{run_id:original.run_id});
     const photoRule = loadArtifacts(artifacts).resolve('R001','3.0').entry;
     const photoPolicy = {version:photoRule.artifact_version};
@@ -399,6 +409,9 @@ test('employee conversations preserve history, branches, private uploads, and en
     const auditedAfterApproval = await value('/api/runs', { run_id: permitted.id, audit_unit_id: unit.audit_unit_id, confirmed: true });
     assert.equal(auditedAfterApproval.prediction.execution_status, 'completed');
     assert.equal(auditedAfterApproval.approval.id, permitted.id);
+    const productRow = (await value('/api/tasks')).find((t:any)=>t.audit_unit_id === unit.audit_unit_id);
+    assert.equal(productRow.workflow_status,'done');
+    assert.equal(productRow.last_verdict,auditedAfterApproval.prediction.label);
     const persisted = await value('/api/runs/' + permitted.id);
     assert.deepEqual(persisted.approval, auditedAfterApproval.approval);
     assert.equal((await call('/api/runs/' + permitted.id, undefined, { cookie: other })).status, 404);

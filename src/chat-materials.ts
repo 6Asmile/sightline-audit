@@ -4,7 +4,12 @@ import type { ChatFile } from './chat-store.ts';
 import type { Material } from './protocol.ts';
 
 export type Selection = { id: string; role: string; page?: number };
-export const materialRoles = ['package_photos', 'certificate_pages', 'product_photos', 'label_photos'];
+export const materialRoles = ['package_photos', 'certificate_pages', 'product_photos', 'label_photos', 'tag_photos'];
+export const fieldNames: Record<string,string> = {
+  package_photos:'包装照片',certificate_pages:'证明文件',label_photos:'标签照片',tag_photos:'附签照片',product_photos:'商品实拍',
+  market:'销售市场',category:'商品类别',power_mode:'供电方式',declared_model:'申报型号',review_date:'审核日期',
+  package_longest_edge_mm:'包装最长边（毫米）',declared_material_number:'申报材料编号',
+};
 export async function chatMaterials(selections: Selection[], file: (id: string) => Promise<ChatFile & { bytes: Buffer }>) {
   const materials: Material[] = [];
   const seen = new Set<string>();
@@ -14,12 +19,12 @@ export async function chatMaterials(selections: Selection[], file: (id: string) 
     const data = await file(item.id);
     const pdf = data.media_type === 'application/pdf';
     if (!pdf && !['image/jpeg', 'image/png', 'image/webp', 'image/bmp'].includes(data.media_type))
-      throw new AuditError('bad_request', '文本附件可作为申报信息读取，正式取证需要图片或 PDF。');
+      throw new AuditError('bad_request', '文字已可用于填写申报信息。要核对原页，请上传照片或 PDF。');
     let count = 1;
     if (pdf) {
       const info = await new Promise<string>((resolve, reject) => {
         const child = execFile('pdfinfo', ['-'], { timeout: 8000, windowsHide: true, encoding: 'utf8' },
-          (err, out) => err ? reject(new AuditError('pdf_page_render_failed', '无法读取 PDF 页数，请检查文件及 Poppler。')) : resolve(out));
+          (err, out) => err ? reject(new AuditError('pdf_page_render_failed', '无法读取这份 PDF 的页数，请重新导出文件或上传对应页的照片。')) : resolve(out));
         child.stdin!.on('error', () => {});
         child.stdin!.end(data.bytes);
       });

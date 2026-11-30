@@ -17,7 +17,7 @@ const toolNames = {
   register_supplier_receipt: '关联供应商新图', review_supplier_receipt: '记录补拍核验结果',
   find_audit_units: '查找待审商品', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件',
 };
-const toolName = tool => toolNames[tool] || tool;
+const toolName = tool => toolNames[tool] || (tool === 'supplier_progress' ? '更新补拍进度' : '处理材料');
 const eventNames = { model_start: '模型请求', model_end: '模型响应', tool_start: '调用工具', tool_end: '工具返回',
   approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补拍记录' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '不确定' };
@@ -63,7 +63,6 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   const rail = $('chat-rail');
   const menu = $('chat-thread-menu');
   const navToggle = $('menu');
-  const palette = $('theme-picker');
   const jump = $('chat-jump');
   const search = $('chat-search');
   const railStatus = $('chat-rail-feedback');
@@ -416,7 +415,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
         const result = JSON.parse(step.detail);
         row.append(element('strong', labels[result.label] ?? (result.error ? '审核失败 · ' + result.error : '审核结束'), 'chat-verdict'));
         for (const proof of result.evidence || []) {
-          row.append(button(proof.fact || '查看原图', () => showProof(result.id, proof), 'chat-evidence-link'));
+          row.append(button(proofPage(proof) + (proof.fact ? ' · ' + proof.fact : ''), () => showProof(result.id, proof), 'chat-evidence-link'));
         }
       } catch { /* an unavailable result has no evidence links */ }
     } else if (step.detail && !step.detail.startsWith('model_')) row.append(element('span', readableRuleReferences(step.detail), 'chat-event-detail'));
@@ -528,6 +527,11 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     dialog.showModal();
   }
 
+  function proofPage(proof) {
+    const names = {package_photos:'包装照片',certificate_pages:'证明文件',label_photos:'标签照片',product_photos:'商品实拍',tag_photos:'附签照片'};
+    return (names[proof.role] || '商品材料') + ' · 第 ' + proof.page_index + ' 页';
+  }
+
   function showProof(unit, proof) {
     const dialog = $('chat-proof-dialog');
     const display = $('chat-proof-body');
@@ -553,7 +557,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       Object.assign(box.style, { left: `${x1 * 100}%`, top: `${y1 * 100}%`, width: `${(x2 - x1) * 100}%`, height: `${(y2 - y1) * 100}%` });
       frame.append(box);
     }
-    figure.append(frame, element('figcaption', `第 ${proof.page_index} 页 · ${proof.fact ?? ''}`));
+    figure.append(frame, element('figcaption', `${proofPage(proof)} · ${proof.fact ?? ''}`));
     display.replaceChildren(figure);
     image.src = source;
     dialog.showModal();
@@ -712,6 +716,8 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
         nodes.answerKey = key;
         const pieces = [];
         if (turn.answer) pieces.push(replyText(turn.answer));
+        if (turn.state === 'completed' && turn.mode !== 'dialogue' && /上传|补交|补传/.test(turn.answer) && turn === turns.at(-1))
+          pieces.push(button('上传材料', () => $('chat-file').click(), 'chat-action'));
         if (turn.error || turn.state === 'error' || turn.state === 'cancelled') {
           const problem = element('div', '', 'chat-problem');
           const retry = button('重试', async event => {
@@ -735,7 +741,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
             const lines = element('div', '', 'chat-skeleton');
             lines.setAttribute('aria-hidden', 'true');
             for (let index = 0; index < 3; index++) lines.append(element('i'));
-            const note = element('p', turn.mode === 'dialogue' ? '正在组织回复…' : '正在定位证据坐标并生成核验说明…');
+            const note = element('p', '正在处理你的消息…');
             note.setAttribute('role', 'status');
             skeleton.append(lines, note);
             pieces.push(skeleton);
@@ -1133,6 +1139,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     draft().text = prompt.value;
     controls();
     prompt.focus();
+    if (item.hasAttribute('data-intake')) $('chat-file').click();
   });
   $('chat-cancel').addEventListener('click', async (event) => {
     const control = event.currentTarget;
@@ -1165,9 +1172,31 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     finally { save.disabled = false; }
   });
 
+  const background = $('background-reply');
+  let backgroundTimer;
+  async function followBackground(id, expected) {
+    if (shown || expected !== visit) return;
+    try {
+      const detail = await api(endpoint(id));
+      if (shown || expected !== visit) return;
+      const last = detail.turns.at(-1);
+      const active = last?.state === 'running';
+      background.textContent = active ? (detail.approvals.length ? '待确认' : '处理中') :
+        last?.state === 'completed' ? '有新回复' : '已停止';
+      if (!active) return;
+    } catch {
+      if (shown || expected !== visit) return;
+      background.textContent = '返回查看';
+      return;
+    }
+    backgroundTimer = setTimeout(() => void followBackground(id,expected),3000);
+  }
+
   return { newChat,
     async enter() {
       shown = true;
+      clearTimeout(backgroundTimer);
+      background.hidden = true;
       const expected = ++visit;
       clearInterval(clock);
       clock = setInterval(updateClock, 1000);
@@ -1249,8 +1278,12 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       connection('');
       clearTimeout(refresh);
       clearInterval(clock);
+      if (selected && running()) {
+        background.hidden = false;
+        background.textContent = '处理中';
+        void followBackground(selected.id,visit);
+      }
       if (menu.matches(':popover-open')) menu.hidePopover();
-      if (palette.matches(':popover-open')) palette.hidePopover();
     },
   };
 }

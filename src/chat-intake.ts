@@ -57,8 +57,10 @@ export async function readDeclaration(name: string, bytes: Buffer, offset: numbe
     if (result.error) throw new AuditError('chat_file_type', result.error);
     return { name, ...result };
   }
-  const text = bytes.toString('utf8');
-  return { name, text: text.slice(offset, offset + 6000), next_offset: text.length > offset + 6000 ? offset + 6000 : null };
+  const text = bytes.toString('utf8').replace(/^\uFEFF/, '');
+  let end = Math.min(text.length, offset + 6000);
+  if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+  return { name, text: text.slice(offset, end), next_offset: end < text.length ? end : null };
 }
 
 async function expand(name: string, bytes: Buffer) {
@@ -85,7 +87,10 @@ export async function validationZip(encoded: string) {
 }
 
 export async function receiveFiles(request: IncomingMessage, filename: string | null, allowArchive: boolean) {
-  const name = filename?.replace(/[\u0000-\u001f\u007f/\\]/g, ' ').trim().slice(0, 160);
+  const cleaned = filename?.replace(/[\u0000-\u001f\u007f/\\]/g, ' ').trim();
+  const suffix = extname(cleaned ?? '');
+  const name = cleaned && cleaned.length > 160 && suffix.length < 160
+    ? cleaned.slice(0, 160 - suffix.length) + suffix : cleaned;
   if (!name) throw new AuditError('bad_request', '文件名无效。');
   const packed = archive.test(name);
   if (packed && !allowArchive) throw new AuditError('chat_file_type', '此入口每次登记一份回件。可在 Agent 会话上传材料包并指定回件。');

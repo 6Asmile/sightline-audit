@@ -22,7 +22,7 @@ import { CompetitionWorkflow } from './workflow.ts';
 import { Releases } from './releases.ts';
 import { Benchmarks } from './benchmarks.ts';
 import { reviewChecks } from './review-checks.ts';
-import { chatMaterials, materialRoles, type Selection } from './chat-materials.ts';
+import { chatMaterials, fieldNames, materialRoles, type Selection } from './chat-materials.ts';
 import type { SupplierCase } from './chat-store.ts';
 import { receiveFiles, renderChatPage } from './chat-intake.ts';
 import { atomicWrite, jsonl, readContained, sha256, type Material, type Task } from './protocol.ts';
@@ -128,6 +128,22 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     if (!inputRoot) throw new AuditError('task_missing', '源材料未加载。');
     return readImage(inputRoot, material);
   }
+  async function productProgress(owner: string, units: string[]) {
+    const result = new Map<string, {workflow_status:string; last_verdict:string|null; last_run_id?:string; supplier_case_id?:string}>();
+    if (!units.length) return result;
+    const [runs,cases] = await Promise.all([store.latestProductRuns(owner,units),chat.supplierCases(owner)]);
+    for (const r of runs) result.set(r.audit_unit_id,{
+      workflow_status:r.state === 'completed' ? 'done' : r.state, last_verdict:r.verdict, last_run_id:r.run_id,
+    });
+    const wanted = new Set(units);
+    const stages: Record<string,string> = {to_send:'need_send_supplier',waiting:'waiting_supplier',review:'need_review_receipt'};
+    for (const row of cases) {
+      const unit = row.brief.unit;
+      if (!wanted.has(unit) || !stages[row.state] || result.get(unit)?.supplier_case_id) continue;
+      result.set(unit,{last_verdict:null,...result.get(unit),workflow_status:stages[row.state],supplier_case_id:row.id});
+    }
+    return result;
+  }
   const auditDeadline = (runtime: Config) => 150_000 + runtime.modelTimeout * 12;
   async function runTracked(runtime: Config, id: string, task: Task, visual: boolean, actor: string,
     snapshot: ReturnType<typeof loadArtifacts>, signal?: AbortSignal, artifact?: string, entrypoint = 'audit') {
@@ -161,28 +177,44 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     task = { ...task, audit_unit_id: 'chat-' + runId };
     await store.start(runId, task, owner, artifact, receipt, false, auditDeadline(runtime) + 60_000);
     const result = await runTracked(runtime, runId, task, true, owner, snapshot, signal, artifact, receipt ? 'supplier' : 'chat_audit');
-    return { run_id: runId, ...result.prediction };
+    return { run_id: runId, ...result.prediction, materials:task.materials.map(({material_id,page_index,role})=>({material_id,page_index,role})) };
   }
   async function projectRules(query: string) {
     const snapshot = await activeArtifacts();
     if (!snapshot) return [];
     const match = query.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean);
     return snapshot.entries.flatMap(entry => {
-      const {policy} = snapshot.resolve(entry.rule_id, entry.rule_version);
+      const {policy,plan} = snapshot.resolve(entry.rule_id, entry.rule_version);
       const source = policy.rule;
       const key = entry.rule_id + '@' + entry.rule_version;
       const searchable = [key, source.title, source.rule_text, ...(source.required_metadata ?? [])].join(' ').normalize('NFKC').toLowerCase();
-      return match.every(term => searchable.includes(term)) ? [{ entry, policy }] : [];
+      return match.every(term => searchable.includes(term)) ? [{ entry, policy, plan }] : [];
     });
   }
   const chatTools = {
-    async rules(query: string) {
-      const exact = query.trim().toUpperCase();
-      return (await projectRules(query)).map(({entry, policy}) => ({
+    async rules(query: string, intake = false) {
+      const exact = query.trim().normalize('NFKC').toUpperCase().replace(/^([A-Z][A-Z0-9-]*\d)\s*(?:@|\s+V?)\s*(\d+(?:\.\d+)+)\s*版?$/, '$1@$2');
+      let matches = await projectRules(intake ? '' : exact);
+      if (intake) {
+        const chunks: string[] = query.normalize('NFKC').toUpperCase().match(/[\p{Script=Han}A-Z0-9-]{3,}/gu) ?? [];
+        const scored = matches.map(row => {
+          if (query.toUpperCase().includes(row.entry.rule_id + '@' + row.entry.rule_version)) return {row,score:100};
+          if (chunks.includes(row.entry.rule_id)) return {row,score:90};
+          const title = row.policy.rule.title;
+          let score = 0;
+          for (let i=0;i<title.length;i++) {
+            for (let n=3;i+n<=title.length && chunks.some(chunk=>chunk.includes(title.slice(i,i+n)));n++) score=Math.max(score,n);
+          }
+          return {row,score};
+        });
+        const best = Math.max(3,...scored.map(item=>item.score));
+        matches = scored.filter(item=>item.score===best).slice(0,4).map(item=>item.row);
+      }
+      return matches.map(({entry, policy, plan}) => ({
         rule: entry.rule_id, version: entry.rule_version, artifact: entry.artifact_version, title: policy.rule.title,
-        ...(exact === entry.rule_id || exact === entry.rule_id + '@' + entry.rule_version ? {
-          text: policy.rule.rule_text, required_metadata: policy.rule.required_metadata, material_roles: policy.rule.material_role_candidates,
-          checks: (policy.review ?? []).map(check => reviewChecks[check].instruction),
+        ...(intake || exact === entry.rule_id || exact === entry.rule_id + '@' + entry.rule_version ? {
+          text: policy.rule.rule_text, required_metadata: policy.rule.required_metadata?.length ? policy.rule.required_metadata : plan?.metadata_fields ?? [],
+          material_roles: policy.rule.material_role_candidates, field_names:fieldNames,
         } : {}),
       }));
     },
@@ -216,7 +248,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const link = run?.chat_task?.receipt;
       const p = run?.prediction as import('./protocol.ts').Prediction | undefined;
       return link?.id === row.id && link?.revision === row.revision && p?.execution_status === 'completed' &&
-        p.label === 'pass' && p.applicability === 'applicable' && p.evidence.some(e => e.material_id === row.receipt?.id);
+        (p.label === 'pass' || p.label === 'reject') && p.applicability === 'applicable' && p.evidence.some(e => e.material_id === row.receipt?.id);
     },
     async records(owner: string, id?: string) {
       if (!id) return (await store.history(undefined, '', owner)).items.slice(0, 30).map(({actor: _, ...row}) => row);
@@ -251,7 +283,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const runId = randomUUID();
       await store.start(runId, unit[0], actor, undefined, undefined, false, auditDeadline(runtime) + 60_000);
       const result = await runTracked(runtime, runId, ...unit, actor, snapshot, signal, undefined, 'chat_audit');
-      return { run_id: runId, ...result.prediction };
+      return { run_id: runId, ...result.prediction, materials:unit[0].materials.map(({material_id,page_index,role})=>({material_id,page_index,role})) };
     },
   };
   const batchWorkspace = sha256(JSON.stringify([cfg.data, options.input, baselineRoot]));
@@ -422,7 +454,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (request.method === 'POST' && ['/api/auth/register', '/api/auth/login'].includes(path)) {
         const credentials = await requestBody(request);
         const login = path.endsWith('/login');
-        const result = login ? await auth.login(credentials, portal, cookie) : await auth.register(credentials, portal, cookie);
+        const result = login ? await auth.login(credentials, portal, cookie,request.socket.remoteAddress) : await auth.register(credentials, portal, cookie);
         response.setHeader('set-cookie', result.cookies);
         return json(response, login ? 200 : 201, result.user);
       }
@@ -470,9 +502,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const catalogRoute = /^\/api\/catalog\/([a-f0-9-]+)(\/upload)?$/.exec(path);
       if (path === '/api/catalog' || catalogRoute) {
         if (operator) return json(response,403,{code:'employee_required',message:'请从员工工作台管理商品清单。'});
-        const catalogView = async () => (await store.products(dataKey)).map(({id,source,task}) => ({id,...source,
+        const catalogView = async () => {
+          const products = await store.products(dataKey);
+          const states = await productProgress(dataKey,products.flatMap(row=>row.task ? [row.task.audit_unit_id] : []));
+          return products.map(({id,source,task}) => ({id,...source,
           task:task ? {audit_unit_id:task.audit_unit_id,rule_id:task.rule_id,rule_version:task.rule_version,
-            material_pages:task.materials.length,...productIdentity(task)} : null}));
+            material_pages:task.materials.length,...productIdentity(task),...(states.get(task.audit_unit_id) ?? {workflow_status:'pending',last_verdict:null})} : null}));
+        };
         if (path === '/api/catalog' && request.method === 'GET') return json(response,200,await catalogView());
         if (path === '/api/catalog' && request.method === 'POST') {
           const {rows} = await requestBody(request,2*1024*1024);
@@ -954,10 +990,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
               capabilities:policy.atomic_capabilities, dependencies, measured } });
         }
         if (path === '/api/drafts') return json(response, 200, listed(await store.listDrafts(query, address.searchParams.get('deleted') === '1', draftOwner, page())));
-        if (path === '/api/tasks') return json(response, 200, [...tasks.values()].map(([task]) => ({
+        if (path === '/api/tasks') {
+          const states = operator ? new Map() : await productProgress(dataKey,[...tasks.keys()]);
+          return json(response, 200, [...tasks.values()].map(([task]) => ({
           audit_unit_id: task.audit_unit_id, rule_id: task.rule_id, rule_version: task.rule_version,
-          material_pages: task.materials.length, ...productIdentity(task),
+          material_pages: task.materials.length, ...productIdentity(task), ...(states.get(task.audit_unit_id) ?? {workflow_status:'pending',last_verdict:null}),
         })));
+        }
         if (path === '/api/task') {
           const unitId = address.searchParams.get('unit') ?? '';
           const saved = await store.chatTask(unitId, dataKey);
@@ -967,7 +1006,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (!snapshot) throw new AuditError('rule_not_built', '请先构建规则版本。');
           const { entry, policy } = snapshot.resolve(task.rule_id, task.rule_version);
           const materials = task.materials.map(({ relative_path: _, ...material }) => material);
-          return json(response, 200, { materials, title: policy.rule.title, rule: policy.rule.rule_text, version: entry.artifact_version });
+          return json(response, 200, { materials, rule_id: task.rule_id, rule_version: task.rule_version, title: policy.rule.title, rule: policy.rule.rule_text, version: entry.artifact_version });
         }
         if (path === '/api/runs') {
           const employee = operator ? address.searchParams.get('employee') : null;
@@ -1016,7 +1055,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const run = await store.get(runId, operator ? undefined : dataKey);
           if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
           const approval = operator ? undefined : await store.auditApproval(dataKey, runId);
-          return json(response, 200, { ...run, approval, chat_task: undefined, actor: undefined, artifact_sha256:run.trace?.artifact_sha256,
+          return json(response, 200, { ...run, approval, materials:(run.chat_task?.task ?? tasks.get(run.audit_unit_id)?.[0])?.materials.map(({role,page_index,material_id}:Material)=>({role,page_index,material_id})), chat_task: undefined, actor: undefined, artifact_sha256:run.trace?.artifact_sha256,
             ...productIdentity(run.chat_task?.task ?? tasks.get(run.audit_unit_id)?.[0]),
             ...(operator ? { submitted_by: run.actor?.replace(/^~(?:employee|operator)~/, '') } : { trace: undefined }),
           });
@@ -1231,7 +1270,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const payload = await requestBody(request);
           const stopped = new AbortController();
           const cancel = () => { if (!response.writableFinished) stopped.abort(); };
-          response.once('close', cancel);
+          if (path === '/api/analyze') response.once('close', cancel);
           const signal = options.signal ? AbortSignal.any([options.signal, stopped.signal]) : stopped.signal;
           if (path === '/api/analyze') {
             if (typeof payload.prompt !== 'string' || (payload.session !== undefined && typeof payload.session !== 'string')) throw new AuditError('bad_request', '分析问题或会话 ID 无效');
@@ -1298,7 +1337,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   if (!address || typeof address === 'string') throw new Error('Agent 监听失败');
   host = `${cfg.webHost}:${address.port}`;
   auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`, options.captchaCode,recovery);
-  await store.reconcileRuns().catch(() => telemetry.record({level:'warn',action:'postgres.reconcile',message:'暂时无法恢复审单记录',code:'postgres_unavailable'}));
+  await Promise.all([store.reconcileRuns(true),chat.recoverLocal()]).catch(() => telemetry.record({level:'warn',action:'postgres.reconcile',message:'暂时无法恢复审单记录',code:'postgres_unavailable'}));
   telemetry.record({ level: 'info', action: 'workbench.start', message: 'Agent 服务已启动' });
   workflow.kick();
   kickBatches();
