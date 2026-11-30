@@ -17,6 +17,7 @@ import { compileObservation, evaluateObservation } from '../src/observations.ts'
 import { modelCost } from '../src/costs.ts';
 import { anchorTranscriptions, checkCarrierReadings, extractExactFields, literalFieldValues } from '../src/ocr-verification.ts';
 import { iterate } from '../src/operations.ts';
+import { confirmMissingCarrier } from '../src/visual-review.ts';
 
 test('A-INCR-02 rebuilds transitive date dependencies and preserves unrelated policy hashes', {skip:!process.env.AUDIT_PACKAGE_DIR}, async t => {
   const cfg = config();
@@ -288,6 +289,17 @@ test('same-page OCR anchors a quoted field independently from a cross-source con
   assert.deepEqual(checkCarrierReadings({readings:[missing]},[covered]),{readings:[{...missing,state:'unreadable',value:undefined}]});
   assert.deepEqual(checkCarrierReadings({readings:[missing]},[{...covered,page_index:2}]),{readings:[missing]});
   assert.deepEqual(checkCarrierReadings({readings:[missing]},[{...covered,bbox:[.6,.2,.7,.25]}]),{readings:[missing]});
+});
+
+test('a missing model proof comes from a clear view of the requested carrier', async () => {
+  const outer={material_id:'outer',page_index:1,role:'package_photos',relative_path:'p.png',media_type:'image/png'};
+  const tag={...outer,material_id:'tag'};
+  const box=[100,200,750,450];
+  const missing={state:'missing',bbox_2d:box};
+  const result=await confirmMissingCarrier('tag_model',[outer,tag],async index=>index===0?{state:'not_visible'}:missing);
+  assert.deepEqual(result,{field:'tag_model',state:'missing',material_id:'tag',page_index:1,bbox:[.1,.2,.75,.45]});
+  assert.equal(await confirmMissingCarrier('tag_model',[tag,outer],async index=>index===0?missing:{state:'uncertain'}),undefined);
+  assert.equal(await confirmMissingCarrier('tag_model',[outer,tag],async()=>({state:'not_visible'})),undefined);
 });
 
 test('L-FUNC-01–09 quality vectors and L-FUNC-16 comparison use the published denominator', {skip:!process.env.AUDIT_PACKAGE_DIR}, async t => {
