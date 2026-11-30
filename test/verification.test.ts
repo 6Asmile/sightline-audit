@@ -53,6 +53,18 @@ test('component matching does not equate unreadable, confirmed absent and mismat
   assert.equal(evaluate([{ component_id: 'A', model: 'X2' }], ['B']), 'reject');
 });
 
+test('component mismatch with an unreadable row does not claim a missing component', () => {
+  const task: Task = {audit_unit_id:'sample',sample_id:'sample',rule_id:'R015',rule_version:'1',review_date:'2026-11-30',
+    materials:[{material_id:'proof',page_index:1,role:'certificate_pages',media_type:'image/png',relative_path:'proof.png'}],
+    metadata:{declared_components:[{component_id:'A',model:'X-1'},{component_id:'B',model:'X-2'}]}};
+  const verdict = verifyReadings({kind:'component_pairs'},{tables:[{
+    material_id:'proof',page_index:1,complete:true,pairs:[{component_id:'A',model:'Y-1'}],unreadable:[''],
+  }]},task,'组件编号及型号对应。');
+  assert.equal(verdict?.label,'reject');
+  assert.match(verdict!.reason,/Y-1.*X-1.*有一行组件编号看不清/);
+  assert.doesNotMatch(verdict!.reason,/缺少组件/);
+});
+
 test('source adaptation handles a bare array and explicit provider box units without guessing', () => {
   const verification = { kind: 'weight_tolerance', percent: '1' } as const;
   const observation = restoreSources([

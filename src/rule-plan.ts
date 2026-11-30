@@ -202,8 +202,13 @@ export function evaluateApplicability(task: Task, plan: RulePlan): Verdict | und
     }
     const actual = typeof value === 'string' ? value.normalize('NFKC').trim() : value;
     if (condition.operator === 'equals' ? actual !== condition.expected : Number(actual) <= Number(condition.expected)) {
-      return {label:'pass', applicability:'not_applicable', reason_code:'rule_not_applicable',
-        reason:'本条要求'+(fieldNames[condition.field] ?? '该项商品信息')+(condition.operator==='equals'?'为「':'大于「')+condition.expected+'」，当前填写的是「'+actual+'」，因此本条无需审核。', evidence:[]};
+      const field = fieldNames[condition.field] ?? '该项商品信息';
+      const format = (input: unknown) => typeof input==='boolean' ? input ? '是' : '否' : String(input);
+      const reason = condition.field==='scenario.has_outer_package' && condition.expected===true
+        ? '本条适用于有外包装的商品。当前申报为没有外包装，因此本条无需审核。'
+        : '本条要求'+field+(condition.operator==='equals'?'为「':'大于「')+format(condition.expected)+
+          '」，当前填写的是「'+format(actual)+'」，因此本条无需审核。';
+      return {label:'pass', applicability:'not_applicable', reason_code:'rule_not_applicable',reason,evidence:[]};
     }
   }
   if (unknown.length) return {label:'ambiguous', applicability:'unknown', reason_code:'applicability_unknown',

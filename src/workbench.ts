@@ -22,7 +22,7 @@ import { CompetitionWorkflow } from './workflow.ts';
 import { Releases } from './releases.ts';
 import { Benchmarks } from './benchmarks.ts';
 import { reviewChecks } from './review-checks.ts';
-import { chatMaterials, fieldNames, materialRoles, type Selection } from './chat-materials.ts';
+import { catalogRequirement, chatMaterials, fieldNames, materialRoles, pdfPageCount, validateMaterialDeclarations, type Selection } from './chat-materials.ts';
 import type { SupplierCase } from './chat-store.ts';
 import { receiveFiles, renderChatPage } from './chat-intake.ts';
 import { atomicWrite, jsonl, readContained, sha256, type Material, type Task } from './protocol.ts';
@@ -118,7 +118,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
 
   async function resolveTask(id: string, owner: string) {
     const saved = await store.chatTask(id, owner);
-    const task = saved?.task ?? tasks.get(id)?.[0] ?? await catalogTask(id,owner);
+    const task = saved?.task ?? (await store.productMaterials(owner,id))?.task ?? tasks.get(id)?.[0] ?? await catalogTask(id,owner);
     if (!task) throw new AuditError('task_missing', '找不到这份审核材料。');
     return { task, artifact: saved?.artifact };
   }
@@ -242,7 +242,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (row.state !== 'review' || !row.receipt) throw new AuditError('revision_conflict', '请先登记待复核的回件。');
       const product = row.brief.product ?? row.brief.unit;
       const head = await store.productMaterials(owner,product);
-      const task = head?.snapshot.task ?? (await resolveTask(product,owner)).task;
+      const task = head?.task ?? (await resolveTask(product,owner)).task;
       const matches = (m: Material) => m.material_id === row.brief.material && m.page_index === row.brief.page;
       const original = task.materials.find(matches);
       if (!original) throw new AuditError('task_missing', '这页材料已经被替换，请从最新审单记录发起补拍。');
@@ -254,7 +254,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (context && !materials.some(m => m.material_id === original.material_id)) {
         const updated = { ...context }; delete updated[original.material_id]; metadata.material_context = updated;
       }
-      return runPrivate(runtime, owner, { ...task, metadata, materials }, row.brief.artifact, signal, { id: row.id, revision: row.revision, product, base:head?.run_id ?? null });
+      if (Array.isArray(metadata.opening_cut_lines)) metadata.opening_cut_lines = metadata.opening_cut_lines.filter(line=>
+        line?.material_id!==original.material_id || line.page_index!==undefined && line.page_index!==original.page_index);
+      return runPrivate(runtime, owner, { ...task, rule_id:row.brief.rule, rule_version:row.brief.version, metadata, materials }, row.brief.artifact, signal, { id: row.id, revision: row.revision, product, base:head?.revision ?? null });
     },
     async verifiedReceipt(owner: string, id: string, row: SupplierCase) {
       const run = await store.get(id, owner);
@@ -289,26 +291,20 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const id = String(args.unit);
       const saved = await store.chatTask(id,owner);
       const product = saved?.product ?? saved?.receipt?.product ?? id;
-      const head = !saved ? await store.productMaterials(owner,product) : undefined;
-      const sourceId = head?.snapshot.task.audit_unit_id ?? id;
-      const {task: unit} = await resolveTask(sourceId, owner);
-      return {...supplierBrief(unit, await this.rule(sourceId, owner), args),product};
+      const {task: unit} = await resolveTask(id,owner);
+      return {...supplierBrief(unit, await this.rule(id,owner), args),product};
     },
     async audit(runtime: Config, actor: string, id: string, signal?: AbortSignal) {
       const saved = await store.chatTask(id, actor);
-      if (saved) {
-        const product = saved.product ?? saved.receipt?.product ?? id;
-        const head = await store.productMaterials(actor,product);
-        return runPrivate(runtime,actor,head?.snapshot.task ?? saved.task,head?.snapshot.artifact ?? saved.artifact,signal,undefined,product);
-      }
-      const head = await store.productMaterials(actor,id);
-      if (head) return runPrivate(runtime,actor,head.snapshot.task,head.snapshot.artifact,signal,undefined,id);
+      const product = saved?.product ?? saved?.receipt?.product ?? id;
+      const head = await store.productMaterials(actor,product);
+      const current = head?.task ?? (saved && product!==id ? await catalogTask(product,actor) ?? tasks.get(product)?.[0] : undefined)
+        ?? saved?.task ?? await catalogTask(id,actor);
       const unit = tasks.get(id);
       const snapshot = await activeArtifacts();
-      const imported = await catalogTask(id,actor);
-      if (imported && snapshot) {
-        const artifact = snapshot.resolve(imported.rule_id, imported.rule_version).entry.artifact_version;
-        return runPrivate(runtime,actor,imported,artifact,signal);
+      if (current && snapshot) {
+        const artifact = snapshot.resolve(current.rule_id,current.rule_version).entry.artifact_version;
+        return runPrivate(runtime,actor,current,artifact,signal,undefined,product);
       }
       if (!unit || !inputRoot || !snapshot) throw new AuditError('task_missing', '找不到商品或对应的规则。');
       const runId = randomUUID();
@@ -402,6 +398,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/pagination.js', ['pagination.js', 'text/javascript; charset=utf-8']],
     ['/audit-list.js', ['audit-list.js', 'text/javascript; charset=utf-8']],
+    ['/material-input.js', ['material-input.js', 'text/javascript; charset=utf-8']],
     ['/app.css', ['app.css', 'text/css; charset=utf-8']],
     ['/admin.css', ['admin.css', 'text/css; charset=utf-8']],
     ['/workbench.css', ['workbench.css', 'text/css; charset=utf-8']],
@@ -561,7 +558,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (!product) return json(response,404,{code:'task_missing',message:'找不到商品。'});
           if (request.method === 'POST' && catalogRoute[2]) {
             const {files,skipped} = await receiveFiles(request,address.searchParams.get('name'),true);
-            return json(response,201,{files:await chat.uploadProductFiles(dataKey,id,files),skipped});
+            const counts = await Promise.all(files.map(file=>file.type==='application/pdf' ? pdfPageCount(file.bytes).catch(()=>null) : undefined));
+            const stored = await chat.uploadProductFiles(dataKey,id,files);
+            return json(response,201,{files:stored.map((file,index)=>({...file,pages:counts[index]})),skipped});
           }
           if (request.method === 'PATCH' && !catalogRoute[2]) {
             const {rule,version,metadata,materials,review_date} = await requestBody(request);
@@ -576,6 +575,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             snapshot.resolve(rule,version);
             const sources = await chatMaterials(materials,idOfFile => chat.productFile(dataKey,id,idOfFile));
             const details = Object.fromEntries(Object.entries(metadata).filter(([key]) => !['sku','product_name'].includes(key)));
+            validateMaterialDeclarations(details,sources);
             const task: Task = {audit_unit_id:'product-'+id,sample_id:product.task?.sample_id ?? randomUUID(),rule_id:rule,
               rule_version:version,review_date,materials:sources,metadata:{...details,sku:product.source.sku,product_name:product.source.product_name}};
             if (!await store.saveProduct(dataKey,id,task)) throw new AuditError('task_missing','找不到商品。');
@@ -617,11 +617,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           for (const id of new Set<string>(units)) {
             const original = tasks.get(id);
             const head = await store.productMaterials(dataKey,id);
-            const task = head ? {...head.snapshot.task,audit_unit_id:id} : original?.[0] ?? await catalogTask(id,dataKey);
+            const task = head ? {...head.task,audit_unit_id:id} : original?.[0] ?? await catalogTask(id,dataKey);
             if (!task) throw new AuditError('task_missing','有商品的材料尚未准备好。');
-            const governing = head ? await activeArtifacts(head.snapshot.artifact) : snapshot;
-            if (!governing) throw new AuditError('rule_not_built','找不到这件商品使用的规则。');
-            const {entry} = governing.resolve(task.rule_id,task.rule_version);
+            const {entry} = snapshot.resolve(task.rule_id,task.rule_version);
             items.push({task,visual:original?.[1] ?? true,artifact:entry.artifact_version,run_id:randomUUID()});
           }
           const id = randomUUID();
@@ -1018,10 +1016,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           }
           const { entry, policy, plan, dependencies } = snapshot.resolve(id, version);
           const prepared = policy.rule.required_metadata?.length ? policy.rule.required_metadata : plan?.metadata_fields ?? [];
-          const requirements = prepared.map(key=>({key,label:fieldNames[key] ?? key.split('.').at(-1)!.replaceAll('_',' '),
-            type: /_mm$|_cm$|_ml$|_count$|_grams$|_g$|_quantity$/.test(key) ? 'number' :
-              /_date$/.test(key) ? 'date' : ['declared_component_models','required_faces'].includes(key) ? 'list' :
-              /(?:^|\.)(?:uses_|has_|is_|can_|independent_sale)/.test(key) ? 'boolean' : 'text'}));
+          const requirements = prepared.map(catalogRequirement);
           if (!operator) return json(response,200,{title:policy.rule.title,body:policy.rule.rule_text,artifactVersion:entry.artifact_version,requirements});
           const measured = (await benchmarks.recentLedger()).find(row => row.artifact_sha256 === entry.sha256);
           return json(response, 200, { title: policy.rule.title, body: policy.rule.rule_text, sha256: entry.sha256, artifactVersion: entry.artifact_version,
@@ -1041,9 +1036,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const unitId = address.searchParams.get('unit') ?? '';
           const saved = await store.chatTask(unitId, dataKey);
           const head = !operator && !saved && await store.productMaterials(dataKey,unitId);
-          const task = saved?.task ?? (head ? head.snapshot.task : undefined) ?? tasks.get(unitId)?.[0] ?? await catalogTask(unitId,dataKey);
+          const task = saved?.task ?? (head ? head.task : undefined) ?? tasks.get(unitId)?.[0] ?? await catalogTask(unitId,dataKey);
           if (!task) return json(response, 404, { code: 'task_missing', message: '找不到该商品。' });
-          const snapshot = await activeArtifacts(saved?.artifact ?? (head ? head.snapshot.artifact : undefined));
+          const snapshot = await activeArtifacts(saved?.artifact);
           if (!snapshot) throw new AuditError('rule_not_built', '请先构建规则版本。');
           const { entry, policy } = snapshot.resolve(task.rule_id, task.rule_version);
           const materials = await describeSources(task.materials,dataKey);
@@ -1112,7 +1107,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           let material = task?.materials.find(matches);
           if (!material && !operator) {
             const head = await store.productMaterials(owner,unitId);
-            material = head?.snapshot.task.materials.find(matches);
+            material = head?.task.materials.find(matches);
           }
           if (!material && productKey(unitId)) {
             const previous = await store.previousProductTask(operator ? undefined : owner, unitId, materialId, page ?? undefined);
@@ -1333,7 +1328,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const unitIdRequested = String(payload.audit_unit_id);
           const imported = await catalogTask(unitIdRequested,dataKey);
           const head = !operator && await store.productMaterials(dataKey,unitIdRequested);
-          const unit = head ? [{...head.snapshot.task,audit_unit_id:unitIdRequested},true] as [Task,boolean]
+          const unit = head ? [{...head.task,audit_unit_id:unitIdRequested},true] as [Task,boolean]
             : tasks.get(unitIdRequested) ?? (imported ? [imported,true] as [Task,boolean] : undefined);
           const id = typeof payload.run_id === 'string' && uuid.test(payload.run_id) ? payload.run_id : undefined;
           if (!unit || (!imported && !inputRoot) || !id) throw new AuditError('bad_request', '请选择待审商品后重新开始。');
@@ -1341,8 +1336,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (!operator && payload.confirmed === true && (approval?.decision !== 'allowed' || approval.unit !== unit[0].audit_unit_id)) {
             throw new AuditError('revision_conflict', '请先允许这项审单操作。');
           }
-          const snapshot = await activeArtifacts(head ? head.snapshot.artifact : undefined) ?? artifacts;
-          const artifact = head ? head.snapshot.artifact : imported && snapshot.resolve(imported.rule_id,imported.rule_version).entry.artifact_version;
+          const snapshot = await activeArtifacts() ?? artifacts;
+          const artifact = (head || imported) ? snapshot.resolve(unit[0].rule_id,unit[0].rule_version).entry.artifact_version : undefined;
           if (!(await store.start(id, unit[0], dataKey, artifact, undefined, operator && payload.test_run === true, auditDeadline(runtime) + 60_000))) {
             const run = await store.get(id, operator ? undefined : dataKey);
             if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });

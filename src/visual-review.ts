@@ -77,7 +77,7 @@ function cite(material: Material, fact: string, bbox?: number[], rule_quote?: st
 
 export function occludedModelVerdict(sop: B001Sop, observed: ReturnType<typeof observePackaging>): Verdict {
   return { label: 'ambiguous', applicability: 'applicable', reason_code: 'package_model_occluded',
-    reason: '包装型号值被遮挡，无法与申报型号比对，未确认独立违规。',
+    reason: '包装上的型号被挡住了。请补拍型号所在的位置，并拍下整张标签。',
     evidence: [cite(observed.material, '包装或附签上的型号栏可见，字段值被遮挡，不能从本图读取。', observed.modelBox, sop.source_quotes[6])] };
 }
 
@@ -88,7 +88,7 @@ export function reviewB001(sop: B001Sop, packageEdge: unknown, observed: ReturnT
     && packageEdge >= sop.carrier.min_outer_mm && carrier === 'attached_tag' && outerLabel === 'absent') {
     const fact = '型号标签位于箱体轮廓外，通过可见的连接件固定，清晰的箱体范围未见型号标签。';
     return { label: 'reject', applicability: verdict.applicability, reason_code: 'wrong_label_carrier',
-      reason: '申报最长边达到本版本阈值，已展示的标签为固定附签，外包装未见所需标签。',
+      reason: '申报的包装最长边为 '+packageEdge+' 毫米。本规则要求达到 '+sop.carrier.min_outer_mm+' 毫米时将型号标签放在外包装上，当前只看到附签上的型号。',
       evidence: [cite(material, fact, carrierBox, sop.source_quotes[2])] };
   }
   if ((verdict.label === 'reject' || verdict.label === 'pass') && model === 'occluded' && confirmedOtherViolation === false) {

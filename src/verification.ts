@@ -1,5 +1,6 @@
 import { bboxOk, type Evidence, type Task, type Verdict } from './protocol.ts';
 import { nativeBox } from './annotation-box.ts';
+import { fieldNames as materialNames } from './chat-materials.ts';
 
 export type Verification =
   | { kind: 'primary_model' }
@@ -235,11 +236,13 @@ function verifyPairs(value: object, task: Task, rule: string): Verdict | undefin
       evidence.push({material_id:table.material_id,page_index:table.page_index,fact,rule_quote:rule,...(bbox && {bbox})});
     }
   }
-  const absent = [...expected.keys()].filter((id) => !seen.has(id) && !modelUnknown.has(id));
-  if (mismatches.length || (complete && !modelUnknown.has('') && absent.length)) {
+  const confirmedAbsent = complete && !modelUnknown.has('')
+    ? [...expected.keys()].filter(id=>!seen.has(id) && !modelUnknown.has(id)) : [];
+  if (mismatches.length || confirmedAbsent.length) {
     return { label: 'reject', applicability: 'applicable', reason_code: 'component_pair_mismatch',
-      reason: mismatches.slice(0,3).join('') + (complete && absent.length ? '证明文件缺少组件「'+absent.slice(0,3).join('、')+'」。' : '') +
-        '请核对申报或换传对应的证明页。', evidence };
+      reason: mismatches.slice(0,3).join('') + (confirmedAbsent.length ? '证明文件缺少组件「'+confirmedAbsent.slice(0,3).join('、')+'」。' : '') +
+        '请核对申报或换传对应的证明页。' +
+        (modelUnknown.has('') ? '另有一行组件编号看不清，请补拍这一行，同时拍到编号和完整型号。' : ''), evidence };
   }
   if (!complete || modelUnknown.size) return { label: 'ambiguous', applicability: 'applicable',
     reason_code: 'component_pair_unreadable', reason: (modelUnknown.has('') || !modelUnknown.size ? '有组件的编号或型号未能确认。' :
@@ -360,7 +363,11 @@ export function verifyReadings(type: Verification, value: object, task: Task, ru
       return (actual ? '材料写的是「'+actual+'」。' : '材料上未找到该提示语。') + '本条要求「'+expected+'」。';
     }).join('')+'请按要求修改后补交照片。', wrong.map(([key]) => key));
     const unknown = required.filter(([key]) => parsed.get(key)!.state === 'unreadable');
-    if (unknown.length) return conclude('ambiguous', 'required_phrase_unreadable', '指定语言的提示语无法读取。', unknown.map(([key]) => key));
+    if (unknown.length) return conclude('ambiguous', 'required_phrase_unreadable', unknown.map(([key])=>{
+      const source=parsed.get(key)!.evidence;
+      const role=task.materials.find(item=>item.material_id===source.material_id && item.page_index===source.page_index)?.role;
+      return (materialNames[role ?? ''] ?? '材料')+'第 '+source.page_index+' 页的'+(key==='chinese_phrase'?'中文':'英文')+'提示语看不清。';
+    }).join('')+'请补拍整行文字，避开反光。', unknown.map(([key]) => key));
     return conclude('pass', 'required_phrase_exact', '指定语言的提示语逐字匹配。', required.map(([key]) => key));
   }
 

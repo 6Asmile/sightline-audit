@@ -1,3 +1,4 @@
+import { materialPageInput } from './material-input.js';
 import { updateMetricValue } from './motion.js';
 import { api, element, errorView, readableRuleReferences, refreshSession, ruleVersionLabel, stateView } from './states.js';
 
@@ -71,6 +72,40 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     }
   }
 
+  function translationField(note, expected, active = () => true) {
+    const english = element('textarea');
+    english.maxLength = 1200;
+    english.rows = 2;
+    const label = field('英文说明（可编辑）',english);
+    let translatedSource;
+    let generation = 0;
+    const reset = () => {
+      generation++;
+      english.value = '';
+      translatedSource = undefined;
+    };
+    async function ensure(source) {
+      if (english.value.trim() && translatedSource===source) return english.value.trim();
+      const requested = ++generation;
+      const result = await api(root+'/translate',{note:source});
+      if (expected!==visit || requested!==generation || result.note_source!==note.value.trim() || !active())
+        throw new Error('中文说明已更新，请重新生成英文。');
+      english.value = result.note_en;
+      translatedSource = source;
+      return english.value.trim();
+    }
+    const translate = button('翻译成英文',async()=>{
+      if (!note.value.trim()) {note.focus();return;}
+      translate.disabled = true;
+      try {await ensure(note.value.trim());}
+      catch (error) {if (expected===visit) errorView(alert,error,{compact:true});}
+      finally {translate.disabled = false;}
+    },'button small');
+    note.addEventListener('input',reset);
+    english.addEventListener('input',()=>{generation++;translatedSource=note.value.trim();});
+    return {label,translate,ensure,reset};
+  }
+
   function draft(tasks, params, expected) {
     const form = element('form', '', 'supplier-form');
     const unit = element('select'),
@@ -111,6 +146,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       if (previousUnit !== undefined && previousUnit !== unit.value) {
         note.value = unit.value === params.get('unit') ? params.get('note') || '' : '';
         issue.value = unit.value === params.get('unit') ? params.get('issue') || '' : '';
+        translation.reset();
       }
       previousUnit = unit.value;
       const seq = ++request;
@@ -171,18 +207,15 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     issue.value = params.get('issue') || '';
     note.value = params.get('note') || '';
     note.placeholder = '例如：请拍清 B 组件型号的最后一位和包装上的商品编号';
-    const english = element('textarea');
-    english.maxLength = 1200;
-    english.rows = 2;
-    const translation = button('翻译成英文', async ()=>{
-      if (!note.value.trim()) {note.focus();return;}
-      translation.disabled = true;
-      try {
-        const result = await api(root+'/translate',{note:note.value.trim()});
-        if (expected===visit) english.value = result.note_en;
-      } catch (error) { if (expected===visit) errorView(alert,error,{compact:true}); }
-      finally { translation.disabled = false; }
-    },'button small');
+    const language=element('select');
+    language.append(new Option('中英双语','bilingual'),new Option('仅中文','zh'));
+    const translation=translationField(note,expected,()=>language.value==='bilingual');
+    const syncLanguage=()=>{
+      translation.label.hidden=translation.translate.hidden=language.value==='zh';
+      submit.textContent=language.value==='zh'?'生成中文补拍话术':'生成中英补拍话术';
+    };
+    language.addEventListener('change',()=>{translation.reset();syncLanguage();});
+    syncLanguage();
     find.oninput = filter;
     unit.onchange = load;
     material.onchange = paintSource;
@@ -196,7 +229,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       preview,
       field('补拍原因', issue),
       field('给供应商的补充说明', note),
-      field('英文说明（可编辑）',english),translation,
+      field('供应商语言',language),translation.label,translation.translate,
       submit,
     );
     form.onsubmit = (e) => {
@@ -210,20 +243,22 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         page: m.page_index,
         issue: issue.value,
         note: note.value.trim(),
-        note_en:english.value.trim(),
+        language:language.value,
       };
       if (!args.note) {
         note.focus();
         return;
       }
-      const key = JSON.stringify(args);
-      if (key !== previousInput) {
-        retryKey = crypto.randomUUID();
-        previousInput = key;
-      }
-      void act(
-        form,
-        async () => {
+      void act(form,async()=>{
+          if (args.language==='bilingual') {
+            args.note_en=await translation.ensure(args.note);
+            args.note_source=args.note;
+          }
+          const key=JSON.stringify(args);
+          if (key!==previousInput) {
+            retryKey=crypto.randomUUID();
+            previousInput=key;
+          }
           const row = await api(root, { ...args, request_id: retryKey });
           previousInput = undefined;
           return row;
@@ -238,7 +273,8 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
   async function display(row, expected) {
     const b = row.brief;
     const problem = issues[b.issue] || b.issue;
-    const instructions = readableRuleReferences(b.letter) + (row.state === 'to_send' && row.review_note ? '\n\n请补充 / Please also check: ' + row.review_note : '');
+    const instructions = readableRuleReferences(b.letter) + (row.review_note && ['to_send','waiting'].includes(row.state) ?
+      '\n\n请补充：'+row.review_note+(row.review_note_en ? '\nPlease also provide: '+row.review_note_en : '') : '');
     const summary = element('div', '', 'case-heading');
     summary.append(
       statusBadge(row.state),
@@ -247,7 +283,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     );
     const letter = element('details', '', 'supplier-rule');
     letter.open = row.state === 'to_send' || row.state === 'waiting';
-    letter.append(element('summary', '中英补拍话术'), element('pre', instructions));
+    letter.append(element('summary',b.language==='zh'?'中文补拍话术':'中英补拍话术'), element('pre', instructions));
     const original = element('details', '', 'supplier-rule');
     original.append(
       element('summary', '查看原页与适用规则'),
@@ -377,7 +413,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       const auto = element('input');
       auto.type='checkbox';
       auto.checked=true;
-      form.append(field('选择供应商新图', input),field('收到图片或 PDF 后自动核验',auto),submit);
+      form.append(field('选择供应商新图', input),field('收到照片后自动复核',auto),submit);
       form.onsubmit = (e) => {
         e.preventDefault();
         const file = input.files[0];
@@ -401,12 +437,15 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       const revision = '?revision=' + encodeURIComponent(row.revision);
       const recheckable = imageTypes.has(row.receipt.media_type) || row.receipt.media_type === 'application/pdf';
       if (recheckable) {
-        const check = button('用新图重新审单', async event => {
+        const selected = row.receipt.media_type==='application/pdf' ? materialPageInput(row.receipt,true) : undefined;
+        if (selected) content.append(selected.label);
+        const check = button(selected ? '开始复核' : '用新图重新审单', async event => {
           const control = event.currentTarget;
           control.disabled = true;
           alert.replaceChildren(element('p','正在按原规则核验新图。','muted'));
           try {
-            await api(path + '/recheck' + revision + '&background=1', {});
+            const page = selected?.pages()[0];
+            await api(path+'/recheck'+revision+'&background=1',page===undefined ? {} : {page});
             if (expected !== visit) return;
             await enter();
           } catch (error) { errorView(alert,error,{compact:true}); }
@@ -420,12 +459,25 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       const accept = element('button', '确认已收到所需材料，结束补拍', 'button primary'),
         retry = element('button', '仍不清楚，退回重拍', 'button');
       accept.disabled = recheckable && !form.dataset.run;
-      form.append(field('核验意见', note), accept, retry);
+      form.append(field('核验意见', note));
+      const translation = b.language==='bilingual' ? translationField(note,expected) : undefined;
+      if (translation) {
+        const english = element('details','','supplier-rule');
+        english.append(element('summary','重拍英文说明'),translation.label,translation.translate);
+        form.append(english);
+      }
+      form.append(accept,retry);
       form.onsubmit = (e) => {
         e.preventDefault();
         const approved = e.submitter === accept;
         const args = { accept: approved, note: note.value, ...(approved && form.dataset.run && { run_id: form.dataset.run }) };
-        void act(form, () => api(root + '/' + row.id + '/review?revision=' + row.revision, args), expected);
+        void act(form,async()=>{
+          if (!approved && translation) {
+            args.note_source=args.note.trim();
+            args.note_en=await translation.ensure(args.note_source);
+          }
+          return api(root+'/'+row.id+'/review?revision='+row.revision,args);
+        },expected);
       };
     }
     content.append(form);

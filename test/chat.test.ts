@@ -5,15 +5,16 @@ import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Pool } from 'pg';
 import { build, loadArtifacts } from '../src/artifacts.ts';
-import { packagePath } from '../src/protocol.ts';
+import { jsonl, packagePath, type Task } from '../src/protocol.ts';
 import { config } from '../src/config.ts';
 import { ChatStore } from '../src/chat-store.ts';
 import { PgRuns } from '../src/store.ts';
+import { workerHost } from '../src/worker-owner.ts';
 import { startWorkbench } from '../src/workbench.ts';
 import { authPayload, testCaptcha } from './auth-fixture.ts';
 
@@ -31,6 +32,7 @@ test('employee conversations preserve history, branches, private uploads, and en
   let supplierId = '';
   let receiptEvidenceId: string | undefined;
   let requested: { name: string; arguments: Record<string, unknown> } | undefined;
+  let longRead: string | undefined;
   const fixture = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -53,7 +55,13 @@ test('employee conversations preserve history, branches, private uploads, and en
       ? receiptEvidenceId : /"material_id":"([^"]+)"/.exec(visualText)?.[1]);
     const verdict = sourceId ? JSON.stringify({label:'pass',applicability:'applicable',reason_code:'verified',reason:'测试网关确认包装主视图。',
       evidence:[{material_id:sourceId,page_index:1,fact:'测试图可定位'}]}) : undefined;
-    const delta = needsTool && !foundTool
+    const longContent = JSON.stringify(last?.content);
+    const readOffset = longRead && (longContent.includes('连续读取夹具') ? 0 : foundTool && longContent.includes('next_offset') && longContent.includes('6000') ? 6000 : undefined);
+    const translating = payload.messages.some((message:{role:string;content:unknown}) =>
+      message.role==='system' && String(message.content).includes('将补拍要求准确翻成英文'));
+    const delta = translating ? {content:'Please include the product declaration fields.'}
+      : readOffset!==undefined && longRead ? {tool_calls:[{index:0,id:'read_'+readOffset,type:'function',
+      function:{name:'read_chat_attachment',arguments:JSON.stringify({id:longRead,offset:readOffset})}}]} : needsTool && !foundTool
       ? { tool_calls: [{ index: 0, id: 'tool_fixture', type: 'function', function: {
         name: scripted ? scripted.name : openCase ? 'open_supplier_case' : readCase ? 'read_supplier_case' : local ? 'find_audit_units' : 'read_chat_attachment',
         arguments: JSON.stringify(scripted ? scripted.arguments : openCase ? supplierArgs : readCase ? {id:supplierId} : local ? { query: '' } : { id: fileId }),
@@ -295,7 +303,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.deepEqual((await value(approvalList)).map((row: { id: string }) => row.id), [skipped.id]);
     assert.deepEqual(await (await call(approvalList, undefined, { cookie: other })).json(), []);
     assert.equal((await call('/api/runs', { run_id: decision.id, audit_unit_id: decision.unit, confirmed: true })).status, 409);
-    supplierArgs = {unit:unit.audit_unit_id,artifact_version:taskDetails.version,material:source.material_id,page:source.page_index,issue:'blurred',note:'外箱标签型号末位'};
+    supplierArgs = {unit:unit.audit_unit_id,artifact_version:taskDetails.version,material:source.material_id,page:source.page_index,issue:'blurred',note:'外箱标签型号末位',note_en:'The last character of the model number on the carton label.'};
     await send('开补证夹具','llm');
     const opening = await wait(route,r=>r.approvals.length===1);
     assert.equal(opening.approvals[0].tool,'open_supplier_case');
@@ -308,7 +316,8 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(record.id,supplierId);
     assert.equal(record.state,'to_send');
     assert.equal(record.brief.version,unit.rule_version);
-    assert.match(record.brief.letter,/Please send/);
+    assert.match(record.brief.letter,/What we need: The last character/);
+    assert.equal((await call(inbox,{...supplierArgs,language:'bilingual',note_source:'旧中文',request_id:randomUUID()})).status,400);
     assert.equal((await (await call(inbox,undefined,{cookie:other})).json()).length,0);
     assert.equal((await call('/api/admin/chat/supplier',undefined,{cookie:admin})).status,403);
     const draft = {...supplierArgs,request_id:randomUUID()};
@@ -329,7 +338,11 @@ test('employee conversations preserve history, branches, private uploads, and en
     record=await races.find(r=>r.ok)!.json();
     assert.equal((await call('/api/chat/files/'+record.receipt.id,undefined,{cookie:other})).status,404);
     assert.equal((await call(ticket+'/review?revision=3',{accept:true,note:'检查'}, {cookie:other})).status,404);
-    assert.equal((await value(ticket+'/review?revision=3',{accept:false,note:'缺少同框标识'})).state,'to_send');
+    const replacementDraft={accept:false,note:'缺少同框标识',note_en:'The product identifier is missing from the frame.'};
+    assert.equal((await call(ticket+'/review?revision=3',{...replacementDraft,note_source:'旧说明'})).status,400);
+    const redraft = await value(ticket+'/review?revision=3',{...replacementDraft,note_source:replacementDraft.note});
+    assert.equal(redraft.state,'to_send');
+    assert.equal(redraft.review_note_en,replacementDraft.note_en);
     assert.equal((await uploadReceipt(4)).status,200);
     assert.equal((await value(ticket+'/review?revision=5',{accept:true,note:'已核对同框型号'})).state,'closed');
     await send('回查补证夹具','llm');
@@ -370,6 +383,9 @@ test('employee conversations preserve history, branches, private uploads, and en
     await invoke('register_supplier_receipt',{case_id:privateTicket,file:imageFile.id},[imageFile.id]);
     const registered = await value(inbox+'/'+privateTicket);
     assert.equal(registered.state,'review');
+    const privateDraft={...supplierArgs,unit:original.id,material:label.id,page:1,note:'同一页补充完整型号',
+      language:'bilingual',note_source:'同一页补充完整型号',note_en:'Please show the full model on this page.',request_id:randomUUID()};
+    assert.equal((await call(inbox,privateDraft)).status,409);
     const checked = resultOf(await invoke('recheck_supplier_receipt',{case_id:privateTicket}));
     assert.notEqual(checked.id,original.id);
     assert.equal((await call('/api/material?'+new URLSearchParams({unit:checked.id,id:registered.receipt.id,page:'1'}))).status,200);
@@ -378,6 +394,10 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal((await value(inbox+'/'+privateTicket)).state,'review');
     await invoke('review_supplier_receipt',{case_id:privateTicket,accept:false,note:'请补充商品申报字段'});
     assert.equal((await value(inbox+'/'+privateTicket)).state,'to_send');
+    const amendedDraft=await value(inbox,privateDraft);
+    assert.equal(amendedDraft.id,privateTicket);
+    assert.match(amendedDraft.brief.letter,/同一页补充完整型号/);
+    assert.match(amendedDraft.brief.letter,/Please show the full model on this page/);
     await invoke('read_audit_records',{run_id:original.run_id});
     const photoRule = loadArtifacts(artifacts).resolve('R001','3.0').entry;
     const photoPolicy = {version:photoRule.artifact_version};
@@ -419,6 +439,14 @@ test('employee conversations preserve history, branches, private uploads, and en
     const b = await uploadNew(secondCase.id);
     const reviewPath = (id:string) => inbox+'/'+id+'/review?revision=2';
     receiptEvidenceId = b.receipt.id;
+    await db.query(`UPDATE ${schema}.o2_supplier_cases SET recheck_host=$1,recheck_pid=$2,recheck_until=now()+interval '1 minute' WHERE id=$3`,
+      [workerHost,stoppedPid,b.id]);
+    const recovering=new ChatStore();
+    try { await recovering.recoverLocal(); } finally { await recovering.close(); }
+    const interrupted = await value(inbox+'/'+b.id);
+    assert.equal(interrupted.rechecking,false);
+    assert.match(interrupted.recheck_error,/复核已中断/);
+    assert.equal(interrupted.receipt.id,b.receipt.id);
     const stale = await value(inbox+'/'+b.id+'/recheck?revision=2',{});
     receiptEvidenceId = a.receipt.id;
     const left = await value(inbox+'/'+a.id+'/recheck?revision=2',{});
@@ -438,6 +466,74 @@ test('employee conversations preserve history, branches, private uploads, and en
     const catalog = await value('/api/catalog');
     assert.equal(catalog.find((row:{id:string})=>row.id===multiProduct.id).task.last_run_id,right.run_id);
     receiptEvidenceId = undefined;
+
+    const adminValue = async (path:string,data?:unknown,method?:string) => {
+      const response = await call('/api/admin'+path.slice('/api'.length),data,{cookie:admin},method);
+      assert.ok(response.ok,`${path}: ${await response.clone().text()}`);
+      return response.json();
+    };
+    const ruleBefore = loadArtifacts(artifacts).resolve(photoRule.rule_id,photoRule.rule_version).policy.rule;
+    const storedUnit = (await readFile(input,'utf8')).split(/\r?\n/).filter(Boolean)
+      .map(line=>JSON.parse(line) as Task).find(row=>row.audit_unit_id===unit.audit_unit_id)!;
+    const sourceMaterial = storedUnit.materials[0];
+    const validation = {...storedUnit,rule_id:photoRule.rule_id,rule_version:photoRule.rule_version,metadata:{scenario:{has_outer_package:true}},
+      materials:[{...sourceMaterial,role:'package_photos'}]};
+    await adminValue('/api/releases/validation-set',{inputs:jsonl([validation]),assets:[{path:sourceMaterial.relative_path,
+      data:(await readFile(join(dirname(input),sourceMaterial.relative_path))).toString('base64')}]});
+    const draftRule = await adminValue('/api/drafts',{rule_code:photoRule.rule_id,title:ruleBefore.title+'（复核版）',
+      body:ruleBefore.rule_text+'\n请确认包装主面全部边界都在同一张照片内。',status:'review'});
+    const revised = await adminValue('/api/releases/draft-candidate',{id:draftRule.id,revision:draftRule.revision});
+    const check = await adminValue('/api/releases/check',{id:revised.id,scope:'focused'});
+    let published;
+    for (let i=0;i<100;i++) {
+      const state = await adminValue('/api/releases');
+      if (state.job?.id===check.id && state.job.state!=='running') {published=state;break;}
+      await delay(60);
+    }
+    assert.ok(published?.candidates.find((row:{id:string})=>row.id===revised.id)?.check?.eligible,JSON.stringify(published?.job));
+    await adminValue('/api/releases/active',{id:revised.id},'PATCH');
+    assert.notEqual((await value('/api/task?unit='+productId)).version,photoPolicy.version);
+    const ordinary = await value('/api/runs',{audit_unit_id:productId,run_id:randomUUID()});
+    assert.notEqual(ordinary.prediction.artifact_version,photoPolicy.version);
+    assert.deepEqual(ordinary.materials.map((x:{material_id:string})=>x.material_id),[a.receipt.id,b.receipt.id]);
+    assert.equal((await value('/api/runs/'+right.run_id)).prediction.artifact_version,photoPolicy.version);
+    const queued = await value('/api/audit-batches',{units:[productId]});
+    const batchResult = await wait('/api/audit-batches/'+queued.id,row=>['completed','error'].includes(row.items[0]?.state));
+    assert.equal(batchResult.items[0].state,'completed');
+    assert.equal(batchResult.items[0].prediction.artifact_version,ordinary.prediction.artifact_version);
+    const dialogueAudit = resultOf(await invoke('run_product_audit',{id:productId}));
+    assert.equal((await value('/api/runs/'+dialogueAudit.run_id)).prediction.artifact_version,ordinary.prediction.artifact_version);
+    const newCatalogFile = await productFile('corrected-original.png');
+    await value('/api/catalog/'+multiProduct.id,{rule:photoRule.rule_id,version:photoRule.rule_version,review_date:'2026-11-30',
+      metadata:{scenario:{has_outer_package:true},material_context:{[newCatalogFile.id]:{is_standard_front_view:true}},
+        opening_cut_lines:[{material_id:newCatalogFile.id,page_index:1,p1:[.25,0],p2:[.25,1]}]},
+      materials:[{id:newCatalogFile.id,role:'package_photos'}]},'PATCH');
+    assert.deepEqual((await value('/api/task?unit='+productId)).materials.map((x:{material_id:string})=>x.material_id),[newCatalogFile.id]);
+    const savedDeclaration=(await value('/api/catalog')).find((row:{id:string})=>row.id===multiProduct.id).declaration;
+    assert.equal(savedDeclaration.material_context[newCatalogFile.id].is_standard_front_view,true);
+    assert.deepEqual(savedDeclaration.opening_cut_lines[0].p2,[.25,1]);
+    const updated = await value('/api/runs',{audit_unit_id:productId,run_id:randomUUID()});
+    assert.deepEqual(updated.materials.map((x:{material_id:string})=>x.material_id),[newCatalogFile.id]);
+
+    const uploadLong = await fetch(app.url+route+'/upload?name=two-parts.txt',{method:'POST',headers:{cookie},
+      body:'x'.repeat(6000)+'fixture private material'});
+    assert.equal(uploadLong.status,201);
+    longRead=(await uploadLong.json()).id;
+    await send('连续读取夹具','llm','rule',[longRead!]);
+    const readTurn = (await done()).turns.at(-1);
+    assert.equal(readTurn.steps.filter((step:{kind:string;tool?:string})=>step.kind==='tool_start' && step.tool==='read_chat_attachment').length,2);
+    assert.equal(readTurn.steps.some((step:{kind:string})=>step.kind==='approval_wait'),false);
+    await send('连续读取夹具，先问我','full','rule',[longRead!]);
+    const readApproval=await wait(route,result=>result.approvals.length===1);
+    await value(route+'/approval',{id:readApproval.approvals[0].id,allow:true});
+    const confirmedRead=(await done()).turns.at(-1);
+    assert.equal(confirmedRead.steps.filter((step:{kind:string})=>step.kind==='approval_wait').length,1);
+    assert.equal(confirmedRead.answer,'已读取夹具材料');
+    await send('连续读取夹具，但不要读取附件','full','rule',[longRead!]);
+    await done();
+    assert.match(JSON.stringify(calls.at(-1)?.messages.at(-1)),/按你的要求/);
+    assert.doesNotMatch(JSON.stringify(calls.at(-1)?.messages.at(-1)),/fixture private material/);
+    longRead=undefined;
     const executable = await fetch(app.url + route + '/upload?name=installer.exe',
       { method:'POST', headers:{cookie}, body:'format validation fixture' });
     assert.equal(executable.status,415);

@@ -6,7 +6,7 @@ export type ChatRole = 'vision' | 'rule';
 export type ModelUsage = { input: number | null; output: number | null };
 
 export function configuredKey(cfg: Pick<Config, 'model'>) {
-  if (!cfg.model.key) throw new AuditError('model_key_missing', '请先在服务配置中保存模型密钥。');
+  if (!cfg.model.key) throw new AuditError('model_key_missing', '审核服务暂时不可用，请稍后重试。');
   return cfg.model.key;
 }
 

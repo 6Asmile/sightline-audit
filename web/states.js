@@ -96,14 +96,14 @@ export function stateView(target, kind, { title = statusTitles[kind], detail = '
   target.replaceChildren(state);
 }
 
-export function errorView(target, error, { retry, trace, compact = false, missingTitle } = {}) {
+export function errorView(target, error, { retry, retryLabel = '重新加载', trace, compact = false, missingTitle } = {}) {
   const missing = error.status === 404;
   const actions = [];
   if (adminPortal && error.traceId && trace) actions.push({ label: '查看运行详情', run: () => trace(error.traceId) });
   if (document.body.dataset.role === 'operator' && ['postgres_unavailable', 'model_key_missing', 'model_not_configured', 'model_not_found', 'model_access_denied'].includes(error.code)) {
     actions.push({ label: '打开服务配置', href: '#profile?tab=settings' });
   }
-  if (!missing && retry) actions.push({ label: '重新加载', run: retry });
+  if (!missing && retry) actions.push({ label: retryLabel, run: retry });
   stateView(target, missing ? 'missing' : 'error', { title: missing ? missingTitle || '未找到记录' : '操作未完成',
     detail: error.message,
     code: error.code, compact, actions });

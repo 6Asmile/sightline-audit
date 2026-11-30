@@ -34,6 +34,7 @@ export type SupplierBrief = {
   issue: string;
   note: string;
   noteEn?: string;
+  language?: 'zh' | 'bilingual';
   letter: string;
 };
 export function supplierBrief(
@@ -56,7 +57,12 @@ export function supplierBrief(
   }
   const [issue, cn, en] = issues[args.issue as keyof typeof issues];
   const note = args.note.trim();
-  const noteEn = typeof args.note_en === 'string' ? args.note_en.trim() : '';
+  const supplied = typeof args.note_en === 'string' ? args.note_en.trim() : '';
+  const language = args.language ?? (supplied ? 'bilingual' : 'zh');
+  if (language!=='zh' && language!=='bilingual') throw new AuditError('bad_request','请选择供应商使用的语言。');
+  if (language==='bilingual' && (!supplied || args.language==='bilingual' && args.note_source!==note))
+    throw new AuditError('bad_request','请为当前中文说明生成或填写对应的英文。');
+  const noteEn = language==='bilingual' ? supplied : '';
   if (noteEn.length > 1200) throw new AuditError('bad_request','英文补拍要求最多 1200 字。');
   const names: Record<string, string> = {
     package_photos:'包装照片 / Packaging photo', certificate_pages:'证明文件 / Supporting document',
@@ -64,16 +70,15 @@ export function supplierBrief(
   };
   const product = [task.metadata.product_name, task.metadata.sku, task.metadata.declared_model]
     .filter((v): v is string => typeof v === 'string' && !!v.trim()).join(' · ');
+  const [cnMaterial,enMaterial] = (names[source.role] ?? '商品材料 / Product material').split(' / ');
   const letter = [
-    '供应商补拍要求 / Request for supporting material',
-    '',
-    ...(product ? ['商品 / Product: ' + product] : []),
-    (names[source.role] ?? '商品材料 / Product material') + ' · 第 ' + source.page_index + ' 页 / Page ' + source.page_index,
+    '供应商补拍要求',
+    ...(product ? ['商品：' + product] : []),
+    cnMaterial + ' · 第 ' + source.page_index + ' 页',
     '需要补充：' + note,
     '请提供：' + cn,
-    '',
-    ...(noteEn ? ['What we need: ' + noteEn] : []),
-    'Please provide: ' + en,
+    ...(noteEn ? ['', 'Request for supporting material', ...(product ? ['Product: '+product] : []),
+      enMaterial + ' · Page ' + source.page_index,'What we need: '+noteEn,'Please provide: '+en] : []),
   ].join('\n');
   return {
     unit: task.audit_unit_id,
@@ -87,6 +92,7 @@ export function supplierBrief(
     role: source.role,
     issue,
     note,
+    language,
     ...(noteEn && {noteEn}),
     letter,
   };

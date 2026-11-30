@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readDeclaration } from '../src/chat-intake.ts';
 import { test, type TestContext } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -17,6 +19,29 @@ import { WorkbenchAuth } from '../src/auth.ts';
 import { AuthSessions } from '../src/auth-sessions.ts';
 import { runAgent } from '../src/runtime.ts';
 import { adminPath, authPayload, testCaptcha } from './auth-fixture.ts';
+
+test('Excel attachments preserve red numbers, cumulative time, percent, padded IDs and date epochs',async()=>{
+  const workbook = (epoch:number,serial:number) => {
+    const fixture = spawnSync(process.platform==='win32'?'python':'python3',['-c',[
+      'import io, sys, zipfile',
+      'epoch, serial = sys.argv[1:]',
+      'output = io.BytesIO()',
+      'with zipfile.ZipFile(output,"w") as book:',
+      ' book.writestr("xl/workbook.xml",f\'<workbook><workbookPr date1904="{epoch}"/></workbook>\')',
+      ' book.writestr("xl/styles.xml",\'<styleSheet><numFmts><numFmt numFmtId="164" formatCode="[Red]0"/><numFmt numFmtId="165" formatCode="00000"/></numFmts><cellXfs><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="46"/><xf numFmtId="10"/><xf numFmtId="165"/></cellXfs></styleSheet>\')',
+      ' book.writestr("xl/worksheets/sheet1.xml",f\'<worksheet><sheetData><row><c r="A1" s="0"><v>{serial}</v></c><c r="B1" s="1"><v>123</v></c><c r="C1" s="2"><v>1.5</v></c><c r="D1" s="3"><v>0.125</v></c><c r="E1" s="4"><v>17</v></c></row></sheetData></worksheet>\')',
+      'sys.stdout.buffer.write(output.getvalue())',
+    ].join('\n'),String(epoch),String(serial)]);
+    assert.equal(fixture.status,0,fixture.stderr.toString());
+    return fixture.stdout;
+  };
+  for (const [epoch,serial] of [[0,46356],[1,44894]]) {
+    const {text} = await readDeclaration('申报.xlsx',workbook(epoch,serial),0);
+    assert.match(text,new RegExp('A1=2026-11-30（原值：'+serial+'）'));
+    assert.match(text,/B1=123\tC1=36:00:00（原值：1.5）/);
+    assert.match(text,/D1=12.50%（原值：0.125）\tE1=00017（原值：17）/);
+  }
+});
 
 test('verified email recovery preserves portal boundaries and invalidates previous credentials', async (t) => {
   const { cfg } = await workspace(t);

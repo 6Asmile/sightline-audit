@@ -8,12 +8,13 @@ import stat
 
 def read_members(raw, kind, take, max_entries):
     dll = os.path.join(os.environ["SystemRoot"], "System32", "archiveint.dll") if os.name == "nt" else ctypes.util.find_library("archive")
+    unavailable = "暂时无法打开这个材料包。可以改传 ZIP，或直接上传包里的照片和文件。"
     if not dll:
-        raise ValueError("7Z/RAR 需要系统 libarchive，可改用 ZIP。")
+        raise ValueError(unavailable)
     try:
         lib = c.CDLL(dll)
-    except OSError:
-        raise ValueError("本机没有可用的 libarchive，可改用 ZIP。")
+    except OSError as error:
+        raise ValueError(unavailable) from error
 
     def bind(name, result, *arguments):
         func = getattr(lib, name)

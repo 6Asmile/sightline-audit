@@ -14,6 +14,6 @@ try:
         photo.convert("RGB").save(rendered, format="PNG")
         print(json.dumps({"data": base64.b64encode(rendered.getvalue()).decode("ascii")}))
 except ImportError:
-    print(json.dumps({"error": "WebP/BMP 转换需要 Pillow，可先上传 PNG 或 JPEG。"}))
+    print(json.dumps({"error": "暂时无法打开这张照片。请上传同一张照片的 JPG 或 PNG 版本。"}))
 except Exception:
     print(json.dumps({"error": "无法读取该图片，请提供完整的单帧图片，像素总数最多 1600 万。"}))
