@@ -12,10 +12,14 @@ export function anchorTranscriptions(evidence: Evidence[], lines: Line[], separa
   const result = evidence.flatMap(item => {
     const page = lines.filter(line=>line.material_id===item.material_id && line.page_index===item.page_index);
     const localClause = item.fact.match(/^(?:证明文件|包装正面标签)(?:中)?(?:可见|含|显示)[^，,；;。]+(?=[，,；;。](?:与申报|但包装|但证明|与另一页))/u)?.[0];
+    const hasVisualClaim = /附签|外包装|遮挡|裁切|反光|未见|缺失|作废|不可读|连接|边框|边界|同一标签/.test(item.fact);
     const comparison = separateComparisons && /申报|审核基准日|包装编号/.test(item.fact) &&
       /一致|匹配|相符|涵盖|包含|覆盖|归一化|区间/.test(item.fact) &&
-      !/遮挡|裁切|反光|未见|缺失|作废|不可读|连接|边框|边界|同一标签/.test(item.fact);
-    const factText = comparison ? item.fact.replace(/[“”‘’「」『』]/gu,'') : localClause ?? item.fact;
+      !hasVisualClaim;
+    const factText = separateComparisons && !hasVisualClaim ? (comparison ? item.fact : localClause ?? item.fact)
+      .replace(/[“”‘’'"「」『』]/gu,'')
+      .replace(/(主型号|兼容型号|覆盖型号|型号|材料编号|签发日|有效起始日|有效截止日)\s*(?:字段(?:的)?值\s*为?\s*|为\s*)[:：]?\s*/gu,'$1：')
+      : localClause ?? item.fact;
     const readings = [...factText.matchAll(fields)].map(match=>match[0].trim());
     if (!readings.length || !comparison && /不一致|比对|申报|推测|遮挡|未见|缺失|作废/.test(factText)) return [item];
     const anchored = readings.map(fact=>({fact, hits:page.filter(line=>compact(line.text)===compact(fact))}));

@@ -52,7 +52,8 @@ export function reviewOtherB001Checks(sop: B001Sop) {
 export const carrierObservation = [
   '逐图盘点外包装和附签两个位置，不判断包裹大小。可能在同一张图，也可能在不同图。',
   '由连接线、绳、扣等固定在箱体轮廓外的独立卡片是附签。图中画有“外包装”轮廓时，跟踪轮廓与独立卡片之间的线。贴在箱面或印在箱面的是外包装。',
-  '先认清载体，再逐一读该范围可见的文字。明确可读的型号字段填 readable，抄录型号原文。完整清晰的外包装或独立附签只含别的字段、未见任何型号值时填 missing。未见载体或载体、字段边界或值被遮挡裁切填 unreadable。',
+  '先认清载体，再逐一读该范围可见的文字。明确可读的型号字段填 readable，抄录型号原文。只见“型号”字段名而数值被挡住时填 unreadable。只有载体完整清晰且确认连型号字段名也未出现，才填 missing。',
+  '分别选能核对外包装和附签的源图。若一张图只展示独立附签，旁边未填文字的箱体轮廓仅用来表现连接关系；请用另外一张实际展示包装正面文字的图判断外包装。载体没有合适视图时填 unreadable。',
   '只输出 JSON：{"readings":[{"field":"outer_model 或 tag_model","state":"readable、missing 或 unreadable","image_index":1,"value":"仅可读时提供","bbox_2d":[0,0,1000,1000]}]}。每种 field 恰好一条，image_index 是最能证明该状态的源图序号。bbox_2d 可省略，提供时框住所检查的载体或可读的型号。',
 ].join('\n');
 

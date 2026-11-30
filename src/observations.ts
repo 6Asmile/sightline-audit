@@ -271,9 +271,15 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
       observed.set('faces',[...valid]);
     }
   }
-  const evidence = [...new Map([...sources.values()].flat().map(item=>[JSON.stringify(item),item])).values()];
+  let evidence = [...new Map([...sources.values()].flat().map(item=>[JSON.stringify(item),item])).values()];
   if (!evidence.length) return;
   const result = tests(plan.test,plan.fields.map(field=>field.metadata ? pathValue(task.metadata,field.metadata) : observed.get(field.name)),task,sources);
+  const dotIndex = plan.test.operands.indexOf('internalDots');
+  const inside = observed.get('internalDots');
+  if (result===false && plan.test.operator==='containsAll' && dotIndex!==-1 && texts(plan.test.parameter) &&
+      typeof inside==='number' && Number.isSafeInteger(inside) && inside>=0 && String(inside)!==plan.test.parameter[dotIndex]) {
+    evidence = sources.get('internalDots')!.map(item=>({...item,fact:inside===0 ? '三角形区域内未见实心点。' : `三角形区域内可见 ${inside} 个实心点。`}));
+  }
   const facts = [...new Set(evidence.map(item=>item.fact))].slice(0,3).join('；');
   const names:Record<string,string> = {declared_model:'申报型号',old_model:'原型号',declared_component_models:'申报组件型号',required_faces:'应拍摄的包装面',expected_page_count:'应有页数'};
   const requirement = plan.source_quote.replace(/[a-z]+(?:_[a-z]+)+/g,key=>names[key] ?? '申报信息');

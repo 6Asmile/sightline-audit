@@ -178,6 +178,9 @@ test('triangular marks reject a clearly missing dot even when another observatio
     {field:'internalDots',value:0,fact:'清楚可见的三角形内部为空白。'}, {field:'allDots',value:null,fact:'图形组外部被裁切。'}]
     .map(row=>({...row,evidence:[{image_index:1,fact:row.fact}]}));
   assert.equal(evaluateObservation(plan.observation!,{observations},task)?.label,'reject');
+  const contradictory = [{...observations[0],value:false,evidence:[{image_index:1,fact:'边框有缺口。'}]},...observations.slice(1)];
+  assert.deepEqual(evaluateObservation(plan.observation!,{observations:contradictory},task)?.evidence.map(item=>item.fact),
+    ['三角形区域内未见实心点。']);
 });
 
 test('rule text drives thresholds, quotes and date parameters, while OCR transcribes raw values', () => {
@@ -275,6 +278,8 @@ test('same-page OCR anchors a quoted field independently from a cross-source con
     {...source,fact:'覆盖型号：A-107',bbox:printed.bbox},
     {...source,fact:'材料编号：QLAB-123456',bbox:identifier.bbox},
   ]);
+  const prose={...source,fact:"证明文件上‘覆盖型号’字段值为：'A-107'，材料编号为'QLAB-123456'"};
+  assert.deepEqual(anchorTranscriptions([prose],[printed,identifier],true).map(item=>item.fact),['覆盖型号：A-107','材料编号：QLAB-123456']);
   assert.deepEqual(anchorTranscriptions([comparison],[printed,{...identifier,page_index:2}],true),[comparison]);
   const obscured={...comparison,fact:comparison.fact+'另有一处字段被遮挡。'};
   assert.deepEqual(anchorTranscriptions([obscured],[printed,identifier],true),[obscured]);
