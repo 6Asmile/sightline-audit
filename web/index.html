@@ -112,8 +112,8 @@
   <aside id="navigation" class="sidebar">
     <nav class="employee-nav" aria-label="员工导航" data-employee hidden>
       <div class="employee-nav-items">
-        <a href="#chat"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span>智能审单</span></a>
-        <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>待审商品</span></a>
+        <a href="#chat"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span>智能审单</span><small id="background-reply" role="status" hidden></small></a>
+        <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品清单</span></a>
         <a href="#supplier"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>供应商补拍</span></a>
         <a href="#memory"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>合规规则库</span></a>
         <a href="#history"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span>审单记录</span></a>
@@ -178,7 +178,7 @@
             <h2>开始一件商品的审单</h2>
             <p class="chat-empty-help">添加资料包，告诉我这次要核对什么。</p>
             <div class="chat-starters" aria-label="审核入口">
-              <button type="button" data-chat-start="我想审核一件商品，请帮我匹配规则，并告诉我需要申报哪些字段和上传哪些材料。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>审一件新商品</strong><small>在会话里匹配规则和材料</small></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-intake data-chat-start="请核对这件商品的材料，告诉我还缺什么。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>审一件新商品</strong><small>选择已有照片或文件</small></span><b aria-hidden="true">↗</b></button>
               <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查需要准备哪些材料</strong><small>确认本次需核对的文件和字段</small></span><b aria-hidden="true">↗</b></button>
               <button type="button" id="chat-start-upload"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>上传商品资料包</strong><small>支持图片、PDF、表格和压缩包</small></span><b aria-hidden="true">↗</b></button>
             </div>
@@ -328,7 +328,7 @@
         <div><h1>商品审核</h1><p class="agent-description">用指定商品测试规则效果、核查取证定位。</p></div>
         <button id="operator-audit-rule" type="button" class="button" disabled>查看适用规则</button>
       </div>
-      <header class="page-heading employee-audit-heading" data-employee hidden><h1>待审商品</h1></header>
+      <header class="page-heading employee-audit-heading" data-employee hidden><h1>商品清单</h1></header>
       <ol class="audit-path" aria-label="审核操作流程">
         <li data-reveal><span aria-hidden="true">01</span><div><strong>选择商品</strong><small>查看规则与源材料</small></div></li>
         <li data-reveal><span aria-hidden="true">02</span><div><strong>执行审核</strong><small>核对指定版本的规则</small></div></li>
@@ -338,13 +338,14 @@
         <section class="surface" data-reveal>
           <div class="surface-heading"><h2 id="audit-pick-title">商品与材料</h2></div>
           <div class="section-body">
-            <form id="audit" class="form-stack"><label for="task-filter" id="audit-pick-label">待审核商品</label><input id="task-filter" type="search" placeholder="搜索商品名称、编号或规则" aria-label="搜索待审商品">
+            <form id="audit" class="form-stack"><label for="task-filter" id="audit-pick-label">查找商品</label><input id="task-filter" type="search" placeholder="搜索商品名称、编号或规则" aria-label="搜索待审商品">
               <div class="actions employee-batch-actions" data-employee hidden>
                 <button class="button small" type="button" id="employee-import">批量导入</button>
                 <button class="button small" type="button" id="employee-multi" aria-pressed="false">多选</button>
                 <button class="button small primary" type="button" id="employee-batch">批量初审</button>
               </div>
-              <div id="employee-task-list" class="employee-task-list" role="group" aria-label="待审商品"></div>
+              <select id="employee-status-filter" data-employee aria-label="按商品进度筛选"><option value="">全部进度</option><option value="pending">待审</option><option value="running">审单中</option><option value="supplier">补拍中</option><option value="pass">已通过</option><option value="reject">已驳回</option><option value="ambiguous">待确认</option><option value="error">审单中断</option></select>
+              <div id="employee-task-list" class="employee-task-list" role="group" aria-label="商品清单"></div>
               <div id="employee-import-pending" class="employee-import-pending" hidden></div>
               <div class="actions"><button id="run" class="button primary" type="submit" disabled>开始审核</button><a id="audit-supplier" hidden class="button" href="#supplier?new=1">发起供应商补拍</a><details class="candidate-options" data-operator hidden><summary>更多操作</summary><button class="button small" id="preflight" type="button" disabled>核对规则和材料</button></details></div>
             </form>

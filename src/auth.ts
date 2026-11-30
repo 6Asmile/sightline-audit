@@ -89,7 +89,7 @@ export class WorkbenchAuth {
   private readonly code: () => string;
   private readonly recovery: RecoveryCodes;
   private readonly dummySalt = opaque();
-  private readonly limits = { employee: limitsUntil(0), operator: limitsUntil(0) };
+  private readonly limits = new Map<string,ReturnType<typeof limitsUntil>>();
 
   constructor(data: string, cookieName: string, code = randomCode, recovery = new RecoveryCodes()) {
     this.ownerFile = join(data, 'workbench-account.json');
@@ -106,10 +106,18 @@ export class WorkbenchAuth {
 
   get mailConfigured() { return this.recovery.configured; }
 
-  private throttle(role: Role, kind: LimitKind, max: number) {
+  private throttle(role: Role, kind: LimitKind, max: number, subject = 'portal') {
     const now = Date.now();
-    if (now >= this.limits[role].expires) this.limits[role] = limitsUntil(now + minute);
-    const limit = this.limits[role];
+    const key = role + ':' + subject.slice(0,128);
+    for (const [id, entry] of this.limits) {
+      if (entry.expires > now) break;
+      this.limits.delete(id);
+    }
+    let limit = this.limits.get(key);
+    if (!limit) {
+      limit = limitsUntil(now + minute);
+      this.limits.set(key,limit);
+    }
     if (limit[kind] >= max) throw new AuditError('auth_rate_limited', '操作频繁，请稍后重试。');
     limit[kind]++;
   }
@@ -266,8 +274,8 @@ export class WorkbenchAuth {
   }
 
   async changePassword(cookie: string | undefined, role: Role, input: Record<string, unknown>) {
-    this.throttle(role, 'login', 25);
     const found = await this.requireAccount(cookie, role);
+    this.throttle(role, 'login', 25, 'account:' + found.account.username);
     const secret = newPassword(input.password, input.password_confirm);
     await this.serialize(role, found.account.username, async () => {
       const current = await this.resolve({ username: found.account.username, role, revision: revision(found) });
@@ -329,9 +337,11 @@ export class WorkbenchAuth {
     });
   }
 
-  async login(input: Record<string, unknown>, role: Role, previous?: string) {
-    this.throttle(role, 'login', 25);
-    const found = await this.find(username(input.username), role);
+  async login(input: Record<string, unknown>, role: Role, previous?: string, address = 'local') {
+    const account = username(input.username);
+    this.throttle(role, 'login', 240, 'address:' + address);
+    this.throttle(role, 'login', 25, 'account:' + account);
+    const found = await this.find(account, role);
     const actual = await derive(password(input.password), found?.account.salt ?? this.dummySalt, 64) as Buffer;
     if (!found || !timingSafeEqual(actual, Buffer.from(found.account.verifier, 'hex'))) {
       throw new AuditError('invalid_credentials', '账号或密码不正确。');

@@ -110,8 +110,8 @@ export class Releases {
     return created;
   }
 
-  private async save(current: Stored) {
-    if (!(await this.store.saveReleaseState(this.key, current.state, current.revision))) {
+  private async save(current: Stored, publishedDraft?: string) {
+    if (!(await this.store.saveReleaseState(this.key, current.state, current.revision, publishedDraft))) {
       throw new AuditError('release_conflict', '发布列表已更新，请刷新后重试。');
     }
   }
@@ -614,7 +614,7 @@ export class Releases {
     const mode=covered.size && [...changed].every(key=>covered.has(key)) ? 'labeled' : 'trial';
     const trials=scope==='full' ? available : available.filter(([task])=>changed.has(ruleKey(task)));
     const trialsMissing=[...changed].filter(key=>!trials.some(([task])=>ruleKey(task)===key));
-    if (mode==='trial' && covered.size && trialsMissing.length>0)
+    if (mode==='trial' && trialsMissing.length>0)
       throw new AuditError('validation_coverage_missing','有改动规则缺少验证商品，请补齐任务材料。');
     const job:Job={id:randomUUID(),version:version.id,scope,state:'running',mode};
     const folder=this.evaluation(job.id);
@@ -733,7 +733,7 @@ export class Releases {
           before_applicability:before?.applicability,after_applicability:next.applicability,error_code:next.error_code};
       });
       const errors=samples.filter(row=>row.state==='error').length;
-      eligible=errors===0 && samples.length===selection.tasks.length;
+      eligible=errors===0 && samples.length>0 && samples.length===selection.tasks.length;
       report={...metadata,source:'rule_validation',eligible,checked_rules:snapshot.entries.length,changed_rules:version.changes.length,
         scope_rules:version.changes.map(ruleKey),samples,errors,created_at:new Date().toISOString()};
     }
@@ -794,7 +794,8 @@ export class Releases {
       if (sha256(raw) !== verification.report_sha256) throw new AuditError('report_digest_changed', '检查结果已更新，请重新测试。');
       const report = JSON.parse(raw);
       const verified = verification.mode === 'trial' ? report.version_id === next.id &&
-        report.source === 'rule_validation' && report.errors === 0
+        report.source === 'rule_validation' && report.errors === 0 && Array.isArray(report.samples) &&
+        next.changes.every(change => report.samples.some((sample:{rule:string;state:string}) => sample.rule === ruleKey(change) && sample.state === 'completed'))
         : report.comparison?.gate?.promotion_eligible === true;
       if (!verified || report.baseline !== next.parent || report.candidate !== next.digest ||
         this.digest(this.candidate(next.id)) !== next.digest) throw new AuditError('release_digest_changed', '规则版本已更新，请重新测试。');
@@ -803,7 +804,7 @@ export class Releases {
     if (current.state.active !== id) {
       current.state.switches.push({ id: randomUUID(), from: current.state.active, to: id, at: new Date().toISOString(), ...(notifyEmployees && { notify: true }) });
       current.state.active = id;
-      await this.save(current);
+      await this.save(current,next?.source?.kind === 'draft' ? next.source.id : undefined);
     }
     return { active: id, digest: next?.digest ?? current.state.baseline };
   }

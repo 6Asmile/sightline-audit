@@ -60,7 +60,7 @@ function encode(key: string, value: string) {
     const parsed = parseEnv(line);
     if (Object.keys(parsed).length === 1 && parsed[key] === value) return line;
   }
-  throw new AuditError('bad_request', `${key} 含有 无法保存的引号组合`);
+  throw new AuditError('bad_request', `${key} 含有无法保存的引号组合`);
 }
 
 function displayValue(key: string, value: string) {

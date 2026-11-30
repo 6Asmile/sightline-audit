@@ -1,3 +1,4 @@
+import { workerHost, exitedWorkers } from './worker-owner.ts';
 import { Pool, type PoolConfig } from 'pg';
 import { AuditError } from './config.ts';
 import type { Prediction, Task } from './protocol.ts';
@@ -72,6 +73,7 @@ export class PgRuns {
       created_at timestamptz NOT NULL DEFAULT now(),
       finished_at timestamptz
     );
+    ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS worker_host text, ADD COLUMN IF NOT EXISTS worker_pid integer;
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
     CREATE INDEX IF NOT EXISTS audit_runs_running_deadline_idx ON audit_runs (deadline) WHERE state='running';
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS actor text;
@@ -195,8 +197,19 @@ export class PgRuns {
     return rows.map(row=>row.event);
   }
 
-  async reconcileRuns() {
+  async latestProductRuns(owner: string, units: string[]) {
+    await this.reconcileRuns();
+    const { rows } = await this.pool.query(`SELECT DISTINCT ON (audit_unit_id)
+      audit_unit_id,run_id,state,prediction->>'label' AS verdict FROM audit_runs
+      WHERE actor=$1 AND audit_unit_id=ANY($2::text[]) AND archived_at IS NULL AND NOT test_run
+      ORDER BY audit_unit_id,created_at DESC,run_id DESC`,[owner,units]);
+    return rows;
+  }
+
+  async reconcileRuns(recoverLocal = false) {
     await this.ensureTable();
+    const abandoned = recoverLocal ? exitedWorkers((await this.pool.query(
+      "SELECT DISTINCT worker_pid FROM audit_runs WHERE state='running' AND worker_host=$1",[workerHost])).rows) : [];
     await this.pool.query(`UPDATE audit_runs
       SET state='error', finished_at=now(),
         prediction=jsonb_build_object(
@@ -205,15 +218,15 @@ export class PgRuns {
           'execution_status','error','label',NULL,'applicability',NULL,'evidence','[]'::jsonb,
           'latency_ms',greatest(0,extract(epoch from now()-created_at)*1000),'cost_units',NULL,
           'reason_code','execution_error','reason','审单中断，可以重新运行。','error_code','audit_interrupted')
-      WHERE state='running' AND coalesce(deadline,created_at+interval '30 minutes')<=now()`);
+      WHERE state='running' AND (coalesce(deadline,created_at+interval '30 minutes')<=now() OR (worker_host=$1 AND worker_pid=ANY($2::integer[])))`,[workerHost,abandoned]);
   }
 
   async start(id: string, task: Task, actor?: string, chatArtifact?: string, receipt?: { id: string; revision: number }, testRun = false,
     leaseMs = 30 * 60_000) {
     await this.ensureTable();
-    const result = await this.pool.query(`INSERT INTO audit_runs (run_id, audit_unit_id, rule_id, rule_version, state, actor, chat_task, test_run, deadline)
-      VALUES ($1, $2, $3, $4, 'running', $5, $6,$7,now()+$8*interval '1 millisecond') ON CONFLICT (run_id) DO NOTHING`,
-    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null, chatArtifact ? JSON.stringify({ task, artifact: chatArtifact, receipt }) : null, testRun, leaseMs]);
+    const result = await this.pool.query(`INSERT INTO audit_runs (run_id, audit_unit_id, rule_id, rule_version, state, actor, chat_task, test_run, deadline, worker_host, worker_pid)
+      VALUES ($1, $2, $3, $4, 'running', $5, $6,$7,now()+$8*interval '1 millisecond',$9,$10) ON CONFLICT (run_id) DO NOTHING`,
+    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null, chatArtifact ? JSON.stringify({ task, artifact: chatArtifact, receipt }) : null, testRun, leaseMs,workerHost,process.pid]);
     return result.rowCount === 1;
   }
 
@@ -325,12 +338,17 @@ export class PgRuns {
     return rows[0];
   }
 
-  async saveReleaseState<State>(workspace: string, state: State, revision?: number) {
+  async saveReleaseState<State>(workspace: string, state: State, revision?: number, publishedDraft?:string) {
     await this.ensureTable();
     const body = JSON.stringify(state);
     const result = revision === undefined
       ? await this.pool.query('INSERT INTO competition_releases(workspace,state) VALUES($1,$2) ON CONFLICT DO NOTHING', [workspace, body])
-      : await this.pool.query('UPDATE competition_releases SET state=$2,revision=revision+1 WHERE workspace=$1 AND revision=$3', [workspace, body, revision]);
+      : await this.pool.query(`WITH saved AS (
+          UPDATE competition_releases SET state=$2,revision=revision+1 WHERE workspace=$1 AND revision=$3 RETURNING workspace
+        ), resolved AS (
+          UPDATE rule_feedback SET status='resolved',resolution='修订后的规则已上线。',handled_at=now()
+          WHERE draft_id=$4 AND status='accepted' AND EXISTS (SELECT 1 FROM saved)
+        ) SELECT workspace FROM saved`, [workspace, body, revision,publishedDraft ?? null]);
     return result.rowCount === 1;
   }
 
@@ -360,8 +378,8 @@ export class PgRuns {
     await this.ensureTable();
     const values = [workspace, rule.rule_id, JSON.stringify(rule)];
     const created = await this.pool.query(`INSERT INTO competition_rules(workspace,rule_id,source) VALUES ($1,$2,$3::jsonb)
-      ON CONFLICT (workspace,rule_id) DO UPDATE SET archived_at=NULL
-      WHERE competition_rules.archived_at IS NOT NULL AND competition_rules.source=excluded.source`, values);
+      ON CONFLICT (workspace,rule_id) DO UPDATE SET archived_at=NULL,source=excluded.source
+      WHERE competition_rules.archived_at IS NOT NULL`, values);
     if (created.rowCount) return 'imported';
     const { rows } = await this.pool.query<{ same: boolean }>('SELECT source=$3::jsonb AS same FROM competition_rules WHERE workspace=$1 AND rule_id=$2', values);
     return rows[0]?.same ? 'reused' : 'conflict';
@@ -741,6 +759,12 @@ export class PgRuns {
     ), archived AS (
       INSERT INTO rule_draft_revisions(draft_id, revision, snapshot)
       SELECT old.id, old.revision, old.snapshot FROM old JOIN changed USING(id)
+    ), feedback AS (
+      UPDATE rule_feedback f SET status=CASE WHEN d.archived_at IS NULL THEN 'accepted' ELSE 'pending' END,
+        resolution=CASE WHEN d.archived_at IS NULL THEN NULL ELSE '草稿已撤回，等待重新处理。' END
+      FROM changed d JOIN old USING(id)
+      WHERE f.draft_id=d.id AND f.status IN ('accepted','pending')
+        AND (old.snapshot->>'archived_at' IS NULL) <> (d.archived_at IS NULL)
     )
     SELECT * FROM changed`, [id, revision, owner ?? null, ...values]);
     return rows[0] ?? null;

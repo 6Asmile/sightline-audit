@@ -273,8 +273,12 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
   const evidence = [...new Map([...sources.values()].flat().map(item=>[JSON.stringify(item),item])).values()];
   if (!evidence.length) return;
   const result = tests(plan.test,plan.fields.map(field=>field.metadata ? pathValue(task.metadata,field.metadata) : observed.get(field.name)),task,sources);
+  const facts = [...new Set(evidence.map(item=>item.fact))].slice(0,3).join('；');
+  const names:Record<string,string> = {declared_model:'申报型号',old_model:'原型号',declared_component_models:'申报组件型号',required_faces:'应拍摄的包装面',expected_page_count:'应有页数'};
+  const requirement = plan.source_quote.replace(/[a-z]+(?:_[a-z]+)+/g,key=>names[key] ?? '申报信息');
   return { label: result===undefined?'ambiguous':result?'pass':'reject', applicability:'applicable',
     reason_code: result===undefined?'observation_incomplete':result?'rule_check_met':'rule_check_failed',
-    reason: result===undefined?'材料中的观察值或必要申报条件不足以确定是否符合要求。':result?'已按所示材料逐项核对，符合当前规则。':'已按所示材料逐项核对，未满足当前规则。',
+    reason: result===undefined ? '请补充能核对「'+requirement+'」的材料或申报信息。现有材料显示：'+facts :
+      (result?'符合':'未达到')+'「'+requirement+'」的要求。'+facts,
     evidence };
 }

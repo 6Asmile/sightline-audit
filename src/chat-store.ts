@@ -1,3 +1,4 @@
+import { workerHost, exitedWorkers } from './worker-owner.ts';
 import type { IntakeFile } from './chat-intake.ts';
 import type { SupplierBrief } from './supplier.ts';
 import { randomUUID } from 'node:crypto';
@@ -18,7 +19,7 @@ export type ChatTurn = {
   state: 'running' | 'completed' | 'error' | 'cancelled'; error: string | null; started_at: Date; finished_at: Date | null;
 };
 
-export type SupplierCase = { id: string; brief: SupplierBrief; state: 'waiting' | 'review' | 'closed';
+export type SupplierCase = { id: string; brief: SupplierBrief; state: 'to_send' | 'waiting' | 'review' | 'closed' | 'cancelled';
   revision: number; receipt: ChatFile | null; review_note: string; recheck_run_id: string | null; updated_at: Date };
 const caseFields = 'id,brief,state,revision,receipt,review_note,recheck_run_id,updated_at';
 
@@ -73,10 +74,11 @@ export class ChatStore {
       CREATE INDEX IF NOT EXISTS o2_chat_sessions_owner_idx ON o2_chat_sessions(owner,updated_at DESC);
       CREATE TABLE IF NOT EXISTS o2_supplier_cases (
         id uuid PRIMARY KEY REFERENCES o2_chat_sessions(id), owner text NOT NULL, request_key text NOT NULL,
-        brief jsonb NOT NULL, state text NOT NULL DEFAULT 'waiting', revision integer NOT NULL DEFAULT 1,
+        brief jsonb NOT NULL, state text NOT NULL DEFAULT 'to_send', revision integer NOT NULL DEFAULT 1,
         receipt jsonb, review_note text NOT NULL DEFAULT '', updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(owner,request_key)
       );
       ALTER TABLE o2_supplier_cases ADD COLUMN IF NOT EXISTS recheck_run_id uuid;
+      ALTER TABLE o2_supplier_cases ALTER COLUMN state SET DEFAULT 'to_send';
       ALTER TABLE o2_chat_sessions ADD COLUMN IF NOT EXISTS read_grants text[] NOT NULL DEFAULT '{}';
       CREATE TABLE IF NOT EXISTS o2_chat_turns (
         id uuid PRIMARY KEY, session_id uuid NOT NULL REFERENCES o2_chat_sessions(id),
@@ -85,6 +87,7 @@ export class ChatStore {
         state text NOT NULL, error text, started_at timestamptz NOT NULL DEFAULT now(),
         finished_at timestamptz, deadline timestamptz NOT NULL
       );
+      ALTER TABLE o2_chat_turns ADD COLUMN IF NOT EXISTS worker_host text, ADD COLUMN IF NOT EXISTS worker_pid integer;
       CREATE TABLE IF NOT EXISTS o2_chat_approvals (
         turn_id uuid NOT NULL REFERENCES o2_chat_turns(id), request_id text NOT NULL,
         tool text NOT NULL, detail text NOT NULL, rememberable boolean NOT NULL,
@@ -131,7 +134,7 @@ export class ChatStore {
   async supplierCases(owner: string) {
     await this.open();
     return (await this.pool.query(`SELECT id,state,updated_at,
-      jsonb_build_object('note',brief->>'note','rule',brief->>'rule','version',brief->>'version','issue',brief->>'issue') AS brief
+      jsonb_build_object('unit',brief->>'unit','note',brief->>'note','rule',brief->>'rule','version',brief->>'version','issue',brief->>'issue') AS brief
       FROM o2_supplier_cases WHERE owner=$1 ORDER BY updated_at DESC,id`,[owner])).rows;
   }
 
@@ -147,21 +150,29 @@ export class ChatStore {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[owner + ':' + key]);
       const existing = (await client.query<SupplierCase>(`SELECT ${caseFields} FROM o2_supplier_cases WHERE owner=$1 AND request_key=$2`,[owner,key])).rows[0];
       if (existing) return existing;
+      const pageKey = JSON.stringify([owner,brief.unit,brief.material,brief.page]);
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1))',[pageKey]);
+      const open = await client.query<SupplierCase>(`SELECT ${caseFields} FROM o2_supplier_cases WHERE owner=$1
+        AND brief->>'unit'=$2 AND brief->>'material'=$3 AND brief->>'page'=$4 AND state IN ('to_send','waiting','review')
+        ORDER BY updated_at DESC LIMIT 1`,[owner,brief.unit,brief.material,String(brief.page)]);
+      if (open.rows[0]) return open.rows[0];
       const id = randomUUID();
       await client.query("INSERT INTO o2_chat_sessions(id,owner,title,mode,model) VALUES ($1,$2,$3,'llm','vision')",
         [id,owner,('补证 · ' + brief.rule + ' · ' + brief.note).slice(0,80)]);
-      const row = (await client.query<SupplierCase>(`INSERT INTO o2_supplier_cases(id,owner,request_key,brief) VALUES ($1,$2,$3,$4) RETURNING ${caseFields}`,
+      const row = (await client.query<SupplierCase>(`INSERT INTO o2_supplier_cases(id,owner,request_key,brief,state) VALUES ($1,$2,$3,$4,'to_send') RETURNING ${caseFields}`,
         [id,owner,key,JSON.stringify(brief)])).rows[0];
       await logCaseTurn(client,id,'根据选定原页起草供应商补件要求',brief.letter,'open_supplier_case');
       return row;
     });
   }
 
-  async linkRecheck(owner: string, id: string, revision: number, runId: string) {
-    await this.open();
-    const saved = await this.pool.query(`UPDATE o2_supplier_cases SET recheck_run_id=$4
+  async linkRecheck(owner: string, id: string, revision: number, runId: string, conclusion: string) {
+    await this.transaction(async client => {
+      const saved = await client.query(`UPDATE o2_supplier_cases SET recheck_run_id=$4
       WHERE owner=$1 AND id=$2 AND state='review' AND revision=$3`, [owner,id,revision,runId]);
-    if (!saved.rowCount) throw new AuditError('revision_conflict','补拍记录已更新，本次结论仍在审单记录中。');
+      if (!saved.rowCount) throw new AuditError('revision_conflict','补拍记录已更新，本次结论仍在审单记录中。');
+      await logCaseTurn(client,id,'核对供应商回件',conclusion,'recheck_supplier_receipt');
+    });
   }
 
   async readGrants(owner: string, id: string): Promise<string[]> {
@@ -177,7 +188,7 @@ export class ChatStore {
   }
 
   async changeSupplierCase(owner: string, id: string, revision: number, change:
-    { name: string; type: string; bytes: Buffer } | { accept: boolean; note: string }, actingTurn?: string) {
+    { name: string; type: string; bytes: Buffer } | { accept: boolean; note: string } | { action: 'sent' | 'cancel' }, actingTurn?: string) {
     return this.transaction(async client => {
       const current = (await client.query<SupplierCase>(`SELECT ${caseFields} FROM o2_supplier_cases WHERE id=$1 AND owner=$2 FOR UPDATE`,[id,owner])).rows[0];
       if (!current) throw missing();
@@ -189,14 +200,21 @@ export class ChatStore {
       let receipt = current.receipt;
       let next: SupplierCase['state'];
       let note = '';
-      if ('bytes' in change) {
-        if (current.state !== 'waiting') throw new AuditError('revision_conflict','当前没有待补交的材料。');
+      if ('action' in change) {
+        if (current.state === 'closed' || current.state === 'cancelled' || change.action === 'sent' && current.state !== 'to_send')
+          throw new AuditError('revision_conflict','补拍进度已更新，请重新打开。');
+        next = change.action === 'sent' ? 'waiting' : 'cancelled';
+        note = current.review_note;
+        await logCaseTurn(client,id,change.action === 'sent' ? '确认已发给供应商' : '取消补拍',
+          change.action === 'sent' ? '等待供应商回件。' : '本次补拍已取消。','supplier_progress');
+      } else if ('bytes' in change) {
+        if (current.state !== 'waiting' && current.state !== 'to_send') throw new AuditError('revision_conflict','当前没有待补交的材料。');
         receipt = await this.insertFile(client,owner,id,change.name,change.type,change.bytes);
         next = 'review';
         await logCaseTurn(client,id,'登记供应商回件','已登记「' + change.name + '」。请对照原页及待核字段复核回件。','register_supplier_receipt',[receipt]);
       } else {
         if (current.state !== 'review' || !receipt) throw new AuditError('revision_conflict','请先登记回件，再填写复核意见。');
-        next = change.accept ? 'closed' : 'waiting';
+        next = change.accept ? 'closed' : 'to_send';
         note = change.note;
         await logCaseTurn(client,id,'提交员工复核意见',(change.accept ? '员工已确认收件并结单。' : '员工要求重新补件。') + '\n' + note,'review_supplier_receipt');
       }
@@ -331,9 +349,9 @@ export class ChatStore {
       if (found.length !== selected.length) throw new AuditError('chat_file_missing', '有文件已失效，请重新添加。');
       const files = selected.map((fileId) => found.find((file) => file.id === fileId)!);
       const { rows: [turn] } = await client.query<ChatTurn>(
-        `INSERT INTO o2_chat_turns(id,session_id,prompt,files,mode,model,state,deadline)
-         VALUES ($1,$2,$3,$4,$5,$6,'running',now()+$7*interval '1 millisecond')
-         ON CONFLICT (id) DO NOTHING RETURNING ${turnFields}`, [turnId, id, prompt, JSON.stringify(files), mode, model, lease]);
+        `INSERT INTO o2_chat_turns(id,session_id,prompt,files,mode,model,state,deadline,worker_host,worker_pid)
+         VALUES ($1,$2,$3,$4,$5,$6,'running',now()+$7*interval '1 millisecond',$8,$9)
+         ON CONFLICT (id) DO NOTHING RETURNING ${turnFields}`, [turnId, id, prompt, JSON.stringify(files), mode, model, lease,workerHost,process.pid]);
       if (!turn) throw new AuditError('bad_request', '消息标识已被使用。');
       const title = !prior.length && session.title === '新会话' ? (prompt.trim() || files[0]?.name || session.title).replace(/\s+/g, ' ').slice(0, 42) : session.title;
       await client.query('UPDATE o2_chat_sessions SET title=$2,mode=$3,model=$4,updated_at=now() WHERE id=$1', [id, title, mode, model]);
@@ -351,11 +369,28 @@ export class ChatStore {
     await this.pool.query(`UPDATE o2_chat_approvals SET state=$3,decided_at=now() WHERE turn_id=$1 AND request_id=$2 AND state='pending'`,[turnId,id,state]);
   }
 
+  async recoverLocal() {
+    await this.open();
+    const abandoned = exitedWorkers((await this.pool.query(
+      "SELECT DISTINCT worker_pid FROM o2_chat_turns WHERE state='running' AND worker_host=$1",[workerHost])).rows);
+    if (!abandoned.length) return;
+    await this.pool.query(`WITH stopped AS (
+      UPDATE o2_chat_turns SET state='error',error='上次回复已中断，可以重新发送。',finished_at=now()
+      WHERE state='running' AND worker_host=$1 AND worker_pid=ANY($2::integer[]) RETURNING id)
+      UPDATE o2_chat_approvals SET state='expired',decided_at=now() WHERE state='pending' AND turn_id IN (SELECT id FROM stopped)`,[workerHost,abandoned]);
+  }
+
   async cancelInterrupted(id:string) {
-    await this.pool.query(`WITH pending AS (
-      UPDATE o2_chat_approvals SET state='expired',decided_at=now() WHERE turn_id=$1 AND state='pending' RETURNING turn_id
-    ) UPDATE o2_chat_turns SET state='cancelled',error='已停止本轮回复。',finished_at=now()
-    WHERE id=$1 AND state='running' AND EXISTS (SELECT 1 FROM pending)`,[id]);
+    const {rows:[worker]} = await this.pool.query('SELECT worker_host,worker_pid FROM o2_chat_turns WHERE id=$1 AND state=\'running\'',[id]);
+    if (!worker || (worker.worker_host && (worker.worker_host !== workerHost ||
+        worker.worker_pid !== process.pid && !exitedWorkers([worker]).length))) return false;
+    const result = await this.pool.query(`WITH stopped AS (
+      UPDATE o2_chat_turns SET state='cancelled',error='已停止本轮回复。',finished_at=now()
+      WHERE id=$1 AND state='running' RETURNING id
+    ), expired AS (
+      UPDATE o2_chat_approvals SET state='expired',decided_at=now() WHERE turn_id IN (SELECT id FROM stopped) AND state='pending'
+    ) SELECT id FROM stopped`,[id]);
+    return Boolean(result.rowCount);
   }
 
   async checkpoint(id: string, steps: ChatStep[]) {

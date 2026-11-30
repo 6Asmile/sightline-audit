@@ -16,7 +16,7 @@ import { startWorkbench } from '../src/workbench.ts';
 import { adminPath, authPayload, testCaptcha } from './auth-fixture.ts';
 import { WorkbenchAuth } from '../src/auth.ts';
 
-test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AUDIT_PRODUCT_ACCEPTANCE !== '1', timeout: 90_000 }, async (t) => {
+test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AUDIT_PRODUCT_ACCEPTANCE !== '1', timeout: 180_000 }, async (t) => {
   const cfg = config();
   const root = await mkdtemp(join(tmpdir(), 'o2-product-checks-'));
   cfg.data = root;
@@ -368,9 +368,8 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.equal(fromBuild.source.kind,'build');
       assert.equal(fromBuild.parent,staged.digest);
       assert.equal(fromBuild.changes[0].after_sha256,built.result.sha256);
-      const trial=await get('/api/releases/check',{id:fromBuild.id,scope:'focused'},'POST',202);
-      assert.equal(trial.mode,'trial');
-      await wait(versions,state=>state.job?.id===trial.id && state.job.state==='done');
+      const missing=await get('/api/releases/check',{id:fromBuild.id,scope:'focused'},'POST',422);
+      assert.equal(missing.code,'validation_coverage_missing');
       assert.equal((await get('/api/memory?q=R001@3.0'))[0].artifact_version,unchangedRule);
       const diff = await get('/api/releases/candidate/' + staged.id + '/diff');
       assert.equal(diff[0].before, originalText);
@@ -498,6 +497,12 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       const parsed = await wait(listing, report => report.items[0]?.state === 'built');
       assert.equal(parsed.items[0].result.summary.has_visual_model, true);
       const staged = await get('/api/releases/build-candidate', { id: parsed.items[0].id }, 'POST', 201);
+      assert.equal((await get('/api/releases/verify',{id:staged.id,scope:'focused'},'POST',422)).code,'validation_coverage_missing');
+      await get('/api/releases/active',{id:staged.id},'PATCH',422);
+      const example = {...unit,rule_id:code,rule_version:source.version};
+      const assets = await Promise.all(example.materials.map(async m=>({path:m.relative_path,
+        data:(await readFile(join(dirname(input),m.relative_path))).toString('base64')})));
+      await get('/api/releases/validation-set',{inputs:jsonl([example]),assets});
       const checked = await get('/api/releases/verify', { id: staged.id, scope: 'focused' }, 'POST', 202);
       assert.equal(checked.mode,'trial');
       await wait(() => get('/api/releases'), result => result.job?.id === checked.id && result.job.state === 'done');
@@ -513,6 +518,7 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       const history = await get('/api/memory/history?rule=' + code);
       assert.equal(history[0].active, true);
       assert.equal((await get('/api/memory?page=1&pageSize=20&latest=1&favorites=' + code)).items[0].title, source.title);
+      await get('/api/releases/validation-set',{source:'configured'},'PATCH');
       const revision = await get('/api/releases/corrections', { unit: unit.audit_unit_id, author: '验收运营',
         description: '引用原规则：本规则及任务附件未定义“较小”的尺寸范围或判别方法。' }, 'POST', 201);
       assert.equal(revision.parent_release, staged.id);

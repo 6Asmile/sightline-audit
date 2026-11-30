@@ -2,6 +2,8 @@ import { AuditError } from './config.ts';
 import type { Task } from './protocol.ts';
 
 const issues = {
+  conflict: ['两份材料的信息不一致','请核对下列信息，补交与这件商品一致的原页。','Please check the details below and send the matching page for this product.'],
+  missing: ['缺少材料或字段','请补交能完整看到以下信息的照片或文件页。','Please send a photo or document page showing the missing information below.'],
   blurred: [
     '文字模糊看不清',
     '请提供对焦清楚、无反光的近照，完整显示待核字段和商品标识。',
@@ -38,7 +40,7 @@ export function supplierBrief(
   args: Record<string, unknown>,
 ): SupplierBrief {
   if (args.artifact_version !== frozen.artifact_version)
-    throw new AuditError('revision_conflict', '规则产物已变更，请重新读取当前版本再开单。');
+    throw new AuditError('revision_conflict', '规则已更新，请重新打开商品后再发起补拍。');
   const source = task.materials.find((m) => m.material_id === args.material && m.page_index === args.page);
   if (
     !source ||
@@ -48,17 +50,22 @@ export function supplierBrief(
     !args.note.trim() ||
     args.note.trim().length > 500
   ) {
-    throw new AuditError('bad_request', '请选择该单元的一份源页、补件原因，并填写 1 至 500 字的待核字段。');
+    throw new AuditError('bad_request', '请选择要补拍的材料页和原因，并用 1 至 500 字说明需要拍清什么。');
   }
   const [issue, cn, en] = issues[args.issue as keyof typeof issues];
   const note = args.note.trim();
+  const names: Record<string, string> = {
+    package_photos:'包装照片 / Packaging photo', certificate_pages:'证明文件 / Supporting document',
+    product_photos:'商品照片 / Product photo', label_photos:'标签照片 / Label photo', tag_photos:'附签照片 / Hang tag photo',
+  };
+  const product = [task.metadata.product_name, task.metadata.sku, task.metadata.declared_model]
+    .filter((v): v is string => typeof v === 'string' && !!v.trim()).join(' · ');
   const letter = [
     '供应商补拍要求 / Request for supporting material',
     '',
-    '商品审核单元 / Item reference: ' + task.audit_unit_id,
-    '规则 / Rule: ' + task.rule_id + ' @ ' + task.rule_version,
-    '原材料 / Source: ' + source.material_id + ' · p. ' + source.page_index,
-    '待核字段 / Field to verify (as supplied): ' + note,
+    ...(product ? ['商品 / Product: ' + product] : []),
+    (names[source.role] ?? '商品材料 / Product material') + ' · 第 ' + source.page_index + ' 页 / Page ' + source.page_index,
+    '请核对 / Please check: ' + note,
     '',
     cn,
     en,

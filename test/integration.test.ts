@@ -576,6 +576,7 @@ test('employee login limits and session capacity do not affect the administrator
   const limited = await login('/api/auth/login', client.credentials);
   assert.equal(limited.status, 429);
   assert.equal((await limited.json()).code, 'auth_rate_limited');
+  assert.equal((await login('/api/auth/login',{...client.credentials,username:'different-employee'})).status,401);
   assert.equal((await login('/api/admin/auth/login', client.credentials)).status, 200);
 
   const sessions = new AuthSessions('capacity');
