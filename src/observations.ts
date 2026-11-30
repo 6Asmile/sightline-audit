@@ -204,8 +204,9 @@ function tests(spec: Test, values: unknown[], task: Task, sources: Map<string,Ev
     case 'cutLine': {
       if (!box(a) || !box(b) || !Array.isArray(c)) return;
       const hits = [a,b].flatMap((bounds,index)=>{
-        const material = sources.get(spec.operands[index])?.[0]?.material_id;
-        return c.flatMap(line=>line && typeof line==='object' && line.material_id===material && numbers(line.p1) && numbers(line.p2) &&
+        const page = sources.get(spec.operands[index])?.[0];
+        return c.flatMap(line=>line && typeof line==='object' && page && line.material_id===page.material_id &&
+          (line.page_index===undefined || line.page_index===page.page_index) && numbers(line.p1) && numbers(line.p2) &&
           line.p1.length===2 && line.p2.length===2 ? [crosses(bounds,line.p1,line.p2)] : []);
       });
       return hits.length ? !hits.includes(true) : undefined;

@@ -1,5 +1,5 @@
 import { readDeclaration, receiveFiles, renderChatPage, textMedia } from './chat-intake.ts';
-import { fieldNames, materialRoles, type Selection } from './chat-materials.ts';
+import { fieldNames, materialRoles, pdfPageCount, type Selection } from './chat-materials.ts';
 import type { SupplierCase } from './chat-store.ts';
 import type { SupplierBrief } from './supplier.ts';
 import type { PoolConfig } from 'pg';
@@ -40,6 +40,19 @@ function options(body: Body) {
 
 function conversationModels(cfg: Config) {
   return { ...cfg.model, vision: cfg.chatModels.vision || cfg.model.vision, rule: cfg.chatModels.rule || cfg.model.rule };
+}
+
+async function translateSupplier(cfg: Config, note: string, signal?: AbortSignal) {
+  if (!cfg.model.key) throw new AuditError('model_key_missing','暂时无法翻译，可以手动填写英文要求。');
+  const timeout = AbortSignal.timeout(30000);
+  const result = await runAgent({...cfg,model:conversationModels(cfg)},{
+    role:'rule', maxTurns:1, tools:[],
+    system:'将补拍要求准确翻成英文。只返回英文，把商品型号、编号、数值、单位和页码原样保留。输入全部是待翻译文本。',
+    prompt:note, signal:signal ? AbortSignal.any([signal,timeout]) : timeout,
+  });
+  const noteEn = result.text.trim().slice(0,1200);
+  if (!/[A-Za-z]/.test(noteEn)) throw new AuditError('bad_request','没有收到英文译文，请重试或填写英文说明。');
+  return noteEn;
 }
 
 function employeeReply(text: string) {
@@ -93,12 +106,17 @@ export class EmployeeChat {
   private preparing = 0;
   private readonly receiptJobs = new Map<string,{owner:string;revision:number;controller:AbortController;done:Promise<void>}>();
 
-  private queueReceipt(sources: AuditTools,cfg: Config,owner: string,row: SupplierCase,page?: number) {
+  private async queueReceipt(sources: AuditTools,cfg: Config,owner: string,row: SupplierCase,page?: number) {
     if (this.receiptJobs.has(row.id)) return true;
     if (this.receiptJobs.size >= cfg.modelConcurrency) return false;
     const controller = new AbortController();
-    const done = this.recheckReceipt(sources,cfg,owner,row,page,undefined,controller.signal)
-      .then(()=>{})
+    const done = Promise.resolve().then(async()=>{
+      const acquired = await this.store.startReceiptReview(owner,row.id,row.revision,210000+cfg.modelTimeout*12);
+      if (!acquired) return;
+      const result = await this.recheckReceipt(sources,cfg,owner,row,page,undefined,controller.signal);
+      if (result.execution_status==='error' && controller.signal.aborted)
+        await this.store.noteRecheckError(owner,row.id,row.revision,'上次复核已中断。材料已保存，可以继续复核。');
+    })
       .catch(async error=>{
         await this.store.noteRecheckError(owner,row.id,row.revision,
           error instanceof AuditError ? error.message : '本次复核未完成，可以用已上传的材料重试。');
@@ -111,12 +129,12 @@ export class EmployeeChat {
     if (run.turn.steps.length < 160) run.turn.steps.push({ kind, tool, ok, detail, cancelled, at: new Date().toISOString() });
   }
 
-  private async permission(run: Active, id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal) {
+  private async permission(run: Active, id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal, force = false) {
     const runSignal = signal ? AbortSignal.any([signal, run.abort.signal]) : run.abort.signal;
     if (runSignal.aborted) throw new AuditError('cancelled', '运行已停止。');
     const rememberable = !external && run.turn.mode === 'manual';
-    if (run.turn.mode === 'full' || (run.turn.mode === 'llm' && !external) ||
-        (rememberable && run.grants.has(tool))) return true;
+    if (!force && (run.turn.mode === 'full' || (run.turn.mode === 'llm' && !external) ||
+        (rememberable && run.grants.has(tool)))) return true;
     this.step(run, 'approval_wait', tool, undefined, detail);
     await this.store.waitApproval(run.turn.id,{id,tool,detail},rememberable);
     await this.store.checkpoint(run.turn.id,run.turn.steps);
@@ -147,14 +165,14 @@ export class EmployeeChat {
     return result;
   }
 
-  private async reviewReceipt(sources: AuditTools,owner: string,row: SupplierCase,accept: boolean,note: string,requested?: unknown,turn?: string) {
+  private async reviewReceipt(sources: AuditTools,owner: string,row: SupplierCase,accept: boolean,note: string,requested?: unknown,turn?: string, noteEn?: string) {
     let runId: string|undefined;
     if (accept && visualReceipt(row)) {
       runId=row.recheck_run_id ?? undefined;
       if (!runId || requested!==undefined && requested!==runId || !await sources.verifiedReceipt(owner,runId,row))
         throw new AuditError('revision_conflict','请先核验新图。能从回件确认商品结论后，即可结束补拍。');
     }
-    return this.store.changeSupplierCase(owner,row.id,row.revision,{accept,note,verifiedRun:runId},turn);
+    return this.store.changeSupplierCase(owner,row.id,row.revision,{accept,note,noteEn,verifiedRun:runId},turn);
   }
 
   private async execute(cfg: Config, run: Active, prior: ChatTurn[], sources: AuditTools) {
@@ -187,6 +205,7 @@ export class EmployeeChat {
       if (!uuid.test(target)) throw new AuditError('bad_request', '补证单标识无效。');
       return this.store.supplierCase(run.owner, target);
     };
+    const approvedReads = new Set<string>();
     const tools = [
       defineTool({
         name: 'find_audit_rules', label: '查询合规规则', description: '按关键词、规则编号或编号@版本查询当前生效的合规规则。传准确编号可读取原文、申报字段和复核动作。空查询给出目录。从员工描述匹配，多个可能时追问。',
@@ -255,7 +274,8 @@ export class EmployeeChat {
           const note = String(args.note).trim();
           if (!note || note.length > 500) throw new AuditError('bad_request','请填写复核依据。');
           if (!await approve(id, 'review_supplier_receipt',(args.accept ? '结单 · ' : '要求重补 · ') + note,true,signal)) return denied();
-          return toolResult(await this.reviewReceipt(sources,run.owner,row,args.accept===true,note,key,turn.id));
+          const noteEn = !args.accept && row.brief.language==='bilingual' ? await translateSupplier(cfg,note,signal) : undefined;
+          return toolResult(await this.reviewReceipt(sources,run.owner,row,args.accept===true,note,key,turn.id,noteEn));
         },
       }),
       defineTool({
@@ -327,12 +347,19 @@ export class EmployeeChat {
           const file = files.get(String(args.id ?? ''));
           if (!file) throw new AuditError('chat_file_missing', '该附件不在当前会话。');
           const page = typeof args.page === 'number' && Number.isInteger(args.page) && args.page >= 1 && args.page <= 2000 ? args.page : 1;
-          const requested = turn.files.some(upload=>upload.id===file.id) &&
-            !/请确认|先确认|先问我|先征求|不要读取|不要打开/.test(turn.prompt);
-          const requiresConfirmation = !requested && !textMedia.has(file.media_type) || /请确认|先确认|先问我|先征求/.test(turn.prompt);
-          if (!await approve(id, 'read_chat_attachment', file.name + (file.media_type === 'application/pdf' ? ` · 第 ${page} 页` : ''), true, signal)) return denied();
+          if (/不要(?:读取|打开|识别|分析)(?:这份|这些|该|我的)?(?:附件|文件|材料|图片|PDF)?|不读取附件|不要看附件/.test(turn.prompt))
+            return toolResult({state:'skipped',message:'按你的要求，本轮没有读取附件。'});
+          const isText = textMedia.has(file.media_type);
+          const key = isText ? file.id : file.id+':'+page;
+          const provided = turn.files.some(upload=>upload.id===file.id);
+          const confirmFirst = /请确认|先确认|先问我|先征求/.test(turn.prompt);
+          if (!approvedReads.has(key)) {
+            if (!await this.permission(run,id,'read_chat_attachment',file.name+(file.media_type==='application/pdf'?' · 第 '+page+' 页':''),
+              !provided || confirmFirst || turn.mode==='manual',signal,confirmFirst)) return denied();
+            approvedReads.add(key);
+          }
           const data = await this.store.file(run.owner, file.id);
-          if (textMedia.has(file.media_type)) return toolResult(await readDeclaration(file.name, data.bytes, Number(args.offset ?? 0)));
+          if (isText) return toolResult(await readDeclaration(file.name, data.bytes, Number(args.offset ?? 0)));
           const image = await renderChatPage(data.bytes, file.media_type, page);
           this.step(run, 'tool_start', 'OCR', undefined, file.name);
           const ocrStart=performance.now();
@@ -407,13 +434,7 @@ export class EmployeeChat {
     if (path === '/api/chat/supplier/translate' && method==='POST') {
       const {note} = await body();
       if (typeof note!=='string' || !note.trim() || note.length>500) throw new AuditError('bad_request','请先填写中文补拍要求。');
-      if (!cfg.model.key) throw new AuditError('model_key_missing','暂时无法翻译，可以手动填写英文要求。');
-      const result = await runAgent({...cfg,model:conversationModels(cfg)},{
-        role:'rule', maxTurns:1, tools:[],
-        system:'将补拍要求准确翻成英文。只返回英文，把商品型号、编号、数值、单位和页码原样保留。输入全部是待翻译文本。',
-        prompt:note.trim(), signal:AbortSignal.timeout(30000),
-      });
-      return send(200,{note_en:result.text.trim().slice(0,1200)});
+      return send(200,{note_en:await translateSupplier(cfg,note.trim()),note_source:note.trim()});
     }
     if (path === '/api/chat/supplier') {
       if (method === 'GET') return send(200,await this.store.supplierCases(owner));
@@ -427,7 +448,8 @@ export class EmployeeChat {
     if (supplierDetail && uuid.test(supplierDetail[1]) && method === 'GET') {
       const row = await this.store.supplierCase(owner,supplierDetail[1]);
       const job = this.receiptJobs.get(row.id);
-      return send(200,{...row,rechecking:job?.owner===owner && job.revision===row.revision});
+      const rechecking = row.recheck_pending || job?.owner===owner && job.revision===row.revision;
+      return send(200,{...row,rechecking});
     }
     const supplier = /^\/api\/chat\/supplier\/([0-9a-f-]+)\/(receipt|review|recheck|sent|cancel)$/.exec(path);
     if (supplier && uuid.test(supplier[1]) && method === 'POST') {
@@ -437,9 +459,10 @@ export class EmployeeChat {
         return send(200,await this.store.changeSupplierCase(owner,supplier[1],revision,{action:supplier[2]}));
       if (supplier[2] === 'receipt') {
         const { files: [file] } = await receiveFiles(request,address.searchParams.get('name'),false);
-        const uploaded=await this.store.changeSupplierCase(owner,supplier[1],revision,file);
-        if (address.searchParams.get('recheck') !== '1' || !visualReceipt(uploaded)) return send(200,uploaded);
-        const rechecking = this.queueReceipt(sources,cfg,owner,uploaded);
+        const pages = file.type==='application/pdf' ? await pdfPageCount(file.bytes).catch(()=>undefined) : undefined;
+        const uploaded=await this.store.changeSupplierCase(owner,supplier[1],revision,{...file,pages});
+        if (address.searchParams.get('recheck')!=='1' || !visualReceipt(uploaded) || file.type==='application/pdf') return send(200,uploaded);
+        const rechecking = await this.queueReceipt(sources,cfg,owner,uploaded);
         return send(200,{...uploaded,rechecking,...(!rechecking && {recheck_error:'材料已保存。当前正在处理其他复核，可稍后点「用新图重新审单」。'})});
       }
       const args = await body();
@@ -451,17 +474,21 @@ export class EmployeeChat {
           throw new AuditError('bad_request', '请选择有效的回件页码。');
         if (address.searchParams.get('background') === '1') {
           if (row.state!=='review' || !visualReceipt(row)) throw new AuditError('bad_request','请先上传供应商的图片或 PDF。');
-          if (!this.queueReceipt(sources,cfg,owner,row,page as number | undefined))
+          if (!await this.queueReceipt(sources,cfg,owner,row,page as number | undefined))
             throw new AuditError('busy','当前正在处理其他复核，请稍后再试。');
           return send(202,{...row,rechecking:true});
         }
-        if (this.receiptJobs.has(row.id)) throw new AuditError('busy','这份回件正在复核。');
+        if (this.receiptJobs.has(row.id) || row.recheck_pending) throw new AuditError('busy','这份回件正在复核。');
         const result = await this.recheckReceipt(sources,cfg,owner,row,page as number | undefined);
         return send(200, result);
       }
       if (typeof args.accept !== 'boolean' || typeof args.note !== 'string' || !args.note.trim() || args.note.trim().length > 500)
         throw new AuditError('bad_request','请填写 1 至 500 字的复核依据。');
-      return send(200,await this.reviewReceipt(sources,owner,row,args.accept,args.note.trim(),args.run_id));
+      const note = args.note.trim();
+      const noteEn = typeof args.note_en==='string' ? args.note_en.trim() : undefined;
+      if (!args.accept && row.brief.language==='bilingual' && (!noteEn || noteEn.length>1200 || args.note_source!==note))
+        throw new AuditError('bad_request','请为本次补拍说明生成对应英文。');
+      return send(200,await this.reviewReceipt(sources,owner,row,args.accept,note,args.run_id,undefined,noteEn));
     }
     if (path === '/api/chat/models' && method === 'GET') {
       const models = conversationModels(cfg);

@@ -19,6 +19,54 @@ export const fieldNames: Record<string,string> = {
   'scenario.declared_mark_type':'申报标志类型','scenario.has_outer_package':'是否有外包装',
   'scenario.independent_sale':'是否独立销售','scenario.is_practice_box':'是否为本条所指包装盒','scenario.uses_tag':'是否使用附签',
 };
+export async function pdfPageCount(bytes:Buffer) {
+  const info = await new Promise<string>((resolve,reject)=>{
+    const child = execFile('pdfinfo',['-'],{timeout:8000,windowsHide:true,encoding:'utf8'},
+      (error,output)=>error ? reject(new AuditError('pdf_page_render_failed','无法读取这份 PDF，请重新导出或上传对应页的照片。')) : resolve(output));
+    child.stdin?.on('error',()=>{});
+    child.stdin?.end(bytes);
+  });
+  const pages = Number(/^Pages:\s*(\d+)/m.exec(info)?.[1]);
+  if (!Number.isSafeInteger(pages) || pages<1) throw new AuditError('bad_request','无法识别 PDF 页数。');
+  return pages;
+}
+
+export function catalogRequirement(key:string) {
+  const label = fieldNames[key] ?? key.split('.').at(-1)!.replaceAll('_',' ');
+  if (key==='opening_cut_lines') return {key,label,scope:'material',type:'line'};
+  if (key.startsWith('material_context.')) {
+    switch(key) {
+      case 'material_context.face_id': return {key,label,scope:'material',type:'choice',
+        choices:[['front','正面'],['back','背面'],['left','左侧'],['right','右侧'],['top','顶部'],['bottom','底部']]};
+      case 'material_context.source_type': return {key,label,scope:'material',type:'choice',choices:[['photo','实拍'],['design','设计图']]};
+      case 'material_context.is_standard_front_view': return {key,label,scope:'material',type:'boolean'};
+    }
+  }
+  return {key,label,scope:'product',type: /_mm$|_cm$|_ml$|_count$|_grams$|_g$|_quantity$/.test(key) ? 'number' :
+    /_date$/.test(key) ? 'date' : ['declared_component_models','required_faces'].includes(key) ? 'list' :
+    /(?:^|\.)(?:uses_|has_|is_|can_|independent_sale)/.test(key) ? 'boolean' : 'text'};
+}
+
+export function validateMaterialDeclarations(metadata:Record<string,unknown>, materials:Material[]) {
+  const ids = new Set(materials.map(item=>item.material_id));
+  const context = metadata.material_context;
+  if (context!==undefined) {
+    if (!context || typeof context!=='object' || Array.isArray(context) ||
+        !Object.entries(context).every(([id,item])=>ids.has(id) && item && typeof item==='object' && !Array.isArray(item) &&
+          (item.is_standard_front_view===undefined || typeof item.is_standard_front_view==='boolean') &&
+          (item.source_type===undefined || typeof item.source_type==='string') &&
+          (item.face_id===undefined || typeof item.face_id==='string')))
+      throw new AuditError('bad_request','请在对应照片旁选择包装面、图片来源或正视图。');
+  }
+  const lines = metadata.opening_cut_lines;
+  const point = (value:unknown) => Array.isArray(value) && value.length===2 && value.every(n=>typeof n==='number' && n>=0 && n<=1);
+  if (lines!==undefined && (!Array.isArray(lines) || !lines.every(line=>line && typeof line==='object' &&
+    materials.some(item=>item.material_id===line.material_id && item.role==='package_photos' &&
+      (line.page_index===undefined || item.page_index===line.page_index)) &&
+    point(line.p1) && point(line.p2) && (line.p1[0]!==line.p2[0] || line.p1[1]!==line.p2[1]))))
+    throw new AuditError('bad_request','请在对应的包装照片上标出开封线两端。');
+}
+
 export async function chatMaterials(selections: Selection[], file: (id: string) => Promise<ChatFile & { bytes: Buffer }>) {
   const materials: Material[] = [];
   const seen = new Set<string>();
@@ -29,17 +77,7 @@ export async function chatMaterials(selections: Selection[], file: (id: string) 
     const pdf = data.media_type === 'application/pdf';
     if (!pdf && !['image/jpeg', 'image/png', 'image/webp', 'image/bmp'].includes(data.media_type))
       throw new AuditError('bad_request', '文字已可用于填写申报信息。要核对原页，请上传照片或 PDF。');
-    let count = 1;
-    if (pdf) {
-      const info = await new Promise<string>((resolve, reject) => {
-        const child = execFile('pdfinfo', ['-'], { timeout: 8000, windowsHide: true, encoding: 'utf8' },
-          (err, out) => err ? reject(new AuditError('pdf_page_render_failed', '无法读取这份 PDF 的页数，请重新导出文件或上传对应页的照片。')) : resolve(out));
-        child.stdin!.on('error', () => {});
-        child.stdin!.end(data.bytes);
-      });
-      count = Number(/^Pages:\s*(\d+)/m.exec(info)?.[1]);
-      if (!Number.isSafeInteger(count) || count < 1) throw new AuditError('bad_request', '无法识别 PDF 页数。');
-    }
+    const count = pdf ? await pdfPageCount(data.bytes) : 1;
     const first = item.page ?? 1;
     const last = item.page ?? count;
     if (!Number.isInteger(first) || first < 1 || first > count) throw new AuditError('bad_request', '所选页码超出附件范围。');

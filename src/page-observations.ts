@@ -68,7 +68,8 @@ export async function readPageObservations({task,plan,inspect,ocr,image}:APage):
   if (operator==='cutLine') {
     const candidates=Array.isArray(task.metadata.opening_cut_lines)?task.metadata.opening_cut_lines:[];
     for (const index of packages) {
-      if (!candidates.some(item=>item?.material_id===task.materials[index].material_id)) continue;
+      if (!candidates.some(item=>item?.material_id===task.materials[index].material_id &&
+        (item.page_index===undefined || item.page_index===task.materials[index].page_index))) continue;
       const lines=await ocr(index);
       const model=literalFieldValues(lines,'型号',/^[A-Za-z0-9][A-Za-z0-9._/-]{1,30}$/u);
       const number=literalFieldValues(lines,'材料编号',/^[\p{L}\d-]{2,72}$/u);
@@ -141,7 +142,7 @@ export async function readPageObservations({task,plan,inspect,ocr,image}:APage):
     if (attached) return conclusion(plan,'pass','connected_tag_visible','同一画面已显示附签、连接件和相连载体。',[attached.proof]);
     if (states.length && states.every(row=>['detached','none'].includes(row.state)))
       return conclusion(plan,'reject','connected_tag_missing','已提交的图片均未同时显示附签、连接件和相连载体。',states.map(row=>row.proof));
-    if (states.length) return conclusion(plan,'ambiguous','tag_connection_unknown','附签是否连接载体无法确认。',states.map(row=>row.proof));
+    if (states.length) return conclusion(plan,'ambiguous','tag_connection_unknown','这张照片看不清附签是否连着商品或包装。请把附签、连接处和相连的商品或包装一起拍进同一张照片。',states.map(row=>row.proof));
     return;
   }
 
@@ -176,9 +177,12 @@ export async function readPageObservations({task,plan,inspect,ocr,image}:APage):
     sources.push({outer,tag,proof:evidence(task,index,observed.fact.slice(0,220),box),number});
   }
   const applicable=sources.find(row=>row.outer==='present' || !outerRequired && row.tag==='present');
-  if (applicable) return conclusion(plan,'pass','identifier_carrier_confirmed','材料编号位于规则允许的载体。',
+  if (applicable) return conclusion(plan,'pass','identifier_carrier_confirmed',
+    applicable.outer==='present' ? '在外包装上看到了材料编号。' : '在与商品或包装相连的附签上看到了材料编号。',
     [applicable.proof,...(!applicable.proof.bbox && applicable.number?[applicable.number]:[])]);
   if (sources.length===physical.length && sources.length && sources.every(row=>row.outer==='absent' && (outerRequired||row.tag==='absent')))
     return conclusion(plan,'reject','identifier_carrier_missing','清晰可核验的材料中，规则要求的位置缺少可读材料编号。',sources.map(row=>row.proof));
-  if (sources.length) return conclusion(plan,'ambiguous','identifier_carrier_unknown','现有材料无法确认编号所在的合格载体。',sources.map(row=>row.proof));
+  if (sources.length) return conclusion(plan,'ambiguous','identifier_carrier_unknown',
+    (outerRequired ? '目前看不清外包装上是否有材料编号。' : '目前看不清材料编号是否位于外包装或相连的附签上。') +
+    '请补拍编号和周围的完整区域。',sources.map(row=>row.proof));
 }

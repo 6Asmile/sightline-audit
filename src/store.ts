@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { workerHost, exitedWorkers } from './worker-owner.ts';
 import { Pool, type PoolConfig } from 'pg';
 import { AuditError } from './config.ts';
@@ -84,6 +85,8 @@ export class PgRuns {
       owner text NOT NULL, product_unit text NOT NULL, run_id uuid NOT NULL REFERENCES audit_runs(run_id),
       accepted_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(owner, product_unit)
     );
+    ALTER TABLE o2_product_material_heads ALTER COLUMN run_id DROP NOT NULL;
+    ALTER TABLE o2_product_material_heads ADD COLUMN IF NOT EXISTS revision uuid, ADD COLUMN IF NOT EXISTS task jsonb;
     CREATE INDEX IF NOT EXISTS audit_runs_created_idx ON audit_runs (created_at DESC);
     CREATE INDEX IF NOT EXISTS audit_runs_actor_created_idx ON audit_runs (actor, created_at DESC);
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS test_run boolean NOT NULL DEFAULT false;
@@ -205,8 +208,10 @@ export class PgRuns {
 
   async productMaterials(owner: string, product: string) {
     await this.ensureTable();
-    const { rows } = await this.pool.query<{run_id: string; snapshot: SavedAuditTask}>(
-      'SELECT h.run_id,r.chat_task AS snapshot FROM o2_product_material_heads h JOIN audit_runs r USING(run_id) WHERE h.owner=$1 AND h.product_unit=$2',
+    const { rows } = await this.pool.query<{revision: string; task: Task}>(
+      `SELECT coalesce(h.revision,h.run_id) AS revision,
+        coalesce(h.task,r.chat_task->'task') || jsonb_build_object('audit_unit_id',h.product_unit) AS task
+      FROM o2_product_material_heads h LEFT JOIN audit_runs r USING(run_id) WHERE h.owner=$1 AND h.product_unit=$2`,
       [owner,product]);
     return rows[0];
   }
@@ -220,7 +225,8 @@ export class PgRuns {
       LEFT JOIN audit_runs accepted ON accepted.run_id=h.run_id
       WHERE r.actor=$1 AND r.archived_at IS NULL AND NOT r.test_run AND r.chat_task->'receipt' IS NULL
         AND coalesce(r.chat_task->>'product',r.audit_unit_id)=ANY($2::text[])
-        AND (h.run_id IS NULL OR r.chat_task->'task'->'materials'=accepted.chat_task->'task'->'materials')
+        AND (h.product_unit IS NULL OR (r.chat_task->'task') - 'audit_unit_id' =
+          coalesce(h.task,accepted.chat_task->'task') - 'audit_unit_id')
       UNION ALL
       SELECT h.product_unit,r.run_id,r.state,r.prediction,h.accepted_at FROM o2_product_material_heads h
         JOIN audit_runs r USING(run_id) WHERE h.owner=$1 AND h.product_unit=ANY($2::text[])
@@ -534,7 +540,9 @@ export class PgRuns {
   async products(actor: string) {
     await this.ensureTable();
     const {rows} = await this.pool.query<{id:string; source:Record<string,string>; task:Task|null}>(
-      'SELECT id,source,task FROM employee_audit_products WHERE actor=$1 ORDER BY id',[actor]);
+      `SELECT p.id,p.source,coalesce(h.task,r.chat_task->'task',p.task) || jsonb_build_object('audit_unit_id','product-'||p.id) AS task
+      FROM employee_audit_products p LEFT JOIN o2_product_material_heads h ON h.owner=p.actor AND h.product_unit='product-'||p.id
+      LEFT JOIN audit_runs r ON r.run_id=h.run_id WHERE p.actor=$1 ORDER BY p.id`,[actor]);
     return rows;
   }
 
@@ -557,9 +565,22 @@ export class PgRuns {
 
   async saveProduct(actor: string, id: string, task: Task) {
     await this.ensureTable();
-    const updated = await this.pool.query('UPDATE employee_audit_products SET task=$3 WHERE actor=$1 AND id=$2',
-      [actor,id,JSON.stringify(task)]);
-    return updated.rowCount === 1;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[JSON.stringify([actor,task.audit_unit_id])]);
+      const updated = await client.query(`WITH product AS (
+        UPDATE employee_audit_products SET task=$3 WHERE actor=$1 AND id=$2 RETURNING id
+      ) INSERT INTO o2_product_material_heads(owner,product_unit,task,revision)
+        SELECT $1,$4,$3,$5 FROM product ON CONFLICT(owner,product_unit)
+        DO UPDATE SET task=excluded.task,revision=excluded.revision,run_id=NULL,accepted_at=clock_timestamp()`,
+        [actor,id,JSON.stringify(task),task.audit_unit_id,randomUUID()]);
+      await client.query('COMMIT');
+      return updated.rowCount === 1;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release(); }
   }
 
   async createBatch(workspace: string, actor: string, id: string, items: {task:Task;visual:boolean;artifact:string;run_id:string}[]) {

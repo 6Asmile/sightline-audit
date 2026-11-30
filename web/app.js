@@ -1,3 +1,4 @@
+import { markOpeningLines, materialPageInput } from './material-input.js';
 import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
 import { adminPortal, api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
 import { createThemeTransition } from './theme.js';
@@ -701,7 +702,10 @@ function renderRun(target, row) {
   }
   const { label, reason, evidence, audit_unit_id: unit, rule_id, rule_version, artifact_version } = prediction;
   if (prediction.execution_status === 'error') {
-    errorView(target, Object.assign(new Error(reason), { code: prediction.error_code, traceId: row.trace?.trace_id }), { trace: inOperations() ? traceDetail : undefined, compact: true });
+    const product = row.product_unit ?? unit;
+    const retry = target.id==='audit-result' && product===activeTaskId ? ()=>{if (activeTaskId===product) $('audit').requestSubmit();} : undefined;
+    errorView(target,Object.assign(new Error(reason),{code:prediction.error_code,traceId:row.trace?.trace_id}),
+      {trace:inOperations()?traceDetail:undefined,compact:true,...(retry && {retry,retryLabel:'重新审单'})});
     if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
     return;
   }
@@ -840,98 +844,152 @@ async function prepareProduct(row) {
       dateField.value = new Date().toISOString().slice(0,10);
       const declarations = element('div','','form-stack');
       let fields = [];
+      let materialFields = [];
       let request = 0;
+      let loadingFields = true;
+      let uploading = 0;
       const submit = element('button','保存商品材料','button primary');
       submit.type = 'submit';
       const message = element('p','','response');
       message.setAttribute('role','status');
       const label = (text,input) => { const node=element('label',text,'form-field'); node.append(input); return node; };
+      const syncSubmit = () => {submit.disabled=loadingFields || uploading>0;};
+      function makeInput(field) {
+        const input = element(['boolean','choice'].includes(field.type)?'select':'input');
+        if (field.type==='boolean') input.append(new Option('请选择',''),new Option('是','true'),new Option('否','false'));
+        else if (field.type==='choice') input.append(new Option('请选择',''),...field.choices.map(([value,text])=>new Option(text,value)));
+        else if (field.type==='number') {input.type='number';input.step='any';}
+        else if (field.type==='date') input.type='date';
+        else if (field.type==='list') input.placeholder='多项之间用逗号分隔';
+        return input;
+      }
+      function readField({type,input}) {
+        const value=input.value.trim();
+        if (!value) return;
+        if (type==='number') return Number(value);
+        if (type==='boolean') return value==='true';
+        if (type==='list') return value.split(/[,，、]+/).map(item=>item.trim()).filter(Boolean);
+        return value;
+      }
       async function loadFields() {
         const expected = ++request;
         const item = rulesByVersion.get(rule.value);
-        submit.disabled = true;
+        loadingFields = true;
+        syncSubmit();
         try {
           const detail = await api('/api/rule?' + qs({id:item.rule_id,version:item.rule_version}));
           if (expected!==request) return;
-          fields = (detail.requirements ?? []).filter(field=>field.key!=='review_date').map(field=>{
-            const input = element(field.type==='boolean'?'select':'input');
-            if (field.type==='boolean') input.append(new Option('请选择',''),new Option('是','true'),new Option('否','false'));
-            else if (field.type==='number') {input.type='number';input.step='any';}
-            else if (field.type==='date') input.type='date';
-            else if (field.type==='list') input.placeholder='多项之间用逗号分隔';
+          const requirements = detail.requirements ?? [];
+          fields = requirements.filter(field=>field.scope!=='material' && field.key!=='review_date').map(field=>{
+            const input = makeInput(field);
             const existing = field.key.split('.').reduce((value,key)=>value?.[key],row.declaration);
             if (existing != null) input.value = String(existing);
             return {...field,input};
           });
+          materialFields = requirements.filter(field=>field.scope==='material');
           declarations.replaceChildren(...fields.map(field=>label(field.label,field.input)));
-          submit.disabled = false;
+          for (const group of groups) for (const entry of group.files) showDetails(entry);
+          loadingFields = false;
+          syncSubmit();
         } catch (error) { if (expected===request) message.textContent=error.message; }
       }
       rule.addEventListener('change',()=>void loadFields());
       form.append(label('适用规则',rule),label('审核日期',dateField),declarations);
-      void loadFields();
-      const saved = new Map();
-      const sources = [['package_photos','包装照片'],['product_photos','商品照片'],['tag_photos','附签照片'],['label_photos','标签照片'],['certificate_pages','证明文件']]
-        .map(([role,title])=>{
-          const input = element('input');
-          input.type = 'file';
-          input.multiple = true;
-          input.accept = '.png,.jpg,.jpeg,.webp,.bmp,.pdf,.zip,.7z,.rar,.tar,.tgz,.gz,.bz2,.xz';
-          const pagePicker = element('div','','form-stack');
-          const byFile = new Map();
-          input.addEventListener('change',()=>{
-            byFile.clear();
-            pagePicker.replaceChildren();
+      const endpoint = '/api/catalog/' + row.id;
+      const cache = new WeakMap();
+      function showDetails(entry) {
+        entry.details.replaceChildren();
+        for (const field of materialFields) {
+          if (field.type==='line') {
+            if (entry.role!=='package_photos' || !entry.file.media_type.startsWith('image/')) continue;
+            entry.marking ??= markOpeningLines(entry.file.name,apiPath('/api/chat/files/'+entry.file.id+'?preview=1'));
+            entry.details.append(entry.marking.field);
+          } else {
+            if (!entry.inputs.has(field.key)) entry.inputs.set(field.key,{...field,input:makeInput(field)});
+            entry.details.append(label(field.label,entry.inputs.get(field.key).input));
+          }
+        }
+      }
+      const groups = [['package_photos','包装照片'],['product_photos','商品照片'],['tag_photos','附签照片'],
+        ['label_photos','标签照片'],['certificate_pages','证明文件']].map(([role,title])=>{
+        const input = element('input');
+        input.type='file';
+        input.multiple=true;
+        input.accept='.png,.jpg,.jpeg,.webp,.bmp,.pdf,.zip,.7z,.rar,.tar,.tgz,.gz,.bz2,.xz';
+        const entries=element('div','','form-stack');
+        const group={files:[]};
+        input.addEventListener('change',async()=>{
+          input.disabled=true;
+          uploading++;
+          syncSubmit();
+          message.textContent='正在保存材料和读取页数…';
+          try {
+            const selected=[];
             for (const file of input.files) {
-              if (!/\.pdf$/i.test(file.name)) continue;
-              const pages = element('input');
-              pages.placeholder = '例如 1, 3-5，留空审核全部';
-              pagePicker.append(label(file.name+' · 选择 PDF 页码',pages));
-              byFile.set(file,pages);
+              let saved=cache.get(file);
+              if (!saved) {
+                const path=apiPath(endpoint+'/upload?'+qs({name:file.name}));
+                let response=await fetch(path,{method:'POST',body:file});
+                if (response.status===401 && await refreshSession()) response=await fetch(path,{method:'POST',body:file});
+                const body=await response.json();
+                if (!response.ok) throw new Error(body.message || '这份材料没有保存，请重试。');
+                saved=body.files.filter(item=>item.media_type.startsWith('image/') || item.media_type==='application/pdf');
+                cache.set(file,saved);
+              }
+              for (const item of saved) {
+                const pages=item.media_type==='application/pdf' ? materialPageInput(item) : undefined;
+                const panel=element('section','','form-stack');
+                const details=element('div','','form-stack');
+                panel.append(pages?.label ?? element('strong',item.name),details);
+                const entry={file:item,role,pages,panel,details,inputs:new Map()};
+                showDetails(entry);
+                selected.push(entry);
+              }
             }
-          });
-          form.append(label(title,input),pagePicker);
-          return {role,input,byFile};
+            group.files=selected;
+            entries.replaceChildren(...selected.map(entry=>entry.panel));
+            message.textContent=selected.length ? '材料已保存。' : '请选择照片或 PDF。';
+          } catch (error) {message.textContent=error.message;}
+          finally {input.disabled=false;uploading--;syncSubmit();}
         });
+        form.append(label(title,input),entries);
+        return group;
+      });
+      void loadFields();
       form.append(submit,message);
       form.addEventListener('submit',async event => {
         event.preventDefault();
         submit.disabled = true;
         try {
           const values = Object.create(null);
-          for (const {key,input,type} of fields) {
-            if (!input.value.trim()) continue;
-            const parts = key.split('.');
-            const parent = parts.slice(0,-1).reduce((object,name)=>object[name] ??= Object.create(null),values);
-            const text = input.value.trim();
-            parent[parts.at(-1)] = type==='number' ? Number(text) : type==='boolean' ? text==='true' :
-              type==='list' ? text.split(/[,，、]+/).map(value=>value.trim()).filter(Boolean) : text;
+          for (const field of fields) {
+            const value=readField(field);
+            if (value===undefined) continue;
+            const parts=field.key.split('.');
+            const parent=parts.slice(0,-1).reduce((object,name)=>object[name]??=Object.create(null),values);
+            parent[parts.at(-1)]=value;
           }
-          const endpoint = '/api/catalog/' + row.id;
-          const materials = [];
-          for (const {role,input,byFile} of sources) for (const file of input.files) {
-            const key = role+'|'+file.name+'|'+file.size+'|'+file.lastModified;
-            if (!saved.has(key)) {
-              const path = apiPath(endpoint+'/upload?'+qs({name:file.name}));
-              let response = await fetch(path,{method:'POST',body:file});
-              if (response.status === 401 && await refreshSession()) response = await fetch(path,{method:'POST',body:file});
-              const body = await response.json();
-              if (!response.ok) throw new Error(body.message || '上传失败。');
-              saved.set(key,body.files);
+          const materials=[], context=Object.create(null), lines=[];
+          for (const entry of groups.flatMap(group=>group.files)) {
+            const {file,role,marking}=entry;
+            const picked=entry.pages?.pages() ?? [];
+            if (picked.length) materials.push(...picked.map(page=>({id:file.id,role,page})));
+            else materials.push({id:file.id,role});
+            const declaration=Object.create(null);
+            for (const field of materialFields) {
+              const input=entry.inputs.get(field.key);
+              if (!input) continue;
+              const value=readField(input);
+              if (value!==undefined) declaration[field.key.split('.').at(-1)]=value;
             }
-            const pages = [];
-            const pageList = byFile.get(file)?.value.trim();
-            if (pageList) for (const range of pageList.split(/[,，、\s]+/)) {
-              const match = /^(\d+)(?:-(\d+))?$/.exec(range);
-              const from = Number(match?.[1]), to = Number(match?.[2] ?? match?.[1]);
-              if (!from || to<from || to-from>11 || to>2000) throw new Error('请输入有效的 PDF 页码，例如 1, 3-5。');
-              for (let page=from;page<=to;page++) if (!pages.includes(page)) pages.push(page);
-            }
-            for (const item of saved.get(key)) {
-              if (pages.length) materials.push(...pages.map(page=>({id:item.id,role,page})));
-              else materials.push({id:item.id,role});
+            if (Object.keys(declaration).length) context[file.id]=declaration;
+            if (marking && materialFields.some(field=>field.type==='line')) {
+              if (marking.hasUnfinished()) throw new Error('请在《'+file.name+'》上点选开封线的另一端。');
+              lines.push(...marking.lines.map(line=>({...line,material_id:file.id,page_index:1})));
             }
           }
+          if (Object.keys(context).length) values.material_context=context;
+          if (lines.length) values.opening_cut_lines=lines;
           if (!materials.length) throw new Error('请添加至少一份原件。');
           const item = rulesByVersion.get(rule.value);
           importedProducts = await api(endpoint,{rule:item.rule_id,version:item.rule_version,review_date:dateField.value,metadata:values,materials},'PATCH');
@@ -1215,7 +1273,7 @@ async function executeAudit(unit, id, approval) {
         failed ? '可以重新提交这件商品。' : '从下方结论打开原页证据。', failed ? '审单中断' : '审单完成');
       activity.time(duration(Date.now() - started));
       result.prepend(activity.region);
-      if (failed) result.append(button('重试审单', retry, 'button'));
+
     }
     set('audit-status', '');
   } catch (error) {
