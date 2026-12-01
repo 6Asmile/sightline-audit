@@ -1,4 +1,5 @@
 import { api, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
+import { annotateImage, conversationCard, proofSource } from './chat-cards.js';
 import { auditActivity, dismissDialog, motionReduced, updateMetricValue } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
@@ -8,11 +9,13 @@ const toolNames = {
   find_audit_rules: '查询合规规则', audit_uploaded_product: '审核上传商品', read_audit_records: '查看审单记录',
   recheck_supplier_receipt: '用新图重新审单', read_supplier_case: '查看补拍记录', open_supplier_case: '生成中英补拍话术',
   register_supplier_receipt: '关联供应商新图', review_supplier_receipt: '记录补拍核验结果',
+  list_supplier_cases: '查看我的补证单', create_audit_batch: '发起批量审单', read_audit_batch: '查看批次进度',
+  manage_audit_batch: '取消或重试批次', cancel_audit_run: '取消正在运行的审单', save_catalog_product: '保存到商品清单',
   find_audit_units: '查找待审商品', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件',
 };
 const toolName = tool => toolNames[tool] || (tool === 'supplier_progress' ? '更新补拍进度' : '处理材料');
 const eventNames = { model_start: '开始分析', model_end: '分析完成', tool_start: '开始处理', tool_end: '处理完成',
-  approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补拍记录' };
+  approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补拍记录', audit_batch:'批量审单', catalog_product:'保存商品' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '待确认' };
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/bmp']);
 const fileUrl = (id) => '/api/chat/files/' + encodeURIComponent(id);
@@ -517,7 +520,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     return [names[proof.role] || '商品材料',proof.name,'第 '+proof.page_index+' 页'].filter(Boolean).join(' · ');
   }
 
-  function showProof(unit, proof) {
+  function showProof(unit, proof, run) {
     const dialog = $('chat-proof-dialog');
     const display = $('chat-proof-body');
     $('chat-proof-title').textContent = '原图证据';
@@ -526,7 +529,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const frame = element('div', '', 'chat-proof-image');
     const image = element('img');
     image.alt = proof.fact || '原始材料';
-    const source = '/api/material?' + new URLSearchParams({ unit, id: proof.material_id, ...(proof.page_index == null ? {} : {page:proof.page_index}) });
+    const source = proofSource(unit,proof,run);
     let retry = true;
     image.addEventListener('error', async () => {
       if (retry) {
@@ -536,13 +539,20 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       frame.replaceChildren(element('p', '原图暂时无法读取。', 'chat-problem'));
     });
     frame.append(image);
-    if (Array.isArray(proof.bbox) && proof.bbox.length === 4) {
-      const [x1, y1, x2, y2] = proof.bbox;
-      const box = element('i', '', 'chat-proof-box');
-      Object.assign(box.style, { left: `${x1 * 100}%`, top: `${y1 * 100}%`, width: `${(x2 - x1) * 100}%`, height: `${(y2 - y1) * 100}%` });
-      frame.append(box);
-    }
-    figure.append(frame, element('figcaption', `${proofPage(proof)} · ${proof.fact ?? ''}`));
+
+    annotateImage(frame,proof);
+    const scroller=element('div','','chat-proof-scroller');
+    scroller.append(frame);
+    const zoom=element('input');
+    zoom.type='range';
+    zoom.min='100';
+    zoom.max='300';
+    zoom.step='25';
+    zoom.value='100';
+    const label=element('label','缩放原图','chat-proof-zoom');
+    label.append(zoom);
+    zoom.addEventListener('input',()=>{frame.style.width=zoom.value+'%';});
+    figure.append(scroller,label,element('figcaption', `${proofPage(proof)} · ${proof.fact ?? ''}`));
     display.replaceChildren(figure);
     image.src = source;
     dialog.showModal();
@@ -572,6 +582,10 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     if (tool === 'register_supplier_receipt') return '将指定附件关联到补拍记录，转为待核验。';
     if (tool === 'review_supplier_receipt') return '记录核验决定，更新补拍状态。';
     if (['audit_uploaded_product', 'run_product_audit', 'recheck_supplier_receipt'].includes(tool)) return '运行核验并保存本次结论和证据。';
+    if (tool === 'create_audit_batch') return '按当前规则逐项执行审单。';
+    if (tool === 'manage_audit_batch') return '取消未完成项，或为选定批次重试未完成项。';
+    if (tool === 'cancel_audit_run') return '停止正在运行的审核。';
+    if (tool === 'save_catalog_product') return '把指定原件和申报信息保存到商品清单。';
     if (tool === 'read_chat_attachment') return '读取指定附件内容，供本轮核验使用。';
     return '把查询结果带入本轮会话。';
   }
@@ -594,7 +608,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const decided = items.filter(item => item.kind === 'approval_decision');
     if (decided.length) {
       const history = element('details');
-      history.open = !pending.length;
+      history.open = false;
       history.append(element('summary', '已处理 ' + decided.length + ' 项'));
       const list = element('ul', '', 'chat-approval-history');
       for (const item of decided) {
@@ -663,14 +677,45 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const responseMeta = element('div', '', 'chat-msg-meta chat-response-meta');
     responseMeta.append(responseTrace);
     const activity = auditActivity();
-    assistant.append(assistantMeta, activity.region, answer, responseMeta, responseSlot);
+    const cardSlot=element('div','','chat-tool-cards');
+    assistant.append(assistantMeta, activity.region, answer, cardSlot, responseMeta, responseSlot);
     block.append(user, assistant);
-    const nodes = { block, edit, fork, requestTrace, responseTrace, duration, finishTime, requestSlot, responseSlot, trace, answer, activity, turn };
+    const nodes = { block, edit, fork, requestTrace, responseTrace, duration, finishTime, requestSlot, responseSlot, trace, answer, activity, cardSlot, cards:new Map(), turn };
     activity.region.addEventListener('toggle', () => {
       if (activity.region.open && nodes.turn.state !== 'running') tracePositions.delete(nodes.turn.id);
       syncTrace(nodes);
     });
     return nodes;
+  }
+
+  function clearCards() {
+    for (const nodes of turnNodes.values()) {
+      for (const controller of nodes.cards.values()) controller.abort();
+      nodes.cards.clear();
+      nodes.cardSlot.replaceChildren();
+    }
+  }
+
+  function syncCards(nodes) {
+    if (nodes.turn.state==='running') return;
+    const add=step=>{
+      const key=step.kind+':'+step.detail;
+      if (nodes.cards.has(key)) return;
+      const controller=new AbortController();
+      const card=conversationCard(step,{
+        signal:controller.signal,session:selected?.id,turn:nodes.turn.id,proofPage,showProof,showFile:showImage,
+        addCase:id=>add({kind:'supplier_case',detail:id}),
+        prefill:text=>{
+          prompt.value=[prompt.value.trim(),text].filter(Boolean).join('\n');
+          prompt.dispatchEvent(new Event('input'));
+          prompt.focus({preventScroll:true});
+        },
+      });
+      if (card) { nodes.cards.set(key,controller); nodes.cardSlot.append(card); }
+    };
+    for (const step of nodes.turn.steps) {
+      if (step.detail && ['audit_result','supplier_case','audit_batch'].includes(step.kind)) add(step);
+    }
   }
 
   function render() {
@@ -738,6 +783,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
         nodes.answer.replaceChildren(...pieces);
       }
       syncTrace(nodes);
+      syncCards(nodes);
     }
     if (atBottom || first) scroll.scrollTop = scroll.scrollHeight;
     controls();
@@ -798,6 +844,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       history.replaceState(history.state,'','#chat?session='+id);
     turns = [];
     approvals = [];
+    clearCards();
     turnNodes.clear();
     $('chat-messages').replaceChildren();
     for (let parent = next.fork_id; parent; parent = sessions.find((item) => item.id === parent)?.fork_id) folded.delete(parent);
@@ -1246,6 +1293,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     },
     leave() {
       shown = false;
+      clearCards();
       visit += 1;
       ticket += 1;
       connection('');

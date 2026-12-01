@@ -33,6 +33,7 @@ test('employee conversations preserve history, branches, private uploads, and en
   let receiptEvidenceId: string | undefined;
   let requested: { name: string; arguments: Record<string, unknown> } | undefined;
   let longRead: string | undefined;
+  let holdVisual = false;
   const fixture = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -53,6 +54,8 @@ test('employee conversations preserve history, branches, private uploads, and en
     const visualText = Array.isArray(last?.content) ? last.content.find((part: {type:string;text?:string}) => part.type === 'text' && part.text?.includes('任务数据：'))?.text : undefined;
     const sourceId = visualText && (receiptEvidenceId && visualText.includes(receiptEvidenceId)
       ? receiptEvidenceId : /"material_id":"([^"]+)"/.exec(visualText)?.[1]);
+    if (visualText && holdVisual) await Promise.race([delay(6000),once(response,'close')]);
+    if (response.destroyed) return;
     const verdict = sourceId ? JSON.stringify({label:'pass',applicability:'applicable',reason_code:'verified',reason:'测试网关确认包装主视图。',
       evidence:[{material_id:sourceId,page_index:1,fact:'测试图可定位'}]}) : undefined;
     const longContent = JSON.stringify(last?.content);
@@ -393,6 +396,24 @@ test('employee conversations preserve history, branches, private uploads, and en
       artifact:taskDetails.version,metadata:{},files:[{id:label.id,role:'package_photos'}]}, [label.id]);
     const resultOf = (turn: any) => JSON.parse(turn.steps.find((s: {kind:string}) => s.kind==='audit_result').detail);
     const original = resultOf(firstRun);
+    const writeTools = new Set(['create_audit_batch','manage_audit_batch','cancel_audit_run','save_catalog_product']);
+    async function invokeNew(name: string, args: Record<string,unknown>, attachments: string[] = [], allow = true) {
+      requested={ name, arguments:args };
+      await send('请执行业务链夹具', 'full', 'vision', attachments);
+      const detail=await wait(route, row=>row.approvals.length || row.turns.at(-1)?.state!=='running');
+      if (detail.approvals.length) {
+        assert.ok(writeTools.has(name));
+        await value(route+'/approval',{id:detail.approvals[0].id,allow});
+      }
+      return (await done()).turns.at(-1);
+    }
+    const listed=await invokeNew('list_supplier_cases',{state:'review'});
+    assert.ok(listed.steps.some((step:{tool:string;ok:boolean})=>step.tool==='list_supplier_cases' && step.ok));
+    const deniedBatch=await invokeNew('create_audit_batch',{unit_ids:[unit.audit_unit_id]},[],false);
+    assert.ok(!deniedBatch.steps.some((step:{kind:string})=>step.kind==='audit_batch'));
+    assert.ok(deniedBatch.steps.some((step:{kind:string;ok:boolean})=>step.kind==='approval_decision' && !step.ok));
+    const emptyBatch=await invokeNew('create_audit_batch',{unit_ids:[]});
+    assert.ok(!emptyBatch.steps.some((step:{kind:string})=>step.kind==='approval_wait'));
     assert.equal(original.label,'ambiguous'); // missing declared applicability fields
     const evidenceUrl = '/api/material?' + new URLSearchParams({unit:original.id,id:label.id,page:'1'});
     assert.deepEqual(Buffer.from(await (await call(evidenceUrl)).arrayBuffer()),pixel);
@@ -419,6 +440,29 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.match(amendedDraft.brief.letter,/Please show the full model on this page/);
     await invoke('read_audit_records',{run_id:original.run_id});
     const photoRule = loadArtifacts(artifacts).resolve('R001','3.0').entry;
+    const catalogInput={sku:'CHAT-SKU',product_name:'会话上传商品',rule:photoRule.rule_id,version:photoRule.rule_version,
+      review_date:'2026-12-01',metadata:{scenario:{has_outer_package:true}},files:[{id:imageFile.id,role:'package_photos'}]};
+    const foreignCatalog=await invokeNew('save_catalog_product',{...catalogInput,files:[{id:randomUUID(),role:'package_photos'}]});
+    assert.ok(!foreignCatalog.steps.some((step:{kind:string})=>step.kind==='catalog_product'));
+    const inserted=await invokeNew('save_catalog_product',catalogInput,[imageFile.id]);
+    const conversationProduct=inserted.steps.find((step:{kind:string})=>step.kind==='catalog_product').detail;
+    assert.match(conversationProduct,/^product-/);
+    const storedCatalog=(await value('/api/catalog')).find((row:{sku:string})=>row.sku==='CHAT-SKU');
+    assert.equal(storedCatalog.task.audit_unit_id,conversationProduct);
+    assert.equal((await call('/api/task?unit='+conversationProduct,undefined,{cookie:other})).status,404);
+    const catalogAudit=await invoke('run_product_audit',{id:conversationProduct});
+    const catalogProof=resultOf(catalogAudit);
+    assert.equal(catalogProof.label,'pass');
+    const cardInput={unit:catalogProof.id,artifact_version:catalogProof.artifact_version,
+      material:imageFile.id,page:1,issue:'blurred',note:'请补齐完整的商品型号。',
+      conversation_id:route.split('/').at(-1),turn_id:catalogAudit.id,request_id:randomUUID()};
+    assert.equal((await call(inbox,cardInput,{cookie:other})).status,404);
+    const cardCase=await value(inbox,cardInput);
+    assert.ok((await value(route)).turns.find((turn:{id:string})=>turn.id===catalogAudit.id).steps.some(
+      (step:{kind:string;detail:string})=>step.kind==='supplier_case' && step.detail===cardCase.id));
+    assert.equal((await value(inbox,cardInput)).id,cardCase.id);
+    const updatedCatalogTurn=await invokeNew('save_catalog_product',{...catalogInput,product_id:storedCatalog.id,product_name:'更新的会话商品'},[imageFile.id]);
+    assert.equal(updatedCatalogTurn.steps.find((step:{kind:string})=>step.kind==='catalog_product').detail,conversationProduct);
     const photoPolicy = {version:photoRule.artifact_version};
     const audited = resultOf(await invoke('audit_uploaded_product',{rule:photoRule.rule_id,version:photoRule.rule_version,
       artifact:photoPolicy.version,metadata:{scenario:{has_outer_package:true}},files:[{id:label.id,role:'package_photos'}]},[label.id]));
@@ -541,6 +585,32 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(batchResult.items[0].prediction.artifact_version,ordinary.prediction.artifact_version);
     const dialogueAudit = resultOf(await invoke('run_product_audit',{id:productId}));
     assert.equal((await value('/api/runs/'+dialogueAudit.run_id)).prediction.artifact_version,ordinary.prediction.artifact_version);
+    const unreadableBatch=await invokeNew('read_audit_batch',{batch_id:randomUUID()});
+    assert.ok(!unreadableBatch.steps.some((step:{kind:string})=>step.kind==='audit_batch'));
+    holdVisual=true;
+    const batchByTool=await invokeNew('create_audit_batch',{unit_ids:[productId]});
+    const createdId=batchByTool.steps.find((step:{kind:string})=>step.kind==='audit_batch').detail;
+    assert.equal((await call('/api/audit-batches/'+createdId,undefined,{cookie:other})).status,404);
+    const summaryByTool=await invokeNew('read_audit_batch',{});
+    assert.equal(summaryByTool.steps.find((step:{kind:string})=>step.kind==='audit_batch').detail,createdId);
+    const cancelledBatch=await invokeNew('manage_audit_batch',{batch_id:createdId,action:'cancel'});
+    assert.ok(cancelledBatch.steps.some((step:{kind:string;ok:boolean})=>step.kind==='approval_decision' && step.ok));
+    assert.ok((await value('/api/audit-batches/'+createdId)).cancelled_at);
+    holdVisual=false;
+    const retryByTool=await invokeNew('manage_audit_batch',{batch_id:createdId,action:'retry'});
+    const retryId=retryByTool.steps.find((step:{kind:string})=>step.kind==='audit_batch').detail;
+    assert.notEqual(retryId,createdId);
+    await wait('/api/audit-batches/'+retryId,row=>row.items[0]?.state==='completed');
+    holdVisual=true;
+    const runId=randomUUID();
+    const pendingRun=value('/api/runs',{audit_unit_id:productId,run_id:runId});
+    await wait('/api/runs?state=running',rows=>rows.some((row:{run_id:string})=>row.run_id===runId));
+    const cancelledRun=await invokeNew('cancel_audit_run',{run_id:runId});
+    assert.ok(cancelledRun.steps.some((step:{tool:string;ok:boolean})=>step.tool==='cancel_audit_run' && step.ok));
+    assert.equal((await pendingRun).prediction.error_code,'cancelled');
+    holdVisual=false;
+    const ownFinished=await invokeNew('cancel_audit_run',{run_id:submission.run_id});
+    assert.ok(ownFinished.steps.some((step:{tool:string;ok:boolean})=>step.tool==='cancel_audit_run' && !step.ok));
     const newCatalogFile = await productFile('corrected-original.png');
     const updatedMaterials={rule:photoRule.rule_id,version:photoRule.rule_version,review_date:'2026-11-30',
       metadata:{scenario:{has_outer_package:true},material_context:{[newCatalogFile.id]:{is_standard_front_view:true}},

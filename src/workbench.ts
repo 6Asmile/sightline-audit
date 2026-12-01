@@ -232,7 +232,51 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       return match.every(term => searchable.includes(term)) ? [{ entry, policy, plan }] : [];
     });
   }
+  function auditDate(value: unknown): value is string {
+    return typeof value==='string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+      Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10)===value;
+  }
+  async function catalogAuditTask(id: string, sampleId: string | undefined, source: Record<string,string>, rule: string,
+    version: string, date: string, metadata: Record<string,unknown>, selections: Selection[], load: Parameters<typeof chatMaterials>[1]): Promise<Task> {
+    const snapshot=await activeArtifacts();
+    if (!snapshot) throw new AuditError('rule_not_built','请先发布规则。');
+    snapshot.resolve(rule,version);
+    const materials=await chatMaterials(selections,load);
+    const details=Object.fromEntries(Object.entries(metadata).filter(([key])=>key!=='sku' && key!=='product_name'));
+    validateMaterialDeclarations(details,materials);
+    return {audit_unit_id:'product-'+id,sample_id:sampleId ?? randomUUID(),rule_id:rule,rule_version:version,review_date:date,
+      materials,metadata:{...details,sku:source.sku,product_name:source.product_name}};
+  }
   const chatTools = {
+    createBatch: enqueueBatch,
+    readBatch: employeeBatch,
+    manageBatch,
+    async cancelRun(owner:string, id:string) {
+      return cancelAudit(owner,id);
+    },
+    async catalogRevision(owner:string,id:string) {
+      if (!await store.product(owner,id)) throw new AuditError('task_missing','找不到商品。');
+      return (await store.productMaterials(owner,'product-'+id))?.revision ?? null;
+    },
+    async saveCatalog(owner:string,input:{product_id?:string;sku:string;product_name:string;rule:string;version:string;
+      review_date:string;metadata:Record<string,unknown>;files:Selection[]},revision:string|null,requestId:string) {
+      if (!auditDate(input.review_date) || input.files.some(file=>!materialRoles.includes(file.role) ||
+          (file.page!==undefined && (!Number.isSafeInteger(file.page) || file.page<1)))) {
+        throw new AuditError('bad_request','请检查审核日期和原件页码。');
+      }
+      const id=input.product_id ?? requestId;
+      const existing=input.product_id ? await store.product(owner,id) : undefined;
+      if (input.product_id && !existing) throw new AuditError('task_missing','找不到商品。');
+      const head=existing ? await store.productMaterials(owner,'product-'+id) : undefined;
+      const source={audit_unit_id:existing?.source.audit_unit_id ?? '',sku:input.sku,product_name:input.product_name,rule_id:input.rule};
+      const key=JSON.stringify([(source.audit_unit_id || source.sku).toLowerCase(),source.rule_id.toLowerCase()]);
+      const task=await catalogAuditTask(id,head?.task.sample_id ?? existing?.task?.sample_id,source,input.rule,input.version,
+        input.review_date,input.metadata,input.files,file=>chat.file(owner,file));
+      if (!await store.saveProduct(owner,id,task,revision,{key,source,create:!input.product_id}))
+        throw new AuditError('task_missing','找不到商品。');
+      const saved=await store.productMaterials(owner,task.audit_unit_id);
+      return {product_id:id,audit_unit_id:task.audit_unit_id,revision:saved?.revision ?? null};
+    },
     async rules(query: string, intake = false) {
       const exact = query.trim().normalize('NFKC').toUpperCase().replace(/^([A-Z][A-Z0-9-]*\d)\s*(?:@|\s+V?)\s*(\d+(?:\.\d+)+)\s*版?$/, '$1@$2');
       let matches = await projectRules(intake ? '' : exact);
@@ -351,6 +395,48 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     },
   };
   const batchWorkspace = sha256(JSON.stringify([cfg.data, options.input, baselineRoot]));
+  async function employeeBatch(owner:string,id?:string) {
+    const batch=await store.batch(batchWorkspace,owner,id);
+    if (!batch) throw new AuditError('batch_missing','找不到这批商品。');
+    return batch;
+  }
+  async function enqueueBatch(owner:string,units:string[],id:string=randomUUID()) {
+    const snapshot=await activeArtifacts();
+    if (!snapshot) throw new AuditError('rule_not_built','请先发布规则。');
+    const items=[];
+    for (const unit of new Set(units)) {
+      const original=tasks.get(unit);
+      const head=await store.productMaterials(owner,unit);
+      const task=head ? {...head.task,audit_unit_id:unit} : original?.[0] ?? await catalogTask(unit,owner);
+      if (!task) throw new AuditError('task_missing','有商品的材料尚未准备好。');
+      const {entry}=snapshot.resolve(task.rule_id,task.rule_version);
+      items.push({task,visual:original?.[1] ?? true,artifact:entry.artifact_version,run_id:randomUUID()});
+    }
+    await store.createBatch(batchWorkspace,owner,id,items);
+    kickBatches();
+    return employeeBatch(owner,id);
+  }
+  async function manageBatch(owner:string,id:string,action:'cancel'|'retry',requestId:string=randomUUID()) {
+    await employeeBatch(owner,id);
+    if (action==='cancel') {
+      for (const run of await store.cancelBatch(batchWorkspace,owner,id)) activeAudits.get(run)?.controller.abort();
+      return employeeBatch(owner,id);
+    }
+    const items=await store.retryBatchItems(batchWorkspace,owner,id);
+    if (!items.length) throw new AuditError('bad_request','这批商品没有可重试的任务。');
+    await store.createBatch(batchWorkspace,owner,requestId,items.map(item=>({...item,run_id:randomUUID()})));
+    kickBatches();
+    return employeeBatch(owner,requestId);
+  }
+  async function cancelAudit(owner:string | undefined,id:string) {
+    const running=activeAudits.get(id);
+    if (running && (owner===undefined || running.actor===owner)) {
+      running.controller.abort();
+      return {accepted:true};
+    }
+    if (!await store.get(id,owner)) throw new AuditError('run_missing','执行记录不存在。');
+    throw new AuditError('run_not_active','这次审单已经结束或已中断。');
+  }
   async function exportBatch(response: ServerResponse, id: string, actor?: string) {
     if (!uuid.test(id)) throw new AuditError('bad_request','批次编号无效。');
     const batch = await store.exportBatch(batchWorkspace,id,actor);
@@ -465,6 +551,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/account.js', ['account.js', 'text/javascript; charset=utf-8']],
     ['/supplier.js', ['supplier.js', 'text/javascript; charset=utf-8']],
     ['/chat.js', ['chat.js', 'text/javascript; charset=utf-8']],
+    ['/chat-cards.js', ['chat-cards.js', 'text/javascript; charset=utf-8']],
     ['/chat.css', ['chat.css', 'text/css; charset=utf-8']],
     ['/releases.js', ['releases.js', 'text/javascript; charset=utf-8']],
     ['/inspection.js', ['inspection.js', 'text/javascript; charset=utf-8']],
@@ -624,19 +711,12 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             const {rule,version,metadata,materials,review_date,revision} = await requestBody(request);
             if (typeof rule !== 'string' || typeof version !== 'string' || !metadata || typeof metadata !== 'object' ||
                 Array.isArray(metadata) || (revision != null && (typeof revision !== 'string' || !uuid.test(revision))) ||
-                typeof review_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(review_date) ||
-                !Number.isFinite(Date.parse(review_date)) || new Date(review_date).toISOString().slice(0,10) !== review_date ||
+                !auditDate(review_date) ||
                 !Array.isArray(materials) || materials.length < 1 || materials.length > 12 || materials.some(item =>
                   !item || typeof item.id !== 'string' || !uuid.test(item.id) || !materialRoles.includes(item.role)))
               throw new AuditError('bad_request','请填写审核日期、规则、申报信息和原始材料。');
-            const snapshot = await activeArtifacts();
-            if (!snapshot) throw new AuditError('rule_not_built','请先发布规则。');
-            snapshot.resolve(rule,version);
-            const sources = await chatMaterials(materials,idOfFile => chat.productFile(dataKey,id,idOfFile));
-            const details = Object.fromEntries(Object.entries(metadata).filter(([key]) => !['sku','product_name'].includes(key)));
-            validateMaterialDeclarations(details,sources);
-            const task: Task = {audit_unit_id:'product-'+id,sample_id:product.task?.sample_id ?? randomUUID(),rule_id:rule,
-              rule_version:version,review_date,materials:sources,metadata:{...details,sku:product.source.sku,product_name:product.source.product_name}};
+            const task=await catalogAuditTask(id,product.task?.sample_id,product.source,rule,version,review_date,metadata as Record<string,unknown>,materials,
+              file=>chat.productFile(dataKey,id,file));
             if (!await store.saveProduct(dataKey,id,task,revision ?? null)) throw new AuditError('task_missing','找不到商品。');
             return json(response,200,await catalogView());
           }
@@ -650,17 +730,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         if (batchId && !uuid.test(batchId)) throw new AuditError('bad_request','批次编号无效。');
         if (request.method === 'GET' && batchId && batchRoute?.[2] === 'export') return await exportBatch(response,batchId,dataKey);
         if (request.method === 'POST' && batchId && (batchRoute?.[2] === 'cancel' || batchRoute?.[2] === 'retry')) {
-          if (!await store.batch(batchWorkspace,dataKey,batchId)) return json(response,404,{code:'batch_missing',message:'找不到这批商品。'});
-          if (batchRoute[2]==='cancel') {
-            for (const id of await store.cancelBatch(batchWorkspace,dataKey,batchId)) activeAudits.get(id)?.controller.abort();
-            return json(response,202,{id:batchId});
-          }
-          const items = await store.retryBatchItems(batchWorkspace,dataKey,batchId);
-          if (!items.length) throw new AuditError('bad_request','这批商品没有可重试的任务。');
-          const id = randomUUID();
-          await store.createBatch(batchWorkspace,dataKey,id,items.map(item=>({...item,run_id:randomUUID()})));
-          kickBatches();
-          return json(response,202,{id});
+          const batch=await manageBatch(dataKey,batchId,batchRoute[2]);
+          return json(response,202,{id:batch.id});
         }
         if (request.method === 'GET' && !batchRoute?.[2]) {
           if (!batchId && !address.searchParams.has('latest')) return json(response,200,await store.batches(batchWorkspace,dataKey));
@@ -671,21 +742,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const {units} = await requestBody(request);
           if (!Array.isArray(units) || !units.length || units.length > 1500 || units.some(id=>typeof id !== 'string' || id.length > 256))
             throw new AuditError('bad_request','请选择需要审核的商品。');
-          const snapshot = await activeArtifacts();
-          if (!snapshot) throw new AuditError('rule_not_built','请先发布规则。');
-          const items = [];
-          for (const id of new Set<string>(units)) {
-            const original = tasks.get(id);
-            const head = await store.productMaterials(dataKey,id);
-            const task = head ? {...head.task,audit_unit_id:id} : original?.[0] ?? await catalogTask(id,dataKey);
-            if (!task) throw new AuditError('task_missing','有商品的材料尚未准备好。');
-            const {entry} = snapshot.resolve(task.rule_id,task.rule_version);
-            items.push({task,visual:original?.[1] ?? true,artifact:entry.artifact_version,run_id:randomUUID()});
-          }
-          const id = randomUUID();
-          await store.createBatch(batchWorkspace,dataKey,id,items);
-          kickBatches();
-          return json(response,202,{id});
+          const batch=await enqueueBatch(dataKey,units);
+          return json(response,202,{id:batch.id});
         }
         return json(response,405,{code:'method_not_allowed',message:'无法执行这个批次操作。'});
       }
@@ -1321,14 +1379,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       const cancelRun = /^\/api\/runs\/([a-f0-9-]+)\/cancel$/.exec(path)?.[1];
       if (request.method === 'POST' && cancelRun && uuid.test(cancelRun)) {
-        const running = activeAudits.get(cancelRun);
-        if (running && (operator || running.actor === dataKey)) {
-          running.controller.abort();
-          return json(response, 202, { accepted: true });
-        }
-        const row = await store.get(cancelRun, operator ? undefined : dataKey);
-        if (!row) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
-        return json(response, 409, { code: 'run_not_active', message: '这次审单已经结束或已中断。' });
+        return json(response,202,await cancelAudit(operator ? undefined : dataKey,cancelRun));
       }
       if (request.method === 'POST' && path === '/api/workflow/build') {
         const { rule_id, rule_ids } = await requestBody(request);
@@ -1457,7 +1508,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         account_disabled: 403, account_missing: 404, operator_protected: 403, invite_invalid: 403, refresh_reused: 401,
         mail_unconfigured: 503, mail_unavailable: 503, mail_code_invalid: 400, current_password_invalid: 400,
         artifact_version_missing: 404, candidate_missing: 404, report_missing: 404,
-        revision_conflict: 409, run_missing: 404, chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
+        revision_conflict: 409, batch_missing:404, run_not_active:409, run_missing: 404, chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
       json(response, codes[failure.code] ?? 422,
         { code: failure.code, message: failure.message, trace_id: operator ? traceId : undefined });
     }

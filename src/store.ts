@@ -567,12 +567,23 @@ export class PgRuns {
     return rows[0];
   }
 
-  async saveProduct(actor: string, id: string, task: Task, revision: string | null) {
+  async saveProduct(actor: string, id: string, task: Task, revision: string | null,
+    catalog?: { key:string; source:Record<string,string>; create:boolean }) {
     await this.ensureTable();
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[JSON.stringify([actor,task.audit_unit_id])]);
+      if (catalog?.create) {
+        const inserted = await client.query(
+          'INSERT INTO employee_audit_products(id,actor,import_key,source) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+          [id,actor,catalog.key,JSON.stringify(catalog.source)]);
+        if (!inserted.rowCount) {
+          const existing = await client.query('SELECT 1 FROM employee_audit_products WHERE id=$1 AND actor=$2',[id,actor]);
+          if (existing.rowCount) { await client.query('COMMIT'); return true; }
+          throw new AuditError('revision_conflict','商品清单已有这个 SKU 和规则，请选择对应商品更新。');
+        }
+      }
       const { rows } = await client.query<{ revision: string | null }>(
         'SELECT coalesce(revision,run_id) AS revision FROM o2_product_material_heads WHERE owner=$1 AND product_unit=$2',
         [actor,task.audit_unit_id]);
@@ -580,22 +591,25 @@ export class PgRuns {
         throw new AuditError('revision_conflict','商品材料已更新，请重新打开商品后再保存。');
       }
       const updated = await client.query(`WITH product AS (
-        UPDATE employee_audit_products SET task=$3 WHERE actor=$1 AND id=$2 RETURNING id
+        UPDATE employee_audit_products SET task=$3,source=COALESCE($6::jsonb,source),import_key=COALESCE($7::text,import_key)
+        WHERE actor=$1 AND id=$2 RETURNING id
       ) INSERT INTO o2_product_material_heads(owner,product_unit,task,revision)
         SELECT $1,$4,$3,$5 FROM product ON CONFLICT(owner,product_unit)
         DO UPDATE SET task=excluded.task,revision=excluded.revision,run_id=NULL,accepted_at=clock_timestamp()`,
-        [actor,id,JSON.stringify(task),task.audit_unit_id,randomUUID()]);
+        [actor,id,JSON.stringify(task),task.audit_unit_id,randomUUID(),catalog ? JSON.stringify(catalog.source) : null,catalog?.key ?? null]);
       await client.query('COMMIT');
       return updated.rowCount === 1;
     } catch (error) {
       await client.query('ROLLBACK');
+      if (catalog && (error as {code?:string}).code==='23505')
+        throw new AuditError('revision_conflict','商品清单已有这个 SKU 和规则，请选择对应商品更新。');
       throw error;
     } finally { client.release(); }
   }
 
   async createBatch(workspace: string, actor: string, id: string, items: {task:Task;visual:boolean;artifact:string;run_id:string}[]) {
     await this.ensureTable();
-    await this.pool.query(`WITH batch AS (INSERT INTO audit_batches(id,workspace,actor) VALUES($1,$2,$3) RETURNING id)
+    await this.pool.query(`WITH batch AS (INSERT INTO audit_batches(id,workspace,actor) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING RETURNING id)
       INSERT INTO audit_batch_items(batch_id,ordinal,task,visual,artifact,run_id)
       SELECT batch.id,item.ordinal,item.task,item.visual,item.artifact,item.run_id FROM batch,
       jsonb_to_recordset($4::jsonb) AS item(ordinal integer,task jsonb,visual boolean,artifact text,run_id uuid)`,

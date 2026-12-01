@@ -156,8 +156,11 @@ export class ChatStore {
     return new Map(result.rows.map(row=>[row.id,row.name]));
   }
 
-  async supplierCases(owner: string) {
+  async supplierCases(owner: string, state?: 'waiting' | 'review' | 'closed', detailed = false) {
     await this.open();
+    if (detailed) return (await this.pool.query<Pick<SupplierCase,'id'|'state'|'revision'|'brief'|'receipt'|'updated_at'>>(
+      `SELECT id,state,revision,brief-'letter' AS brief,receipt,updated_at FROM o2_supplier_cases
+       WHERE owner=$1 AND ($2::text IS NULL OR state=$2) ORDER BY updated_at DESC,id LIMIT 50`,[owner,state ?? null])).rows;
     return (await this.pool.query(`SELECT id,state,updated_at,
       jsonb_build_object('unit',brief->>'unit','product',brief->>'product','note',brief->>'note','rule',brief->>'rule','version',brief->>'version','issue',brief->>'issue') AS brief
       FROM o2_supplier_cases WHERE owner=$1 ORDER BY updated_at DESC,id`,[owner])).rows;
@@ -483,6 +486,21 @@ export class ChatStore {
       UPDATE o2_chat_approvals SET state='expired',decided_at=now() WHERE turn_id IN (SELECT id FROM stopped) AND state='pending'
     ) SELECT id FROM stopped`,[id]);
     return Boolean(result.rowCount);
+  }
+
+  async checkReferenceTurn(owner:string,session:string,turn:string) {
+    await this.open();
+    const {rowCount}=await this.pool.query(`SELECT 1 FROM o2_chat_turns t JOIN o2_chat_sessions s ON s.id=t.session_id
+      WHERE s.owner=$1 AND s.id=$2 AND t.id=$3 AND t.state<>'running'`,[owner,session,turn]);
+    if (!rowCount) throw missing();
+  }
+
+  async linkReference(owner:string,session:string,turn:string,kind:'supplier_case'|'audit_batch',tool:string,id:string) {
+    const step={kind,tool,detail:id,ok:true,at:new Date().toISOString()};
+    await this.pool.query(`UPDATE o2_chat_turns t SET steps=t.steps || $4::jsonb FROM o2_chat_sessions s
+      WHERE s.id=t.session_id AND s.owner=$1 AND s.id=$2 AND t.id=$3 AND t.state<>'running'
+      AND NOT t.steps @> $5::jsonb`,
+      [owner,session,turn,JSON.stringify([step]),JSON.stringify([{kind,detail:id}])]);
   }
 
   async checkpoint(id: string, steps: ChatStep[]) {
