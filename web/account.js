@@ -52,6 +52,8 @@ export function installAccount(onReady) {
   function syncPortal() {
     entry = isAdminPath() ? '/admin' : '';
     const selected = admin();
+    document.title = selected ? 'O2 审核 Agent' : 'O2 审单工作台';
+    $('auth-brand-name').textContent = selected ? '商品审核 Agent' : 'O2 审单工作台';
     document.documentElement.toggleAttribute('data-admin-portal',selected);
     for (const link of document.querySelectorAll('[data-product-link]')) link.href = entry + '/product';
     loginForm.action = apiPath('/api/auth/login');
@@ -507,14 +509,23 @@ export function installAccount(onReady) {
   $('profile-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const button = $('save-profile');
+    if (button.disabled) return;
+    const restoreFocus = document.activeElement === button;
     button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    button.textContent = '正在保存…';
     profileFeedback.replaceChildren();
     try {
       const updated = await api('/api/auth/profile', { display_name: $('profile-name').value }, 'PATCH');
       showProfile(updated);
       profileFeedback.textContent = '资料已保存';
     } catch (error) { errorView(profileFeedback, error, { compact: true }); }
-    finally { button.disabled = false; }
+    finally {
+      button.textContent = '保存资料';
+      button.removeAttribute('aria-busy');
+      button.disabled = false;
+      if (restoreFocus && document.activeElement === document.body && button.getClientRects().length) button.focus({ preventScroll: true });
+    }
   });
   for (const control of [$('sign-out'), $('employee-sign-out')]) control.addEventListener('click', async () => {
     control.disabled = true;

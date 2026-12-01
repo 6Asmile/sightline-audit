@@ -41,14 +41,16 @@ let employeeSidebarOpen = true;
 let employeeScope;
 let employeeWorkspace = {};
 let workspaceWrites = Promise.resolve();
+const pendingPreferences = new Map();
 let importedProducts = [];
+let catalogFailed = false;
 let batchTimer;
 let historyVerdict = '';
 let selectedRule;
 let favoriteRulesOnly = false;
 let employeeRuleRequest = 0;
 let replyAudio;
-const employeePages = { chat:'智能审单', audit:'商品清单', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'个人中心', settings:'设置' };
+const employeePages = { chat:'审单助手', audit:'商品清单', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'个人中心', settings:'设置' };
 let lastAuditRun;
 let approvalRead = 0;
 let drawerRequest = 0;
@@ -100,6 +102,7 @@ function saveEmployeeStorage(name, value) {
 
 async function loadEmployeeWorkspace() {
   const initial = await api('/api/preferences');
+  employeeWorkspace = initial;
   const migration = {};
   for (const name of ['preferences','templates','favorite-rules']) {
     if (Object.hasOwn(initial, name)) continue;
@@ -107,8 +110,7 @@ async function loadEmployeeWorkspace() {
     if (value !== undefined) migration[name] = name === 'preferences'
       ? { model: 'vision', mode: 'llm', dot: true, sound: false, ...value } : value;
   }
-  employeeWorkspace = Object.keys(migration).length
-    ? await api('/api/preferences', { ...migration, migrate: true }, 'PATCH') : initial;
+  if (Object.keys(migration).length) employeeWorkspace = await api('/api/preferences', { ...migration, migrate: true }, 'PATCH');
   const key = 'o2-inbox:' + employeeScope;
   let previous = [];
   try {
@@ -122,8 +124,14 @@ async function loadEmployeeWorkspace() {
   localStorage.removeItem(key);
   for (const name of ['preferences','templates','favorite-rules']) localStorage.removeItem('o2:' + employeeScope + ':' + name);
 }
-function employeePreferences() {
+function confirmedPreferences() {
   return { model: 'vision', mode: 'llm', dot: true, sound: false, ...employeeStorage('preferences', {}) };
+}
+
+function employeePreferences() {
+  const prefs = confirmedPreferences();
+  for (const [key, change] of pendingPreferences) prefs[key] = change.value;
+  return prefs;
 }
 
 function renderEmployeeSettings() {
@@ -157,9 +165,26 @@ for (const [id, key] of Object.entries({
   'employee-notice-dot': 'dot', 'employee-notice-sound': 'sound',
 })) {
   $(id).addEventListener('change', ({ target }) => {
-    saveEmployeeStorage('preferences', { ...employeePreferences(), [key]: target.type === 'checkbox' ? target.checked : target.value });
+    const feedback = $(id + '-feedback');
+    feedback.textContent = '';
+    const change = { value: target.type === 'checkbox' ? target.checked : target.value };
+    pendingPreferences.set(key, change);
     if (key === 'dot') paintInbox();
     if (key === 'sound') prepareReplySound();
+    workspaceWrites = workspaceWrites.then(async () => {
+      try {
+        const saved = await api('/api/preferences', { preferences: { ...confirmedPreferences(), [key]: change.value } }, 'PATCH');
+        employeeWorkspace.preferences = saved.preferences;
+      } catch {
+        if (pendingPreferences.get(key) === change) feedback.textContent = '未保存，请重试。';
+      } finally {
+        if (pendingPreferences.get(key) === change) {
+          pendingPreferences.delete(key);
+          renderEmployeeSettings();
+          if (key === 'dot') paintInbox();
+        }
+      }
+    });
   });
 }
 $('chat-compose').addEventListener('submit', prepareReplySound, { capture: true });
@@ -501,6 +526,15 @@ function batchButton() {
   set('employee-batch', '批量初审' + (selectedUnits.size ? ' · ' + selectedUnits.size : ''));
 }
 function populateTasks() {
+  if (catalogFailed) {
+    activeTaskId = '';
+    $('employee-task-list').replaceChildren();
+    $('employee-import-pending').hidden = true;
+    stateView($('audit-status'), 'error', { title: '商品清单暂时加载失败', compact: true,
+      actions: [{ label: '重试', run: auditPage }] });
+    setRunControls();
+    return;
+  }
   const query = $('task-filter').value.trim().toLowerCase();
   const previous = activeTaskId;
   const filter = operator ? '' : $('employee-status-filter').value;
@@ -813,7 +847,17 @@ async function auditPage() {
   setRunControls(true);
   const wait = setTimeout(() => stateView($('audit-status'), 'loading', { title: '正在读取待审商品', compact: true }), 125);
   try {
-    if (!operator) await loadCatalog();
+    if (!operator) {
+      try { await loadCatalog(); }
+      catch {
+        catalogFailed = true;
+        tasks = [];
+        populateTasks();
+        void selectedTask();
+        return;
+      }
+      catalogFailed = false;
+    }
     tasks = await api('/api/tasks');
     const loaded = new Set(auditCatalog().map(task => task.audit_unit_id));
     for (const unit of selectedUnits) if (!loaded.has(unit)) selectedUnits.delete(unit);
@@ -1079,6 +1123,7 @@ function importAuditList() {
       confirm.disabled = true;
       try {
         importedProducts = await api('/api/catalog',{rows});
+        catalogFailed = false;
         closeDrawer();
         populateTasks();
         if (!lastAuditRun) void selectedTask();
@@ -3042,8 +3087,10 @@ function profilePage() {
 const handlers = { supplier: supplierPage, overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, employees, profile: profilePage,
   'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
 const mobile = matchMedia('(max-width: 820px)');
+let sidebarAnimation;
 function menuState(open) {
   if (mobile.matches) {
+    document.body.classList.remove('nav-collapsed');
     document.body.classList.toggle('nav-mobile-open', open);
     $('nav-scrim').hidden = false;
     $('navigation').inert = !open;
@@ -3062,6 +3109,10 @@ $('menu').addEventListener('click', () => {
   const open = $('menu').getAttribute('aria-expanded') !== 'true';
   if (!mobile.matches) { employeeSidebarOpen = open; localStorage.setItem('o2-nav-rail:'+operator, open ? 'open':'closed'); }
   menuState(open);
+  if (!mobile.matches) {
+    sidebarAnimation?.cancel();
+    sidebarAnimation = animateDamped($('navigation'), [{ translate: open ? '-5px' : '-3px' }, { translate: '0px' }], 170);
+  }
   if (open && mobile.matches) $('navigation').querySelector('nav:not([hidden]) a')?.focus();
 });
 const closeNavigation = () => { menuState(false); $('menu').focus({ preventScroll: true }); };
@@ -3073,6 +3124,7 @@ document.addEventListener('keydown', (event) => {
   closeNavigation();
 });
 mobile.addEventListener('change', () => {
+  sidebarAnimation?.cancel();
   document.body.classList.remove('nav-mobile-open');
   menuState(!mobile.matches && employeeSidebarOpen);
 });
@@ -3295,7 +3347,7 @@ $('employee-account').addEventListener('click', event => {
 
 let inboxItems = [];
 let inboxBusy = false;
-let inboxLoaded = false;
+let inboxStatus = 'loading';
 function inboxRead() {
   return new Set(employeeWorkspace.inbox ?? []);
 }
@@ -3306,10 +3358,6 @@ function paintInbox() {
   $('employee-inbox-toggle').setAttribute('aria-label', unread ? '待办通知，' + unread + ' 条未读' : '待办通知');
   $('employee-inbox-read').disabled = !unread;
   const list = $('employee-inbox-list');
-  if (!inboxItems.length) {
-    list.replaceChildren(element('p', inboxLoaded ? '今天没有新的待办' : '正在读取待办', 'muted'));
-    return;
-  }
   list.replaceChildren(...inboxItems.map(item => {
     const link = element('a', '', 'employee-notice');
     link.href = item.href;
@@ -3321,6 +3369,15 @@ function paintInbox() {
     });
     return link;
   }));
+  if (inboxStatus === 'partial' || inboxStatus === 'error') {
+    const status = element('div', '', 'actions');
+    const notice = element('p', inboxStatus === 'partial' ? '部分待办未加载' : '待办暂时无法加载', 'muted');
+    notice.setAttribute('role', 'status');
+    status.append(notice, button('重试', loadEmployeeNotices, 'button small'));
+    list.append(status);
+  } else if (!inboxItems.length) {
+    list.append(element('p', inboxStatus === 'ready' ? '今天没有新的待办' : '正在读取待办', 'muted'));
+  }
 }
 function markInboxRead(keys) {
   const read = inboxRead();
@@ -3338,10 +3395,6 @@ async function loadEmployeeNotices() {
   inboxBusy = true;
   try {
     const [cases, runs, updates] = await Promise.allSettled([api('/api/chat/supplier'), api('/api/runs?mine=1&state=completed'), api('/api/rule-updates')]);
-    if (cases.status === 'rejected' && runs.status === 'rejected') {
-      $('employee-inbox-list').replaceChildren(button('重试读取待办', loadEmployeeNotices, 'button small'));
-      return;
-    }
     const since = Date.now() - 7 * 86400000;
     inboxItems = [
       ...(updates.value || []).map(row => ({ key: 'rule:' + row.id, title: '规则已更新', detail: '', at: row.at, href: '#rules' })),
@@ -3354,11 +3407,13 @@ async function loadEmployeeNotices() {
         at: row.created_at, href: '#history?' + qs({ run: row.run_id }),
       })),
     ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 24);
-    inboxLoaded = true;
+    const failed = [cases, runs, updates].filter(result => result.status === 'rejected').length;
+    inboxStatus = failed === 3 ? 'error' : failed ? 'partial' : 'ready';
     paintInbox();
   } finally { inboxBusy = false; }
 }
 function startEmployeeNotices() {
+  paintInbox();
   $('employee-inbox-read').addEventListener('click', () => markInboxRead(inboxItems.map(item => item.key)));
   $('employee-inbox').addEventListener('toggle', event => { if (event.newState === 'open') void loadEmployeeNotices(); });
   window.addEventListener('focus', loadEmployeeNotices);
@@ -3370,7 +3425,6 @@ $('employee-new-audit').addEventListener('click', () => {
   else location.hash = '#chat?new=1';
 });
 
-window.addEventListener('hashchange', navigate);
 if (location.pathname === '/' && !location.hash) {
   location.replace('/product' + location.search);
 } else {
@@ -3400,8 +3454,10 @@ if (location.pathname === '/' && !location.hash) {
       set('rules-title', '合规规则库');
       try { await loadEmployeeWorkspace(); }
       catch (error) { notify('工作台设置暂时无法同步。' + error.message, 'error'); }
-      try { await loadCatalog(); }
-      catch (error) { notify('商品清单暂时无法同步。' + error.message, 'error'); }
+      if (location.hash.slice(1).split('?')[0] !== 'audit') {
+        try { await loadCatalog(); }
+        catch (error) { notify('商品清单暂时无法同步。' + error.message, 'error'); }
+      }
       startEmployeeNotices();
       if (location.hash && !location.hash.startsWith('#chat')) {
         void api('/api/chat').then(renderRecentSessions).catch(() => {
@@ -3422,6 +3478,7 @@ if (location.pathname === '/' && !location.hash) {
     brand.href = operator ? '#overview' : '#chat';
     brand.lastElementChild.textContent = operator ? 'O2 运营工作台' : 'O2 审单工作台';
     for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
+    window.addEventListener('hashchange', navigate);
     navigate();
     setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
   });
