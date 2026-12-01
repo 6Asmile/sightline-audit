@@ -333,9 +333,14 @@ test('employee conversations preserve history, branches, private uploads, and en
     const stages = (await value('/api/tasks')).find((t:any)=>t.audit_unit_id===unit.audit_unit_id);
     assert.equal(stages.supplier_case_id,supplierId);
     assert.equal(stages.workflow_status,'waiting_supplier');
+    assert.equal(stages.audit_state,'pending');
+    assert.equal(stages.supplier_state,'waiting_supplier');
+    assert.equal(stages.material_state,'ready');
     const races = await Promise.all([uploadReceipt(2),uploadReceipt(2)]);
-    assert.deepEqual(races.map(r=>r.status).sort(),[200,409]);
-    record=await races.find(r=>r.ok)!.json();
+    assert.deepEqual(races.map(r=>r.status),[200,200]);
+    const [leftReceipt,rightReceipt]=await Promise.all(races.map(r=>r.json()));
+    assert.equal(leftReceipt.receipt.id,rightReceipt.receipt.id);
+    record=leftReceipt;
     assert.equal((await call('/api/chat/files/'+record.receipt.id,undefined,{cookie:other})).status,404);
     assert.equal((await call(ticket+'/review?revision=3',{accept:true,note:'检查'}, {cookie:other})).status,404);
     const replacementDraft={accept:false,note:'缺少同框标识',note_en:'The product identifier is missing from the frame.'};
@@ -361,9 +366,23 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(batch.members.length,2);
     assert.deepEqual(batch.skipped,['other.bin']);
     const label = batch.members[0];
+    requested = {name:'run_product_audit',arguments:{id:unit.audit_unit_id}};
+    await send('这个商品审核还缺什么？业务链夹具','full');
+    const lookup = (await done()).turns.at(-1);
+    assert.ok(lookup.steps.some((s: {kind:string;tool:string;ok:boolean}) => s.kind==='approval_decision' && s.tool==='run_product_audit' && !s.ok));
+    assert.ok(!lookup.steps.some((s: {kind:string}) => s.kind==='audit_result'));
+
     async function invoke(name: string, args: Record<string,unknown>, attachments: string[] = []) {
       requested = {name,arguments:args};
-      await send('业务链夹具','full','vision',attachments);
+      const requests: Record<string,string> = {
+        audit_uploaded_product:'请审核已上传的商品',
+        open_supplier_case:'请创建供应商补证单',
+        register_supplier_receipt:'请登记这份回件',
+        recheck_supplier_receipt:'请用供应商回件复核',
+        review_supplier_receipt:args.accept ? '请接纳回件并结单' : '不要结单，请退回重补',
+        run_product_audit:'请审核这件商品',
+      };
+      await send((requests[name] ?? '请查询')+'。业务链夹具','full','vision',attachments);
       const turn = (await done()).turns.at(-1);
       assert.equal(turn.state,'completed');
       assert.ok(turn.steps.some((s: {tool:string}) => s.tool === name));
@@ -427,7 +446,12 @@ test('employee conversations preserve history, branches, private uploads, and en
     const productId = 'product-'+multiProduct.id;
     await value('/api/catalog/'+multiProduct.id,{rule:photoRule.rule_id,version:photoRule.rule_version,review_date:'2026-11-30',
       metadata:{scenario:{has_outer_package:true}},materials:[{id:oldA.id,role:'package_photos'},{id:oldB.id,role:'package_photos'}]},'PATCH');
-    const originalRun = await value('/api/runs',{audit_unit_id:productId,run_id:randomUUID()});
+    const submission = {audit_unit_id:productId,run_id:randomUUID()};
+    const [submitted,replayed] = await Promise.all([value('/api/runs',submission),value('/api/runs',submission)]);
+    assert.equal(submitted.run_id,replayed.run_id);
+    const originalRun = await value('/api/runs/'+submission.run_id);
+    assert.equal(originalRun.state,'completed');
+    assert.equal((await call('/api/runs',{...submission,audit_unit_id:unit.audit_unit_id})).status,409);
     const startCase = (material:string) => value(inbox,{...supplierArgs,unit:productId,artifact_version:photoPolicy.version,material,request_id:randomUUID()});
     const [firstCase,secondCase] = await Promise.all([startCase(oldA.id),startCase(oldB.id)]);
     const uploadNew = async (id:string) => {
@@ -476,6 +500,20 @@ test('employee conversations preserve history, branches, private uploads, and en
     const storedUnit = (await readFile(input,'utf8')).split(/\r?\n/).filter(Boolean)
       .map(line=>JSON.parse(line) as Task).find(row=>row.audit_unit_id===unit.audit_unit_id)!;
     const sourceMaterial = storedUnit.materials[0];
+    const interruptedId = randomUUID();
+    const previous = new PgRuns();
+    try {
+      assert.equal(await previous.start(interruptedId,storedUnit,'~employee~'+identity.username,taskDetails.version,undefined,false,1),true);
+    } finally { await previous.close(); }
+    const interruptedAudit = await value('/api/runs/'+interruptedId);
+    assert.equal(interruptedAudit.prediction.error_code,'audit_interrupted');
+    assert.equal(interruptedAudit.can_retry,true);
+    const resumed = await value('/api/runs/'+interruptedId+'/retry',{});
+    assert.equal(resumed.state,'completed');
+    assert.notEqual(resumed.run_id,interruptedId);
+    assert.equal(resumed.prediction.artifact_version,taskDetails.version);
+    assert.equal((await value('/api/runs/'+interruptedId+'/retry',{})).run_id,resumed.run_id);
+
     const validation = {...storedUnit,rule_id:photoRule.rule_id,rule_version:photoRule.rule_version,metadata:{scenario:{has_outer_package:true}},
       materials:[{...sourceMaterial,role:'package_photos'}]};
     await adminValue('/api/releases/validation-set',{inputs:jsonl([validation]),assets:[{path:sourceMaterial.relative_path,

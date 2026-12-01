@@ -10,7 +10,8 @@ import { pageWindow, type PageRequest } from './pagination.ts';
 
 type RuleSource = { version: string; artifact: string };
 export type ReceiptReview = { id: string; revision: number; product: string; base: string | null };
-export type SavedAuditTask = { task: Task; artifact: string; receipt?: ReceiptReview; product?: string };
+export type SavedAuditTask = { task: Task; artifact: string; receipt?: ReceiptReview; product?: string;
+  visual?: boolean; material_revision?: string|null; retry_of?: string };
 export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review' };
 const competitionRows = `FROM competition_rules r
   LEFT JOIN LATERAL (SELECT id, state, attempt, result, error_code, error_message, retry_of, resumed FROM competition_builds
@@ -251,11 +252,11 @@ export class PgRuns {
   }
 
   async start(id: string, task: Task, actor?: string, chatArtifact?: string, receipt?: ReceiptReview, testRun = false,
-    leaseMs = 30 * 60_000, product?: string) {
+    leaseMs = 30 * 60_000, product?: string, snapshot?: Pick<SavedAuditTask,'visual'|'material_revision'|'retry_of'>) {
     await this.ensureTable();
     const result = await this.pool.query(`INSERT INTO audit_runs (run_id, audit_unit_id, rule_id, rule_version, state, actor, chat_task, test_run, deadline, worker_host, worker_pid)
       VALUES ($1, $2, $3, $4, 'running', $5, $6,$7,now()+$8*interval '1 millisecond',$9,$10) ON CONFLICT (run_id) DO NOTHING`,
-    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null, chatArtifact ? JSON.stringify({ task, artifact: chatArtifact, receipt, product }) : null, testRun, leaseMs,workerHost,process.pid]);
+    [id, task.audit_unit_id, task.rule_id, task.rule_version, actor ?? null, chatArtifact ? JSON.stringify({ task, artifact: chatArtifact, receipt, product, ...snapshot }) : null, testRun, leaseMs,workerHost,process.pid]);
     return result.rowCount === 1;
   }
 

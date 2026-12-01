@@ -438,6 +438,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       const recheckable = imageTypes.has(row.receipt.media_type) || row.receipt.media_type === 'application/pdf';
       if (recheckable) {
         const selected = row.receipt.media_type==='application/pdf' ? materialPageInput(row.receipt,true) : undefined;
+        if (selected && row.recheck_page) selected.input.value = String(row.recheck_page);
         if (selected) content.append(selected.label);
         const check = button(selected ? '开始复核' : '用新图重新审单', async event => {
           const control = event.currentTarget;
