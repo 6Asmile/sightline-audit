@@ -97,11 +97,24 @@ export function pageControls(target, result, reload) {
     nav.setAttribute('aria-label', '列表分页');
     target.after(nav);
   }
-  const focusKey = nav.contains(document.activeElement) ? document.activeElement.dataset.pageControl : null;
-  function move(page, pageSize = state.pageSize) {
+  const focused = document.activeElement;
+  const focusKey = focused.closest('[data-page-control]')?.dataset.pageControl ?? state.returnControl;
+  const restoreFocus = nav.contains(focused) || Boolean(state.returnControl &&
+    (focused === document.body || focused.closest('#shared-select-menu')));
+  delete state.returnControl;
+  const total = element('span', `共 ${result.total.toLocaleString()} 条`, 'page-total');
+  total.tabIndex = -1;
+  nav.dataset.singlePage = String(count === 1);
+  if (count === 1 && result.total <= 20) {
+    nav.replaceChildren(total);
+    if (restoreFocus) total.focus({ preventScroll: true });
+    return;
+  }
+  function move(page, pageSize, control) {
     if (target.getAttribute('aria-busy') === 'true') return;
     state.page = page;
     state.pageSize = pageSize;
+    state.returnControl = control;
     void reload();
   }
   const size = element('select');
@@ -113,20 +126,35 @@ export function pageControls(target, result, reload) {
     size.append(option);
   }
   size.value = result.pageSize;
-  size.addEventListener('change', () => move(1, Number(size.value)));
-  function step(label, key, disabled, page) {
-    const control = element('button', label, 'button small');
+  size.addEventListener('change', () => move(1, Number(size.value), 'size'));
+  function step(label, icon, key, disabled, page) {
+    const control = element('button', '', 'button page-step');
+    const arrow = element('span', icon);
+    arrow.setAttribute('aria-hidden', 'true');
+    control.append(arrow);
+    control.setAttribute('aria-label', label);
+    control.dataset.tooltip = label;
     control.type = 'button';
     control.dataset.pageControl = key;
     control.disabled = disabled;
-    control.addEventListener('click', () => move(page));
+    control.addEventListener('click', () => move(page, state.pageSize, key));
     return control;
   }
   const status = element('span', `${result.page.toLocaleString()} / ${count.toLocaleString()}`, 'page-index');
   status.tabIndex = -1;
   status.setAttribute('aria-label', `第 ${result.page} 页，共 ${count} 页`);
-  nav.replaceChildren(element('span', `共 ${result.total.toLocaleString()} 条`, 'page-total'), size,
-    step('‹ 上一页', 'previous', result.page <= 1, result.page - 1), status,
-    step('下一页 ›', 'next', result.page >= count, result.page + 1));
-  if (focusKey) (nav.querySelector(`[data-page-control="${focusKey}"]:not(:disabled)`) || status).focus({ preventScroll: true });
+  const steps = element('div', '', 'page-steps');
+  steps.append(step('上一页', '‹', 'previous', result.page <= 1, result.page - 1), status,
+    step('下一页', '›', 'next', result.page >= count, result.page + 1));
+  const controls = element('div', '', 'page-controls');
+  controls.append(size);
+  if (count > 1) controls.append(steps);
+  nav.replaceChildren(total, controls);
+  if (restoreFocus) {
+    if (focusKey === 'size') queueMicrotask(() => {
+      size.nextElementSibling?.focus({ preventScroll: true });
+    });
+    else (count > 1 ? steps.querySelector(`[data-page-control="${focusKey}"]:not(:disabled)`) || status : total)
+      .focus({ preventScroll: true });
+  }
 }

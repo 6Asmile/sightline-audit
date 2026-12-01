@@ -211,6 +211,7 @@ export function installSelects() {
     controls.set(select, control);
     select.before(wrap);
     wrap.append(select,trigger);
+    if (select.dataset.pageControl) trigger.dataset.pageControl = select.dataset.pageControl;
     select.classList.add('select-source');
     select.tabIndex = -1;
     select.setAttribute('aria-hidden','true');

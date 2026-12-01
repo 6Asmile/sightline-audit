@@ -277,11 +277,16 @@ export function installSegmentIndicators(groups) {
 export function dismissDialog(dialog, exitAnimation) {
   if (!dialog.open || dialog.classList.contains('closing')) return;
   if (motionReduced()) { dialog.close(); return; }
+  if (exitAnimation === 'drawer-out') {
+    const transform = getComputedStyle(dialog).transform;
+    if (transform !== 'none') dialog.style.setProperty('--drawer-exit-from', new DOMMatrixReadOnly(transform).m41 + 'px');
+  }
   const reset = () => {
     dialog.removeEventListener('animationend', animationEnd);
     dialog.removeEventListener('animationcancel', animationEnd);
     dialog.removeEventListener('close', reset);
     clearTimeout(timer);
+    dialog.style.removeProperty('--drawer-exit-from');
     dialog.classList.remove('closing');
   };
   const finish = () => {

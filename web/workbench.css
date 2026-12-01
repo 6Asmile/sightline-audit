@@ -514,8 +514,6 @@ body[data-role=employee] .chat-agent .chat-msg-meta:first-child { margin-bottom:
 .employee-notice span { grid-area: 2 / 1; color: var(--muted); }
 .employee-notice time { grid-area: 1 / 2 / 3; color: var(--muted); white-space: nowrap; align-self: center; }
 #employee-inbox:popover-open,#employee-account:popover-open { animation: view-in 240ms var(--desk-ease) both; }
-:root[data-employee-theme] .drawer:modal { animation: drawer-in 240ms var(--desk-ease); }
-:root[data-employee-theme] .drawer.closing[open] { animation: drawer-out 180ms var(--ease-damped) both; }
 
 body[data-role] .view:not([hidden]) {
   animation: workbench-view-in 180ms var(--ease-damped) backwards;
@@ -562,6 +560,7 @@ body[data-role=employee] #rules-data .memory-list { max-height: none; overflow: 
 }
 .history-toolbar > .filters { flex-wrap: wrap; gap: 8px; }
 .history-toolbar #history-filter { width: auto; flex: 2 1 240px; }
+.history-toolbar .select-wrap:has(#history-state) { flex: 0 1 auto; min-width: min(116px, 100%); }
 #operator-history-filters:not([hidden]) { display: contents; }
 #operator-history-filters input { width: auto; flex: 1 1 130px; }
 #history-data + .pagination {
@@ -716,8 +715,6 @@ body[data-role=employee] .employee-profile-header .profile-nav-group a:before { 
 body[data-role=employee] .employee-profile-header .profile-nav-group a[aria-current],.history-verdicts button[aria-pressed=true] {
   background: var(--desk-panel); border-color: var(--desk-edge); color: var(--blue); box-shadow: var(--desk-lift);
 }
-.profile-appearance-actions { display: flex; align-items: center; gap: 13px; flex-wrap: wrap; }
-.profile-appearance-actions .motion-option { margin: 0; padding: 0; border: 0; }
 .employee-settings-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr)); align-items: start; gap: 16px; }
 .employee-theme-choices { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; }
 .employee-theme-choices button {
@@ -980,7 +977,8 @@ body[data-role] :is(.sidebar a,.sidebar summary,.drawer .button,.metric-action,.
 .select-trigger:disabled { opacity:.62; cursor:default; }
 .select-trigger[aria-invalid=true] { border-color:var(--desk-danger-text); }
 .select-caption { display:grid; min-width:0; gap:3px; }
-.select-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.select-label { white-space:normal; overflow-wrap:anywhere; line-height:1.35; }
+.select-subtitle { overflow-wrap:anywhere; }
 .select-subtitle { font-size:13px; color:var(--muted); line-height:1.25; }
 .select-chevron {
   flex:0 0 7px; height:7px; border:solid currentColor; border-width:0 1.5px 1.5px 0;
@@ -1057,12 +1055,14 @@ body[data-role] .sidebar :is(nav a i,nav a b:not([hidden])) { flex:0 0 20px; wid
 .sidebar details::details-content { transition-duration:200ms; }
 html:has(.drawer[open]), html:has(.nav-lock) { overflow:hidden; scrollbar-gutter:stable; }
 body[data-role] .drawer { width:clamp(480px,44vw,680px); background:var(--desk-panel); color:var(--ink); }
-body[data-role] .drawer[open] { animation-duration:220ms; }
-body[data-role] .drawer.closing { animation-duration:180ms; }
 body[data-role] .drawer::backdrop { background:rgb(11 16 32 / .33); backdrop-filter:none; }
 body[data-role] .drawer .drawer-head { min-height:60px; padding:8px 24px; background:var(--desk-panel); border-color:var(--desk-line); }
 body[data-role] .drawer .drawer-body { padding:24px; }
-#rule-reader .drawer-head h2 { margin-right:auto; }
+.drawer .drawer-head h2 { min-width:0; flex:1; overflow-wrap:anywhere; }
+.drawer .drawer-head :is(.drawer-back,.icon-button) { flex:none; min-height:44px; }
+.drawer .drawer-head .icon-button { min-width:44px; }
+.drawer-back::before { content:'‹'; margin-inline-end:4px; font-size:1.35em; }
+:root[data-employee-theme] body[data-role] .view h1[data-page-heading]:focus { outline:none; box-shadow:none; }
 .rule-reading { line-height:1.65; }
 .rule-reading > :is(pre,.employee-rule-content) { max-inline-size:720px; font-family:inherit; white-space:pre-wrap; overflow-wrap:anywhere; }
 .source-details { margin-block-start:8px; min-width:0; overflow-wrap:anywhere; }
