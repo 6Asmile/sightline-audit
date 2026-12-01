@@ -426,6 +426,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
         }
         section.append(cards);
         const details = element('details', '', 'plugin-breakdown');
+        details.setAttribute('data-optional-detail','');
         details.append(element('summary', '查看全部指标'));
         const list = element('dl', '', 'plugin-metric-list');
         for (const [key, label] of Object.entries(pluginMetricLabels)) {
@@ -449,7 +450,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       }
       if (rows.length) {
         const details = element('details', '', 'plugin-breakdown');
-        details.open = true;
+        details.setAttribute('data-optional-detail','');
         details.append(element('summary', `查看 ${rows.length} 条核验明细`));
         const list = element('div','','inspection-table');
         const select = element('select');

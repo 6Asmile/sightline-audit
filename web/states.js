@@ -5,24 +5,27 @@ export function element(tag, content = '', className = '') {
   return node;
 }
 
-export const adminPortal = /^\/admin(?:\/|$)/.test(location.pathname);
-export const apiPath = (path) => adminPortal && path.startsWith('/api/') ? '/api/admin/' + path.slice(5) : path;
+export const isAdminPath = (path = location.pathname) => /^\/admin(?:\/|$)/.test(path);
+export const adminPortal = isAdminPath();
+export const apiPath = (path) => isAdminPath() && path.startsWith('/api/') ? '/api/admin/' + path.slice(5) : path;
 const sessionEndpoint = /^\/api\/auth\/(?:status|login|register|logout|refresh|challenge)(?:[/?]|$)/;
-let pendingRefresh;
+const pendingRefresh = new Map();
 
 export function refreshSession() {
-  if (!pendingRefresh) {
+  const role = isAdminPath() ? 'admin' : 'employee';
+  if (!pendingRefresh.has(role)) {
     const renew = async () => {
+      if ((isAdminPath() ? 'admin' : 'employee') !== role) return null;
       const current = await api('/api/auth/status');
+      if ((isAdminPath() ? 'admin' : 'employee') !== role) return null;
       if (current.user) return current.user;
       try { return await api('/api/auth/refresh', undefined, 'POST'); }
       catch (error) { if (error.status === 401) return null; throw error; }
     };
-    const key = `o2-refresh:${adminPortal ? 'admin' : 'employee'}`;
-    pendingRefresh = (navigator.locks ? navigator.locks.request(key, renew) : renew())
-      .finally(() => { pendingRefresh = undefined; });
+    const request = navigator.locks ? navigator.locks.request('o2-refresh:'+role,renew) : renew();
+    pendingRefresh.set(role,request.finally(() => pendingRefresh.delete(role)));
   }
-  return pendingRefresh;
+  return pendingRefresh.get(role);
 }
 
 export function ruleVersionLabel(code, version) { return code + ' · ' + version + ' 版'; }
@@ -78,6 +81,7 @@ export function stateView(target, kind, { title = statusTitles[kind], detail = '
     if (detail) content.append(element('p', detail));
     if (code && adminPortal) {
       const details = element('details', '', 'state-diagnostics');
+      details.setAttribute('data-optional-detail','');
       details.append(element('summary', '排查信息'), element('code', code, 'state-code'));
       content.append(details);
     }

@@ -772,11 +772,6 @@ body.locked .palette-option input { accent-color: var(--auth-action); }
 .motion-option { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 13px 10px 5px; border-top: 1px solid var(--line); font-size: 13px; }
 .motion-option input { width: 17px; height: 17px; accent-color: var(--blue); }
 .agent-description { margin-top: 12px; font-size: 14px; line-height: 1.8; color: #c9dcf4; }
-.audit-path { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; list-style: none; padding: 5px 0 24px; margin: 0; }
-.audit-path li { display: flex; align-items: center; gap: 12px; }
-.audit-path li > span { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border: 1px solid color-mix(in srgb,var(--blue) 35%,var(--line)); border-radius: 50%; color: var(--blue); font-size: 12px; font-variant-numeric: tabular-nums; }
-.audit-path strong { display: block; font-size: 13px; font-weight: 650; }
-.audit-path small { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; }
 
 /* Separate login routes share the same photo and form layout. */
 .auth-stage {
@@ -827,11 +822,6 @@ body.locked .theme-picker { top: 63px; right: clamp(16px,2vw,32px); }
 :root[data-motion=reduced] .hero::after, :root[data-motion=reduced] .agent-banner::before { translate: 0 0; }
 :root[data-motion=reduced] .topbar::after, :root[data-motion=reduced] .chat-layout::before { display: none; }
 @media (max-width: 780px) {
-  .audit-path { gap: 10px; padding-bottom: 20px; }
-  .audit-path li { align-items: flex-start; gap: 7px; }
-  .audit-path li > span { width: 26px; height: 26px; font-size: 10px; }
-  .audit-path small { font-size: 11px; line-height: 1.6; }
-  .audit-path strong { font-size: 12px; }
   .agent-banner { display: grid; justify-content: stretch; gap: 16px; }
   .agent-banner > div { min-width: 0; }
   .agent-banner h1 { font-size: clamp(25px, 7vw, 38px); }
@@ -857,8 +847,7 @@ body.locked .theme-picker { top: 63px; right: clamp(16px,2vw,32px); }
   }
 }
 @keyframes scene-travel { from { transform: translateY(-12px); } to { transform: translateY(12px); } }
-.audit-path li:nth-child(2).is-visible { animation-delay: 45ms; }
-.audit-path li:nth-child(3).is-visible,.audit-grid > :nth-child(2).is-visible { animation-delay: 90ms; }
+.audit-grid > :nth-child(2).is-visible { animation-delay: 90ms; }
 @media (max-width: 600px) {
   .photo-heading .work-photo { width: 86%; }
   .photo-heading::before { background: linear-gradient(90deg,var(--sidebar-mid),color-mix(in srgb,var(--sidebar-mid) 77%,transparent) 56%,color-mix(in srgb,var(--sidebar-mid) 21%,transparent)); }

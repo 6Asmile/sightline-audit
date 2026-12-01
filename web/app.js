@@ -1,3 +1,4 @@
+import { installSelects, installTextSizing, installTooltips, formatTools } from './controls.js';
 import { markOpeningLines, materialPageInput } from './material-input.js';
 import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
 import { adminPortal, api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
@@ -11,10 +12,10 @@ import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecutio
 import { matchAuditItem, parseAuditList } from './audit-list.js';
 
 const $ = (id) => document.getElementById(id);
-const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'settings', 'profile', 'not-found']);
+const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'profile', 'not-found']);
 const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onSessions: renderRecentSessions, onReply: playReplySound });
-const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, button, panel, notify });
-const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '不确定', draft: '草稿', review: '待审' };
+const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify });
+const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '待确认', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
 const materialNames = { label_photos:'标签照片', package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
@@ -254,7 +255,7 @@ function notify(text, tone = 'info', undo) {
   toasts.replaceChildren(toast);
   toastTimer = setTimeout(() => {
     if (motionReduced()) { toast.remove(); return; }
-    toast.animate([{ opacity: 1 }, { opacity: 0, translate: '0 4px' }], { duration: 150, easing: 'ease-out' })
+    toast.animate([{ opacity: 1 }, { opacity: 0, translate: '0 4px' }], { duration: 180, easing: 'ease-out' })
       .finished.then(() => toast.remove()).catch(() => {});
   }, undo ? 5000 : 2500);
 }
@@ -434,17 +435,21 @@ async function loadMetrics() {
     const usage = $('trend-note');
     usage.hidden = !next.model_calls && !next.ocr_calls;
     if (!usage.hidden) {
-      usage.textContent=`视觉与语言模型 ${next.model_calls} 次 · OCR ${next.ocr_calls} 次 · Token 输入 ${next.usage.input ?? '—'} / 输出 ${next.usage.output ?? '—'}`;
+      usage.textContent=`视觉与语言模型 ${next.model_calls} 次 · 文字识别 ${next.ocr_calls} 次 · 输入用量 ${next.usage.input ?? '—'} / 输出 ${next.usage.output ?? '—'}`;
       const cost=usageCost(next.usage.costs,next.usage.currencies);
       if (typeof cost!=='string') usage.append(' · 估算成本 ',cost);
     }
     let split=$('metrics-by-entrypoint');
     if (!split) {
+      const disclosure=element('details','','operations-detail');
+      disclosure.setAttribute('data-optional-detail','');
+      disclosure.append(element('summary','查看运行详情'));
       split=element('div','','inspection-table');
       split.id='metrics-by-entrypoint';
-      usage.parentElement.append(split);
+      usage.before(disclosure);
+      disclosure.append(usage,split);
     }
-    table(split,['运行入口','执行数','异常率','P95','模型 / OCR','输入 / 输出 Token','估算成本'],
+    table(split,['运行入口','执行数','异常率','95% 完成时间','模型 / 文字识别','输入 / 输出用量','估算成本'],
       next.sources.map(row=>[entryNames[row.entrypoint] ?? row.entrypoint,row.total,(row.failed*100/row.total).toFixed(1)+'%',
         duration(row.p95_ms),row.model_calls+' / '+row.ocr_calls,(row.input??'—')+' / '+(row.output??'—'),
         usageCost(row.costs,row.currencies)]),
@@ -547,7 +552,7 @@ function populateTasks() {
   else stateView($('audit-status'), 'empty', { title: '没有匹配的商品', compact: true,
     actions: query ? [{ label: '清除筛选', run: () => resetFilters(['task-filter'], () => { populateTasks(); return selectedTask(); }) }] : [] });
 }
-function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex, thumbnail = false, runId) {
+function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex, thumbnail = false, runId, filename) {
   const figure = element('figure', '', 'figure');
   const frame = element('div', '', 'image-frame');
   const image = element('img', '', 'evidence-img');
@@ -572,7 +577,7 @@ function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex
       }
     }
     errorView(frame, Object.assign(new Error(httpStatus === 404 ? '所选材料或源页不存在。' : '图片加载失败。'), { status: httpStatus }), {
-      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand, pageIndex, thumbnail, runId)),
+      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand, pageIndex, thumbnail, runId, filename)),
     });
   });
   stateView(frame, 'loading', { title: '正在读取源图', compact: true });
@@ -588,18 +593,21 @@ function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex
     frame.append(marker);
   }
   const heading = element('figcaption', caption);
-  const reference = element('code', short(materialId), 'image-ref');
-  reference.title = materialId;
-  if (operator) heading.append(reference);
+  const reference = element('details', '', 'source-details');
+  reference.setAttribute('data-optional-detail','');
+  reference.append(element('summary','查看详情'),definitionList([
+    ['原始文件名',filename], ...(operator ? [['材料编号',materialId]] : []),
+  ]));
   if (canExpand) {
     const expand = button(thumbnail ? '' : '放大', () => {
-      openEvidenceViewer(sourceImage(unit, materialId, caption, box, false, pageIndex, false, runId));
+      openEvidenceViewer(sourceImage(unit, materialId, caption, box, false, pageIndex, false, runId, filename));
     }, thumbnail ? 'thumbnail-expand' : 'button small image-expand');
     expand.setAttribute('aria-label', `放大图片 ${caption}`);
     if (thumbnail) frame.append(expand);
     else heading.append(expand);
   }
   figure.append(...(thumbnail ? [frame, heading] : [heading, frame]));
+  if (filename || operator) figure.append(reference);
   return figure;
 }
 const viewer = $('evidence-viewer');
@@ -643,7 +651,6 @@ async function selectedTask() {
   if (lastAuditRun?.prediction?.audit_unit_id !== unit) lastAuditRun = undefined;
   if (!lastAuditRun || !unit) auditReady();
   $('task-detail').hidden = true;
-  $('task-rule-full').open = false;
   $('employee-audit-source').hidden = true;
   $('employee-audit-approvals').hidden = true;
   setRunControls();
@@ -652,18 +659,16 @@ async function selectedTask() {
     const detail = await api(`/api/task?${qs({ unit })}`);
     if (request !== taskRead) return;
     selectedAudit = { ...detail, task: auditCatalog().find(task => task.audit_unit_id === unit) };
-    set('rule-text', detail.rule);
     set('task-rule-summary', detail.title + ' · ' + ruleVersionLabel(selectedAudit.task.rule_id, selectedAudit.task.rule_version));
     const excerpt = detail.rule.trim().replace(/\s+/g, ' ');
     const letters = Array.from(excerpt);
     set('task-rule-excerpt', letters.length <= 120 ? excerpt : letters.slice(0, 120).join('') + '…');
-    $('task-rule-full').hidden = letters.length <= 120;
     $('operator-audit-rule').disabled = false;
     $('task-materials-title').hidden = !detail.materials.length;
     $('materials').replaceChildren(...detail.materials.map((material) => {
       const item = element('li');
-      const caption = [materialNames[material.role] || '商品材料',material.name,'第 '+material.page_index+' 页'].filter(Boolean).join(' · ');
-      item.append(sourceImage(unit, material.material_id, caption, undefined, true, material.page_index, true));
+      const caption = [materialNames[material.role] || '商品材料','第 '+material.page_index+' 页'].filter(Boolean).join(' · ');
+      item.append(sourceImage(unit, material.material_id, caption, undefined, true, material.page_index, true, undefined, material.name));
       return item;
     }));
     $('task-detail').hidden = false;
@@ -716,7 +721,7 @@ function renderRun(target, row) {
   const roleOf = proof => materials.find(m => m.material_id === proof.material_id && m.page_index === proof.page_index)?.role;
   const links = element('div', '', 'actions audit-result-primary');
   const inspect = inOperations();
-  const ruleLink = button('查看完整规则', () => ruleDetail(prediction));
+  const ruleLink = completeRuleLink(prediction);
   const heading = element('div', '', 'audit-verdict-heading');
   heading.append(pill(label || 'error'));
   if (operator) {
@@ -753,7 +758,7 @@ function renderRun(target, row) {
       }));
     }
     const more = element('div', '', 'actions audit-result-more');
-    more.append(ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'text-link'),
+    more.append(ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'button small'),
       ruleAction('反馈问题', 'feedback', () => showRuleFeedback(prediction)));
     heading.append(more);
   }
@@ -761,7 +766,8 @@ function renderRun(target, row) {
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
   const applicabilityNames={applicable:'适用',not_applicable:'不适用',unknown:'待确认'};
   const meta=element('details','','inspection-disclosure audit-execution-details');
-  meta.append(element('summary','本次审单信息'),definitionList([
+  meta.setAttribute('data-optional-detail','');
+  meta.append(element('summary','查看审单详情'),definitionList([
     ['规则适用性',applicabilityNames[prediction.applicability]],
     ...(inspect ? [['规则产物',artifact_version],['SHA-256',row.artifact_sha256 ?? row.trace?.artifact_sha256]] : []),
     ['耗时',duration(prediction.latency_ms)],['估算成本',prediction.cost_units==null?null:Number(prediction.cost_units).toFixed(6)],
@@ -772,8 +778,8 @@ function renderRun(target, row) {
     for (const items of Map.groupBy(evidence,item=>item.material_id+'@'+item.page_index).values()) {
       const first=items[0];
       const source = materials.find(item=>item.material_id===first.material_id && item.page_index===first.page_index);
-      const caption = [materialNames[roleOf(first)] || '商品材料',source?.name,'第 '+first.page_index+' 页'].filter(Boolean).join(' · ');
-      const pageView=sourceImage(unit,first.material_id,caption,items.map(item=>item.bbox),true,first.page_index,false,row.run_id);
+      const caption = [materialNames[roleOf(first)] || '商品材料','第 '+first.page_index+' 页'].filter(Boolean).join(' · ');
+      const pageView=sourceImage(unit,first.material_id,caption,items.map(item=>item.bbox),true,first.page_index,false,row.run_id,source?.name);
       const claims=element('ol','','inspection-claims');
       items.forEach((item,index)=>{
         const entry=element('li');
@@ -791,6 +797,7 @@ function renderRun(target, row) {
   }
   if (inspect) {
     const raw = element('details');
+    raw.setAttribute('data-optional-detail','');
     raw.append(element('summary', '技术详情'), element('div', `规则版本识别码 ${artifact_version}`, 'mono'));
     if (row.trace?.artifact_sha256) raw.append(element('div', `SHA-256 ${row.trace.artifact_sha256}`, 'mono'));
     raw.append(element('pre', JSON.stringify(prediction, null, 2), 'mono'));
@@ -1324,10 +1331,64 @@ function drawer(title) {
   };
 }
 const drawerPanel = $('inspector');
-const closeDrawer = () => dismissDialog(drawerPanel, 'drawer-out');
-$('close-drawer').addEventListener('click', closeDrawer);
-drawerPanel.addEventListener('cancel', (event) => { event.preventDefault(); closeDrawer(); });
-drawerPanel.addEventListener('click', (event) => { if (event.target === drawerPanel) closeDrawer(); });
+const ruleReader = $('rule-reader');
+let ruleRead = 0;
+let auditOpener, ruleOpener;
+const overlayState = () => window.history.state?.o2Overlay;
+function rememberOverlay(layer) {
+  if (overlayState() !== layer) window.history.pushState({...window.history.state,o2Overlay:layer},'',location.href);
+}
+function dismissOverlay(dialog, layer) {
+  if (dialog.open && overlayState() === layer) window.history.back();
+  else void dismissDialog(dialog,'drawer-out');
+}
+const closeDrawer = () => dismissOverlay(drawerPanel,'audit');
+const closeRuleReader = () => dismissOverlay(ruleReader,'rule');
+$('close-drawer').addEventListener('click',closeDrawer);
+$('rule-reader-back').addEventListener('click',closeRuleReader);
+$('rule-reader-close').addEventListener('click',closeRuleReader);
+for (const [dialog,close] of [[drawerPanel,closeDrawer],[ruleReader,closeRuleReader]]) {
+  dialog.addEventListener('cancel',event => {event.preventDefault();close();});
+  dialog.addEventListener('click',event => {if (event.target===dialog) close();});
+}
+drawerPanel.addEventListener('close',() => {
+  if (auditOpener?.isConnected) auditOpener.focus({preventScroll:true});
+  auditOpener=undefined;
+});
+ruleReader.addEventListener('close',() => {
+  if (ruleOpener?.isConnected) ruleOpener.focus({preventScroll:true});
+  ruleOpener=undefined;
+});
+window.addEventListener('popstate',() => {
+  const layer=overlayState();
+  if (layer!=='rule' && ruleReader.open) void dismissDialog(ruleReader,'drawer-out');
+  if (!['audit','rule'].includes(layer) && drawerPanel.open && auditOpener) void dismissDialog(drawerPanel,'drawer-out');
+});
+function readRuleDrawer() {
+  const target=$('rule-reader-body');
+  const ticket=++ruleRead;
+  if (!ruleReader.open) {
+    const parent=drawerPanel.open && Boolean(auditOpener);
+    const catalog = operator ? '#rules' : '#memory';
+    const direct = ['#rules', '#memory'].some(route => location.hash.startsWith(route + '?rule='));
+    $('rule-reader-back').textContent = parent ? '‹ 返回审单详情' : direct ? '‹ 返回规则库' : '‹ 返回';
+    ruleOpener = direct ? $('rule-filter') : document.activeElement;
+    if (direct && overlayState() !== 'rule') {
+      const ruleUrl = location.href;
+      window.history.replaceState(null, '', catalog);
+      window.history.pushState({ o2Overlay: 'rule' }, '', ruleUrl);
+    }
+    rememberOverlay('rule');
+    ruleReader.showModal();
+  }
+  ruleReader.scrollTop=0;
+  stateView(target,'loading');
+  return render => {
+    if (!ruleReader.open || ruleReader.classList.contains('closing') || ticket!==ruleRead) return;
+    target.setAttribute('aria-busy','false');
+    render(target);
+  };
+}
 const traceStateButtons = [...document.querySelectorAll('[data-trace-state]')];
 const traceHref = (id) => `#traces?${qs({ trace: id })}`;
 const traceName = (action) => actionNames[action] || ({
@@ -1367,8 +1428,8 @@ async function copyValue(text, message) {
   catch { notify('复制失败，请重试', 'error'); }
 }
 function renderTraces(target, rows) {
-  table(target, ['开始时间', '操作', '状态', '耗时', '链路编号'], rows.map((row) => [
-    time(row.time), traceName(row.action), pill(row.state), duration(row.duration_ms), button(short(row.trace_id), () => traceDetail(row.trace_id)),
+  table(target, ['开始时间', '操作', '状态', '耗时', '详情'], rows.map((row) => [
+    time(row.time), traceName(row.action), pill(row.state), duration(row.duration_ms), button('查看运行详情', () => traceDetail(row.trace_id), 'button small'),
   ]), { title: '暂无链路', actions: [{ label: '查看待审商品', href: '#audit' }] });
 }
 
@@ -1380,9 +1441,17 @@ function traceEvent(row, began) {
   entry.append(head);
   if (row.message) entry.append(element('p', row.message));
   const meta = element('div', '', 'trace-event-meta');
-  if (row.code) meta.append(element('code', row.code));
+  if (row.code) {
+    const code=element('code',row.code);
+    code.setAttribute('data-optional-detail','');
+    meta.append(code);
+  }
   if (row.duration_ms != null) meta.append(element('span', duration(row.duration_ms)));
-  if (row.input_tokens != null || row.output_tokens != null) meta.append(element('span', `Token ${row.input_tokens ?? '—'} / ${row.output_tokens ?? '—'}`));
+  if (row.input_tokens != null || row.output_tokens != null) {
+    const usage=element('span',`处理用量 ${row.input_tokens ?? '—'} / ${row.output_tokens ?? '—'}`);
+    usage.setAttribute('data-optional-detail','');
+    meta.append(usage);
+  }
   if (meta.childElementCount) entry.append(meta);
   return entry;
 }
@@ -1416,7 +1485,8 @@ function renderTraceThread(events, id) {
   const displayedHeader = previous?.first === start.id && target.querySelector('.trace-request');
   const header = displayedHeader || element('div', '', 'trace-request');
   if (!displayedHeader) header.append(element('time', time(start.time)), element('strong', start.message || traceName(start.action)),
-    element('code', start.unit_id || id, 'mono'));
+    Object.assign(element('code',start.unit_id || id,'mono'),{hidden:false}));
+  header.querySelector('code')?.setAttribute('data-optional-detail','');
   const summary = element('dl', '', 'trace-metrics');
   const tokens = (field) => usage.some((row) => row[field] != null) ? number.format(usage.reduce((sum, row) => sum + (row[field] ?? 0), 0)) : '—';
   const costs=new Map(), currencies={};
@@ -1430,10 +1500,11 @@ function renderTraceThread(events, id) {
     return counts;
   },[0,0]);
   for (const [label, value] of [['状态', pill(status)], ['耗时', duration(finish?.duration_ms)], ['事件', number.format(events.length)],
-    ['模型 / OCR',counters.join(' / ')],
-    ['Token', `${tokens('input_tokens')} / ${tokens('output_tokens')}`],
+    ['模型 / 文字识别',counters.join(' / ')],
+    ['处理用量', `${tokens('input_tokens')} / ${tokens('output_tokens')}`],
     ['估算成本',usageCost(Object.fromEntries(costs),currencies)]]) {
     const stat = element('div');
+    if (!['状态', '耗时', '事件'].includes(label)) stat.setAttribute('data-optional-detail', '');
     const detail = element('dd');
     detail.append(value);
     stat.append(element('dt', label), detail);
@@ -1653,6 +1724,10 @@ async function traces(force = false) {
   }
 }
 async function runDetail(id) {
+  if (!drawerPanel.open || overlayState() !== 'audit') {
+    auditOpener=document.activeElement;
+    rememberOverlay('audit');
+  }
   const show = drawer(inOperations() ? '审核执行详情' : '审单详情');
   try { const run = await api(`/api/runs/${id}`); show((target) => renderRun(target, run)); }
   catch (error) { show((target) => errorView(target, error, { retry: () => runDetail(id), missingTitle: '审核记录不存在' })); }
@@ -1728,6 +1803,7 @@ function logDetail(row) {
     actions.append(button('复制事件', () => copyValue(JSON.stringify(row, null, 2), '事件已复制')));
     if (row.trace_id) actions.append(button('查看运行链路', () => { closeDrawer(); traceDetail(row.trace_id); }));
     const technical = element('details');
+    technical.setAttribute('data-optional-detail', '');
     technical.append(element('summary', '完整事件'), element('pre', JSON.stringify(row, null, 2)));
     target.replaceChildren(meta, pill(row.level), element('p', row.message || '—'), actions, technical);
   });
@@ -1752,9 +1828,9 @@ async function logs(refreshing = false) {
     const fingerprint = JSON.stringify([filter,level,trace,result]);
     if (refreshing && fingerprint === logFingerprint && target.querySelector('table')) return;
     logFingerprint = fingerprint;
-    table(target, ['时间', '级别', '操作', '事件', '链路编号', '操作'], rows.map(row => [
+    table(target, ['时间', '级别', '操作', '事件', '运行记录', '详情'], rows.map(row => [
       time(row.time), pill(row.level), traceName(row.action), row.message || '—',
-      row.trace_id ? button(short(row.trace_id), () => traceDetail(row.trace_id)) : '—',
+      row.trace_id ? button('查看运行记录', () => traceDetail(row.trace_id), 'button small') : '—',
       button('查看详情', () => logDetail(row)),
      ]), { title: filter || level || trace ? '没有匹配的日志' : '暂无系统日志' });
     pageControls(target, result, logs);
@@ -1930,6 +2006,7 @@ function draftForm(target, entry = {}) {
   code.pattern = String.raw`[A-Za-z][A-Za-z0-9\-]{0,31}`;
   const title = field(form, '标题', 'title', 'text', entry.title || '', 100);
   const body = field(form, '规则正文', 'body', 'textarea', entry.body || '', 20000);
+  body.before(formatTools(body,ruleBody));
   const feedback = element('p', '', 'response'); feedback.setAttribute('role', 'status');
   const actions = element('div', '', 'actions');
   const save = element('button', '暂存草稿', 'button');
@@ -2066,24 +2143,45 @@ const readableRuleText = text => text.replace(/\b(pass|reject|ambiguous)\b/g, ou
 function ruleBody(body) {
   const section = element('section', '', 'employee-rule-body');
   section.append(element('h3', '规则细则'));
+  function addText(node,text) {
+    const copy=readableRuleText(text);
+    let start=0;
+    for (const bold of copy.matchAll(/\*\*([^*]+)\*\*/g)) {
+      node.append(copy.slice(start,bold.index),element('strong',bold[1]));
+      start=bold.index+bold[0].length;
+    }
+    node.append(copy.slice(start));
+  }
   let list;
   for (const line of body.split(/\r?\n/).map(line => line.trim()).filter(Boolean)) {
     const numbered = /^(\d{1,2})(?:[、．]|\.(?!\d))\s*(.+)$/.exec(line);
-    if (!numbered) {
+    const unordered=/^[-*]\s+(.+)$/.exec(line);
+    if (!numbered && !unordered) {
       list = undefined;
-      section.append(element('p', readableRuleText(line)));
+      const quote=/^>\s*(.+)$/.exec(line);
+      const lineBlock=element(quote ? 'blockquote' : 'p');
+      addText(lineBlock,quote?.[1] ?? line);
+      section.append(lineBlock);
       continue;
     }
-    if (!list) {
-      list = element('ol');
-      list.start = Number(numbered[1]);
+    const tag=numbered ? 'OL' : 'UL';
+    if (list?.tagName!==tag) {
+      list=element(tag.toLowerCase());
+      if (numbered) list.start=Number(numbered[1]);
       section.append(list);
     }
-    const clause = element('li', readableRuleText(numbered[2]));
-    clause.value = Number(numbered[1]);
+    const clause=element('li');
+    if (numbered) clause.value=Number(numbered[1]);
+    addText(clause,numbered?.[2] ?? unordered[1]);
     list.append(clause);
   }
   return section;
+}
+
+function originalRule(body) {
+  const original=element('details','','rule-original');
+  original.append(element('summary','查看规则原文'),element('pre',body));
+  return original;
 }
 
 function employeeRuleView(rule, item, versions, current, openHistory, openVersion) {
@@ -2177,6 +2275,19 @@ function employeeRuleView(rule, item, versions, current, openHistory, openVersio
   return content;
 }
 
+function completeRuleLink(rule) {
+  const action = element('a', '查看完整规则', 'button small');
+  const params = new URLSearchParams({ rule: rule.rule_id, version: rule.rule_version });
+  if (rule.artifact_version) params.set('artifact', rule.artifact_version);
+  action.href = (operator ? '#rules?' : '#memory?') + params;
+  action.addEventListener('click', event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    void ruleDetail(rule);
+  });
+  return action;
+}
+
 async function ruleDetail(rule, inline = false, openHistory = false) {
   const detail = $('employee-rule-detail');
   const ticket = inline ? ++employeeRuleRequest : 0;
@@ -2184,29 +2295,36 @@ async function ruleDetail(rule, inline = false, openHistory = false) {
     if (ticket !== employeeRuleRequest || page !== 'rules') return;
     detail.setAttribute('aria-busy', 'false');
     render(detail);
-  } : drawer(ruleVersionLabel(rule.rule_id, rule.rule_version));
+  } : readRuleDrawer();
   if (inline) stateView(detail, 'loading');
+  const lookup = new URLSearchParams({ id: rule.rule_id, version: rule.rule_version });
+  if (rule.artifact_version) lookup.set('artifact', rule.artifact_version);
   try {
     const [item, versions] = await Promise.all([
-      api('/api/rule?' + qs({ id: rule.rule_id, version: rule.rule_version, artifact: rule.artifact_version })),
+      api('/api/rule?' + lookup),
       api('/api/memory/history?' + qs({ rule: rule.rule_id })),
     ]);
     show(target => {
       const selected = versions.find(version => version.artifact_version === item.artifactVersion);
       const current = selected?.active ?? true;
       const execution=operator && ruleExecution(rule,item.execution,button,true);
+      if (execution) execution.setAttribute('data-optional-detail','');
       if (!operator || inline || page === 'audit') {
         target.replaceChildren(employeeRuleView(rule, item, versions, current, openHistory, version => ruleDetail(version, inline, true)));
+        if (!inline) target.append(originalRule(item.body));
         if (execution) target.append(execution);
         if (openHistory) target.querySelector('.employee-rule-versions summary')?.focus({ preventScroll: true });
         return;
       }
       const actions = element('div', '', 'actions');
-      actions.append(button('起草更新', () => drawer('起草规则更新')(body => draftForm(body, {
-        rule_code: rule.rule_id, title: item.title, body: item.body, source: { version: rule.rule_version, artifact: item.artifactVersion },
-      })), 'button primary'));
-      target.replaceChildren(element('h2', item.title), element('p', item.artifactVersion + (current ? ' · 生效' : ' · 历史版本'), 'mono muted'),
-        actions, element('pre', item.body));
+      actions.append(button('起草更新', () => {
+        ruleReader.addEventListener('close', () => drawer('起草规则更新')(body => draftForm(body, {
+          rule_code:rule.rule_id,title:item.title,body:item.body,source:{version:rule.rule_version,artifact:item.artifactVersion},
+        })), { once:true });
+        closeRuleReader();
+      }, 'button primary'));
+      target.replaceChildren(element('h2', item.title), element('p', ruleVersionLabel(rule.rule_id,rule.rule_version) + (current ? ' · 生效' : ' · 历史版本'), 'muted'),
+        actions,ruleBody(item.body),originalRule(item.body));
       if (execution) target.append(execution);
       if (item.checks?.length) {
         const list = element('ul');
@@ -2462,6 +2580,7 @@ async function workflowSource(row) {
       const version = field(form, '规则版本', 'build-version', 'text', source.version, 32);
       const title = field(form, '规则标题', 'build-title', 'text', source.title, 100);
       const body = field(form, '规则正文', 'build-body', 'textarea', source.rule_text, 20000);
+      body.before(formatTools(body,ruleBody));
       const save = element('button', '保存规则', 'button primary');
       const tools = element('div', '', 'actions');
       save.type = 'submit';
@@ -2579,7 +2698,11 @@ async function workflowPage(force = false) {
           const parsed = row.result.summary;
           const dimensions = [parsedCheckNames[parsed.structured_check], parsed.has_steps && '分步核验',
             parsed.guidance_count && `已提取 ${parsed.guidance_count} 项核验要点`, parsed.has_visual_model && '已准备视觉核验'].filter(Boolean);
-          if (dimensions.length) stateCell.append(element('small', dimensions.join(' · '), 'muted build-dimensions'));
+          if (dimensions.length) {
+            const details = element('small', dimensions.join(' · '), 'muted build-dimensions');
+            details.setAttribute('data-optional-detail', '');
+            stateCell.append(details);
+          }
         } else if (row.result?.summary_unavailable) stateCell.append(element('small','解析详情暂时无法读取', 'muted'));
         const attempts = element('div', '', 'actions');
         if (row.id) attempts.append(button('查看链路', () => traceDetail(row.id), 'text-link'));
@@ -2777,7 +2900,8 @@ function selectSettingsTab(selected) {
 for (const tab of settingsTabs) {
   tab.addEventListener('click', () => selectSettingsTab(tab));
   tab.addEventListener('keydown', (event) => {
-    const next = { Home: 0, End: settingsTabs.length - 1, ArrowRight: (settingsTabs.indexOf(tab) + 1) % settingsTabs.length,
+    const next = { Home: 0, End: settingsTabs.length - 1, ArrowDown: (settingsTabs.indexOf(tab)+1)%settingsTabs.length,
+      ArrowUp:(settingsTabs.indexOf(tab)+settingsTabs.length-1)%settingsTabs.length,ArrowRight: (settingsTabs.indexOf(tab) + 1) % settingsTabs.length,
       ArrowLeft: (settingsTabs.indexOf(tab) + settingsTabs.length - 1) % settingsTabs.length }[event.key];
     if (next === undefined) return;
     event.preventDefault(); selectSettingsTab(settingsTabs[next]); settingsTabs[next].focus();
@@ -2844,35 +2968,49 @@ settingsForm.addEventListener('submit', async (event) => {
 
 const releasePage = installReleases({ table, button, drawer, notify, busy, openEvidenceViewer, isVisible: () => page === 'releases' });
 inspectWorkflow({table,button,drawer,notify,busy,refresh:workflowPage});
+const detailSwitch=$('show-optional-details');
+const detailKey=() => 'o2:details:' + (operator ? 'operator:' : 'employee:') + (employeeScope ?? 'local');
+function paintDetails() {
+  detailSwitch.checked=localStorage.getItem(detailKey())==='on';
+  document.documentElement.dataset.details=detailSwitch.checked ? 'on' : 'off';
+  if (!detailSwitch.checked) document.querySelectorAll('details[data-optional-detail][open]').forEach(item=>{item.open=false;});
+}
+detailSwitch.addEventListener('change',() => {
+  localStorage.setItem(detailKey(),detailSwitch.checked ? 'on' : 'off');
+  paintDetails();
+});
 function profilePage() {
-  const query = new URLSearchParams(location.hash.split('?')[1]);
-  const requested = location.hash === '#settings' ? 'settings' : query.get('tab');
-  const selected = requested === 'settings' && operator ? 'settings' : requested === 'security' ? 'security' : requested === 'info' ? 'info' : 'activity';
-  for (const [tab, content] of [['activity','profile-activity'], ['info', 'profile-info'], ['security', 'profile-security'], ['settings', 'service-settings']]) {
+  const [route,search] = location.hash.slice(1).split('?');
+  const query = new URLSearchParams(search);
+  const requested = query.get('tab') ?? (route === 'profile' && detailSwitch.checked ? 'activity' : '');
+  const allowed=['info','security','appearance',operator ? 'settings' : 'preferences',...(detailSwitch.checked ? ['activity'] : [])];
+  const selected=allowed.includes(requested) ? requested : 'info';
+  $('view-profile').toggleAttribute('data-section',query.has('tab'));
+  for (const [tab, content] of [['activity','profile-activity'],['info','profile-info'],['security','profile-security'],
+    ['appearance','profile-appearance'],['preferences','profile-preferences'],['settings','service-settings']]) {
     $(content).hidden = tab !== selected;
-    const link = $(`profile-${tab}-tab`);
-    if (tab === selected) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
+    if (tab === selected) $('profile-'+tab+'-tab').setAttribute('aria-current','page');
+    else $('profile-'+tab+'-tab').removeAttribute('aria-current');
   }
   if (selected === 'security' && query.get('focus') === 'email') $('profile-recovery-detail').open = true;
-  if (selected === 'activity') {
-    if (!operator) renderEmployeeTemplates();
-    return profileWork({operator, panel, runDetail, button, time, renderStats: renderEmployeeStats});
-  }
+  if (selected === 'preferences') { renderEmployeeSettings(); renderEmployeeTemplates(); }
+  if (selected === 'activity') return profileWork({operator,panel,runDetail,button,time,renderStats:renderEmployeeStats});
   if (selected === 'settings') return settingsPage();
 }
-const handlers = { supplier: supplierPage, overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, employees, profile: profilePage, settings: renderEmployeeSettings,
+const handlers = { supplier: supplierPage, overview, workflow: workflowPage, releases: releasePage, chat: chat.enter, audit: auditPage, rules: rulesPage, history, traces, logs, employees, profile: profilePage,
   'not-found': () => stateView($('missing-page'), 'missing', { title: '这个页面不存在', actions: [{ label: '返回商品审核', href: '#audit' }] }) };
-const mobile = matchMedia('(max-width: 760px)');
+const mobile = matchMedia('(max-width: 820px)');
 function menuState(open) {
   if (mobile.matches) {
     document.body.classList.toggle('nav-mobile-open', open);
     $('nav-scrim').hidden = false;
     $('navigation').inert = !open;
-    if (!operator) $('view-' + page).inert = open;
+    $('view-' + page).inert = open;
+    document.body.classList.toggle('nav-lock',open);
   } else {
     document.body.classList.toggle('nav-collapsed', !open);
     $('view-' + page).inert = false;
+    document.body.classList.remove('nav-lock');
     $('nav-scrim').hidden = true;
     $('navigation').inert = false;
   }
@@ -2880,7 +3018,7 @@ function menuState(open) {
 }
 $('menu').addEventListener('click', () => {
   const open = $('menu').getAttribute('aria-expanded') !== 'true';
-  if (!mobile.matches && !operator) employeeSidebarOpen = open;
+  if (!mobile.matches) { employeeSidebarOpen = open; localStorage.setItem('o2-nav-rail:'+operator, open ? 'open':'closed'); }
   menuState(open);
   if (open && mobile.matches) $('navigation').querySelector('nav:not([hidden]) a')?.focus();
 });
@@ -2894,7 +3032,7 @@ document.addEventListener('keydown', (event) => {
 });
 mobile.addEventListener('change', () => {
   document.body.classList.remove('nav-mobile-open');
-  menuState(!mobile.matches && (operator || employeeSidebarOpen));
+  menuState(!mobile.matches && employeeSidebarOpen);
 });
 for (const link of document.querySelectorAll('.sidebar nav a')) {
   link.setAttribute('aria-label', link.textContent.trim());
@@ -2938,11 +3076,10 @@ function navigate(event) {
   const previousPage = page;
   const previousArea = area;
   const focus = document.activeElement;
-  const wantsSettings = operator && (requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings');
-  const wantsOperations = (operator && !requested) || (operationsPages.has(requested) && (requested !== 'rules' || operator)) || wantsSettings || params.get('area') === 'operations';
-  page = requested === 'settings' && operator ? 'profile' : !requested ? operator ? 'overview' : 'chat' : views.has(requested) ? requested : 'not-found';
+  const wantsSettings = requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings';
+  const wantsOperations = (operator && !requested) || (operationsPages.has(requested) && (requested !== 'rules' || operator)) || operator && wantsSettings || params.get('area') === 'operations';
+  page = requested === 'settings' ? 'profile' : !requested ? operator ? 'overview' : 'chat' : views.has(requested) ? requested : 'not-found';
   if (!operator && requested === 'profile' && params.get('tab') === 'settings') {
-    page = 'settings';
     window.history.replaceState(window.history.state, '', '#settings');
   }
   if (!operator && wantsOperations) {
@@ -2953,7 +3090,7 @@ function navigate(event) {
   if (previousPage === 'chat' && page !== 'chat') chat.leave();
   document.body.dataset.page = page;
   $('workspace-role').textContent = operator ? '管理端' : '';
-  set('employee-page-title', employeePages[page] || '工作台');
+  set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || '工作台');
   $('chat-rail').hidden = operator || page !== 'chat';
   $('employee-recent').hidden = operator || page === 'chat';
   if (previousPage !== page) {
@@ -2966,7 +3103,8 @@ function navigate(event) {
   $('preflight').hidden = !inOperations();
   $('overall-status').hidden = !inOperations();
   if (previousArea !== area && page === 'audit' && lastAuditRun) renderRun($('audit-result'), lastAuditRun);
-  closeDrawer();
+  if (event && ruleReader.open && !ruleReader.classList.contains('closing')) ruleReader.close();
+  if (event && drawerPanel.open) drawerPanel.close();
   if (viewer.open) viewer.close();
   if (event && feedbackDrawer.open) feedbackDrawer.close();
   if (page !== 'releases' && $('release-confirm').open) $('release-confirm').close('cancel');
@@ -2978,7 +3116,7 @@ function navigate(event) {
   for (const view of views) $('view-' + view).hidden = view !== page;
   for (const link of document.querySelectorAll('.sidebar nav a')) {
     const group = link.closest('details');
-    const active = link.hash.split('?')[0] === '#' + page && (page !== 'profile' || wantsSettings) || page === 'rules' && link.hash === '#memory';
+    const active = link.hash.split('?')[0] === '#' + page && page !== 'profile' || page==='profile' && link.hash==='#settings' || page === 'rules' && link.hash === '#memory';
     if (active && !group?.hidden && !link.closest('nav').hidden) {
       link.setAttribute('aria-current', 'page');
       if (group && event && (previousPage !== page || previousArea !== area)) group.open = true;
@@ -3019,6 +3157,9 @@ function navigate(event) {
     if (page === 'audit') set('audit-status', error.message);
   });
   if (page === 'history' && /^[0-9a-f-]{36}$/i.test(params.get('run') || '')) void runDetail(params.get('run'));
+  if (page === 'rules' && params.has('rule') && params.has('version')) {
+    void ruleDetail({ rule_id: params.get('rule'), rule_version: params.get('version'), artifact_version: params.get('artifact') });
+  }
   if (inOperations() && (previousArea !== area || !event)) void services();
 }
 function installEmployeeTheme() {
@@ -3192,6 +3333,10 @@ if (location.pathname === '/' && !location.hash) {
 } else {
   installMotion();
   installEmployeeTheme();
+  installSelects();
+  installTooltips();
+  installTextSizing();
+  $('profile-preferences').append($('employee-templates'));
   stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
   updateSettingsControls();
   menuState(!mobile.matches);
@@ -3201,12 +3346,12 @@ if (location.pathname === '/' && !location.hash) {
     $('operator-navigation').hidden = !operator;
     document.querySelectorAll('[data-employee]').forEach(control => { control.hidden = operator; });
     employeeScope = scope ?? user.username;
+    paintDetails();
+    employeeSidebarOpen=localStorage.getItem('o2-nav-rail:'+operator)!=='closed';
+    menuState(!mobile.matches && employeeSidebarOpen);
     $('employee-audit-materials').append($('task-detail'));
     if (!operator) {
       $('workspace-role').hidden = true;
-      const profileAside = $('operator-profile-sidebar');
-      $('employee-profile-header').append($('profile-avatar').closest('.profile-identity'), $('profile-tabs'));
-      profileAside.hidden = true;
       set('audit-pick-title', '商品清单');
       set('audit-result-heading', '审单进度与结论');
       set('rules-title', '合规规则库');
@@ -3228,7 +3373,6 @@ if (location.pathname === '/' && !location.hash) {
       set('audit-result-heading', '审核结果');
       $('employee-task-list').setAttribute('aria-label', '审核商品');
       set('rules-title', '规则管理');
-      set('rules-intro', '日常改规则从这里开始。保存草稿后，提交到版本发布列表测试。');
       installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
     }
     const brand = document.querySelector('.topbar .brand');
