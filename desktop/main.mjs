@@ -154,20 +154,26 @@ async function startLocal() {
   return web.url;
 }
 
-await app.whenReady();
-createWindow();
-try {
-  const configured=values.local ? await startLocal() : await resolveConnection(userData,values.server,process.env.O2_SERVER_URL);
-  input=configured ?? '';
-  if (configured) await loadServer(values.local ? configured : await probeServer(configured));
-  else await showConnection();
-} catch (error) { await showConnection(error.message); }
-
-app.on('activate',()=>{
-  if (BrowserWindow.getAllWindows().length) return;
+async function start() {
+  await app.whenReady();
   createWindow();
-  if (destination) void loadServer(destination);
-  else void showConnection(problem);
-});
+  try {
+    const configured=values.local ? await startLocal() : await resolveConnection(userData,values.server,process.env.O2_SERVER_URL);
+    input=configured ?? '';
+    if (configured) await loadServer(values.local ? configured : await probeServer(configured));
+    else await showConnection();
+  } catch (error) { await showConnection(error.message); }
+  app.on('activate',()=>{
+    if (BrowserWindow.getAllWindows().length) return;
+    createWindow();
+    if (destination) void loadServer(destination);
+    else void showConnection(problem);
+  });
+}
+
 app.on('window-all-closed',()=>{if(process.platform!=='darwin')app.quit();});
 app.once('before-quit',()=>stop.abort());
+void start().catch(error=>{
+  console.error(error.message);
+  app.exit(1);
+});
