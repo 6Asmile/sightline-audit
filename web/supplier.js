@@ -30,6 +30,20 @@ function field(text, input) {
   label.append(input);
   return label;
 }
+
+function productPicker(tasks, initial) {
+  const select = element('select');
+  select.setAttribute('data-select-search','搜索商品、SKU 或规则编号');
+  for (const task of tasks) {
+    const id=task.audit_unit_id;
+    const option = new Option(task.product_name || task.sku || '商品 ' + id.slice(-8).toUpperCase(),id);
+    option.dataset.subtitle = ruleVersionLabel(task.rule_id,task.rule_version);
+    option.dataset.search = [id,task.sku,task.rule_id+'@'+task.rule_version].filter(Boolean).join(' ');
+    select.append(option);
+  }
+  if (tasks.some(task=>task.audit_unit_id===initial)) select.value=initial;
+  return select;
+}
 function remark() {
   const input = element('textarea');
   input.required = true;
@@ -45,7 +59,7 @@ async function uploadReceipt(path, file, retry = true) {
   if (!res.ok) throw Object.assign(new Error(body.message || '新图上传失败。'), { status: res.status });
   return body;
 }
-export function installSupplier({ sourceImage, openEvidenceViewer, button, panel, notify }) {
+export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify }) {
   let visit = 0;
   let retryKey;
   let previousInput;
@@ -107,21 +121,18 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
   }
 
   function draft(tasks, params, expected) {
-    const form = element('form', '', 'supplier-form');
-    const unit = element('select'),
-      material = element('select'),
+    const form = element('form', '', 'supplier-form supplier-draft');
+    const unit = productPicker(tasks, params.get('unit'));
+    const material = element('select'),
       issue = element('select'),
       note = remark();
-    unit.required = material.required = true;
-    const rule = element('details', '', 'supplier-rule'),
-      ruleCopy = element('p');
-    rule.append(element('summary', '本次规则原文'), ruleCopy);
+    material.required = true;
+    let rule = element('span');
+    rule.hidden = true;
     const preview = element('div', '', 'supplier-preview');
     const submit = element('button', '生成中英补拍话术', 'button primary');
-    const sourceStatus = element('div');
-    const find = element('input');
-    find.type = 'search';
-    find.placeholder = '搜索规则或待审商品';
+    const sourceStatus = element('div', '', 'supplier-source-status');
+    sourceStatus.setAttribute('role','status');
     let sources = [],
       request = 0,
       artifact = '';
@@ -152,18 +163,19 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       const seq = ++request;
       submit.disabled = true;
       sources = [];
-      material.replaceChildren();
+      options(material, [[unit.value ? '正在读取材料…' : '暂无材料', '']]);
+      material.disabled = true;
       preview.replaceChildren();
-      ruleCopy.textContent = '';
+      rule.hidden = true;
       sourceStatus.replaceChildren();
-      if (!unit.value) {
-        sourceStatus.textContent = '未找到匹配商品，请换个关键词。';
-        return;
-      }
+      if (!unit.value) return;
       try {
         const d = await api('/api/task?' + new URLSearchParams({ unit: unit.value }));
         if (seq !== request || expected !== visit) return;
-        ruleCopy.textContent = d.title + ' · ' + d.rule;
+        const link = completeRuleLink({ rule_id: d.rule_id, rule_version: d.rule_version, artifact_version: d.version });
+        link.classList.add('supplier-read-rule');
+        rule.replaceWith(link);
+        rule = link;
         sources = d.materials;
         artifact = d.version;
         options(
@@ -177,24 +189,15 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
           (m) => m.material_id === params.get('material') && String(m.page_index) === params.get('page'),
         );
         if (index >= 0) material.selectedIndex = index;
-        if (!sources.length) sourceStatus.textContent = '该商品暂无关联原图，请先补充材料或切换其他商品。';
+        if (sources.length) material.disabled = false;
+        else {
+          options(material, [['暂无材料', '']]);
+          sourceStatus.textContent = '该商品暂无关联原图。';
+        }
         paintSource();
       } catch (error) {
         if (seq === request && expected === visit) errorView(sourceStatus, error, { retry: load });
       }
-    }
-    function filter() {
-      const available = tasks.filter((t) =>
-        ([t.rule_id + '@' + t.rule_version,t.audit_unit_id,t.sku,t.product_name].join(' '))
-          .toLowerCase()
-          .includes(find.value.trim().toLowerCase()),
-      );
-      options(
-        unit,
-        available.map((t) => [(t.product_name || t.sku || '商品 ' + t.audit_unit_id.slice(-8).toUpperCase()) + ' · ' + ruleVersionLabel(t.rule_id,t.rule_version), t.audit_unit_id]),
-      );
-      if (available.some((t) => t.audit_unit_id === params.get('unit'))) unit.value = params.get('unit');
-      void load();
     }
     options(issue, [
       ['选择补拍原因', ''],
@@ -216,22 +219,16 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
     };
     language.addEventListener('change',()=>{translation.reset();syncLanguage();});
     syncLanguage();
-    find.oninput = filter;
     unit.onchange = load;
     material.onchange = paintSource;
-    form.append(
-      element('h2', '填写补拍要求'),
-      field('查找商品', find),
-      field('商品', unit),
-      rule,
-      field('要重拍哪一页', material),
-      sourceStatus,
-      preview,
-      field('补拍原因', issue),
-      field('给供应商的补充说明', note),
-      field('供应商语言',language),translation.label,translation.translate,
-      submit,
-    );
+    const main = element('div', '', 'supplier-edit-grid');
+    const pages = element('div', '', 'supplier-material-choice');
+    pages.append(field('要重拍哪一页', material), sourceStatus);
+    const requestFields = element('div', '', 'supplier-request');
+    requestFields.append(field('补拍原因', issue), field('给供应商的补充说明', note),
+      field('供应商语言', language), translation.label, translation.translate);
+    main.append(pages, preview, requestFields, submit);
+    form.append(element('h2', '填写补拍要求'), field('商品',unit), rule, main);
     form.onsubmit = (e) => {
       e.preventDefault();
       const m = sources[material.selectedIndex];
@@ -267,7 +264,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
       );
     };
     content.replaceChildren(form);
-    filter();
+    void load();
   }
 
   async function display(row, expected) {
@@ -524,6 +521,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         const list = $('supplier-list');
         list.replaceChildren();
         const selected = params.has('new') ? null : params.get('id') || rows[0]?.id;
+        $('supplier-new').hidden = !selected;
         for (const row of rows) {
           const a = link('', '#supplier?id=' + row.id, 'case-row');
           a.append(
@@ -537,7 +535,6 @@ export function installSupplier({ sourceImage, openEvidenceViewer, button, panel
         if (!rows.length)
           stateView(list, 'empty', {
             title: '还没有补拍记录',
-            detail: '发起补拍后，可以在这里跟进新照片。',
             compact: true,
           });
         if (selected) {

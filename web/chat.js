@@ -4,13 +4,6 @@ import { auditActivity, dismissDialog, motionReduced, updateMetricValue } from '
 const $ = (id) => document.getElementById(id);
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const day = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
-const modes = {
-  full: ['全自动审单', '自动查规则、读材料和审单'],
-  llm: ['关键操作先确认', '读材料、审单或提交补拍前问你'],
-  manual: ['每一步都确认', '查规则、读材料和审单都由你确认'],
-  dialogue: ['只讨论，不审单', '回答问题和梳理思路'],
-};
-const modelChoices = { vision: ['多模态审核', '适合图片、PDF 和商品材料'], rule: ['规则解读', '适合条款问答和文字分析'] };
 const toolNames = {
   find_audit_rules: '查询合规规则', audit_uploaded_product: '审核上传商品', read_audit_records: '查看审单记录',
   recheck_supplier_receipt: '用新图重新审单', read_supplier_case: '查看补拍记录', open_supplier_case: '生成中英补拍话术',
@@ -18,9 +11,9 @@ const toolNames = {
   find_audit_units: '查找待审商品', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件',
 };
 const toolName = tool => toolNames[tool] || (tool === 'supplier_progress' ? '更新补拍进度' : '处理材料');
-const eventNames = { model_start: '模型请求', model_end: '模型响应', tool_start: '调用工具', tool_end: '工具返回',
+const eventNames = { model_start: '开始分析', model_end: '分析完成', tool_start: '开始处理', tool_end: '处理完成',
   approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补拍记录' };
-const labels = { pass: '通过', reject: '驳回', ambiguous: '不确定' };
+const labels = { pass: '通过', reject: '驳回', ambiguous: '待确认' };
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/bmp']);
 const fileUrl = (id) => '/api/chat/files/' + encodeURIComponent(id);
 const fileKind = (name) => (name.includes('.') ? name.split('.').at(-1).toUpperCase().slice(0, 8) : '文件');
@@ -53,11 +46,9 @@ function replyText(answer) {
 export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   const layout = $('view-chat');
   const prompt = $('chat-prompt');
-  const mode = { value: 'llm' };
-  const model = { value: 'vision' };
-  let modelIds = {};
-  const chooseMode = $('chat-mode-trigger');
-  const chooseModel = $('chat-model-trigger');
+  const composer = $('chat-compose');
+  const mode = $('chat-mode');
+  const model = $('chat-model');
   const scroll = $('chat-scroll');
   const loadStatus = $('chat-load-status');
   const rail = $('chat-rail');
@@ -95,7 +86,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   };
   const endpoint = (id = selected?.id) => '/api/chat/' + id;
   const running = () => turns.at(-1)?.state === 'running';
-  const mobile = matchMedia('(max-width: 760px)');
+  const mobile = matchMedia('(max-width: 820px)');
   const sessionKey = 'o2-active-chat';
   let visit = 0;
 
@@ -115,6 +106,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   }
 
   function controls() {
+    prompt.dispatchEvent(new Event('workbench:resize-text', { bubbles: true }));
     const active = running();
     const files = draft().files;
     $('chat-send').disabled = !loadStatus.hidden || sending || files.some(file => file.state === 'uploading') || active || !(prompt.value.trim() || mode.value !== 'dialogue' && files.some(file => file.id));
@@ -124,14 +116,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     $('chat-restore').hidden = !selected?.archived_at;
     $('chat-restore').disabled = organizing.has(selected?.id);
     $('chat-title').textContent = selected?.title ?? '新会话';
-    const choice = modes[mode.value] ?? modes.llm;
-    chooseMode.querySelector('span').textContent = choice[0];
-    chooseMode.title = choice[1];
-    chooseModel.querySelector('span').textContent = modelChoices[model.value]?.[0] ?? modelChoices.vision[0];
-    chooseModel.title = modelIds[model.value] ?? '';
-    for (const [id, value] of [['chat-model-menu',model.value],['chat-mode-menu',mode.value]]) {
-      for (const item of $(id).querySelectorAll('[data-value]')) item.setAttribute('aria-checked', String(item.dataset.value === value));
-    }
+
   }
 
   function downloadFile(link, file) {
@@ -862,9 +847,10 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
 
   function defaults(approval) {
     const saved = preferences();
+    const availableModes = Array.from(mode.options, (option) => option.value);
     return {
-      model: Object.hasOwn(modelChoices, saved.model) ? saved.model : 'vision',
-      mode: Object.hasOwn(modes, approval) ? approval : Object.hasOwn(modes, saved.mode) ? saved.mode : 'llm',
+      model: Array.from(model.options).some((option) => option.value === saved.model) ? saved.model : 'vision',
+      mode: availableModes.includes(approval) ? approval : availableModes.includes(saved.mode) ? saved.mode : 'llm',
     };
   }
   async function newChat({ approval } = {}) {
@@ -1015,7 +1001,16 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       layout.dispatchEvent(new Event('employee-close-navigation'));
     }
   }
-  scroll.addEventListener('scroll', updateJump, { passive: true });
+  let keepLatest = true;
+  scroll.addEventListener('scroll', () => {
+    keepLatest = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 40;
+    updateJump();
+  }, { passive:true });
+  new ResizeObserver(() => {
+    if (!scroll.clientHeight) return;
+    if (keepLatest) scroll.scrollTop = scroll.scrollHeight;
+    updateJump();
+  }).observe(composer);
   jump.addEventListener('click', () => {
     scroll.scrollTo({ top: scroll.scrollHeight, behavior: motionReduced() ? 'instant' : 'smooth' });
     prompt.focus({ preventScroll: true });
@@ -1048,33 +1043,8 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     window.addEventListener('resize', () => { if (picker.matches(':popover-open')) place(); });
   }
 
-  function populateChoices(menu, toggle, choices, selected, details = {}) {
-    menu.setAttribute('role','menu');
-    const options = Object.entries(choices).map(([value, [label, description]]) => {
-      const option = button('', () => {
-        selected.value = value;
-        menu.hidePopover();
-        controls();
-        toggle.focus({ preventScroll: true });
-      }, '');
-      option.dataset.value = value;
-      option.setAttribute('role','menuitemradio');
-      option.setAttribute('aria-checked',String(selected.value === value));
-      const text = element('span',label);
-      text.append(element('small',details[value] ? description + ' · ' + details[value] : description));
-      option.append(text, element('i','','chat-picker-check'));
-      return option;
-    });
-    menu.replaceChildren(...options);
-  }
-
-  const modelMenu = $('chat-model-menu');
-  const modeMenu = $('chat-mode-menu');
-  function populateModelMenu() { populateChoices(modelMenu, chooseModel, modelChoices, model, modelIds); }
-  populateModelMenu();
-  populateChoices(modeMenu, chooseMode, modes, mode);
-  installPicker(modelMenu, chooseModel);
-  installPicker(modeMenu, chooseMode, true);
+  mode.addEventListener('change',controls);
+  model.addEventListener('change',controls);
 
   const addMenu = $('chat-add-menu');
   const attach = $('chat-attach');
@@ -1104,7 +1074,6 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     event.currentTarget.value = '';
     void addFiles(items);
   });
-  const composer = $('chat-compose');
   composer.addEventListener('paste', event => {
     const images = [...(event.clipboardData?.files ?? [])].filter(file => imageTypes.has(file.type));
     if (!images.length) return;
@@ -1203,8 +1172,10 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       try {
         const { models, configured } = await api('/api/chat/models');
         if (!shown || expected !== visit) return;
-        modelIds = Object.fromEntries(models.map(entry => [entry.id, entry.label]));
-        populateModelMenu();
+        for (const option of model.options) {
+          const id = models.find(entry=>entry.id===option.value)?.label;
+          if (id) option.dataset.search=id;
+        }
         controls();
         await loadList();
         if (!shown || expected !== visit) return;

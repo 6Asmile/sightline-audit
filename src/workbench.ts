@@ -439,6 +439,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/admin.css', ['admin.css', 'text/css; charset=utf-8']],
     ['/workbench.css', ['workbench.css', 'text/css; charset=utf-8']],
     ['/motion.js', ['motion.js', 'text/javascript; charset=utf-8']],
+    ['/controls.js', ['controls.js', 'text/javascript; charset=utf-8']],
     ['/states.js', ['states.js', 'text/javascript; charset=utf-8']],
     ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
     ['/account.js', ['account.js', 'text/javascript; charset=utf-8']],

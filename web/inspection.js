@@ -32,8 +32,7 @@ export function ruleExecution(rule, execution, button, operator) {
   const { plan, sop, models, measured, dependencies }=execution;
   const surface=element('div','','rule-execution');
   const details=element('details','','inspection-disclosure');
-  details.open=true;
-  details.append(element('summary','审核 SOP'));
+  details.append(element('summary','查看分步核对'));
   const eligibility=plan?.applicability?.map(({field,operator,expected,quote})=>
     field + (operator === 'integerAbove' ? ' > ' : ' = ') + String(expected) + ' · ' + quote) ?? [];
   const stages={applicability:'适用条件', priority_conflicts:'材料冲突优先', confirmed_violation:'明确违规',
@@ -83,6 +82,7 @@ export function ruleExecution(rule, execution, button, operator) {
       finally {control.disabled=false;}
     }),result);
   }
+  surface.setAttribute('data-optional-detail','');
   surface.append(details,policy);
   return surface;
 }
