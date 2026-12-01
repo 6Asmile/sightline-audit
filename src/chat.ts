@@ -1,3 +1,5 @@
+import { actionId } from './action-id.ts';
+import { toolIntent } from './chat-intent.ts';
 import { readDeclaration, receiveFiles, renderChatPage, textMedia } from './chat-intake.ts';
 import { fieldNames, materialRoles, pdfPageCount, type Selection } from './chat-materials.ts';
 import type { SupplierCase } from './chat-store.ts';
@@ -20,14 +22,14 @@ type UnitSummary = { audit_unit_id: string; rule_id: string; rule_version: strin
 type AuditResult = Prediction & { run_id: string; materials?: {material_id:string;page_index:number;role:string;name?:string}[] };
 type AuditTools = {
   rules: (query: string, intake?: boolean) => Promise<{rule:string;version:string;title:string;text?:string}[]>;
-  uploaded: (cfg: Config, owner: string, rule: string, version: string, artifact: string, metadata: Body, files: Selection[], signal?: AbortSignal) => Promise<AuditResult>;
+  uploaded: (cfg: Config, owner: string, rule: string, version: string, artifact: string, metadata: Body, files: Selection[], signal?: AbortSignal, runId?: string) => Promise<AuditResult>;
   recheck: (cfg: Config, owner: string, row: SupplierCase, page?: number, declaration?: Body, signal?: AbortSignal) => Promise<AuditResult>;
   verifiedReceipt: (owner: string, id: string, row: SupplierCase) => Promise<boolean>;
   records: (owner: string, id?: string) => Promise<unknown>;
   units: (owner: string, query: string) => Promise<UnitSummary[]>;
   brief: (args: Body, owner: string) => Promise<SupplierBrief>;
   rule: (id: string, owner: string) => Promise<unknown>;
-  audit: (cfg: Config, owner: string, id: string, signal?: AbortSignal) => Promise<Prediction & { run_id: string }>;
+  audit: (cfg: Config, owner: string, id: string, signal?: AbortSignal, runId?: string) => Promise<Prediction & { run_id: string }>;
 };
 
 function options(body: Body) {
@@ -111,7 +113,7 @@ export class EmployeeChat {
     if (this.receiptJobs.size >= cfg.modelConcurrency) return false;
     const controller = new AbortController();
     const done = Promise.resolve().then(async()=>{
-      const acquired = await this.store.startReceiptReview(owner,row.id,row.revision,210000+cfg.modelTimeout*12);
+      const acquired = await this.store.startReceiptReview(owner,row.id,row.revision,210000+cfg.modelTimeout*12,page);
       if (!acquired) return;
       const result = await this.recheckReceipt(sources,cfg,owner,row,page,undefined,controller.signal);
       if (result.execution_status==='error' && controller.signal.aborted)
@@ -161,7 +163,7 @@ export class EmployeeChat {
 
   private async recheckReceipt(sources: AuditTools,cfg: Config,owner: string,row: SupplierCase,page?: number,metadata?: Body,signal?: AbortSignal) {
     const result=await sources.recheck(cfg,owner,row,page,metadata,signal);
-    await this.store.linkRecheck(owner,row.id,row.revision,result.run_id,result.reason);
+    await this.store.linkRecheck(owner,row.id,row.revision,result.run_id,result.reason,result.execution_status==='error');
     return result;
   }
 
@@ -181,18 +183,28 @@ export class EmployeeChat {
     this.telemetry?.record({level:'info',action:'chat.start',message:'会话开始',trace_id:turn.id});
     const files = new Map<string, ChatFile>();
     for (const message of [...prior, turn]) for (const file of message.files) files.set(file.id, file);
-    const approve = (id: string, title: string, detail: string, external: boolean, signal?: AbortSignal) =>
-      this.permission(run, id, title, detail, external, signal);
+    const approve = async (id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal, accepts?: boolean) => {
+      const intent = toolIntent(turn.prompt, tool, accepts);
+      if (intent === 'denied') {
+        this.step(run, 'approval_decision', tool, false, '本轮未授权这项操作。');
+        await this.store.checkpoint(turn.id, turn.steps);
+        return false;
+      }
+      const allowed = await this.permission(run, id, tool, detail, external, signal, intent === 'confirm');
+      if (allowed && intent !== 'read') await this.store.checkpoint(turn.id, turn.steps);
+      return allowed;
+    };
     const denied = () => toolResult({ state: 'denied', message: '本次工具调用已跳过。' });
-    const recordAudit = (result: AuditResult) => {
+    const recordAudit = async (result: AuditResult) => {
       this.step(run, 'audit_result', '执行商品审核', result.execution_status === 'completed',
         JSON.stringify({ id: result.audit_unit_id, run_id: result.run_id, label: result.label, error: result.error_code,
           evidence: result.evidence.slice(0,8).map(proof=>{
             const source=result.materials?.find(material=>material.material_id===proof.material_id && material.page_index===proof.page_index);
             return {...proof,role:source?.role,name:source?.name};
           }) }));
+      await this.store.checkpoint(turn.id, turn.steps);
       return toolResult({
-        run_id:result.run_id, product_reference:result.audit_unit_id,
+        state:result.execution_status, error:result.error_code, run_id:result.run_id, product_reference:result.audit_unit_id,
         conclusion:result.label, applicability:result.applicability, summary:employeeReply(result.reason),
         evidence:result.evidence.map(proof=>{
           const source=result.materials?.find(material=>material.material_id===proof.material_id && material.page_index===proof.page_index);
@@ -227,7 +239,7 @@ export class EmployeeChat {
             return file.name + (f.page ? ' · 第 ' + f.page + ' 页' : file.media_type === 'application/pdf' ? ' · 全部页' : '');
           }).join('、');
           if (!await approve(id, 'audit_uploaded_product',String(args.rule) + '@' + args.version + ' · ' + detail,true,signal)) return denied();
-          return recordAudit(await sources.uploaded(cfg,run.owner,String(args.rule),String(args.version),String(args.artifact),args.metadata as Body,selected,signal));
+          return recordAudit(await sources.uploaded(cfg,run.owner,String(args.rule),String(args.version),String(args.artifact),args.metadata as Body,selected,signal,actionId('uploaded audit',turn.id,args.rule,args.version,args.metadata,selected)));
         },
       }),
       defineTool({
@@ -261,7 +273,7 @@ export class EmployeeChat {
           const source = row.receipt?.name || '待上传新图';
           const pages = args.page ? ' · 第 ' + args.page + ' 页' : row.receipt?.media_type === 'application/pdf' ? ' · 全部页' : '';
           if (!await approve(id, 'recheck_supplier_receipt',row.brief.rule + ' · ' + source + pages + (changes ? ' · 补充字段：' + changes : ''),true,signal)) return denied();
-          const result = await this.recheckReceipt(sources,cfg,run.owner,row,args.page as number | undefined,args.metadata as Body | undefined,signal);
+          const result = await this.recheckReceipt(sources,cfg,run.owner,row,args.page as number | undefined ?? row.recheck_page ?? undefined,args.metadata as Body | undefined,signal);
           return recordAudit(result);
         },
       }),
@@ -273,7 +285,7 @@ export class EmployeeChat {
           const key = args.run_id;
           const note = String(args.note).trim();
           if (!note || note.length > 500) throw new AuditError('bad_request','请填写复核依据。');
-          if (!await approve(id, 'review_supplier_receipt',(args.accept ? '结单 · ' : '要求重补 · ') + note,true,signal)) return denied();
+          if (!await approve(id, 'review_supplier_receipt',(args.accept ? '结单 · ' : '要求重补 · ') + note,true,signal,args.accept===true)) return denied();
           const noteEn = !args.accept && row.brief.language==='bilingual' ? await translateSupplier(cfg,note,signal) : undefined;
           return toolResult(await this.reviewReceipt(sources,run.owner,row,args.accept===true,note,key,turn.id,noteEn));
         },
@@ -323,7 +335,7 @@ export class EmployeeChat {
         execute: async (id, args, signal) => {
           const brief = await sources.brief(args, run.owner);
           if (!await approve(id, 'open_supplier_case',brief.rule + ' · 第 ' + brief.page + ' 页 · ' + brief.note,true,signal)) return denied();
-          const created = await this.store.openSupplierCase(run.owner,turn.id + ':' + id,brief);
+          const created = await this.store.openSupplierCase(run.owner,actionId('supplier case',turn.id,brief.product ?? brief.unit,brief.material,brief.page),brief);
           this.step(run,'supplier_case','open_supplier_case',true,created.id);
           return toolResult({ id:created.id, state:created.state, letter:created.brief.letter });
         },
@@ -335,7 +347,7 @@ export class EmployeeChat {
           const unit = String(args.id ?? '');
           const explicit = run.product===unit && /^(请)?(开始|执行|重新|继续)?(审单|审核|复核)/.test(turn.prompt);
           if (!await approve(id, 'run_product_audit', unit.slice(0,100), !explicit, signal)) return denied();
-          const result = await sources.audit(cfg, run.owner, unit, signal);
+          const result = await sources.audit(cfg, run.owner, unit, signal,actionId('product audit',turn.id,unit));
           return recordAudit(result);
         },
       }),
@@ -462,14 +474,16 @@ export class EmployeeChat {
         const pages = file.type==='application/pdf' ? await pdfPageCount(file.bytes).catch(()=>undefined) : undefined;
         const uploaded=await this.store.changeSupplierCase(owner,supplier[1],revision,{...file,pages});
         if (address.searchParams.get('recheck')!=='1' || !visualReceipt(uploaded) || file.type==='application/pdf') return send(200,uploaded);
-        const rechecking = await this.queueReceipt(sources,cfg,owner,uploaded);
+        const current = await this.store.supplierCase(owner,uploaded.id);
+        if (current.revision!==uploaded.revision || current.recheck_run_id) return send(200,current);
+        const rechecking = await this.queueReceipt(sources,cfg,owner,current);
         return send(200,{...uploaded,rechecking,...(!rechecking && {recheck_error:'材料已保存。当前正在处理其他复核，可稍后点「用新图重新审单」。'})});
       }
       const args = await body();
       const row = await this.store.supplierCase(owner, supplier[1]);
-      if (row.revision !== revision) throw new AuditError('revision_conflict', '补拍记录已更新，请刷新。');
       if (supplier[2] === 'recheck') {
-        const page = args.page;
+        if (row.revision !== revision) throw new AuditError('revision_conflict', '补拍记录已更新，请刷新。');
+        const page = args.page ?? row.recheck_page ?? undefined;
         if (page !== undefined && (!Number.isSafeInteger(page) || Number(page) < 1))
           throw new AuditError('bad_request', '请选择有效的回件页码。');
         if (address.searchParams.get('background') === '1') {
@@ -488,6 +502,11 @@ export class EmployeeChat {
       const noteEn = typeof args.note_en==='string' ? args.note_en.trim() : undefined;
       if (!args.accept && row.brief.language==='bilingual' && (!noteEn || noteEn.length>1200 || args.note_source!==note))
         throw new AuditError('bad_request','请为本次补拍说明生成对应英文。');
+      if (row.revision !== revision) {
+        const previous = await this.store.priorSupplierChange(owner,row.id,revision,{accept:args.accept,note,noteEn});
+        if (previous) return send(200,previous);
+        throw new AuditError('revision_conflict', '补拍记录已更新，请刷新。');
+      }
       return send(200,await this.reviewReceipt(sources,owner,row,args.accept,note,args.run_id,undefined,noteEn));
     }
     if (path === '/api/chat/models' && method === 'GET') {

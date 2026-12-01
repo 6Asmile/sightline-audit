@@ -493,8 +493,8 @@ function populateTasks() {
   const query = $('task-filter').value.trim().toLowerCase();
   const previous = activeTaskId;
   const filter = operator ? '' : $('employee-status-filter').value;
-  const matchesState = task => !filter || filter === (task.workflow_status || 'pending') || filter === task.last_verdict ||
-    filter === 'supplier' && ['need_send_supplier','waiting_supplier','need_review_receipt'].includes(task.workflow_status);
+  const matchesState = task => !filter || filter === (task.audit_state || task.workflow_status || 'pending') ||
+    filter === task.supplier_state || filter === task.last_verdict || filter === 'supplier' && Boolean(task.supplier_state);
   const filtered = auditCatalog().filter(matchesState).filter(task => [productName(task), task.sku, task.rule_id, task.rule_version, task.audit_unit_id].join(' ').toLowerCase().includes(query));
   activeTaskId = filtered.some((task) => task.audit_unit_id === previous) ? previous : filtered[0]?.audit_unit_id || '';
   {
@@ -511,7 +511,9 @@ function populateTasks() {
       if (task.material_pages != null) sub.append(element('span', task.material_pages + ' 页', 'pill info'));
       if (!operator) {
         const stages = {pending:'待审',running:'审单中',done:'已审',error:'审单中断',need_send_supplier:'待发补拍',waiting_supplier:'等供应商回件',need_review_receipt:'回件待复核'};
-        sub.append(element('span', stages[task.workflow_status] || '待审', 'pill info'));
+        if (task.material_state === 'awaiting_materials') sub.append(element('span','待补材料','pill info'));
+        sub.append(element('span', stages[task.audit_state || task.workflow_status] || '待审', 'pill info'));
+        if (task.supplier_state) sub.append(element('span',stages[task.supplier_state],'pill info'));
         if (task.last_verdict) sub.append(pill(task.last_verdict));
       }
       choice.append(element('strong', productName(task)), sub);
@@ -545,11 +547,11 @@ function populateTasks() {
   else stateView($('audit-status'), 'empty', { title: '没有匹配的商品', compact: true,
     actions: query ? [{ label: '清除筛选', run: () => resetFilters(['task-filter'], () => { populateTasks(); return selectedTask(); }) }] : [] });
 }
-function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex, thumbnail = false) {
+function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex, thumbnail = false, runId) {
   const figure = element('figure', '', 'figure');
   const frame = element('div', '', 'image-frame');
   const image = element('img', '', 'evidence-img');
-  const imageUrl = apiPath(`/api/material?${qs({ unit, id: materialId, ...(pageIndex == null ? {} : {page:pageIndex}) })}`);
+  const imageUrl = apiPath(`/api/material?${qs({ unit, id: materialId, ...(runId ? {run:runId} : {}), ...(pageIndex == null ? {} : {page:pageIndex}) })}`);
   let retryAccess = true;
   image.alt = caption;
   image.loading = 'lazy';
@@ -570,7 +572,7 @@ function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex
       }
     }
     errorView(frame, Object.assign(new Error(httpStatus === 404 ? '所选材料或源页不存在。' : '图片加载失败。'), { status: httpStatus }), {
-      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand, pageIndex, thumbnail)),
+      compact: true, missingTitle: '材料不存在', retry: () => figure.replaceWith(sourceImage(unit, materialId, caption, box, canExpand, pageIndex, thumbnail, runId)),
     });
   });
   stateView(frame, 'loading', { title: '正在读取源图', compact: true });
@@ -591,7 +593,7 @@ function sourceImage(unit, materialId, caption, box, canExpand = true, pageIndex
   if (operator) heading.append(reference);
   if (canExpand) {
     const expand = button(thumbnail ? '' : '放大', () => {
-      openEvidenceViewer(sourceImage(unit, materialId, caption, box, false, pageIndex));
+      openEvidenceViewer(sourceImage(unit, materialId, caption, box, false, pageIndex, false, runId));
     }, thumbnail ? 'thumbnail-expand' : 'button small image-expand');
     expand.setAttribute('aria-label', `放大图片 ${caption}`);
     if (thumbnail) frame.append(expand);
@@ -683,8 +685,8 @@ async function restoreProductRun(id, request) {
     renderRun($('audit-result'),row);
     if (row.state==='running') {
       setTimeout(()=>{if (request===taskRead && page==='audit') void restoreProductRun(id,request);},1800);
-    } else if (row.created_at) {
-      $('audit-result').prepend(element('p','上次审单 · '+time(row.created_at),'muted'));
+    } else if (row.state==='error' && row.can_retry && !operator) {
+      $('audit-result').append(button('继续上次审单',()=>executeAudit(row.product_unit,id,undefined,true),'button small'));
     }
   } catch (error) {
     if (request===taskRead && page==='audit') errorView($('audit-result'),error,{compact:true,retry:()=>restoreProductRun(id,request)});
@@ -771,7 +773,7 @@ function renderRun(target, row) {
       const first=items[0];
       const source = materials.find(item=>item.material_id===first.material_id && item.page_index===first.page_index);
       const caption = [materialNames[roleOf(first)] || '商品材料',source?.name,'第 '+first.page_index+' 页'].filter(Boolean).join(' · ');
-      const pageView=sourceImage(unit,first.material_id,caption,items.map(item=>item.bbox),true,first.page_index);
+      const pageView=sourceImage(unit,first.material_id,caption,items.map(item=>item.bbox),true,first.page_index,false,row.run_id);
       const claims=element('ol','','inspection-claims');
       items.forEach((item,index)=>{
         const entry=element('li');
@@ -1161,7 +1163,7 @@ function downloadAuditReport(row) {
   const title = productName(auditCatalog().find(item => item.audit_unit_id === prediction.audit_unit_id) || { ...prediction, ...row });
   const literal = value => String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/[\\`*_\[\]<>]/g, '\\$&');
   const evidence = (prediction.evidence || []).map(proof => {
-    const source = new URL('/api/material?' + qs({ unit: prediction.audit_unit_id, id: proof.material_id, page: proof.page_index }), location.origin);
+    const source = new URL('/api/material?' + qs({ unit: prediction.audit_unit_id, id: proof.material_id, page: proof.page_index, ...(row.run_id ? {run:row.run_id} : {}) }), location.origin);
     const material = row.materials?.find(item=>item.material_id===proof.material_id && item.page_index===proof.page_index);
     return '- ' + literal(materialNames[material?.role] || '商品材料') + ' · ' + (material?.name ? literal(material.name) + ' · ' : '') + '第 ' + proof.page_index + ' 页 · ' + literal(proof.fact) + ' · [查看原件](' + source.href + ')';
   });
@@ -1218,7 +1220,8 @@ $('audit').addEventListener('submit', event => {
   if (auditBusy || !unit || selectedAudit?.task?.audit_unit_id !== unit) return;
   void executeAudit(unit,crypto.randomUUID());
 });
-async function executeAudit(unit, id, approval) {
+async function executeAudit(unit, id, approval, resume = false) {
+  if (auditBusy) return;
   setRunControls(true); busy($('run'), true);
   const result = $('audit-result');
   const started = Date.now();
@@ -1248,16 +1251,21 @@ async function executeAudit(unit, id, approval) {
       control.disabled = false;
     }
   }, 'button small');
-  (activity?.body ?? result).append(stop);
+  if (!resume) (activity?.body ?? result).append(stop);
   lastAuditRun = undefined;
-  const retry = () => $('audit').requestSubmit();
+  const retry = () => executeAudit(unit,id,approval,resume);
   try {
-    const row = await api('/api/runs', { run_id: id, audit_unit_id: unit, ...(approval ? { confirmed: true } : {}),
-    });
+    const row = resume ? await api('/api/runs/'+id+'/retry',{}) :
+      await api('/api/runs', { run_id:id,audit_unit_id:unit,...(approval ? {confirmed:true} : {}) });
+    if (row.state==='running') {
+      await restoreProductRun(row.run_id,taskRead);
+      return;
+    }
     lastAuditRun = row;
     const current = tasks.find(t => t.audit_unit_id === unit) ?? importedProducts.find(t => t.task?.audit_unit_id === unit)?.task;
     if (current) {
-      if (!current.supplier_case_id) current.workflow_status = row.prediction?.execution_status === 'error' ? 'error' : 'done';
+      current.audit_state = row.state === 'error' ? 'error' : 'done';
+      if (!current.supplier_case_id) current.workflow_status = current.audit_state;
       current.last_verdict = row.prediction?.label;
       current.last_run_id = row.run_id;
       populateTasks();
@@ -1267,6 +1275,7 @@ async function executeAudit(unit, id, approval) {
       }
     }
     renderRun(result, row);
+    if (row.state==='error' && row.can_retry && !operator) result.append(button('继续这次审单',()=>executeAudit(unit,row.run_id,undefined,true),'button small'));
     if (activity) {
       const failed = row.prediction?.execution_status === 'error';
       activity.update(failed ? 2 : 4, failed ? 'error' : 'done',

@@ -1,0 +1,30 @@
+const operations: Record<string, RegExp> = {
+  audit_uploaded_product: /审单|审核|核验|复核/,
+  run_product_audit: /审单|审核|核验|复核/,
+  open_supplier_case: /补拍|补证|补件|工单/,
+  register_supplier_receipt: /登记|上传|录入|替换|回件/,
+  recheck_supplier_receipt: /复核|重审|重新审核|重新审单/,
+  review_supplier_receipt: /结单|接纳|确认收件|通过回件|退回|重拍|重补/,
+};
+
+const inquiry = /(?:只想|先)?(?:看看|查看|查询|了解|解释|说明|告诉我|给我看)|还缺|缺什么|需要(?:哪些|什么|补|注意|审核吗|结单吗)|有哪些|是什么|是什么时候|如何|怎么|能否|要不要|是否|为什么|第一步|咨询|只(?:问|想了解|查看)|仅(?:查询|查看|了解)/;
+const veto = /(?:不要|别|无需|不必|暂不|先不|禁止|不用)(?:先|再|继续|替我|直接|去|给我|把|执行)*/g;
+const imperative = /(?:^|[，,。；;]\s*)(?:请|帮我|直接|现在|开|开始|执行|继续|重新|用|对|把|登记|录入|接纳|结单|退回|创建|新建|建立|复核|审单|审核|核验)/;
+
+export function toolIntent(prompt: string, tool: string, accepts?: boolean): 'read' | 'denied' | 'requested' | 'confirm' {
+  const match = tool === 'review_supplier_receipt' && accepts !== undefined
+    ? accepts ? /接纳|结单|确认收件|通过回件/ : /退回|重拍|重补/
+    : operations[tool];
+  if (!match) return 'read';
+  const message = prompt.trim().normalize('NFKC');
+  if (/(?:不要|别|禁止)(?:替我|给我|执行)?(?:任何操作|任何变更|动任何东西)/.test(message)) return 'denied';
+  const clauses = message.split(/[，,。；;！？!?\n]+/);
+  for (const clause of clauses) {
+    for (const stop of clause.matchAll(veto)) {
+      if (match.test(clause.slice(stop.index! + stop[0].length))) return 'denied';
+    }
+  }
+  if (clauses.some(clause => !inquiry.test(clause) && match.test(clause) && imperative.test(clause))) return 'requested';
+  if (inquiry.test(message) || /[？?]\s*$/.test(message)) return 'denied';
+  return 'confirm';
+}

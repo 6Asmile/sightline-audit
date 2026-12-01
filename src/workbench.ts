@@ -1,3 +1,4 @@
+import { actionId } from './action-id.ts';
 import { supplierBrief } from './supplier.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +12,7 @@ import { auditUnit, readImage } from './audit.ts';
 import { analyze } from './sessions.ts';
 import { mapPage, paginate, readPage } from './pagination.ts';
 import { modelUrl } from './models.ts';
-import { databaseStatus, PgRuns, type ReceiptReview, type RuleDraft } from './store.ts';
+import { databaseStatus, PgRuns, type ReceiptReview, type SavedAuditTask, type RuleDraft } from './store.ts';
 import { Telemetry } from './telemetry.ts';
 import type { RunEvent } from './runtime.ts';
 import { WorkbenchSettings } from './settings.ts';
@@ -139,18 +140,19 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   }
 
   async function productProgress(owner: string, units: string[]) {
-    const result = new Map<string, {workflow_status:string; last_verdict:string|null; last_run_id?:string; supplier_case_id?:string}>();
+    const result = new Map<string, {workflow_status:string; audit_state:string; supplier_state?:string; last_verdict:string|null; last_run_id?:string; supplier_case_id?:string}>();
     if (!units.length) return result;
     const [runs,cases] = await Promise.all([store.latestProductRuns(owner,units),chat.supplierCases(owner)]);
     for (const r of runs) result.set(r.audit_unit_id,{
-      workflow_status:r.state === 'completed' ? 'done' : r.state, last_verdict:r.verdict, last_run_id:r.run_id,
+      workflow_status:r.state === 'completed' ? 'done' : r.state, audit_state:r.state === 'completed' ? 'done' : r.state,
+      last_verdict:r.verdict, last_run_id:r.run_id,
     });
     const wanted = new Set(units);
     const stages: Record<string,string> = {to_send:'need_send_supplier',waiting:'waiting_supplier',review:'need_review_receipt'};
     for (const row of cases) {
       const unit = row.brief.product ?? row.brief.unit;
       if (!wanted.has(unit) || !stages[row.state] || result.get(unit)?.supplier_case_id) continue;
-      result.set(unit,{last_verdict:null,...result.get(unit),workflow_status:stages[row.state],supplier_case_id:row.id});
+      result.set(unit,{last_verdict:null,audit_state:'pending',...result.get(unit),workflow_status:stages[row.state],supplier_state:stages[row.state],supplier_case_id:row.id});
     }
     return result;
   }
@@ -179,16 +181,43 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       return result;
     } finally { activeAudits.delete(id); }
   }
-  async function runPrivate(runtime: Config, owner: string, task: Task, artifact: string, signal?: AbortSignal, receipt?: ReceiptReview, product?: string) {
+  async function submitAudit(runtime: Config, owner: string, id: string, task: Task, visual: boolean,
+    snapshot: NonNullable<Awaited<ReturnType<typeof activeArtifacts>>>, signal?: AbortSignal,
+    options: {entrypoint?:string; receipt?:ReceiptReview; testRun?:boolean; product?:string; materialRevision?:string|null; retryOf?:string} = {}) {
+    const artifact = snapshot.resolve(task.rule_id,task.rule_version).entry.artifact_version;
+    const created = await store.start(id, task, owner, artifact, options.receipt, options.testRun,
+      auditDeadline(runtime) + 60_000, options.product, {visual,material_revision:options.materialRevision,retry_of:options.retryOf});
+    if (created) await runTracked(runtime,id,task,visual,owner,snapshot,signal,artifact,options.entrypoint);
+    const row = await store.get(id,owner);
+    if (!row) throw new AuditError('run_missing','执行记录不存在。');
+    if (row.audit_unit_id !== task.audit_unit_id || (row.chat_task?.receipt?.id ?? undefined) !== options.receipt?.id)
+      throw new AuditError('revision_conflict','这次提交已关联另一项审核。');
+    return row;
+  }
+
+  async function chatAuditResult(row: Awaited<ReturnType<typeof submitAudit>>, owner: string, task: Task) {
+    if (!row.prediction) throw new AuditError('chat_busy','这次审核正在运行。记录编号 '+row.run_id);
+    return {run_id:row.run_id,...row.prediction,materials:await describeSources((row.chat_task?.task ?? task).materials,owner)};
+  }
+
+  async function runPrivate(runtime: Config, owner: string, task: Task, artifact: string, signal?: AbortSignal,
+    receipt?: ReceiptReview, product?: string, runId: string = randomUUID(), materialRevision?:string|null) {
     const snapshot = await activeArtifacts(artifact);
     if (!snapshot || snapshot.resolve(task.rule_id, task.rule_version).entry.artifact_version !== artifact)
       throw new AuditError('revision_conflict', '未找到审核所需的冻结版本。');
-    const runId = randomUUID();
     product = product || receipt?.product || task.audit_unit_id || 'chat-' + runId;
-    task = { ...task, audit_unit_id: 'chat-' + runId };
-    await store.start(runId, task, owner, artifact, receipt, false, auditDeadline(runtime) + 60_000, product);
-    const result = await runTracked(runtime, runId, task, true, owner, snapshot, signal, artifact, receipt ? 'supplier' : 'chat_audit');
-    return { run_id: runId, ...result.prediction, materials:await describeSources(task.materials,owner) };
+    const row = await submitAudit(runtime,owner,runId,{...task,audit_unit_id:'chat-'+runId},true,snapshot,signal,
+      {entrypoint:receipt ? 'supplier' : 'chat_audit',receipt,product,materialRevision});
+    return chatAuditResult(row,owner,task);
+  }
+  async function auditResponse(row: Awaited<ReturnType<typeof submitAudit>>, owner: string, operator: boolean) {
+    const task: Task | undefined = row.chat_task?.task ?? tasks.get(row.audit_unit_id)?.[0];
+    const {chat_task,actor,trace,...publicRow} = row;
+    return {...publicRow,product_unit:chat_task?.product ?? row.audit_unit_id,
+      can_retry:!operator && row.state==='error' && Boolean(chat_task && !chat_task.receipt),
+      artifact_sha256:trace?.artifact_sha256, materials:await describeSources(task?.materials ?? [],actor ?? owner),
+      ...productIdentity(task),
+      ...(operator ? {trace,submitted_by:actor?.replace(/^~(?:employee|operator)~/,'')} : {approval:await store.auditApproval(owner,row.run_id)})};
   }
   async function projectRules(query: string) {
     const snapshot = await activeArtifacts();
@@ -230,13 +259,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }));
     },
     async uploaded(runtime: Config, owner: string, rule: string, version: string, artifact: string, metadata: Record<string, unknown>,
-      selections: Selection[], signal?: AbortSignal) {
+      selections: Selection[], signal?: AbortSignal, runId?:string) {
       const snapshot = await activeArtifacts();
       if (!snapshot || snapshot.resolve(rule, version).entry.artifact_version !== artifact)
         throw new AuditError('revision_conflict', '规则版本已更新，请重新选择生效规则。');
       const materials = await chatMaterials(selections, id => chat.file(owner, id));
       return runPrivate(runtime, owner, { audit_unit_id: '', sample_id: randomUUID(), rule_id: rule,
-        rule_version: version, review_date: new Date().toISOString().slice(0, 10), metadata, materials }, artifact, signal);
+        rule_version: version, review_date: new Date().toISOString().slice(0, 10), metadata, materials }, artifact, signal, undefined, undefined, runId);
     },
     async recheck(runtime: Config, owner: string, row: SupplierCase, page?: number, declaration?: Record<string, unknown>, signal?: AbortSignal) {
       if (row.state !== 'review' || !row.receipt) throw new AuditError('revision_conflict', '请先登记待复核的回件。');
@@ -256,7 +285,17 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       if (Array.isArray(metadata.opening_cut_lines)) metadata.opening_cut_lines = metadata.opening_cut_lines.filter(line=>
         line?.material_id!==original.material_id || line.page_index!==undefined && line.page_index!==original.page_index);
-      return runPrivate(runtime, owner, { ...task, rule_id:row.brief.rule, rule_version:row.brief.version, metadata, materials }, row.brief.artifact, signal, { id: row.id, revision: row.revision, product, base:head?.revision ?? null });
+      const base = head?.revision ?? null;
+      const latest = row.recheck_run_id ? await store.get(row.recheck_run_id,owner) : undefined;
+      const originalId = actionId('supplier recheck',owner,row.id,row.revision,base,page ?? null,metadata);
+      const attempt = latest?.chat_task?.receipt?.base === base && latest?.state==='error'
+        ? actionId('supplier recheck retry',originalId,latest.run_id) : originalId;
+      let runId = attempt;
+      while ((await store.get(runId,owner))?.prediction?.error_code==='audit_interrupted') {
+        runId = actionId('supplier interrupted',runId);
+      }
+      return runPrivate(runtime, owner, { ...task, rule_id:row.brief.rule, rule_version:row.brief.version, metadata, materials },
+        row.brief.artifact, signal, { id:row.id, revision:row.revision, product, base }, product, runId, base);
     },
     async verifiedReceipt(owner: string, id: string, row: SupplierCase) {
       const run = await store.get(id, owner);
@@ -294,7 +333,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const {task: unit} = await resolveTask(id,owner);
       return {...supplierBrief(unit, await this.rule(id,owner), args),product};
     },
-    async audit(runtime: Config, actor: string, id: string, signal?: AbortSignal) {
+    async audit(runtime: Config, actor: string, id: string, signal?: AbortSignal, runId:string=randomUUID()) {
       const saved = await store.chatTask(id, actor);
       const product = saved?.product ?? saved?.receipt?.product ?? id;
       const head = await store.productMaterials(actor,product);
@@ -304,13 +343,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const snapshot = await activeArtifacts();
       if (current && snapshot) {
         const artifact = snapshot.resolve(current.rule_id,current.rule_version).entry.artifact_version;
-        return runPrivate(runtime,actor,current,artifact,signal,undefined,product);
+        return runPrivate(runtime,actor,current,artifact,signal,undefined,product,runId,head?.revision ?? null);
       }
       if (!unit || !inputRoot || !snapshot) throw new AuditError('task_missing', '找不到商品或对应的规则。');
-      const runId = randomUUID();
-      await store.start(runId, unit[0], actor, undefined, undefined, false, auditDeadline(runtime) + 60_000);
-      const result = await runTracked(runtime, runId, ...unit, actor, snapshot, signal, undefined, 'chat_audit');
-      return { run_id: runId, ...result.prediction, materials:await describeSources(unit[0].materials,actor) };
+      return chatAuditResult(await submitAudit(runtime,actor,runId,...unit,snapshot,signal,{entrypoint:'chat_audit'}),actor,unit[0]);
     },
   };
   const batchWorkspace = sha256(JSON.stringify([cfg.data, options.input, baselineRoot]));
@@ -344,10 +380,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const runtime = liveConfig;
           const snapshot = await activeArtifacts(item.artifact);
           if (!snapshot) throw new AuditError('rule_not_built','找不到本批次使用的规则版本。');
-          const artifact = productKey(task.audit_unit_id) || task.materials.some(material=>material.relative_path.startsWith('chat:')) ? item.artifact : undefined;
+          const artifact = item.artifact;
           const lease = auditDeadline(runtime) + 60_000;
           if (resume) await store.restartBatchRun(id, actor, lease);
-          else if (!await store.start(id, task, actor, artifact, undefined, false, lease))
+          else if (!await store.start(id, task, actor, artifact, undefined, false, lease, undefined, {visual:item.visual}))
             throw new AuditError('revision_conflict','审单记录已经存在。');
           if (!await store.batchOpen(batchWorkspace,actor,batch_id)) {
             const interrupted = new AbortController();
@@ -533,9 +569,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         const catalogView = async () => {
           const products = await store.products(dataKey);
           const states = await productProgress(dataKey,products.flatMap(row=>row.task ? [row.task.audit_unit_id] : []));
-          return products.map(({id,source,task}) => ({id,...source,declaration:task?.metadata,
+          return products.map(({id,source,task}) => ({id,...source,material_state:task?.materials.length ? 'ready' : 'awaiting_materials',declaration:task?.metadata,
           task:task ? {audit_unit_id:task.audit_unit_id,rule_id:task.rule_id,rule_version:task.rule_version,
-            material_pages:task.materials.length,...productIdentity(task),...(states.get(task.audit_unit_id) ?? {workflow_status:'pending',last_verdict:null})} : null}));
+            material_pages:task.materials.length,material_state:task.materials.length ? 'ready' : 'awaiting_materials',
+            ...productIdentity(task),...(states.get(task.audit_unit_id) ?? {workflow_status:'pending',audit_state:'pending',last_verdict:null})} : null}));
         };
         if (path === '/api/catalog' && request.method === 'GET') return json(response,200,await catalogView());
         if (path === '/api/catalog' && request.method === 'POST') {
@@ -1029,7 +1066,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const states = operator ? new Map() : await productProgress(dataKey,[...tasks.keys()]);
           return json(response, 200, [...tasks.values()].map(([task]) => ({
           audit_unit_id: task.audit_unit_id, rule_id: task.rule_id, rule_version: task.rule_version,
-          material_pages: task.materials.length, ...productIdentity(task), ...(states.get(task.audit_unit_id) ?? {workflow_status:'pending',last_verdict:null}),
+          material_pages: task.materials.length, material_state:task.materials.length ? 'ready' : 'awaiting_materials',
+          ...productIdentity(task), ...(states.get(task.audit_unit_id) ?? {workflow_status:'pending',audit_state:'pending',last_verdict:null}),
         })));
         }
         if (path === '/api/task') {
@@ -1090,26 +1128,26 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         if (path.startsWith('/api/runs/') && uuid.test(runId)) {
           const run = await store.get(runId, operator ? undefined : dataKey);
           if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
-          const approval = operator ? undefined : await store.auditApproval(dataKey, runId);
-          return json(response, 200, { ...run, product_unit:run.chat_task?.product ?? run.audit_unit_id, approval, materials:await describeSources((run.chat_task?.task ?? tasks.get(run.audit_unit_id)?.[0])?.materials ?? [],run.actor ?? dataKey), chat_task: undefined, actor: undefined, artifact_sha256:run.trace?.artifact_sha256,
-            ...productIdentity(run.chat_task?.task ?? tasks.get(run.audit_unit_id)?.[0]),
-            ...(operator ? { submitted_by: run.actor?.replace(/^~(?:employee|operator)~/, '') } : { trace: undefined }),
-          });
+          return json(response,200,await auditResponse(run,dataKey,operator));
         }
         if (path === '/api/material') {
           const unitId = address.searchParams.get('unit') ?? '';
-          const managed = operator && unitId.startsWith('chat-') && uuid.test(unitId.slice(5)) ? await store.get(unitId.slice(5)) : undefined;
-          let owner = managed?.audit_unit_id === unitId && managed?.chat_task ? managed.actor : dataKey;
+          const selectedRun = address.searchParams.get('run');
+          const archivedView = selectedRun && uuid.test(selectedRun) ? await store.get(selectedRun,operator ? undefined : dataKey) : undefined;
+          if (selectedRun && (!uuid.test(selectedRun) || !archivedView || archivedView.audit_unit_id!==unitId))
+            return json(response,404,{code:'material_missing',message:'找不到该次审单的材料。'});
+          const managed = !selectedRun && operator && unitId.startsWith('chat-') && uuid.test(unitId.slice(5)) ? await store.get(unitId.slice(5)) : undefined;
+          let owner = archivedView?.actor ?? (managed?.audit_unit_id === unitId && managed?.chat_task ? managed.actor : dataKey);
           const page = address.searchParams.get('page');
           const materialId = address.searchParams.get('id') ?? '';
-          const task = (await store.chatTask(unitId, owner))?.task ?? tasks.get(unitId)?.[0] ?? await catalogTask(unitId,owner);
+          const task = archivedView?.chat_task?.task ?? (await store.chatTask(unitId, owner))?.task ?? tasks.get(unitId)?.[0] ?? await catalogTask(unitId,owner);
           const matches = (m: Material) => m.material_id === materialId && (page === null || String(m.page_index) === page);
           let material = task?.materials.find(matches);
-          if (!material && !operator) {
+          if (!material && !archivedView?.chat_task && !operator) {
             const head = await store.productMaterials(owner,unitId);
             material = head?.task.materials.find(matches);
           }
-          if (!material && productKey(unitId)) {
+          if (!material && !archivedView?.chat_task && productKey(unitId)) {
             const previous = await store.previousProductTask(operator ? undefined : owner, unitId, materialId, page ?? undefined);
             material = previous?.task.materials.find(matches);
             if (previous && material) owner = previous.actor;
@@ -1303,9 +1341,31 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return json(response, 200, { trace_id: traceId, artifact_version: entry.artifact_version, materials: unit[0].materials.length,
           postgres: postgres.reachable, modelConfigured: Boolean(runtime.model.key) });
       }
-      if (request.method === 'POST' && ['/api/analyze', '/api/runs'].includes(path)) {
-        if (active >= runtime.modelConcurrency) return json(response, 429, { code: 'busy', message: '并行运行数已达上限' });
+      const retryAudit = /^\/api\/runs\/([a-f0-9-]+)\/retry$/.exec(path);
+      if (request.method==='POST' && retryAudit && uuid.test(retryAudit[1])) {
+        const previous = await store.get(retryAudit[1],dataKey);
+        const saved: SavedAuditTask | undefined = previous?.chat_task;
+        if (!saved || previous.state!=='error' || saved.receipt || operator)
+          throw new AuditError('revision_conflict','只能继续本人的中断审单。');
+        const snapshot = await activeArtifacts(saved.artifact);
+        if (!snapshot || snapshot.resolve(saved.task.rule_id,saved.task.rule_version).entry.artifact_version!==saved.artifact)
+          throw new AuditError('revision_conflict','未找到这次审单使用的规则版本。');
+        if (active>=runtime.modelConcurrency) throw new AuditError('busy','当前正在处理其他审核，请稍后再试。');
         active += 1;
+        try {
+          const id=actionId('audit retry',dataKey,previous.run_id);
+          const row=await submitAudit(runtime,dataKey,id,saved.task,saved.visual ?? true,snapshot,options.signal,
+            {product:saved.product,materialRevision:saved.material_revision,retryOf:previous.run_id});
+          return json(response,200,await auditResponse(row,dataKey,operator));
+        } finally {active -= 1;}
+      }
+      if (request.method === 'POST' && ['/api/analyze', '/api/runs'].includes(path)) {
+        let acquired = false;
+        const acquire = () => {
+          if (active >= runtime.modelConcurrency) throw new AuditError('busy','当前正在处理其他审核，请稍后再试。');
+          active += 1;
+          acquired = true;
+        };
         try {
           const payload = await requestBody(request);
           const stopped = new AbortController();
@@ -1313,6 +1373,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (path === '/api/analyze') response.once('close', cancel);
           const signal = options.signal ? AbortSignal.any([options.signal, stopped.signal]) : stopped.signal;
           if (path === '/api/analyze') {
+            acquire();
             if (typeof payload.prompt !== 'string' || (payload.session !== undefined && typeof payload.session !== 'string')) throw new AuditError('bad_request', '分析问题或会话 ID 无效');
             traceId = randomUUID();
             operation = 'analysis';
@@ -1326,31 +1387,34 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             return json(response, 200, operator ? { ...result, trace_id: traceId } : { text: result.text, sessionId: result.sessionId });
           }
           const unitIdRequested = String(payload.audit_unit_id);
+          const id = typeof payload.run_id === 'string' && uuid.test(payload.run_id) ? payload.run_id : undefined;
+          if (!id) throw new AuditError('bad_request', '请选择待审商品后重新开始。');
+          const prior = await store.get(id,dataKey);
+          if (prior) {
+            if (prior.audit_unit_id!==unitIdRequested || prior.chat_task?.receipt) throw new AuditError('revision_conflict','这次提交已关联另一项审核。');
+            return json(response,200,await auditResponse(prior,dataKey,operator));
+          }
+          acquire();
           const imported = await catalogTask(unitIdRequested,dataKey);
-          const head = !operator && await store.productMaterials(dataKey,unitIdRequested);
+          const head = operator ? undefined : await store.productMaterials(dataKey,unitIdRequested);
           const unit = head ? [{...head.task,audit_unit_id:unitIdRequested},true] as [Task,boolean]
             : tasks.get(unitIdRequested) ?? (imported ? [imported,true] as [Task,boolean] : undefined);
-          const id = typeof payload.run_id === 'string' && uuid.test(payload.run_id) ? payload.run_id : undefined;
-          if (!unit || (!imported && !inputRoot) || !id) throw new AuditError('bad_request', '请选择待审商品后重新开始。');
+          if (!unit || (!imported && !inputRoot)) throw new AuditError('bad_request', '请选择待审商品后重新开始。');
           const approval = !operator && payload.confirmed === true ? await store.auditApproval(dataKey, id) : undefined;
           if (!operator && payload.confirmed === true && (approval?.decision !== 'allowed' || approval.unit !== unit[0].audit_unit_id)) {
             throw new AuditError('revision_conflict', '请先允许这项审单操作。');
           }
           const snapshot = await activeArtifacts() ?? artifacts;
-          const artifact = (head || imported) ? snapshot.resolve(unit[0].rule_id,unit[0].rule_version).entry.artifact_version : undefined;
-          if (!(await store.start(id, unit[0], dataKey, artifact, undefined, operator && payload.test_run === true, auditDeadline(runtime) + 60_000))) {
-            const run = await store.get(id, operator ? undefined : dataKey);
-            if (!run) return json(response, 404, { code: 'run_missing', message: '执行记录不存在。' });
-            return json(response, 200, operator ? run : { ...run, trace: undefined, actor: undefined });
-          }
+          if (!snapshot) throw new AuditError('rule_not_built','请先构建规则版本。');
           traceId = id;
           unitId = unit[0].audit_unit_id;
           operation = 'audit';
           started = performance.now();
-          const result = await runTracked(runtime, id, ...unit, dataKey, snapshot, signal, artifact);
-          return json(response, 200, operator ? { run_id: id, ...result } : { run_id: id, prediction: result.prediction, materials:await describeSources(unit[0].materials,dataKey), artifact_sha256:result.trace.artifact_sha256, approval });
+          const row = await submitAudit(runtime,dataKey,id,...unit,snapshot,signal,
+            {testRun:operator && payload.test_run===true,materialRevision:head?.revision ?? null});
+          return json(response,200,await auditResponse(row,dataKey,operator));
         } finally {
-          active -= 1;
+          if (acquired) active -= 1;
         }
       }
       return json(response, 404, { code: 'not_found', message: '找不到该入口' });
@@ -1368,7 +1432,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         account_disabled: 403, account_missing: 404, operator_protected: 403, invite_invalid: 403, refresh_reused: 401,
         mail_unconfigured: 503, mail_unavailable: 503, mail_code_invalid: 400, current_password_invalid: 400,
         artifact_version_missing: 404, candidate_missing: 404, report_missing: 404,
-        revision_conflict: 409, chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
+        revision_conflict: 409, run_missing: 404, chat_missing: 404, chat_file_missing: 404, chat_busy: 409, chat_file_size: 413, chat_file_type: 415, busy: 429 };
       json(response, codes[failure.code] ?? 422,
         { code: failure.code, message: failure.message, trace_id: operator ? traceId : undefined });
     }
