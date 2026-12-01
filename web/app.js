@@ -1049,13 +1049,24 @@ async function prepareProduct(row) {
           if (lines.length) values.opening_cut_lines=lines;
           if (!materials.length) throw new Error('请添加至少一份原件。');
           const item = rulesByVersion.get(rule.value);
-          importedProducts = await api(endpoint,{rule:item.rule_id,version:item.rule_version,review_date:dateField.value,metadata:values,materials},'PATCH');
+          importedProducts = await api(endpoint,{rule:item.rule_id,version:item.rule_version,review_date:dateField.value,metadata:values,materials,revision:row.revision},'PATCH');
           closeDrawer();
           activeTaskId = 'product-'+row.id;
           populateTasks();
           await selectedTask();
-        } catch (error) { message.textContent = error.message; }
-        finally { submit.disabled = false; }
+        } catch (error) {
+          message.textContent = error.message;
+          if (error.code === 'revision_conflict') {
+            message.append(' ', button('重新打开', async () => {
+              try {
+                await loadCatalog();
+                const updated = importedProducts.find(product => product.id === row.id);
+                if (!updated) throw new Error('找不到这件商品。');
+                prepareProduct(updated);
+              } catch (refreshError) { message.textContent = refreshError.message; }
+            }, 'button small'));
+          }
+        } finally { submit.disabled = false; }
       });
       target.replaceChildren(form);
     });
@@ -1174,6 +1185,13 @@ async function watchBatch(id) {
     const done = batch.items.filter(item=>['completed','error','cancelled'].includes(item.state)).length;
     const controls = $('employee-batch-actions');
     controls.replaceChildren();
+    const exportedCount = batch.items.filter(item => item.prediction).length;
+    if (exportedCount) {
+      const link = element('a','导出本批结果','button small');
+      link.href = apiPath('/api/audit-batches/' + batch.id + '/export');
+      controls.append(link);
+      if (exportedCount < batch.items.length) controls.append(element('span',`可导出 ${exportedCount} / ${batch.items.length} 件`,'muted'));
+    }
     if (done < batch.items.length) controls.append(button('取消批次', event => void batchAction(batch.id,'cancel',event.currentTarget),'button small'));
     if (done === batch.items.length && batch.items.some(row=>['error','cancelled'].includes(row.state)))
       controls.append(button('重试未完成', event => void batchAction(batch.id,'retry',event.currentTarget),'button small'));
@@ -2701,7 +2719,8 @@ async function workflowAction(control, action) {
 function queueRules(control, ruleId) {
   return workflowAction(control, async () => {
     const result = await api('/api/workflow/build', ruleId ? { rule_id: ruleId } : {});
-    notify(result.queued ? `已安排 ${result.queued} 条规则解析` : '这些规则已在解析列表中');
+    const skipped = result.errors?.length;
+    notify(skipped ? `已安排 ${result.queued} 条规则，${skipped} 条申报字段无效` : result.queued ? `已安排 ${result.queued} 条规则解析` : '这些规则已在解析列表中');
     await workflowPage(true);
   });
 }
@@ -2715,7 +2734,8 @@ $('build-selected').addEventListener('click', (event) => workflowAction(event.cu
   const result = await api('/api/workflow/build', { rule_ids: ids });
   buildSelection.clear();
   paintBuildSelection();
-  notify(result.queued ? `已安排 ${result.queued} 条规则解析` : '所选规则已在解析列表中');
+  const skipped = result.errors?.length;
+  notify(skipped ? `已安排 ${result.queued} 条规则，${skipped} 条申报字段无效` : result.queued ? `已安排 ${result.queued} 条规则解析` : '所选规则已在解析列表中');
   await workflowPage(true);
 }));
 $('clear-selected-builds').addEventListener('click', () => {
@@ -2783,7 +2803,8 @@ async function workflowPage(force = false) {
         if (row.error_message) stateCell.append(element('div', row.error_message, 'muted'));
         if (row.state === 'built' && row.result?.summary) {
           const parsed = row.result.summary;
-          const dimensions = [parsedCheckNames[parsed.structured_check], parsed.has_steps && '分步核验',
+          const steps = row.rule_id === 'B001' ? (parsed.has_steps ? '已识别 B001 专用条款' : '未识别 B001 专用条款') : parsed.has_steps && '分步核验';
+          const dimensions = [parsedCheckNames[parsed.structured_check], steps,
             parsed.guidance_count && `已提取 ${parsed.guidance_count} 项核验要点`, parsed.has_visual_model && '已准备视觉核验'].filter(Boolean);
           if (dimensions.length) {
             const details = element('small', dimensions.join(' · '), 'muted build-dimensions');

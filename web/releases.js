@@ -299,6 +299,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       const {labeled,trial,mismatch_ids,blocking_ids} = report.coverage;
       if (labeled) section.append(element('p','已核对 '+labeled+' 件有人工结论的商品，其中 '+mismatch_ids.length+' 件结论不符。'));
       if (trial) section.append(element('p','另有 '+trial+' 件没有人工结论，已检查是否能完成审单。'));
+      if (report.formal_eligible === false) section.append(element('p','正式发布需要人工结论和保护样本。','muted'));
       if (blocking_ids?.length) section.append(element('p','请先查看结论不符的商品并修正规则。'));
     }
     if (rows.length) {
@@ -352,7 +353,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       meta.append(element('span', scopeLabel(report.scope)),
         element('span', `改动规则样本 ${report.samples.repair} 件`),
         element('span', `防改坏抽检 ${report.samples.protected} 件`),
-        element('strong', compare.gate?.promotion_eligible ? '发布验证通过' : '发布前验证未通过'));
+        element('strong', compare.gate?.promotion_eligible ? (compare.formal_eligible === false ? '工作台验证通过' : '发布验证通过') : '发布前验证未通过'));
     } else meta.append(element('span', `本次比较 ${compare.baseline.all} 件已标注商品`));
     const counts = element('div', '', 'comparison-metrics');
     table(counts, ['指标', '当前版本', '待发布版本'], [
@@ -563,6 +564,8 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
         }
       }
       top.append(cards,actions);
+      if (report.evidenceStatus === 'error') top.append(element('p', `证据评估失败（${report.evidenceErrors} 项异常）`, 'muted'));
+      if (report.evidenceStatus === 'missing') top.append(element('p', '本轮尚无证据评估结果。', 'muted'));
       data.replaceChildren(top,familyMetrics(report.families,table),section);
       data.setAttribute('aria-busy','false');
       if (report.annotationRunning) annotationPoll=setTimeout(()=>loadBenchmark(benchmarkId),2000);
@@ -572,7 +575,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     const runs=await api('/api/benchmarks');
     const selected=runs.find(row=>row.id===requested)??runs.find(row=>!row.annotationErrors)??runs[0];
     benchmarkControl.replaceChildren(...runs.map(row=>new Option(dateTime.format(new Date(row.at))+' · '+row.id.replace('public-benchmark-','')+
-      (row.annotationErrors ? ' · 标注有异常' : ''),row.id)));
+      (row.annotationErrors ? ' · 标注有异常' : '') + (row.evidenceStatus === 'error' ? ' · 证据评估失败' : ''),row.id)));
     if (selected) benchmarkControl.value=selected.id;
     await loadBenchmark(selected?.id);
   }

@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { build, currentExecutor, loadArtifacts, ruleIdentifier, type Rule, type RulePolicy } from './artifacts.ts';
 import { AuditError, type Config } from './config.ts';
-import { compileRulePlan, dependencyOrder, engine, type Capability } from './rule-plan.ts';
+import { compileRulePlan, dependencyOrder, engine, validRequiredMetadata, type Capability } from './rule-plan.ts';
 import { atomicWrite, jsonl, packagePath, sha256 } from './protocol.ts';
 import type { BuildJob, PgRuns } from './store.ts';
 import type { Telemetry } from './telemetry.ts';
@@ -15,6 +15,9 @@ function parseRule(line: string): Rule {
     typeof rule.version !== 'string' || rule.version.length > 32 || !/^\d+(\.\d+)*$/.test(rule.version) ||
     typeof rule.title !== 'string' || !rule.title.trim() || rule.title.length > 100 || typeof rule.rule_text !== 'string' || !rule.rule_text.trim() || rule.rule_text.length > 20000) {
     throw new Error('invalid rule');
+  }
+  if (!validRequiredMetadata(rule.required_metadata)) {
+    throw new AuditError('invalid_required_metadata', '所需申报字段须为非空字段名组成的数组');
   }
   return rule;
 }
@@ -55,6 +58,10 @@ export class CompetitionWorkflow {
       id, version:versions[id as Capability] ?? row.version, requires:row.requires,
     }));
     const rows = rules.map(rule => {
+      if (!validRequiredMetadata(rule.required_metadata)) {
+        return {rule_id:rule.rule_id, version:rule.version, title:rule.title, dependencies:[],
+          affected:false, sha256:null, error:'invalid_required_metadata'};
+      }
       const dependencies = dependencyOrder(compileRulePlan(rule.rule_text, rule.required_metadata, true,'bound',true).capabilities);
       return {rule_id:rule.rule_id, version:rule.version, title:rule.title, dependencies,
         affected: capability !== undefined ? dependencies.includes(capability as Capability) : rule.rule_id === ruleId,
@@ -148,6 +155,10 @@ export class CompetitionWorkflow {
       let rule;
       try { rule = parseRule(content); }
       catch (error) {
+        if (error instanceof AuditError) {
+          result.errors.push({ line: index + 1, code: error.code, message: error.message });
+          continue;
+        }
         result.errors.push({ line: index + 1, code: error instanceof SyntaxError ? 'invalid_json' : 'invalid_rule', message: error instanceof SyntaxError ? 'JSON 格式错误' : '规则编号、版本、标题或正文无效' });
         continue;
       }
@@ -179,9 +190,12 @@ export class CompetitionWorkflow {
 
   private async enqueue(runtime: Config, rules: Rule[], override?: Partial<Record<Capability,string>>) {
     if (!rules.length) throw new AuditError('build_rules_missing', '请先导入规则。');
+    const invalid = rules.filter(rule => !validRequiredMetadata(rule.required_metadata));
+    const valid = rules.filter(rule => validRequiredMetadata(rule.required_metadata));
+    if (!valid.length) throw new AuditError('invalid_required_metadata', '所选规则的申报字段无效，请更正后重新导入。');
     const { general, supplement, versions: configured } = await this.buildSettings(runtime);
     const { vision, ocr, ocrTask } = runtime.model;
-    const jobs = rules.map((rule) => {
+    const jobs = valid.map((rule) => {
       const previousInput = { rule, general, supplement, vision, ocr, ocrTask };
       const { capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, true,'bound',true);
       const versions = Object.fromEntries(dependencyOrder(capabilities).map(id => [id,(override ?? configured)[id] ?? engine[id].version]));
@@ -191,7 +205,8 @@ export class CompetitionWorkflow {
     });
     const queued = await this.store.queueBuilds(this.workspace, jobs);
     this.kick();
-    return { queued, existing: jobs.length - queued };
+    return { queued, existing: jobs.length - queued,
+      ...(invalid.length && {errors:invalid.map(rule => ({rule_id:rule.rule_id, code:'invalid_required_metadata'}))}) };
   }
 
   kick() {

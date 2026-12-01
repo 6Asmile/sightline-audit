@@ -156,9 +156,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     }
     return result;
   }
+  const chatReviewDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
   const auditDeadline = (runtime: Config) => 150_000 + runtime.modelTimeout * 12;
   async function runTracked(runtime: Config, id: string, task: Task, visual: boolean, actor: string,
-    snapshot: ReturnType<typeof loadArtifacts>, signal?: AbortSignal, artifact?: string, entrypoint = 'audit') {
+    snapshot: ReturnType<typeof loadArtifacts>, signal?: AbortSignal, artifact?: string, entrypoint = 'audit', attempt?: string) {
     const controller = new AbortController();
     activeAudits.set(id, { actor, controller });
     const deadline = AbortSignal.timeout(auditDeadline(runtime));
@@ -174,7 +175,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         result.prediction.error_code = 'audit_timeout';
         result.prediction.reason = '本次审单超时。';
       }
-      await store.finish(id, result);
+      await store.finish(id, result, attempt);
       const failed = result.prediction.execution_status === 'error';
       telemetry.record({ level: failed ? 'error' : 'info', action: 'audit.finish', message: failed ? '审核执行失败' : '审核完成',
         duration_ms: result.prediction.latency_ms, state: result.prediction.execution_status, code: result.prediction.error_code, ...trace });
@@ -265,7 +266,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         throw new AuditError('revision_conflict', '规则版本已更新，请重新选择生效规则。');
       const materials = await chatMaterials(selections, id => chat.file(owner, id));
       return runPrivate(runtime, owner, { audit_unit_id: '', sample_id: randomUUID(), rule_id: rule,
-        rule_version: version, review_date: new Date().toISOString().slice(0, 10), metadata, materials }, artifact, signal, undefined, undefined, runId);
+        rule_version: version, review_date: chatReviewDate.format(new Date()), metadata, materials }, artifact, signal, undefined, undefined, runId);
     },
     async recheck(runtime: Config, owner: string, row: SupplierCase, page?: number, declaration?: Record<string, unknown>, signal?: AbortSignal) {
       if (row.state !== 'review' || !row.receipt) throw new AuditError('revision_conflict', '请先登记待复核的回件。');
@@ -350,6 +351,19 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     },
   };
   const batchWorkspace = sha256(JSON.stringify([cfg.data, options.input, baselineRoot]));
+  async function exportBatch(response: ServerResponse, id: string, actor?: string) {
+    if (!uuid.test(id)) throw new AuditError('bad_request','批次编号无效。');
+    const batch = await store.exportBatch(batchWorkspace,id,actor);
+    if (!batch) return json(response,404,{code:'batch_missing',message:'找不到这批商品。'});
+    response.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'content-disposition': 'attachment; filename="o2-predictions-' + id + '.jsonl"',
+      'x-o2-expected-count': batch.expected_count,
+      'x-o2-exported-count': batch.predictions.length,
+      'x-o2-missing-count': batch.expected_count - batch.predictions.length,
+    });
+    return response.end(jsonl(batch.predictions));
+  }
   let batchWorker: Promise<void> | undefined;
   let batchWake = false;
   const stopBatches = new AbortController();
@@ -357,11 +371,12 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     if (stopBatches.signal.aborted) return;
     if (batchWorker) { batchWake = true; return; }
     batchWorker = store.withBatchLease(batchWorkspace, async () => {
+      let draining = false;
       const worker = async () => {
-      while (!stopBatches.signal.aborted) {
+      while (!draining && !stopBatches.signal.aborted) {
         const item = await store.nextBatchItem(batchWorkspace);
         if (!item) break;
-        const { task, actor, run_id: id, batch_id } = item;
+        const { task, actor, run_id: id, batch_id, attempt_id } = item;
         try {
           const staff = await auth.staffIdentity(actor.replace(/^~employee~/,''),true).catch(error=>{
             if (error instanceof AuditError && error.code==='account_missing') return undefined;
@@ -374,7 +389,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const previous = await store.get(id, actor);
           const resume = previous?.state === 'running' || ['audit_interrupted','cancelled'].includes(previous?.prediction?.error_code);
           if (previous?.prediction && !resume) {
-            await store.finishBatchItem(id, previous.state, previous.prediction);
+            await store.finishBatchItem(id,attempt_id,previous.state,previous.prediction);
             continue;
           }
           const runtime = liveConfig;
@@ -382,27 +397,32 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (!snapshot) throw new AuditError('rule_not_built','找不到本批次使用的规则版本。');
           const artifact = item.artifact;
           const lease = auditDeadline(runtime) + 60_000;
-          if (resume) await store.restartBatchRun(id, actor, lease);
+          if (resume) await store.restartBatchRun(id,actor,lease,attempt_id);
           else if (!await store.start(id, task, actor, artifact, undefined, false, lease, undefined, {visual:item.visual}))
             throw new AuditError('revision_conflict','审单记录已经存在。');
           if (!await store.batchOpen(batchWorkspace,actor,batch_id)) {
             const interrupted = new AbortController();
             interrupted.abort();
-            await runTracked(runtime,id,task,item.visual,actor,snapshot,interrupted.signal,artifact,'batch');
+            await runTracked(runtime,id,task,item.visual,actor,snapshot,interrupted.signal,artifact,'batch',attempt_id);
             continue;
           }
-          const {prediction} = await runTracked(runtime,id,task,item.visual,actor,snapshot,stopBatches.signal,artifact,'batch');
+          const {prediction} = await runTracked(runtime,id,task,item.visual,actor,snapshot,stopBatches.signal,artifact,'batch',attempt_id);
           if (stopBatches.signal.aborted) break;
-          await store.finishBatchItem(id,prediction.execution_status,prediction);
+          await store.finishBatchItem(id,attempt_id,prediction.execution_status,prediction);
         } catch (error) {
           if (stopBatches.signal.aborted) break;
-          await store.finishBatchItem(id,'error');
+          await store.finishBatchItem(id,attempt_id,'error');
           telemetry.record({level:'error',action:'batch.item',message:'批次商品执行失败',trace_id:id,
             code:error instanceof AuditError ? error.code : 'audit_runtime_error'});
         }
       }
       };
-      await Promise.all(Array.from({length:liveConfig.modelConcurrency},worker));
+      const outcomes = await Promise.allSettled(Array.from({length:liveConfig.modelConcurrency}, () => worker().catch(error => {
+        draining = true;
+        throw error;
+      })));
+      const failure = outcomes.find(outcome => outcome.status === 'rejected');
+      if (failure) throw failure.reason;
     }).catch(error => telemetry.record({level:'warn',action:'batch.worker',message:'批次调度中断',code:error instanceof AuditError ? error.code : 'batch_worker_failed'})).finally(() => {
       batchWorker = undefined;
       if (batchWake) { batchWake = false; kickBatches(); }
@@ -570,7 +590,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         const catalogView = async () => {
           const products = await store.products(dataKey);
           const states = await productProgress(dataKey,products.flatMap(row=>row.task ? [row.task.audit_unit_id] : []));
-          return products.map(({id,source,task}) => ({id,...source,material_state:task?.materials.length ? 'ready' : 'awaiting_materials',declaration:task?.metadata,
+          return products.map(({id,source,task,revision}) => ({id,...source,revision,material_state:task?.materials.length ? 'ready' : 'awaiting_materials',declaration:task?.metadata,
           task:task ? {audit_unit_id:task.audit_unit_id,rule_id:task.rule_id,rule_version:task.rule_version,
             material_pages:task.materials.length,material_state:task.materials.length ? 'ready' : 'awaiting_materials',
             ...productIdentity(task),...(states.get(task.audit_unit_id) ?? {workflow_status:'pending',audit_state:'pending',last_verdict:null})} : null}));
@@ -601,9 +621,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             return json(response,201,{files:stored.map((file,index)=>({...file,pages:counts[index]})),skipped});
           }
           if (request.method === 'PATCH' && !catalogRoute[2]) {
-            const {rule,version,metadata,materials,review_date} = await requestBody(request);
+            const {rule,version,metadata,materials,review_date,revision} = await requestBody(request);
             if (typeof rule !== 'string' || typeof version !== 'string' || !metadata || typeof metadata !== 'object' ||
-                Array.isArray(metadata) || typeof review_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(review_date) ||
+                Array.isArray(metadata) || (revision != null && (typeof revision !== 'string' || !uuid.test(revision))) ||
+                typeof review_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(review_date) ||
                 !Number.isFinite(Date.parse(review_date)) || new Date(review_date).toISOString().slice(0,10) !== review_date ||
                 !Array.isArray(materials) || materials.length < 1 || materials.length > 12 || materials.some(item =>
                   !item || typeof item.id !== 'string' || !uuid.test(item.id) || !materialRoles.includes(item.role)))
@@ -616,18 +637,19 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             validateMaterialDeclarations(details,sources);
             const task: Task = {audit_unit_id:'product-'+id,sample_id:product.task?.sample_id ?? randomUUID(),rule_id:rule,
               rule_version:version,review_date,materials:sources,metadata:{...details,sku:product.source.sku,product_name:product.source.product_name}};
-            if (!await store.saveProduct(dataKey,id,task)) throw new AuditError('task_missing','找不到商品。');
+            if (!await store.saveProduct(dataKey,id,task,revision ?? null)) throw new AuditError('task_missing','找不到商品。');
             return json(response,200,await catalogView());
           }
         }
         return json(response,405,{code:'method_not_allowed',message:'无法执行这个清单操作。'});
       }
-      const batchRoute = /^\/api\/audit-batches\/([a-f0-9-]+)(?:\/(cancel|retry))?$/.exec(path);
+      const batchRoute = /^\/api\/audit-batches\/([a-f0-9-]+)(?:\/(cancel|retry|export))?$/.exec(path);
       const batchId = batchRoute?.[1];
       if (path === '/api/audit-batches' || batchRoute) {
         if (operator) return json(response,403,{code:'employee_required',message:'批量审核在员工工作台运行。'});
         if (batchId && !uuid.test(batchId)) throw new AuditError('bad_request','批次编号无效。');
-        if (request.method === 'POST' && batchId && batchRoute?.[2]) {
+        if (request.method === 'GET' && batchId && batchRoute?.[2] === 'export') return await exportBatch(response,batchId,dataKey);
+        if (request.method === 'POST' && batchId && (batchRoute?.[2] === 'cancel' || batchRoute?.[2] === 'retry')) {
           if (!await store.batch(batchWorkspace,dataKey,batchId)) return json(response,404,{code:'batch_missing',message:'找不到这批商品。'});
           if (batchRoute[2]==='cancel') {
             for (const id of await store.cancelBatch(batchWorkspace,dataKey,batchId)) activeAudits.get(id)?.controller.abort();
@@ -874,7 +896,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
         if (action === '/active' && request.method === 'PATCH') {
           const body = await requestBody(request);
-          const switched = await releases.switch(body.id, body.notify === true);
+          const switched = await releases.switch(body.id, body.notify === true, body.formal === true);
           telemetry.record({ level: 'info', action: 'release.switch',trace_id:randomUUID(),state:'completed',message:'已切换线上规则版本' });
           return json(response, 200, switched);
         }
@@ -978,6 +1000,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
         if (path === '/api/workflow/imports') return json(response, 200, await workflow.lastImport());
         if (path === '/api/predictions/export') {
+          const batch = address.searchParams.get('batch_id');
+          if (batch !== null) return await exportBatch(response,batch);
           const snapshot = await activeArtifacts();
           const artifactVersions = new Map(snapshot?.entries.map((entry) => [`${entry.rule_id}@${entry.rule_version}`, entry.artifact_version]));
           const units = [...tasks.values()].flatMap(([{ audit_unit_id, rule_id, rule_version }]) => {

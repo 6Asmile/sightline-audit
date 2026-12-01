@@ -15,6 +15,7 @@ import { atomicWrite, jsonl, official, packagePath, sha256, type Prediction } fr
 import { startWorkbench } from '../src/workbench.ts';
 import { adminPath, authPayload, testCaptcha } from './auth-fixture.ts';
 import { WorkbenchAuth } from '../src/auth.ts';
+import { PgRuns } from '../src/store.ts';
 
 test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AUDIT_PRODUCT_ACCEPTANCE !== '1', timeout: 180_000 }, async (t) => {
   const cfg = config();
@@ -430,6 +431,38 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
         job => job.items[0]?.state === 'completed');
       assert.equal(refreshed.items.length,1);
       const testedRun = refreshed.items[0].run_id;
+      const exportedBatch = await callEmployee('/api/audit-batches/'+batchId+'/export');
+      assert.equal(exportedBatch.status,200);
+      assert.equal(exportedBatch.headers.get('x-o2-expected-count'),'1');
+      assert.equal(exportedBatch.headers.get('x-o2-exported-count'),'1');
+      assert.equal(exportedBatch.headers.get('x-o2-missing-count'),'0');
+      assert.equal(JSON.parse(await exportedBatch.text()).trace_id,testedRun);
+      assert.equal((await callEmployee('/api/audit-batches/'+randomUUID()+'/export')).status,404);
+      const { rows: owners } = await db.query('SELECT actor FROM '+schema+'.employee_audit_products WHERE id=$1',[product.id]);
+      const owner = owners[0].actor as string;
+      const store = new PgRuns();
+      try {
+        const prepared = {...unit,audit_unit_id:'product-'+product.id};
+        assert.equal(await store.saveProduct(owner,product.id,prepared,null),true);
+        const revision = (await store.products(owner))[0].revision;
+        assert.ok(revision);
+        assert.equal(await store.saveProduct(owner,product.id,{...prepared,review_date:'2026-12-01'},revision),true);
+        await assert.rejects(store.saveProduct(owner,product.id,prepared,revision),{code:'revision_conflict'});
+        assert.equal((await store.products(owner))[0].task?.review_date,'2026-12-01');
+
+        const scratchBatch = randomUUID(), scratchRun = randomUUID(), scratchWorkspace = 'attempt-'+randomUUID();
+        await store.createBatch(scratchWorkspace,owner,scratchBatch,[{task:unit,visual:true,artifact:'fixture',run_id:scratchRun}]);
+        const first = await store.nextBatchItem(scratchWorkspace);
+        await store.resetBatchItems(scratchWorkspace);
+        const current = await store.nextBatchItem(scratchWorkspace);
+        assert.notEqual(first.attempt_id,current.attempt_id);
+        await store.finishBatchItem(scratchRun,first.attempt_id,'error');
+        assert.equal((await store.batch(scratchWorkspace,owner,scratchBatch))?.items[0].state,'running');
+        await store.finishBatchItem(scratchRun,current.attempt_id,'error');
+        assert.equal((await store.batch(scratchWorkspace,owner,scratchBatch))?.items[0].state,'error');
+        assert.equal((await store.exportBatch(scratchWorkspace,scratchBatch,owner)).expected_count,1);
+        assert.deepEqual((await store.exportBatch(scratchWorkspace,scratchBatch,owner)).predictions,[]);
+      } finally { await store.close(); }
       assert.equal((await callEmployee('/api/runs/'+testedRun+'/cancel','POST',{})).status,409);
       const expired = randomUUID();
       await db.query(`INSERT INTO ${schema}.audit_runs (run_id,audit_unit_id,rule_id,rule_version,state,created_at,deadline)
@@ -510,6 +543,8 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.equal(report.source, 'rule_validation');
       assert.equal(report.changed_rules, 1);
       assert.equal(report.comparison, undefined);
+      assert.equal(report.formal_eligible,false);
+      assert.equal((await get('/api/releases/active',{id:staged.id,formal:true},'PATCH',422)).code,'regression_blocked');
       await get('/api/releases/active', { id: staged.id }, 'PATCH');
       const live = await get('/api/releases?page=1&pageSize=20');
       assert.equal(live.currentRelease.title, source.title);
@@ -580,6 +615,7 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       const report=await get('/api/releases/report/'+resumed.id);
       assert.deepEqual(report.samples,{repair:1,protected:0});
       assert.equal(report.comparison.gate.promotion_eligible,true);
+      assert.equal(report.formal_eligible,false);
     });
     const folder = process.env.AUDIT_ACCEPTANCE_OUTPUT;
     if (folder) await atomicWrite(join(folder, 'public-product-acceptance.json'), JSON.stringify(passed, null, 2) + '\n');

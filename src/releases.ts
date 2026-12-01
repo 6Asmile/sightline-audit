@@ -7,8 +7,8 @@ import { build, copyRuleDependencies, loadArtifacts, refreshBuildLedger, type Ru
 import { auditUnit, mapConcurrent, readImage } from './audit.ts';
 import { validationZip } from './chat-intake.ts';
 import { iterate, type IterationReport } from './operations.ts';
-import { atomicWrite, jsonl, official, packagePath, readContained, sha256, type Prediction, type Task } from './protocol.ts';
-import { availablePlugins, pluginIds, pluginSettings, runPlugin, type PluginId, type PluginReport } from './plugins.ts';
+import { atomicWrite, jsonl, official, officialAsync, packagePath, readContained, sha256, type Prediction, type Task } from './protocol.ts';
+import { availablePlugins, pluginIds, pluginManifestErrors, pluginSettings, runPlugin, type PluginId, type PluginReport } from './plugins.ts';
 import type { PgRuns } from './store.ts';
 import type { Telemetry } from './telemetry.ts';
 
@@ -22,6 +22,7 @@ type Selection = { tasks:Batch; repairIds:string[]; controlIds:string[]; materia
 type Comparison = {
   baseline: Record<string, unknown> & { outcomes: Record<string, string> }; candidate: Record<string, unknown> & { outcomes: Record<string, string> };
   fixed_ids: string[]; new_error_ids: string[]; unchanged_ids: string[];
+  formal_eligible?: boolean;
   gate?: { promotion_eligible: boolean; comparison_inputs_valid: boolean; new_execution_failure_ids: string[]; sets: unknown };
 };
 type CandidateSource = { kind: 'draft' | 'build'; id: string; revision?: number; title: string };
@@ -29,7 +30,7 @@ type Version = { id: string; digest: string; created_at: string; parent: string;
   source?: CandidateSource; parent_release?: string;
   note?: string; discarded_at?: string;
   feedback_id: string; changes: IterationReport['changes'];
-  check?: { id: string; eligible: boolean; scope: string; mode?: 'labeled'|'trial'; coverage_checked?: boolean; report_sha256: string; accuracy?: number | null };
+  check?: { id: string; eligible: boolean; formal_eligible?: boolean; scope: string; mode?: 'labeled'|'trial'; coverage_checked?: boolean; report_sha256: string; accuracy?: number | null };
   correction?: boolean };
 type Job = { id: string; version: string; scope: string; mode?: 'labeled'|'trial'; state: 'running' | 'done' | 'error' | 'cancelled' | 'interrupted'; code?: string; message?: string };
 type ReleaseState = { initialized_at?: string; baseline: string; active: string; candidates: Version[]; plugins: Record<PluginId, boolean>;
@@ -118,7 +119,7 @@ export class Releases {
 
   async list() {
     const { state } = await this.state();
-    return { ...state, plugin_catalog: availablePlugins(), candidates: state.candidates.filter(version => !version.discarded_at), job: state.job?.state === 'running' && !this.worker
+    return { ...state, plugin_catalog: availablePlugins(), plugin_errors: pluginManifestErrors, candidates: state.candidates.filter(version => !version.discarded_at), job: state.job?.state === 'running' && !this.worker
       ? { ...state.job, state: 'interrupted', code: 'check_interrupted', message: '校验已中断，可继续运行' } : state.job };
   }
 
@@ -580,7 +581,7 @@ export class Releases {
     const a=join(folder,'baseline.jsonl'), b=join(folder,'candidate.jsonl');
     await Promise.all([atomicWrite(a,baseline),atomicWrite(b,candidate),
       atomicWrite(join(folder,'selection.json'),JSON.stringify({tasks:data.units, materialRoot:dirname(data.input)}))]);
-    const comparison=official<Comparison>(this.cfg,'compare',[data.input,a,b,data.labels]);
+    const comparison=await officialAsync<Comparison>(this.cfg,'compare',[data.input,a,b,data.labels]);
     const report={id,source:'public_files',comparison};
     await atomicWrite(join(folder,'report.json'),JSON.stringify(report));
     const current=await this.state();
@@ -715,13 +716,15 @@ export class Releases {
     const metadata={id:job.id,scope:job.scope,baseline:parent.digest,candidate:version.digest,version_id:version.id};
     let report:Record<string,unknown>;
     let eligible:boolean;
+    let formalEligible=false;
     let accuracy:number|null=null;
     if (job.mode==='labeled') {
       const versions=(group:VersionSnapshot)=>Object.fromEntries(group.entries.map(entry=>[ruleKey(entry),entry.artifact_version]));
       const plan=join(folder,'plan.json');
-      await atomicWrite(plan,JSON.stringify({repair_ids:selection.repairIds,protected_ids:selection.controlIds,allow_new:true,
+      const allowNew = version.changes.some(change => !baselineKeys.has(ruleKey(change)));
+      await atomicWrite(plan,JSON.stringify({repair_ids:selection.repairIds,protected_ids:selection.controlIds,allow_new:allowNew,workbench:true,
         versions:{baseline:versions(parent.snapshot),candidate:versions(snapshot)}}));
-      const comparison=official<Comparison>(runtime,'compare',[inputs,a,b,refs,plan]);
+      const comparison=await officialAsync<Comparison>(runtime,'compare',[inputs,a,b,refs,plan]);
       const reports=await Promise.all(pluginIds.map(async(id):Promise<{id:PluginId;enabled:boolean;report?:PluginReport}> => {
         if (!selection.switches[id]) return {id,enabled:false};
         const report=await runPlugin(runtime,id,inputs,b,refs,signal,{materialRoot:selection.materialRoot,scoped:true});
@@ -729,8 +732,9 @@ export class Releases {
         return {id,enabled:true,report};
       }));
       eligible=comparison.gate?.promotion_eligible===true;
+      formalEligible=comparison.formal_eligible===true;
       accuracy=typeof comparison.candidate.accuracy==='number' ? comparison.candidate.accuracy : null;
-      report={...metadata,source:'public_regression',eligible,comparison,plugins:reports,samples:{repair:selection.repairIds.length,protected:selection.controlIds.length}};
+      report={...metadata,source:'public_regression',eligible,formal_eligible:formalEligible,comparison,plugins:reports,samples:{repair:selection.repairIds.length,protected:selection.controlIds.length}};
     } else {
       const originals=new Map(old.map(row=>[row.prediction.audit_unit_id,row.prediction]));
       const answers=new Map((await readFile(refs,'utf8')).split(/\r?\n/).filter(line=>line.trim()).map(line=>{
@@ -753,13 +757,13 @@ export class Releases {
       const trialIds=selection.tasks.filter(([task])=>!answers.has(task.audit_unit_id)).map(([task])=>task.audit_unit_id);
       const coverage={labeled:answers.size,trial:trialIds.length,mismatch_ids:mismatches,blocking_ids:blocked,unlabeled_ids:trialIds};
       eligible=errors===0 && !blocked.length && samples.length>0 && samples.length===selection.tasks.length;
-      report={...metadata,source:'rule_validation',eligible,checked_rules:snapshot.entries.length,changed_rules:version.changes.length,
+      report={...metadata,source:'rule_validation',eligible,formal_eligible:false,checked_rules:snapshot.entries.length,changed_rules:version.changes.length,
         scope_rules:version.changes.map(ruleKey),coverage,samples,errors,created_at:new Date().toISOString()};
     }
     if (signal.aborted) throw new AuditError('check_interrupted','验证已停止。');
     const body=JSON.stringify(report);
     await atomicWrite(join(folder,'report.json'),body);
-    await this.complete(job,{id:job.id,scope:job.scope,mode:job.mode,coverage_checked:true,eligible,report_sha256:sha256(body),accuracy},'done');
+    await this.complete(job,{id:job.id,scope:job.scope,mode:job.mode,coverage_checked:true,eligible,formal_eligible:formalEligible,report_sha256:sha256(body),accuracy},'done');
   }
 
   private async complete(job:Job,check:Version['check'],state:Job['state'],error?:unknown) {
@@ -795,7 +799,7 @@ export class Releases {
     }
   }
 
-  async switch(target: unknown, notifyEmployees = false) {
+  async switch(target: unknown, notifyEmployees = false, formal = false) {
     if (this.worker) throw new AuditError('check_busy', '请等本次测试结束再切换版本。');
     const current = await this.state();
     const next = current.state.candidates.find((row) => row.id === target && !row.discarded_at);
@@ -814,6 +818,9 @@ export class Releases {
       const raw = await this.reportBody(verification.id);
       if (sha256(raw) !== verification.report_sha256) throw new AuditError('report_digest_changed', '检查结果已更新，请重新测试。');
       const report = JSON.parse(raw);
+      if (formal && (verification.mode !== 'labeled' || report.formal_eligible !== true)) {
+        throw new AuditError('regression_blocked', '正式发布需要通过含保护样本的人工结论核对。');
+      }
       const verified = verification.mode === 'trial' ? report.version_id === next.id &&
         report.source === 'rule_validation' && report.errors === 0 && Array.isArray(report.samples) &&
         Array.isArray(report.coverage?.blocking_ids) && report.coverage.blocking_ids.length === 0 &&

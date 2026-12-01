@@ -1,7 +1,7 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { AuditError, projectDir, type Config } from './config.ts';
@@ -32,14 +32,26 @@ export function packagePath(cfg: Pick<Config, 'pack'>, ...parts: string[]) {
   return join(cfg.pack, ...parts);
 }
 
-export function official<T>(cfg: Pick<Config, 'pack' | 'pluginTimeout'>, command: string, args: string[], timeout = cfg.pluginTimeout): T {
-  const validator = packagePath(cfg, '02_协议与评分', '校验工具');
-  const python = process.platform === 'win32' ? 'python' : 'python3';
-  const nativePath=(path:string)=>process.platform==='win32'?toNamespacedPath(resolve(path)):path;
-  const result = spawnSync(python, ['-I', '-B', '-X', 'utf8', nativePath(join(projectDir,'scripts','protocol.py')),
-    nativePath(validator),command,...args.map(nativePath)], {
-    encoding: 'utf8', timeout, maxBuffer: 128 * 1024 * 1024,
+function protocolPath(cfg: Pick<Config, 'pack'>, name: string) {
+  if (cfg.pack && existsSync(cfg.pack)) return join(cfg.pack, '02_协议与评分', name);
+  return join(projectDir, 'scripts', 'o2-public-protocol', name);
+}
+
+const python = process.platform === 'win32' ? 'python' : 'python3';
+
+function protocolInvocation(cfg: Pick<Config, 'pack'>, command: string, files: string[]) {
+  const nativePath = (path: string) => process.platform === 'win32' ? toNamespacedPath(resolve(path)) : path;
+  return {
+    args: ['-I', '-B', '-X', 'utf8', nativePath(join(projectDir,'scripts','protocol.py')),
+      nativePath(protocolPath(cfg, '校验工具')), command, ...files.map(nativePath)],
     env: { PATH: process.env.PATH, LANG: 'en_US.UTF-8', PYTHONIOENCODING: 'utf-8' },
+  };
+}
+
+export function official<T>(cfg: Pick<Config, 'pack' | 'pluginTimeout'>, command: string, args: string[], timeout = cfg.pluginTimeout): T {
+  const invocation = protocolInvocation(cfg, command, args);
+  const result = spawnSync(python, invocation.args, {
+    encoding: 'utf8', timeout, maxBuffer: 128 * 1024 * 1024, env: invocation.env,
   });
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw new AuditError('plugin_timeout', '协议或评估进程超时');
   if (result.status !== 0) {
@@ -48,8 +60,30 @@ export function official<T>(cfg: Pick<Config, 'pack' | 'pluginTimeout'>, command
   return JSON.parse(result.stdout) as T;
 }
 
+export function officialAsync<T>(cfg: Pick<Config, 'pack' | 'pluginTimeout'>, command: string, args: string[]): Promise<T> {
+  const invocation = protocolInvocation(cfg, command, args);
+  return new Promise<string>((resolve, reject) => {
+    execFile(python, invocation.args, { encoding: 'utf8', timeout: cfg.pluginTimeout, maxBuffer: 128 * 1024 * 1024,
+      env: invocation.env, windowsHide: true }, (error, stdout, stderr) => {
+      if (error?.killed) reject(new AuditError('plugin_timeout', '协议或评估进程超时'));
+      else if (error) reject(new AuditError('protocol_error', stderr.trim().slice(0, 500) || error.message));
+      else resolve(stdout);
+    });
+  }).then(stdout => JSON.parse(stdout) as T);
+}
+
+export function pythonImageResult(script: string, args: string[], input: string | Buffer, timeout: number, maxBuffer: number) {
+  return new Promise<string | undefined>((resolve) => {
+    const child = execFile(python, ['-I', '-B', join(projectDir,'scripts',script), ...args],
+      { encoding: 'utf8', timeout, maxBuffer, windowsHide: true },
+      (error, stdout) => resolve(error ? undefined : stdout));
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(input);
+  });
+}
+
 export function checkSchema(cfg: Config, name: string, value: unknown) {
-  const filename = packagePath(cfg, '02_协议与评分', `${name}.schema.json`);
+  const filename = protocolPath(cfg, `${name}.schema.json`);
   let validate = validators.get(filename);
   if (!validate) {
     validate = ajv.compile(JSON.parse(readFileSync(filename, 'utf8')));
@@ -83,11 +117,29 @@ export function bboxOk(box: unknown): box is number[] {
     && box[0] < box[2] && box[1] < box[3];
 }
 
+function protocolText(value: string, limit: number) {
+  return /[^\t-\r\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/u.test(value)
+    && (value.length <= limit || [...value].length <= limit);
+}
+
+export function checkPredictionText(prediction: Prediction) {
+  if (!protocolText(prediction.reason, 16384) || !protocolText(prediction.reason_code, 256)) {
+    throw new AuditError('blank_reason', '审核原因或原因编号无效');
+  }
+  if (prediction.error_code !== undefined && !protocolText(prediction.error_code, 256)) {
+    throw new AuditError('invalid_error_code', '审核错误编号无效');
+  }
+}
+
 export function checkEvidence(task: Task, evidence: Evidence[]) {
   const seen = new Set<string>();
   for (const item of evidence) {
     if (!task.materials.some((m) => m.material_id === item.material_id && m.page_index === item.page_index)) {
       throw new AuditError('wrong_evidence_page', '证据引用了当前单元不存在的材料或源页');
+    }
+    if (!protocolText(item.fact, 16384)) throw new AuditError('blank_evidence_fact', '证据事实无效');
+    if (item.rule_quote !== undefined && !protocolText(item.rule_quote, 16384)) {
+      throw new AuditError('blank_rule_quote', '证据引用的规则原文不能为空或超长');
     }
     if (item.bbox && !bboxOk(item.bbox)) throw new AuditError('invalid_bbox', '证据区域必须是有序的归一化坐标');
     const key = JSON.stringify([item.material_id, item.page_index, item.fact, item.bbox, item.rule_quote]);

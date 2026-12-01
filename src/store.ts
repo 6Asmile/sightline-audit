@@ -117,6 +117,7 @@ export class PgRuns {
       visual boolean NOT NULL, artifact text NOT NULL, run_id uuid NOT NULL UNIQUE,
       state text NOT NULL DEFAULT 'queued', prediction jsonb, PRIMARY KEY(batch_id,ordinal)
     );
+    ALTER TABLE audit_batch_items ADD COLUMN IF NOT EXISTS attempt_id uuid;
     CREATE INDEX IF NOT EXISTS audit_batch_queue_idx ON audit_batch_items(state,batch_id,ordinal);
     CREATE TABLE IF NOT EXISTS employee_workspace (
       actor text PRIMARY KEY, state jsonb NOT NULL DEFAULT '{}'
@@ -260,10 +261,12 @@ export class PgRuns {
     return result.rowCount === 1;
   }
 
-  async finish(id: string, result: Awaited<ReturnType<typeof auditUnit>>) {
+  async finish(id: string, result: Awaited<ReturnType<typeof auditUnit>>, attempt?: string) {
     const { prediction, trace } = result;
     await this.pool.query(`UPDATE audit_runs SET state=$2, prediction=$3::jsonb, trace=$4::jsonb, finished_at=now()
-      WHERE run_id=$1 AND state='running'`, [id, prediction.execution_status, JSON.stringify(prediction), JSON.stringify(trace)]);
+      WHERE run_id=$1 AND state='running' AND ($5::uuid IS NULL OR EXISTS (
+        SELECT 1 FROM audit_batch_items WHERE run_id=$1 AND attempt_id=$5 FOR UPDATE
+      ))`, [id, prediction.execution_status, JSON.stringify(prediction), JSON.stringify(trace), attempt ?? null]);
   }
 
   private async listPage(sql: string, order: string, values: unknown[], request?: PageRequest, all = false) {
@@ -540,8 +543,8 @@ export class PgRuns {
 
   async products(actor: string) {
     await this.ensureTable();
-    const {rows} = await this.pool.query<{id:string; source:Record<string,string>; task:Task|null}>(
-      `SELECT p.id,p.source,coalesce(h.task,r.chat_task->'task',p.task) || jsonb_build_object('audit_unit_id','product-'||p.id) AS task
+    const {rows} = await this.pool.query<{id:string; source:Record<string,string>; task:Task|null; revision:string|null}>(
+      `SELECT p.id,p.source,coalesce(h.revision,h.run_id) AS revision,coalesce(h.task,r.chat_task->'task',p.task) || jsonb_build_object('audit_unit_id','product-'||p.id) AS task
       FROM employee_audit_products p LEFT JOIN o2_product_material_heads h ON h.owner=p.actor AND h.product_unit='product-'||p.id
       LEFT JOIN audit_runs r ON r.run_id=h.run_id WHERE p.actor=$1 ORDER BY p.id`,[actor]);
     return rows;
@@ -564,12 +567,18 @@ export class PgRuns {
     return rows[0];
   }
 
-  async saveProduct(actor: string, id: string, task: Task) {
+  async saveProduct(actor: string, id: string, task: Task, revision: string | null) {
     await this.ensureTable();
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[JSON.stringify([actor,task.audit_unit_id])]);
+      const { rows } = await client.query<{ revision: string | null }>(
+        'SELECT coalesce(revision,run_id) AS revision FROM o2_product_material_heads WHERE owner=$1 AND product_unit=$2',
+        [actor,task.audit_unit_id]);
+      if ((rows[0]?.revision ?? null) !== revision) {
+        throw new AuditError('revision_conflict','商品材料已更新，请重新打开商品后再保存。');
+      }
       const updated = await client.query(`WITH product AS (
         UPDATE employee_audit_products SET task=$3 WHERE actor=$1 AND id=$2 RETURNING id
       ) INSERT INTO o2_product_material_heads(owner,product_unit,task,revision)
@@ -604,6 +613,17 @@ export class PgRuns {
       task->'metadata'->>'product_name' AS product_name,task->'metadata'->>'sku' AS sku
       FROM audit_batch_items WHERE batch_id=$1 ORDER BY ordinal`,[batch.id])).rows;
     return {...batch,items};
+  }
+
+  async exportBatch(workspace: string, id: string, actor?: string) {
+    await this.ensureTable();
+    const { rows } = await this.pool.query<{ expected_count: number; predictions: Prediction[] }>(
+      `SELECT count(i.run_id)::int AS expected_count,
+        COALESCE(jsonb_agg(i.prediction ORDER BY i.ordinal) FILTER (WHERE i.prediction IS NOT NULL), '[]') AS predictions
+       FROM audit_batches b LEFT JOIN audit_batch_items i ON i.batch_id=b.id
+       WHERE b.id=$1 AND b.workspace=$2 AND ($3::text IS NULL OR b.actor=$3) GROUP BY b.id`,
+      [id,workspace,actor ?? null]);
+    return rows[0];
   }
 
   async batches(workspace: string, actor: string) {
@@ -647,30 +667,32 @@ export class PgRuns {
   }
 
   async resetBatchItems(workspace: string) {
-    await this.pool.query(`UPDATE audit_batch_items i SET state='queued' FROM audit_batches b
+    await this.pool.query(`UPDATE audit_batch_items i SET state='queued',attempt_id=NULL FROM audit_batches b
       WHERE i.batch_id=b.id AND b.workspace=$1 AND b.cancelled_at IS NULL AND i.state='running'`,[workspace]);
   }
 
   async nextBatchItem(workspace: string) {
-    const { rows } = await this.pool.query<{ actor:string;run_id:string; batch_id:string; task:Task; visual:boolean; artifact:string }>(
+    const { rows } = await this.pool.query<{ actor:string;run_id:string; batch_id:string; task:Task; visual:boolean; artifact:string; attempt_id:string }>(
       `WITH next AS (
         SELECT i.batch_id,i.ordinal,b.actor FROM audit_batch_items i JOIN audit_batches b ON b.id=i.batch_id
         WHERE b.workspace=$1 AND b.cancelled_at IS NULL AND i.state='queued' ORDER BY b.created_at,b.id,i.ordinal LIMIT 1 FOR UPDATE OF i SKIP LOCKED
-      ) UPDATE audit_batch_items i SET state='running' FROM next
+      ) UPDATE audit_batch_items i SET state='running',attempt_id=$2 FROM next
         WHERE i.batch_id=next.batch_id AND i.ordinal=next.ordinal AND i.state='queued'
-        RETURNING next.actor,i.run_id,i.batch_id,i.task,i.visual,i.artifact`,[workspace]);
+        RETURNING next.actor,i.run_id,i.batch_id,i.task,i.visual,i.artifact,i.attempt_id`,[workspace,randomUUID()]);
     return rows[0];
   }
 
-  async finishBatchItem(id: string, state: 'completed'|'error', prediction?: Prediction) {
-    await this.pool.query(`UPDATE audit_batch_items SET state=$2,prediction=$3 WHERE run_id=$1 AND state='running'`,
-      [id,state,prediction ? JSON.stringify(prediction) : null]);
+  async finishBatchItem(id: string, attempt: string, state: 'completed'|'error', prediction?: Prediction) {
+    await this.pool.query(`UPDATE audit_batch_items SET state=$2,prediction=$3 WHERE run_id=$1 AND attempt_id=$4 AND state='running'`,
+      [id,state,prediction ? JSON.stringify(prediction) : null,attempt]);
   }
 
-  async restartBatchRun(id: string, actor: string, leaseMs: number) {
+  async restartBatchRun(id: string, actor: string, leaseMs: number, attempt: string) {
     await this.pool.query(`UPDATE audit_runs SET state='running',prediction=NULL,trace=NULL,finished_at=NULL,
       deadline=now()+$3*interval '1 millisecond',worker_host=$4,worker_pid=$5
-      WHERE run_id=$1 AND actor=$2 AND (state='running' OR prediction->>'error_code' IN ('audit_interrupted','cancelled'))`,[id,actor,leaseMs,workerHost,process.pid]);
+      WHERE run_id=$1 AND actor=$2 AND (state='running' OR prediction->>'error_code' IN ('audit_interrupted','cancelled'))
+       AND EXISTS (SELECT 1 FROM audit_batch_items WHERE run_id=$1 AND attempt_id=$6 FOR UPDATE)`,
+      [id,actor,leaseMs,workerHost,process.pid,attempt]);
   }
 
   async workspace(actor: string) {

@@ -14,12 +14,21 @@ type Manifest = {
 
 const pluginRoot = process.env.AUDIT_PLUGIN_DIR ? resolve(process.env.AUDIT_PLUGIN_DIR) : join(projectDir, 'plugins');
 const registry = new Map<string, Manifest>();
-for (const file of readdirSync(pluginRoot).filter(name => name.endsWith('.json')).sort()) {
-  const value = JSON.parse(readContained(pluginRoot, file, 65536).toString('utf8')) as Manifest;
-  if (!/^[a-z][a-z0-9_-]{0,63}$/.test(value.plugin_id) || !/^\d+\.\d+\.\d+$/.test(value.plugin_version) ||
-      value.input_schema_version !== '1.3.1' || !/^\.\/[a-zA-Z0-9_-]+\.(ts|js|mjs)$/.test(value.entrypoint) || registry.has(value.plugin_id))
-    throw new AuditError('plugin_manifest_invalid', '评估插件清单无效。');
-  registry.set(value.plugin_id, value);
+export const pluginManifestErrors: { file?: string; code: string }[] = [];
+let manifests: string[] = [];
+try { manifests = readdirSync(pluginRoot).filter(name => name.endsWith('.json')).sort(); }
+catch { pluginManifestErrors.push({ code: 'plugin_directory_unreadable' }); }
+for (const file of manifests) {
+  try {
+    const value = JSON.parse(readContained(pluginRoot, file, 65536).toString('utf8')) as Manifest;
+    if (typeof value?.plugin_id !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(value.plugin_id) ||
+        typeof value.plugin_version !== 'string' || !/^\d+\.\d+\.\d+$/.test(value.plugin_version) ||
+        value.input_schema_version !== '1.3.1' || typeof value.entrypoint !== 'string' ||
+        !/^\.\/[a-zA-Z0-9_-]+\.(ts|js|mjs)$/.test(value.entrypoint) || registry.has(value.plugin_id)) {
+      throw new AuditError('plugin_manifest_invalid', '评估插件清单无效。');
+    }
+    registry.set(value.plugin_id, value);
+  } catch { pluginManifestErrors.push({ file, code: 'plugin_manifest_invalid' }); }
 }
 export const pluginIds = [...registry.keys()];
 export type PluginId = string;
@@ -62,7 +71,11 @@ export async function runPlugin(cfg: Config, plugin: string, inputs: string, out
   const manifest = registry.get(plugin);
   const failure = (code: string): PluginReport => ({ plugin_id:plugin, plugin_version:manifest?.plugin_version ?? '0.1.0',
     input_schema_version:'1.3.1', metrics:{}, diagnostics:[], errors:[{code}] });
-  if (!manifest) return failure('plugin_unknown');
+  if (!manifest) {
+    const issue = pluginManifestErrors.find(error => !error.file || error.file === plugin + '.json');
+    return failure(issue?.code ?? 'plugin_unknown');
+  }
+  if (signal?.aborted) return failure('cancelled');
   const originals = manifest.requires_references ? [inputs, outputs, references] : [inputs, outputs];
   let inputBytes: Buffer[];
   try { inputBytes = await Promise.all(originals.map(file=>readFile(file))); }
@@ -92,7 +105,19 @@ export async function runPlugin(cfg: Config, plugin: string, inputs: string, out
     });
     const closed = new Promise<number|null>(resolve=>child.once('close',resolve));
     child.on('error',()=>{});
-    const exit = await closed;
+    let force: ReturnType<typeof setTimeout> | undefined;
+    const reap = () => {
+      force = setTimeout(() => {
+        child.kill('SIGKILL');
+        child.stdout.destroy();
+      }, 1_500);
+    };
+    stop.addEventListener('abort', reap, { once: true });
+    if (stop.aborted) reap();
+    const exit = await closed.finally(() => {
+      stop.removeEventListener('abort', reap);
+      clearTimeout(force);
+    });
     if (signal?.aborted) return failure('cancelled');
     if (deadline.aborted) return failure('plugin_timeout');
     try {

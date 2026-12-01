@@ -2,9 +2,9 @@ import { sha256 } from './protocol.ts';
 
 export const b001Applicability = { market: 'Q', category: '桌面灯', power_mode: '可充电' };
 
-export function compileB001(version: string, text: string) {
+export function compileB001(version: string, text: string, legacyPunctuation = false) {
   const threshold = /包装最长边不小于 (\d+) 毫米时/.exec(text);
-  const clauses = text.split(/\n\s*(?=\d\. )/).map((line) => line.trim());
+  const clauses = text.split(legacyPunctuation ? /\n\s*(?=\d\. )/ : /\n\s*(?=\d[.、．][ \t]*)/).map((line) => line.trim());
   if (!threshold || clauses.length !== 7 || !clauses[0].includes('练习市场 Q') ||
       !clauses[6].includes('先检查第 5 项定义的冲突')) return undefined;
   return {

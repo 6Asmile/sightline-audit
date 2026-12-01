@@ -542,10 +542,17 @@ test('employee conversations preserve history, branches, private uploads, and en
     const dialogueAudit = resultOf(await invoke('run_product_audit',{id:productId}));
     assert.equal((await value('/api/runs/'+dialogueAudit.run_id)).prediction.artifact_version,ordinary.prediction.artifact_version);
     const newCatalogFile = await productFile('corrected-original.png');
-    await value('/api/catalog/'+multiProduct.id,{rule:photoRule.rule_id,version:photoRule.rule_version,review_date:'2026-11-30',
+    const updatedMaterials={rule:photoRule.rule_id,version:photoRule.rule_version,review_date:'2026-11-30',
       metadata:{scenario:{has_outer_package:true},material_context:{[newCatalogFile.id]:{is_standard_front_view:true}},
         opening_cut_lines:[{material_id:newCatalogFile.id,page_index:1,p1:[.25,0],p2:[.25,1]}]},
-      materials:[{id:newCatalogFile.id,role:'package_photos'}]},'PATCH');
+      materials:[{id:newCatalogFile.id,role:'package_photos'}]};
+    const staleCatalogSave = await fetch(app.url+'/api/catalog/'+multiProduct.id,{method:'PATCH',
+      headers:{cookie,'content-type':'application/json'},body:JSON.stringify({...updatedMaterials,revision:multiProduct.revision})});
+    assert.equal(staleCatalogSave.status,409);
+    assert.equal((await staleCatalogSave.json()).code,'revision_conflict');
+    const currentCatalog=(await value('/api/catalog')).find((row:{id:string})=>row.id===multiProduct.id);
+    assert.ok(currentCatalog.revision);
+    await value('/api/catalog/'+multiProduct.id,{...updatedMaterials,revision:currentCatalog.revision},'PATCH');
     assert.deepEqual((await value('/api/task?unit='+productId)).materials.map((x:{material_id:string})=>x.material_id),[newCatalogFile.id]);
     const savedDeclaration=(await value('/api/catalog')).find((row:{id:string})=>row.id===multiProduct.id).declaration;
     assert.equal(savedDeclaration.material_context[newCatalogFile.id].is_standard_front_view,true);
