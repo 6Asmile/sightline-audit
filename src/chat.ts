@@ -7,7 +7,7 @@ import type { SupplierBrief } from './supplier.ts';
 import type { PoolConfig } from 'pg';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { defineTool } from '@earendil-works/pi-coding-agent';
-import { ChatStore, type ChatApproval, type ChatFile, type ChatMode, type ChatStep, type ChatTurn } from './chat-store.ts';
+import { ChatStore, type ChatApproval, type ChatFile, type ChatMode, type ChatStep, type ChatSubmission, type ChatTurn } from './chat-store.ts';
 import { AuditError, type Config } from './config.ts';
 import { recognizeImage, type ChatRole } from './models.ts';
 import type { Prediction } from './protocol.ts';
@@ -719,25 +719,34 @@ export class EmployeeChat {
     }
     if (operation === 'send' && method === 'POST') {
       const data = await body();
-      const { mode, model } = options(data);
-      const { prompt: text, files: ids, turn_id: turnId } = data;
-      if (typeof text !== 'string' || text.length > 12000 || !Array.isArray(ids) || ids.length > 24
-        || (!text.trim() && !ids.length) || !ids.every((file) => typeof file === 'string' && uuid.test(file))
-        || typeof turnId !== 'string' || !uuid.test(turnId)) throw new AuditError('bad_request', '消息或附件数量无效。');
-      if (mode === 'dialogue' && !text.trim()) throw new AuditError('bad_request', '「只讨论，不审单」需要一条文字消息。');
+      const { prompt: text, files: ids, turn_id: turnId, replace_turn_id: replace } = data;
+      if (typeof text !== 'string' || text.length > 12000 || typeof turnId !== 'string' || !uuid.test(turnId))
+        throw new AuditError('bad_request', '消息内容无效。');
+      const prompt = text.trim();
+      let submission: ChatSubmission;
+      if (replace !== undefined) {
+        if (typeof replace !== 'string' || !uuid.test(replace) || replace === turnId)
+          throw new AuditError('bad_request', '所选消息无效。');
+        submission = { kind:'replace', target:replace, prompt };
+      } else {
+        const { mode, model } = options(data);
+        if (!Array.isArray(ids) || ids.length > 24 || (!prompt && !ids.length) || !ids.every(file => typeof file === 'string' && uuid.test(file)))
+          throw new AuditError('bad_request', '消息或附件数量无效。');
+        if (mode === 'dialogue' && !prompt) throw new AuditError('bad_request', '「只讨论，不审单」需要一条文字消息。');
+        submission = { kind:'append', prompt, mode, model, files:[...new Set<string>(ids)],
+          product:typeof data.product === 'string' ? data.product : undefined };
+      }
       if (!cfg.model.key) throw new AuditError('model_key_missing', '当前模型尚未配置，请联系管理员。');
       if (this.active.size + this.preparing >= cfg.modelConcurrency) throw new AuditError('busy', 'Agent 正在处理其他会话，请稍后重试。');
-      const runtime = mode === 'full' ? cfg : { ...cfg, modelTimeout: Math.max(cfg.modelTimeout, 180000) };
-      const product = typeof data.product === 'string' ? data.product : undefined;
-      if (product) await sources.rule(product,owner);
       this.preparing += 1;
-      const [grants, started] = await (async () => {
-        const grants = mode === 'manual' ? await this.store.readGrants(owner,id) : [];
-        const started = await this.store.start(owner, id, turnId, text.trim(), [...new Set<string>(ids)], mode, model, Math.max(runtime.modelTimeout, 360000) + 60000);
-        return [grants, started] as const;
+      const started = await (async () => {
+        if (submission.kind === 'append' && submission.product) await sources.rule(submission.product,owner);
+        return this.store.start(owner, id, turnId, submission, Math.max(cfg.modelTimeout, 360000) + 60000);
       })().finally(() => { this.preparing -= 1; });
       if (started.prior) {
-        const run: Active = { product, owner, id, turn: started.turn, abort: new AbortController(), pending: new Map(), grants: new Set(grants) };
+        const runtime = started.turn.mode === 'full' ? cfg : { ...cfg, modelTimeout: Math.max(cfg.modelTimeout, 180000) };
+        const run: Active = { product:started.product, owner, id, turn: started.turn, abort: new AbortController(),
+          pending: new Map(), grants: new Set(started.grants) };
         this.active.set(id, run);
         run.done = this.execute(runtime, run, started.prior, sources).catch(() => undefined);
       }

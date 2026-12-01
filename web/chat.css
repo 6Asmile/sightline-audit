@@ -216,6 +216,19 @@ body[data-role=employee][data-page=chat] > main {
 }
 .chat-agent .chat-bubble { border-top-left-radius: 6px; border-color: var(--chat-line); }
 .chat-bubble .chat-message-files + p { margin-top: 10px; }
+.chat-user-editing { width: min(100%, 560px); }
+.chat-inline-edit { display: grid; gap: 8px; }
+.chat-message-files ~ .chat-inline-edit { margin-top: 10px; }
+.chat-inline-edit textarea {
+  width: 100%; min-width: 0; min-height: 86px; max-height: 45vh; resize: vertical;
+  padding: 8px 10px; color: var(--chat-text); background: var(--chat-surface); border: 1px solid var(--chat-line);
+  border-radius: 9px; font: inherit; line-height: 1.6;
+}
+.chat-inline-edit textarea:focus-visible { outline: 2px solid var(--chat-cool); outline-offset: 2px; }
+.chat-edit-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.chat-edit-feedback { margin: 0; color: var(--chat-accent); font-size: 13px; }
+.chat-edit-feedback:empty { display: none; }
+.chat-problem .chat-edit-feedback:not(:empty) { margin-top: 8px; }
 .chat-msg-meta { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; color: var(--chat-muted); font-size: 13px; padding: 2px 1px; }
 .chat-user .chat-msg-meta { justify-content: flex-end; }
 .chat-voice { font-weight: 650; color: var(--chat-text); margin-right: 4px; }

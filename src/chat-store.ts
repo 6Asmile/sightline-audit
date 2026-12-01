@@ -20,6 +20,11 @@ export type ChatTurn = {
   state: 'running' | 'completed' | 'error' | 'cancelled'; error: string | null; started_at: Date; finished_at: Date | null;
 };
 
+export type ChatSubmission = { prompt: string } & (
+  { kind: 'append'; files: string[]; mode: ChatMode; model: ChatRole; product?: string } |
+  { kind: 'replace'; target: string }
+);
+
 export type SupplierCase = { id: string; brief: SupplierBrief; state: 'to_send' | 'waiting' | 'review' | 'closed' | 'cancelled';
   revision: number; receipt: ChatFile | null; review_note: string; review_note_en: string | null; recheck_run_id: string | null; recheck_error: string | null; recheck_pending: boolean; recheck_page: number | null; updated_at: Date };
 const caseFields = 'id,brief,state,revision,receipt,review_note,review_note_en,recheck_run_id,recheck_error,recheck_page,updated_at,(recheck_until > now()) IS TRUE AS recheck_pending';
@@ -104,7 +109,8 @@ export class ChatStore {
         state text NOT NULL, error text, started_at timestamptz NOT NULL DEFAULT now(),
         finished_at timestamptz, deadline timestamptz NOT NULL
       );
-      ALTER TABLE o2_chat_turns ADD COLUMN IF NOT EXISTS worker_host text, ADD COLUMN IF NOT EXISTS worker_pid integer;
+      ALTER TABLE o2_chat_turns ADD COLUMN IF NOT EXISTS worker_host text, ADD COLUMN IF NOT EXISTS worker_pid integer,
+        ADD COLUMN IF NOT EXISTS replaced_by uuid, ADD COLUMN IF NOT EXISTS product_ref text;
       CREATE TABLE IF NOT EXISTS o2_chat_approvals (
         turn_id uuid NOT NULL REFERENCES o2_chat_turns(id), request_id text NOT NULL,
         tool text NOT NULL, detail text NOT NULL, rememberable boolean NOT NULL,
@@ -232,12 +238,6 @@ export class ChatStore {
       [owner,id,revision,message]);
   }
 
-  async readGrants(owner: string, id: string): Promise<string[]> {
-    await this.open();
-    const { rows } = await this.pool.query('SELECT read_grants FROM o2_chat_sessions WHERE id=$1 AND owner=$2',[id,owner]);
-    return rows[0]?.read_grants ?? [];
-  }
-
   async grantRead(owner: string, id: string, tool: string) {
     await this.open();
     await this.pool.query(`UPDATE o2_chat_sessions SET read_grants=array_append(read_grants,$3::text)
@@ -349,7 +349,7 @@ export class ChatStore {
     const { rows: [session] } = await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2`, [owner, id]);
     if (!session) throw missing();
     await this.reconcile(this.pool, id);
-    const { rows: turns } = await this.pool.query<ChatTurn>(`SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 ORDER BY seq`, [id]);
+    const { rows: turns } = await this.pool.query<ChatTurn>(`SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL ORDER BY seq`, [id]);
     const pending=(await this.pool.query<{id:string;tool:string;detail:string;rememberable:boolean;expires_at:string}>(
       `SELECT a.request_id AS id,a.tool,a.detail,a.rememberable,a.expires_at FROM o2_chat_approvals a
       JOIN o2_chat_turns t ON t.id=a.turn_id WHERE t.session_id=$1 AND t.state='running' AND a.state='pending'`,[id])).rows;
@@ -362,16 +362,16 @@ export class ChatStore {
         `SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2 FOR UPDATE`, [owner, id]);
       if (!parent) throw missing();
       await this.reconcile(client, id);
-      const { rows } = await client.query<{ id: string; state: ChatTurn['state'] }>('SELECT id,state FROM o2_chat_turns WHERE session_id=$1 ORDER BY seq', [id]);
+      const { rows } = await client.query<{ id: string; state: ChatTurn['state'] }>('SELECT id,state FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL ORDER BY seq', [id]);
       if (rows.some((row) => row.state === 'running')) throw new AuditError('chat_busy', '请等待当前回复结束再创建分支。');
       const index = through ? rows.findIndex((row) => row.id === through) : rows.length - 1;
       if (through && index < 0) throw missing();
       const { rows: [session] } = await client.query<ChatSession>(
         `INSERT INTO o2_chat_sessions(id,owner,title,mode,model,fork_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${fields}`,
-        [randomUUID(), owner, parent.title.slice(0, 76) + ' · 分支', parent.mode, parent.model, id]);
+        [randomUUID(), owner, parent.title.replace(/(?: · 分支)+$/u, '').slice(0, 75) + ' · 分支', parent.mode, parent.model, id]);
       const selected = rows.slice(0, Math.max(0, index + (before ? 0 : 1))).map((row) => row.id);
-      await client.query(`INSERT INTO o2_chat_turns(id,session_id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline)
-        SELECT new_id,$1,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline FROM o2_chat_turns
+      await client.query(`INSERT INTO o2_chat_turns(id,session_id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline,product_ref)
+        SELECT new_id,$1,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline,product_ref FROM o2_chat_turns
         JOIN unnest($2::uuid[],$3::uuid[]) AS copied(old_id,new_id) ON id=old_id ORDER BY seq`,
         [session.id, selected, selected.map(() => randomUUID())]);
       return session;
@@ -421,30 +421,68 @@ export class ChatStore {
     return file;
   }
 
-  async start(owner: string, id: string, turnId: string, prompt: string, selected: string[], mode: ChatMode, model: ChatRole, lease: number) {
+  async start(owner: string, id: string, turnId: string, submission: ChatSubmission, lease: number) {
     return this.transaction(async (client) => {
-      const { rows: [session] } = await client.query<ChatSession>(
-        `SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2 FOR UPDATE`, [owner, id]);
+      const { rows: [session] } = await client.query<ChatSession & { read_grants: string[] }>(
+        `SELECT ${fields},read_grants FROM o2_chat_sessions WHERE owner=$1 AND id=$2 FOR UPDATE`, [owner, id]);
       if (!session) throw missing();
       await this.reconcile(client, id);
-      const { rows: [previous] } = await client.query<ChatTurn>(
-        `SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 AND id=$2`, [id, turnId]);
-      if (previous) return { turn: previous };
+      const { prompt } = submission;
+      const { rows: [previous] } = await client.query<ChatTurn & { replaced_by: string | null }>(
+        `SELECT ${turnFields},replaced_by FROM o2_chat_turns WHERE session_id=$1 AND id=$2`, [id, turnId]);
+      const stale = () => new AuditError('revision_conflict', '这条消息已更新，请刷新后再试。');
+      if (previous) {
+        if (submission.kind === 'replace') {
+          const replay = await client.query('SELECT 1 FROM o2_chat_turns WHERE session_id=$1 AND id=$2 AND replaced_by=$3',
+            [id, submission.target, turnId]);
+          if (previous.replaced_by || previous.prompt !== prompt || !replay.rowCount) throw stale();
+        }
+        const { replaced_by, ...turn } = previous;
+        return { turn };
+      }
+      if ((await client.query("SELECT 1 FROM o2_chat_turns WHERE session_id=$1 AND state='running'", [id])).rowCount)
+        throw new AuditError('chat_busy', '此会话已有回复在运行。');
+
+      let seq: string | null = null;
+      let files: ChatFile[];
+      let mode: ChatMode, model: ChatRole, product: string | null;
+      if (submission.kind === 'replace') {
+        const { rows: [original] } = await client.query<Pick<ChatTurn,'mode'|'model'|'files'> & {
+          seq: string; replaced_by: string | null; product_ref: string | null;
+        }>('SELECT seq,files,mode,model,product_ref,replaced_by FROM o2_chat_turns WHERE session_id=$1 AND id=$2',
+          [id, submission.target]);
+        if (!original) throw new AuditError('chat_missing', '找不到这条消息。');
+        if (original.replaced_by) throw stale();
+        ({ seq, files, mode, model, product_ref:product } = original);
+      } else {
+        const { rows: found } = await client.query<ChatFile>(
+          'SELECT id,name,media_type,size FROM o2_chat_files WHERE owner=$1 AND id=ANY($2::uuid[])', [owner, submission.files]);
+        if (found.length !== submission.files.length) throw new AuditError('chat_file_missing', '有文件已失效，请重新添加。');
+        files = submission.files.map(fileId => found.find(file => file.id === fileId)!);
+        ({ mode, model } = submission);
+        product = submission.product ?? null;
+      }
+      if (!prompt && (mode === 'dialogue' || !files.length))
+        throw new AuditError('bad_request', '请输入消息内容。');
+
       const { rows: prior } = await client.query<ChatTurn>(
-        `SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 ORDER BY seq DESC LIMIT 25`, [id]);
-      if (prior.some((row) => row.state === 'running')) throw new AuditError('chat_busy', '此会话已有回复在运行。');
-      const { rows: found } = await client.query<ChatFile>(
-        'SELECT id,name,media_type,size FROM o2_chat_files WHERE owner=$1 AND id=ANY($2::uuid[])', [owner, selected]);
-      if (found.length !== selected.length) throw new AuditError('chat_file_missing', '有文件已失效，请重新添加。');
-      const files = selected.map((fileId) => found.find((file) => file.id === fileId)!);
+        `SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL
+         AND ($2::bigint IS NULL OR seq<$2) ORDER BY seq DESC LIMIT 25`, [id, seq]);
       const { rows: [turn] } = await client.query<ChatTurn>(
-        `INSERT INTO o2_chat_turns(id,session_id,prompt,files,mode,model,state,deadline,worker_host,worker_pid)
-         VALUES ($1,$2,$3,$4,$5,$6,'running',now()+$7*interval '1 millisecond',$8,$9)
-         ON CONFLICT (id) DO NOTHING RETURNING ${turnFields}`, [turnId, id, prompt, JSON.stringify(files), mode, model, lease,workerHost,process.pid]);
+        `INSERT INTO o2_chat_turns(id,session_id,prompt,files,mode,model,state,deadline,product_ref,seq,worker_host,worker_pid)
+         VALUES ($1,$2,$3,$4,$5,$6,'running',now()+$7*interval '1 millisecond',$8,
+           COALESCE($9::bigint,nextval(pg_get_serial_sequence('o2_chat_turns','seq'))),$10,$11)
+         ON CONFLICT (id) DO NOTHING RETURNING ${turnFields}`,
+        [turnId,id,prompt,JSON.stringify(files),mode,model,lease,product,seq,workerHost,process.pid]);
       if (!turn) throw new AuditError('bad_request', '消息标识已被使用。');
-      const title = !prior.length && session.title === '新会话' ? (prompt.trim() || files[0]?.name || session.title).replace(/\s+/g, ' ').slice(0, 42) : session.title;
-      await client.query('UPDATE o2_chat_sessions SET title=$2,mode=$3,model=$4,updated_at=now() WHERE id=$1', [id, title, mode, model]);
-      return { turn, prior: prior.reverse() };
+      if (submission.kind === 'replace') {
+        await client.query('UPDATE o2_chat_turns SET replaced_by=$1 WHERE session_id=$2 AND id=$3', [turnId,id,submission.target]);
+        await client.query('UPDATE o2_chat_sessions SET updated_at=now() WHERE id=$1', [id]);
+      } else {
+        const title = !prior.length && session.title === '新会话' ? (prompt || files[0]?.name || session.title).replace(/\s+/g, ' ').slice(0,42) : session.title;
+        await client.query('UPDATE o2_chat_sessions SET title=$2,mode=$3,model=$4,updated_at=now() WHERE id=$1', [id,title,mode,model]);
+      }
+      return { turn, prior:prior.reverse(), product:product ?? undefined, grants:mode === 'manual' ? session.read_grants : [] };
     });
   }
 

@@ -76,6 +76,8 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   let detailRequest = 0;
   let creating;
   let sendAttempt;
+  let replaceAttempt;
+  let editing;
   let archiveView = false;
   let railNoticeTimer;
   let menuAnchor;
@@ -90,7 +92,8 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     return drafts.get(key);
   };
   const endpoint = (id = selected?.id) => '/api/chat/' + id;
-  const running = () => turns.at(-1)?.state === 'running';
+  const runningTurn = () => turns.find(turn => turn.state === 'running');
+  const running = () => Boolean(runningTurn());
   const mobile = matchMedia('(max-width: 820px)');
   const sessionKey = 'o2-active-chat';
   let visit = 0;
@@ -117,6 +120,14 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     $('chat-send').disabled = !loadStatus.hidden || sending || files.some(file => file.state === 'uploading') || active || !(prompt.value.trim() || mode.value !== 'dialogue' && files.some(file => file.id));
     $('chat-send').hidden = active;
     $('chat-cancel').hidden = !active;
+    for (const nodes of turnNodes.values()) {
+      nodes.edit.disabled = nodes.fork.disabled = active || sending;
+      if (nodes.retry) nodes.retry.disabled = active || sending;
+    }
+    if (editing) {
+      editing.save.disabled = active || sending;
+      editing.cancel.disabled = editing.input.readOnly = sending;
+    }
     $('chat-parent').hidden = !selected?.fork_id;
     $('chat-restore').hidden = !selected?.archived_at;
     $('chat-restore').disabled = organizing.has(selected?.id);
@@ -440,10 +451,10 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   }
 
   function updateClock() {
-    const latest = turns.at(-1);
+    const latest = runningTurn();
     const timer = $('chat-runtime');
     timer.hidden = true;
-    if (latest?.state !== 'running') return;
+    if (!latest) return;
     const nodes = turnNodes.get(latest.id);
     if (!nodes) return;
     nodes.activity.time('已用 ' + elapsed(latest.started_at));
@@ -479,7 +490,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const audited = visited.size > 0;
     activity.region.hidden = turn.mode === 'dialogue' || turn.state !== 'running' && !audited;
     if (activity.region.hidden) return;
-    const pending = turn === turns.at(-1) ? approvals[0] : undefined;
+    const pending = turn.state === 'running' ? approvals[0] : undefined;
     const running = turn.state === 'running';
     const waiting = current?.kind === 'tool_start';
     const modelReply = audited && !waiting && current?.kind === 'model_start' && phase >= 1;
@@ -633,19 +644,105 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     return section;
   }
 
+  function closeEditor(focus = false) {
+    if (!editing) return;
+    const { nodes, form } = editing;
+    editing = undefined;
+    form.remove();
+    nodes.promptText.hidden = !nodes.turn.prompt;
+    nodes.user.classList.remove('chat-user-editing');
+    nodes.edit.setAttribute('aria-expanded', 'false');
+    if (focus) nodes.edit.focus({ preventScroll:true });
+  }
+
+  function openEditor(nodes) {
+    if (running() || sending) return;
+    if (editing?.nodes === nodes) { closeEditor(true); return; }
+    closeEditor();
+    const form = element('form', '', 'chat-inline-edit');
+    const input = element('textarea');
+    input.rows = 3;
+    input.maxLength = 12000;
+    input.value = nodes.turn.prompt;
+    input.setAttribute('aria-label', '编辑消息');
+    const feedback = element('p', '', 'chat-edit-feedback');
+    feedback.setAttribute('role', 'status');
+    const actions = element('div', '', 'chat-edit-actions');
+    const cancel = button('取消', () => closeEditor(true), 'chat-action');
+    const save = element('button', '保存并重发', 'chat-action chat-save');
+    save.type = 'submit';
+    actions.append(cancel, save);
+    form.append(input, feedback, actions);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (save.disabled) return;
+      if (!input.value.trim() && (!nodes.turn.files.length || nodes.turn.mode === 'dialogue')) {
+        feedback.textContent = '请输入消息内容。';
+        input.focus();
+        return;
+      }
+      feedback.textContent = '';
+      try { await replaceTurn(nodes, input.value); }
+      catch (error) { feedback.textContent = error.message; input.focus({ preventScroll:true }); }
+    });
+    input.addEventListener('input', () => { feedback.textContent = ''; });
+    form.addEventListener('keydown', event => {
+      if (event.isComposing || sending) return;
+      if (event.key === 'Escape') { event.preventDefault(); closeEditor(true); }
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); form.requestSubmit(); }
+    });
+    editing = { nodes, form, input, save, cancel };
+    nodes.promptText.hidden = true;
+    nodes.user.classList.add('chat-user-editing');
+    nodes.edit.setAttribute('aria-expanded', 'true');
+    nodes.content.append(form);
+    input.focus();
+    input.setSelectionRange(input.value.length,input.value.length);
+  }
+
+  async function replaceTurn(nodes, text) {
+    if (!selected || running() || sending) return;
+    const session = selected.id;
+    const expected = ticket;
+    const old = nodes.turn.id;
+    const outgoing = { prompt:text, replace_turn_id:old };
+    const key = JSON.stringify([session,outgoing]);
+    if (replaceAttempt?.key !== key) replaceAttempt = { key, id:crypto.randomUUID() };
+    sending = true;
+    controls();
+    try {
+      const result = await api(endpoint(session) + '/send', { ...outgoing, turn_id:replaceAttempt.id });
+      replaceAttempt = undefined;
+      if (!shown || expected !== ticket) return;
+      const focus = editing?.nodes === nodes || nodes.block.contains(document.activeElement);
+      if (editing?.nodes === nodes) closeEditor();
+      turns = turns.map(turn => turn.id === old ? result : turn);
+      render(result.id);
+      if (focus) turnNodes.get(result.id)?.content.focus({ preventScroll:true });
+      await poll();
+    } finally {
+      sending = false;
+      controls();
+    }
+  }
+
   function createTurn(turn) {
     const block = element('article', '', 'chat-turn');
     const user = element('div', '', 'chat-message chat-user');
     const content = element('div', '', 'chat-bubble');
+    content.tabIndex = -1;
     if (turn.files.length) {
       const files = element('div', '', 'chat-message-files');
       files.append(...turn.files.map((file) => attachmentCard(file)));
       content.append(files);
     }
-    if (turn.prompt) content.append(element('p', turn.prompt));
+    const promptText = element('p', turn.prompt);
+    promptText.hidden = !turn.prompt;
+    content.append(promptText);
     const userMeta = element('div', '', 'chat-msg-meta');
-    const edit = button('编辑', () => void branch(selected, turn, true), 'chat-action chat-message-action');
-    const fork = button('分支', () => void branch(selected, turn), 'chat-action chat-message-action');
+    const edit = button('编辑', () => openEditor(nodes), 'chat-action chat-message-action');
+    edit.setAttribute('aria-expanded', 'false');
+    const fork = button('创建分支', () => void branch(selected, nodes.turn), 'chat-action chat-message-action');
     const requestSlot = element('div', '', 'chat-trace-slot');
     const responseSlot = element('div', '', 'chat-trace-slot');
     const trace = element('ol', '', 'chat-inline-trace');
@@ -689,7 +786,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const cardSlot=element('div','','chat-tool-cards');
     assistant.append(assistantMeta, activity.region, answer, cardSlot, responseMeta, responseSlot);
     block.append(user, assistant);
-    const nodes = { block, edit, fork, requestTrace, responseTrace, duration, finishTime, requestSlot, responseSlot, trace, answer, activity, cardSlot, cards:new Map(), turn };
+    const nodes = { block, user, content, promptText, edit, fork, requestTrace, responseTrace, duration, finishTime, requestSlot, responseSlot, trace, answer, activity, cardSlot, cards:new Map(), turn };
     activity.region.addEventListener('toggle', () => {
       if (activity.region.open && nodes.turn.state !== 'running') tracePositions.delete(nodes.turn.id);
       syncTrace(nodes);
@@ -697,12 +794,14 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     return nodes;
   }
 
+  function clearTurnCards(nodes) {
+    for (const controller of nodes.cards.values()) controller.abort();
+    nodes.cards.clear();
+    nodes.cardSlot.replaceChildren();
+  }
+
   function clearCards() {
-    for (const nodes of turnNodes.values()) {
-      for (const controller of nodes.cards.values()) controller.abort();
-      nodes.cards.clear();
-      nodes.cardSlot.replaceChildren();
-    }
+    for (const nodes of turnNodes.values()) clearTurnCards(nodes);
   }
 
   function syncCards(nodes) {
@@ -727,51 +826,63 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     }
   }
 
-  function render() {
+  function render(replaced) {
     if (!shown) return;
     $('chat-empty').hidden = !loadStatus.hidden || turns.length > 0;
     const target = $('chat-messages');
     const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 120;
     const first = !target.childElementCount;
+    const visible = new Set(turns.map(turn => turn.id));
+    for (const [id, nodes] of turnNodes) {
+      if (visible.has(id)) continue;
+      if (editing?.nodes === nodes) closeEditor();
+      clearTurnCards(nodes);
+      tracePositions.delete(id);
+      nodes.block.remove();
+      turnNodes.delete(id);
+    }
+    let position = target.firstElementChild;
     for (const turn of turns) {
       let nodes = turnNodes.get(turn.id);
       if (!nodes) {
         nodes = createTurn(turn);
-        if (turn.state === 'running') nodes.block.dataset.entrance = '';
+        if (turn.state === 'running' && turn.id !== replaced) nodes.block.dataset.entrance = '';
         turnNodes.set(turn.id, nodes);
-        target.append(nodes.block);
       }
+      if (position !== nodes.block) target.insertBefore(nodes.block,position);
+      position = nodes.block.nextElementSibling;
       nodes.turn = turn;
       nodes.block.dataset.state = turn.state;
       updateActivity(nodes, turn);
-      nodes.edit.disabled = nodes.fork.disabled = running();
       nodes.finishTime.hidden = !turn.finished_at;
       nodes.finishTime.textContent = stamp(turn.finished_at);
       if (turn.state !== 'running') nodes.duration.textContent = elapsed(turn.started_at, turn.finished_at ?? Date.now());
-      const pending = turn === turns.at(-1) && turn.state === 'running' ? approvals : [];
+      const pending = turn.state === 'running' ? approvals : [];
       const decisions = turn.steps.filter(step => step.kind === 'approval_decision');
       const key = JSON.stringify([turn.answer, turn.error, turn.state, pending, decisions]);
       if (nodes.answerKey !== key) {
         nodes.answerKey = key;
         const pieces = [];
+        nodes.retry = undefined;
         if (turn.answer) pieces.push(replyText(turn.answer));
         if (turn.state === 'completed' && turn.mode !== 'dialogue' && /上传|补交|补传/.test(turn.answer) && turn === turns.at(-1))
           pieces.push(button('上传材料', () => $('chat-file').click(), 'chat-action'));
         if (turn.error || turn.state === 'error' || turn.state === 'cancelled') {
           const problem = element('div', '', 'chat-problem');
-          const retry = button('重试', async event => {
-            const control = event.currentTarget;
-            control.disabled = true;
-            try {
-              if (await branch(selected, turn, true)) await send();
-            } finally { control.disabled = false; }
+          const feedback = element('p', '', 'chat-edit-feedback');
+          feedback.setAttribute('role', 'status');
+          const retry = button('重试', async () => {
+            feedback.textContent = '';
+            try { await replaceTurn(nodes, nodes.turn.prompt); }
+            catch (error) { feedback.textContent = error.message; }
           });
+          nodes.retry = retry;
           problem.append(element('strong', turn.state === 'cancelled' ? '这轮审单已停止' : '这轮审单中断'));
           if (turn.error) {
             const detail = turn.error;
             problem.append(element('p', detail));
           }
-          problem.append(retry);
+          problem.append(retry, feedback);
           pieces.push(problem);
         }
         if (!pieces.length && !pending.length) {
@@ -805,15 +916,15 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const detail = await api(endpoint(id));
     if (expected !== ticket || request !== detailRequest || selected?.id !== id || !shown) return;
     const changed = selected.title !== detail.session.title || selected.updated_at !== detail.session.updated_at;
-    const prior = turns.at(-1);
-    const latest = detail.turns.at(-1);
-    if (prior?.id === latest?.id && prior?.state === 'running' && latest.state === 'completed' && latest.answer) onReply();
+    const prior = runningTurn();
+    const finished = prior && detail.turns.find(turn => turn.id === prior.id);
+    if (finished?.state === 'completed' && finished.answer) onReply();
     loadStatus.hidden = true;
     selected = detail.session;
     turns = detail.turns;
     approvals = detail.approvals;
     connection(detail.waiting_for_reconnect ? '这条授权等待已中断，可以停止本轮并重新发送。'
-      : turns.at(-1)?.state === 'running' ? '正在审单…' : '');
+      : running() ? '正在审单…' : '');
     if (changed) void loadList().catch(() => {});
     render();
   }
@@ -847,6 +958,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const expected = ++ticket;
     loadStatus.hidden = false;
     clearTimeout(refresh);
+    closeEditor();
     selected = next;
     sessionStorage.setItem(sessionKey, id);
     if (location.hash.startsWith('#chat?session=') && new URLSearchParams(location.hash.split('?')[1]).get('session') !== id)
@@ -928,16 +1040,15 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     } finally { control.disabled = false; }
   }
 
-  async function branch(from, turn, edit = false) {
-    if (!from || forkInFlight || (from.id === selected?.id && running())) return;
+  async function branch(from, turn) {
+    if (!from || forkInFlight || (from.id === selected?.id && (running() || sending))) return;
     forkInFlight = true;
     message();
     try {
-      const next = await api(endpoint(from.id) + '/branch', { through: turn?.id, before: edit });
+      const next = await api(endpoint(from.id) + '/branch', { through: turn?.id });
       sessions = [next, ...sessions];
       archiveView = false;
       search.value = '';
-      if (edit) drafts.set(next.id, { text: turn.prompt, files: [...turn.files] });
       await select(next.id);
       prompt.focus();
       return selected?.id === next.id && shown;
@@ -1199,12 +1310,12 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
 
   const background = $('background-reply');
   let backgroundTimer;
-  async function followBackground(id, expected) {
+  async function followBackground(id, turnId, expected) {
     if (shown || expected !== visit) return;
     try {
       const detail = await api(endpoint(id));
       if (shown || expected !== visit) return;
-      const last = detail.turns.at(-1);
+      const last = detail.turns.find(turn => turn.id === turnId);
       const active = last?.state === 'running';
       background.textContent = active ? (detail.approvals.length ? '待确认' : '处理中') :
         last?.state === 'completed' ? '有新回复' : '已停止';
@@ -1214,7 +1325,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       background.textContent = '返回查看';
       return;
     }
-    backgroundTimer = setTimeout(() => void followBackground(id,expected),3000);
+    backgroundTimer = setTimeout(() => void followBackground(id,turnId,expected),3000);
   }
 
   return { newChat,
@@ -1302,16 +1413,18 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     },
     leave() {
       shown = false;
+      closeEditor();
       clearCards();
       visit += 1;
       ticket += 1;
       connection('');
       clearTimeout(refresh);
       clearInterval(clock);
-      if (selected && running()) {
+      const current = runningTurn();
+      if (selected && current) {
         background.hidden = false;
         background.textContent = '处理中';
-        void followBackground(selected.id,visit);
+        void followBackground(selected.id,current.id,visit);
       }
       if (menu.matches(':popover-open')) menu.hidePopover();
     },
