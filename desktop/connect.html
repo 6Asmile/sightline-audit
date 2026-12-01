@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>连接 SHEIN O2</title>
+  <link rel="stylesheet" href="./connect.css">
+  <script src="./connect.js" defer></script>
+</head>
+<body>
+  <main>
+    <div class="brand">SHEIN O2</div>
+    <h1>连接审单工作台</h1>
+    <form id="connection">
+      <label for="server">服务器地址</label>
+      <input id="server" name="server" type="url" inputmode="url" required maxlength="2048" placeholder="https://audit.example.com">
+      <p id="status" role="status" aria-live="polite"></p>
+      <div class="actions">
+        <button type="submit" class="primary">连接</button>
+        <button type="button" id="probe">测试连接</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>
