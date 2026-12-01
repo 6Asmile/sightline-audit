@@ -11,7 +11,7 @@ import { recognizeImage } from './models.ts';
 import { runAgent, type RunEvent } from './runtime.ts';
 import { retryModel, retriableModelError } from './model-retry.ts';
 import { readPageObservations } from './page-observations.ts';
-import { checkEvidence, checkSchema, readContained, type Material, type Prediction, type Task, type Verdict } from './protocol.ts';
+import { checkEvidence, checkPredictionText, checkSchema, readContained, type Material, type Prediction, type Task, type Verdict } from './protocol.ts';
 import { modelCost } from './costs.ts';
 import { evaluateObservation, observationPrompt } from './observations.ts';
 import { evaluateApplicability } from './rule-plan.ts';
@@ -680,6 +680,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
     if (signal?.aborted) throw new AuditError('cancelled', '审核已取消');
     prediction = { ...verdict, ...base(), execution_status: 'completed' };
     checkSchema(cfg, 'output', prediction);
+    checkPredictionText(prediction);
     checkEvidence(task, prediction.evidence);
     if (visualRequired && prediction.applicability === 'applicable' && !prediction.evidence.length) {
       throw new AuditError('required_visual_evidence_missing', '该结论需要图像证据');

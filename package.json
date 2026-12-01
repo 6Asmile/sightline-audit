@@ -15,7 +15,9 @@
     "test": "node --env-file-if-exists=.env --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "web": "bash run.sh serve",
-    "desktop": "electron desktop/main.mjs",
+    "desktop": "electron desktop",
+    "desktop:pack": "electron-builder --dir",
+    "desktop:dist": "electron-builder",
     "db:install": "bash scripts/postgres.sh install",
     "db:start": "bash scripts/postgres.sh start",
     "db:status": "bash scripts/postgres.sh status",
@@ -34,6 +36,15 @@
     "@types/node": "24.19.2",
     "@types/pg": "8.23.1",
     "electron": "45.4.1",
+    "electron-builder": "26.18.0",
     "typescript": "5.9.3"
+  },
+  "build": {
+    "appId": "com.shein.o2client",
+    "productName": "SHEIN O2",
+    "directories": { "app": "desktop", "output": "dist" },
+    "files": ["main.mjs", "preload.cjs", "connection.mjs", "defaults.json", "window-state.mjs", "shell.*", "dissolve.js", "package.json", "!**/node_modules/**"],
+    "win": { "target": ["nsis"] },
+    "mac": { "target": ["dmg"], "category": "public.app-category.productivity" }
   }
 }

@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { readImage } from './audit.ts';
 import { AuditError, type Config } from './config.ts';
 import { annotate } from './operations.ts';
-import { atomicWrite, checkSchema, official, packagePath, readContained, type Prediction, type Task } from './protocol.ts';
+import { atomicWrite, checkSchema, officialAsync, packagePath, readContained, type Prediction, type Task } from './protocol.ts';
 import type { Telemetry } from './telemetry.ts';
 import { randomUUID } from 'node:crypto';
 
@@ -11,6 +11,7 @@ type Metric = { all: number; correct: number; accuracy: number | null; correct_d
   quality: number | null; machine_review_rate: number | null };
 type Annotation = { annotation_id: string; audit_unit_id: string; material_id: string; page_index: number;
   bbox: number[] | null; value: string | null; status: string; label: string };
+type EvidenceReport = { metrics?: object; errors: { code: string }[] };
 type CustomAnnotation = { input: string; count: number; at: string; file:string };
 type AnnotationFailure = Pick<Annotation,'annotation_id'> & {code:string;message?:string};
 type Ledger = { rule_id: string; rule_version: string; artifact_sha256: string; build_seconds: string;
@@ -43,15 +44,16 @@ export class Benchmarks {
       const directory = join(this.config().data, name);
       try {
         const quality=readJSON<Metric>(directory,'quality.json');
-        const probe=readJSON<{errors?:unknown[]}>(directory,'evidence.json');
-        if (!quality.all || probe.errors?.length) return;
+        if (!quality.all) return;
+        const evidence=this.evidence(directory);
         for (const file of ['build_ledger.csv','predictions.jsonl','annotation-score.json']) readContained(directory,file,sizeLimit);
         const complete=this.optional(()=>readJSON<{at:string}>(directory,'completed.json'));
         const annotationErrors=this.optional(()=>readRows<AnnotationFailure>(directory,'annotations.jsonl.errors.jsonl')) ?? [];
         const round=/^public-benchmark-(\d{4})(\d{2})(\d{2})-r(\d+)$/.exec(name);
         const day=round ? round[1]+'-'+round[2]+'-'+round[3] : undefined;
         return {id:name,at:complete?.at ?? (await stat(join(directory,'quality.json'))).mtime.toISOString(),
-          day,round:round?Number(round[4]):0,annotationErrors:annotationErrors.length};
+          day,round:round?Number(round[4]):0,annotationErrors:annotationErrors.length,
+           evidenceStatus:evidence ? (evidence.errors.length ? 'error' : 'ready') : 'missing', evidenceErrors:evidence?.errors.length ?? 0};
       } catch { return undefined; }
     }));
     return entries.filter(row=>row!==undefined).sort((a,b)=>
@@ -87,24 +89,37 @@ export class Benchmarks {
     return id ? this.ledger(id) : [];
   }
 
+  private evidence(root: string): EvidenceReport | undefined {
+    try {
+      const report = this.optional(() => readJSON<EvidenceReport>(root,'evidence.json'));
+      if (report && !Array.isArray(report.errors)) return { errors: [{ code: 'plugin_invalid_output' }] };
+      return report;
+    } catch (error) {
+      if (error instanceof SyntaxError || error instanceof AuditError) return { errors: [{ code: 'plugin_invalid_output' }] };
+      if (error instanceof Error && 'code' in error) return { errors: [{ code: 'plugin_report_unreadable' }] };
+      throw error;
+    }
+  }
+
   private custom(root:string) { return this.optional(()=>readJSON<CustomAnnotation>(root,'annotation-custom.json')); }
 
   async summary(id: string) {
     const root = this.root(id);
     const quality = readJSON<Metric>(root, 'quality.json');
-    const evidence = this.optional(() => readJSON<{ metrics: object }>(root, 'evidence.json'));
+    const evidence = this.evidence(root);
     const score=(file:string)=>this.optional(()=>readJSON<{score7:number;correct:number;total:number}>(root,file));
     const annotations = this.optional(() => readRows<Annotation>(root, 'annotations.jsonl')) ?? [];
     const annotationRerun = this.optional(() => readRows<Annotation>(root, 'annotations-rerun.jsonl'));
     const stamp = (await stat(join(root,'predictions.jsonl'))).mtime.toISOString();
     let family = this.families.get(id);
     if (family?.stamp !== stamp) {
-      family = {stamp, rows:official(this.config(), 'quality_families', [this.input(), join(root,'predictions.jsonl'),
+      family = {stamp, rows:await officialAsync(this.config(), 'quality_families', [this.input(), join(root,'predictions.jsonl'),
         packagePath(this.config(),'03_公开开发集','references','audit_gold.jsonl')])};
       this.families.set(id,family);
     }
     const custom=this.custom(root);
-    return { quality, evidence: evidence?.metrics, annotation: annotationRerun ? score('annotation-rerun-score.json') : score('annotation-score.json'),
+    return { quality, evidence: evidence?.metrics, evidenceStatus: evidence ? (evidence.errors.length ? 'error' : 'ready') : 'missing',
+      evidenceErrors: evidence?.errors.length ?? 0, annotation: annotationRerun ? score('annotation-rerun-score.json') : score('annotation-score.json'),
       customAnnotation:custom ? {at:custom.at,count:custom.count,
         rows:readRows<Annotation>(root,custom.file),
         errors:readRows<AnnotationFailure>(root,custom.file+'.errors.jsonl')} : undefined,
@@ -116,7 +131,7 @@ export class Benchmarks {
     const root = this.root(id);
     return { plugins: [
       { id: 'quality', enabled: true, report: { metrics: readJSON(root, 'quality.json') } },
-      { id: 'evidence', enabled: true, report: this.optional(() => readJSON(root, 'evidence.json')) },
+      { id: 'evidence', enabled: true, report: this.evidence(root) },
     ], products: {} };
   }
 
@@ -124,7 +139,7 @@ export class Benchmarks {
     return readRows<Prediction>(this.root(id), 'predictions.jsonl').find(row => row.audit_unit_id === unit);
   }
 
-  material(id: string, unit: string, material: string, page: string, annotation: string | null) {
+  async material(id: string, unit: string, material: string, page: string, annotation: string | null) {
     const root = this.root(id);
     const custom = annotation==='custom' ? this.custom(root) : undefined;
     if (annotation==='custom' && !custom) throw new AuditError('material_missing','自定义标注尚无结果。');
@@ -134,7 +149,7 @@ export class Benchmarks {
       this.optional(() => readRows<Annotation>(root,file))?.some(row => row.audit_unit_id === unit &&
         row.material_id === material && String(row.page_index) === page)) : Boolean(this.prediction(id,unit));
     if (!referenced) throw new AuditError('material_missing', '这份材料不在本次评估中。');
-    const task = official<[Task,boolean][]>(this.config(),'tasks',[input]).find(([row]) => row.audit_unit_id === unit)?.[0];
+    const task = (await officialAsync<[Task,boolean][]>(this.config(),'tasks',[input])).find(([row]) => row.audit_unit_id === unit)?.[0];
     const source = task?.materials.find(row => row.material_id === material && String(row.page_index) === page);
     if (!source) throw new AuditError('material_missing', '找不到评估原页。');
     return readImage(dirname(input), source);
@@ -157,7 +172,7 @@ export class Benchmarks {
       try { rows=custom.targets.trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line)); }
       catch { throw new AuditError('bad_request','标注目标需要每行一个 JSON 对象。'); }
       if (!rows.length || rows.length>200) throw new AuditError('bad_request','一次可提取 1 至 200 项标注。');
-      const tasks=new Map(official<[Task,boolean][]>(cfg,'tasks',[input]).map(([task])=>[task.audit_unit_id,task]));
+      const tasks=new Map((await officialAsync<[Task,boolean][]>(cfg,'tasks',[input])).map(([task])=>[task.audit_unit_id,task]));
       for (const row of rows) {
         checkSchema(cfg,'annotation_task',row);
         if (!tasks.get(row.audit_unit_id)?.materials.some(item=>item.material_id===row.material_id && item.page_index===row.page_index))
@@ -175,7 +190,7 @@ export class Benchmarks {
       .then(async result => {
         if (custom) await atomicWrite(join(root,'annotation-custom.json'),JSON.stringify({input,count,file,at:new Date().toISOString()}));
         else {
-          const scored=official<{correct:number;total:number}>(cfg,'annotation_score',[input,output,
+          const scored=await officialAsync<{correct:number;total:number}>(cfg,'annotation_score',[input,output,
             packagePath(cfg,'03_公开开发集','标注样例','references','annotation_gold.jsonl')]);
           await atomicWrite(join(root,'annotation-rerun-score.json'),JSON.stringify({...scored,score7:scored.total?7*scored.correct/scored.total:0},null,2));
         }

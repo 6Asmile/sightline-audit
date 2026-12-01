@@ -1,24 +1,18 @@
-import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { nativeBox } from './annotation-box.ts';
-import { projectDir } from './config.ts';
 import { evaluateObservation, type ObservationPlan } from './observations.ts';
 import { literalFieldValues, type sourceText } from './ocr-verification.ts';
-import { bboxOk, type Evidence, type Task, type Verdict } from './protocol.ts';
+import { bboxOk, pythonImageResult, type Evidence, type Task, type Verdict } from './protocol.ts';
 
 type PageRead=ReturnType<typeof sourceText>;
 type Inspect=(index:number,prompt:string)=>Promise<object|undefined>;
 type APage={task:Task;plan:ObservationPlan;inspect:Inspect;ocr:(index:number)=>Promise<PageRead>;
   image:(index:number)=>Promise<ImageContent>};
 
-function locateFrameBoundary(image:ImageContent, frame:number[]) {
-  const python=process.platform==='win32'?'python':'python3';
-  const scan=spawnSync(python,['-I','-B',resolve(projectDir,'scripts','material-geometry.py'),JSON.stringify(frame)],{
-    input:Buffer.from(image.data,'base64'),encoding:'utf8',timeout:1800,maxBuffer:1024,
-  });
-  if (scan.status===0) {
-    try { return nativeBox(JSON.parse(scan.stdout)); } catch { return undefined; }
+async function locateFrameBoundary(image:ImageContent, frame:number[]) {
+  const result = await pythonImageResult('material-geometry.py',[JSON.stringify(frame)],Buffer.from(image.data,'base64'),1800,1024);
+  if (result !== undefined) {
+    try { return nativeBox(JSON.parse(result)); } catch { return undefined; }
   }
 }
 
@@ -110,7 +104,7 @@ export async function readPageObservations({task,plan,inspect,ocr,image}:APage):
       ].join('\n')) as {state?:string;bbox_2d?:unknown}|undefined;
       const frame=nativeBox(observed?.bbox_2d);
       if (!frame || !observed?.state || observed.state==='unrelated') continue;
-      const clipped=frame.some((v,i)=>i<2?v<.045:v>.955)?locateFrameBoundary(await image(index),frame):undefined;
+      const clipped=frame.some((v,i)=>i<2?v<.045:v>.955)?await locateFrameBoundary(await image(index),frame):undefined;
       if (clipped || observed.state==='cropped')
         states.push({state:'cropped',proof:evidence(task,index,'包装主面边线在原图边缘被裁断。',clipped ?? frame)});
       else if (observed.state==='complete')

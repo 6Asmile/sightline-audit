@@ -41,7 +41,7 @@ const observationCapabilities = {
   covered:['visual_matrix'],conditionalShape:['visual_matrix'],
 } as const satisfies Record<ObservationPlan['test']['operator'],readonly Capability[]>;
 
-function boundCapabilities(text:string, observation:ObservationPlan|undefined, strategy:RulePlan['strategy'], parameterized:boolean) {
+function boundCapabilities(text:string, observation:ObservationPlan|undefined, strategy:RulePlan['strategy'], parameterized:boolean, b001Punctuation:boolean) {
   const capabilities=new Set<Capability>(['applicability','text_exact']);
   const check=compileVerification(text,true,true,parameterized);
   const add=(ids:readonly Capability[])=>ids.forEach(id=>capabilities.add(id));
@@ -55,7 +55,7 @@ function boundCapabilities(text:string, observation:ObservationPlan|undefined, s
   if (strategy==='supplement_identity') add(['visual_matrix','identifier_format']);
   if (strategy==='label_boundaries') add(['visual_matrix']);
   if (strategy==='threshold_carrier') add(['carrier_threshold']);
-  if (compileB001('3.0',text)) add(['carrier_threshold','model_norm','date_calendar','identifier_format']);
+  if (compileB001('3.0',text,!b001Punctuation)) add(['carrier_threshold','model_norm','date_calendar','identifier_format']);
   return [...capabilities];
 }
 export type RuleClarification =
@@ -96,7 +96,11 @@ const contextual: [RegExp, string[]][] = [
   [/练习盒/, ['scenario.is_practice_box', 'scenario.declared_color_version']],
 ];
 
-export function compileRulePlan(text: string, required: string[] = [], programs = false, dependencyMode: DependencyMode = programs?'bound':'legacy', parameterized = false): { plan: RulePlan; capabilities: Capability[] } {
+export function validRequiredMetadata(value: unknown): value is string[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.every(field => typeof field === 'string' && field.trim().length > 0));
+}
+
+export function compileRulePlan(text: string, required: string[] = [], programs = false, dependencyMode: DependencyMode = programs?'bound':'legacy', parameterized = false, b001Punctuation = true): { plan: RulePlan; capabilities: Capability[] } {
   const clauses = text.match(/[^。；\n]+[。；]?/gu)?.map(clause => clause.trim()).filter(Boolean) ?? [text];
   const additional = programs ? [
     {phrase:'标为双语版的包装', conditions:[{field:'language_mode',operator:'equals' as const,expected:'双语'}]},
@@ -141,7 +145,7 @@ export function compileRulePlan(text: string, required: string[] = [], programs 
   const strategy = !programs ? undefined : text.includes('同一字段无遮挡的补充视图') ? 'supplement_identity' as const
     : text.includes('同一张具有可辨认边界的标签') ? 'label_boundaries' as const
     : text.includes('本规则及任务附件未定义“较小”') ? 'threshold_carrier' as const : undefined;
-  if (dependencyMode==='bound') capabilities=boundCapabilities(text,observation,strategy,parameterized);
+  if (dependencyMode==='bound') capabilities=boundCapabilities(text,observation,strategy,parameterized,b001Punctuation);
   return {
     capabilities,
     plan: {

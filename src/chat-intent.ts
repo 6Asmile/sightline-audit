@@ -1,6 +1,10 @@
 const operations: Record<string, RegExp> = {
   audit_uploaded_product: /审单|审核|核验|复核/,
   run_product_audit: /审单|审核|核验|复核/,
+  create_audit_batch: /批量|批次|一起审|集中审/,
+  manage_audit_batch: /取消|停止|重试|再跑/,
+  cancel_audit_run: /取消|停止|中止/,
+  save_catalog_product: /保存|入库|归档|加入|更新|录入/,
   open_supplier_case: /补拍|补证|补件|工单/,
   register_supplier_receipt: /登记|上传|录入|替换|回件/,
   recheck_supplier_receipt: /复核|重审|重新审核|重新审单/,
@@ -14,7 +18,9 @@ const imperative = /(?:^|[，,。；;]\s*)(?:请|帮我|直接|现在|开|开始
 export function toolIntent(prompt: string, tool: string, accepts?: boolean): 'read' | 'denied' | 'requested' | 'confirm' {
   const match = tool === 'review_supplier_receipt' && accepts !== undefined
     ? accepts ? /接纳|结单|确认收件|通过回件/ : /退回|重拍|重补/
-    : operations[tool];
+    : tool === 'manage_audit_batch' && accepts !== undefined
+      ? accepts ? /重试|再跑|重新审/ : /取消|停止|中止/
+      : operations[tool];
   if (!match) return 'read';
   const message = prompt.trim().normalize('NFKC');
   if (/(?:不要|别|禁止)(?:替我|给我|执行)?(?:任何操作|任何变更|动任何东西)/.test(message)) return 'denied';

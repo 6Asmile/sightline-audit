@@ -394,7 +394,7 @@ test('L-STRUCT dynamic plugins, original file hashes, process crashes, timeout a
   const entries = {
     healthy: "import {writeFile} from 'node:fs/promises'; export async function evaluate(inputs,outputs,references,context){let locked=false;try{await writeFile(context.files.outputs,'temporary mutation')}catch{locked=true}return "+report+"}",
     crash: 'export function evaluate(){process.exit(23)}',
-    timeout: 'export async function evaluate(){await new Promise(resolve=>setTimeout(resolve,4000))}',
+    timeout: "export async function evaluate(){process.on('SIGTERM',()=>{});await new Promise(resolve=>setTimeout(resolve,12000))}",
     disabled: "import {writeFile} from 'node:fs/promises'; export async function evaluate(){await writeFile(process.argv[4], 'disabled executed')}",
   };
   for (const [plugin_id,source] of Object.entries(entries)) {
@@ -402,17 +402,20 @@ test('L-STRUCT dynamic plugins, original file hashes, process crashes, timeout a
     await atomicWrite(join(registry,plugin_id+'.json'),JSON.stringify({plugin_id,plugin_version:'2.3.4',
       input_schema_version:'1.3.1',entrypoint:'./'+plugin_id+'.mjs',enabled_by_default:plugin_id!=='disabled'}));
   }
+  await atomicWrite(join(registry,'broken.json'),'{');
   const runner = join(root,'run.mjs');
   const pluginModule = new URL('../src/plugins.ts',import.meta.url).href;
   await atomicWrite(runner,[
-    'import {availablePlugins,pluginSettings,runPlugin} from '+JSON.stringify(pluginModule),
+    'import {availablePlugins,pluginManifestErrors,pluginSettings,runPlugin} from '+JSON.stringify(pluginModule),
     'const files='+JSON.stringify(files),
     'const cfg={model:{},pluginTimeout:1200,modelConcurrency:1,modelTimeout:1000,pack:process.env.AUDIT_PACKAGE_DIR}',
-    "console.log(JSON.stringify(await Promise.all(availablePlugins().map(({id})=>pluginSettings()[id]?runPlugin(cfg,id,...files):{plugin_id:id,disabled:true}))))",
+    "console.log(JSON.stringify({reports:await Promise.all(availablePlugins().map(({id})=>pluginSettings()[id]?runPlugin(cfg,id,...files):{plugin_id:id,disabled:true})),manifestErrors:pluginManifestErrors}))",
   ].join('\n'));
   if (!process.env.AUDIT_PACKAGE_DIR) {t.skip('requires published protocol fixture'); return;}
-  const {stdout} = await promisify(execFile)(process.execPath,[runner],{cwd:projectDir,env:{...process.env,AUDIT_PLUGIN_DIR:registry}});
-  const registryReports = JSON.parse(stdout) as {plugin_id:string;plugin_version:string;input_schema_version:string;metrics:Record<string,boolean>;errors:{code:string}[];disabled?:boolean}[];
+  const {stdout} = await promisify(execFile)(process.execPath,[runner],{cwd:projectDir,timeout:10000,env:{...process.env,AUDIT_PLUGIN_DIR:registry}});
+  const { reports, manifestErrors } = JSON.parse(stdout);
+  assert.deepEqual(manifestErrors,[{file:'broken.json',code:'plugin_manifest_invalid'}]);
+  const registryReports = reports as {plugin_id:string;plugin_version:string;input_schema_version:string;metrics:Record<string,boolean>;errors:{code:string}[];disabled?:boolean}[];
   const items = new Map(registryReports.map(row=>[row.plugin_id,row]));
   assert.deepEqual(items.get('crash')?.errors,[{code:'plugin_exit'}]);
   assert.deepEqual(items.get('timeout')?.errors,[{code:'plugin_timeout'}]);

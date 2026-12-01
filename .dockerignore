@@ -4,6 +4,7 @@
 node_modules
 var
 outputs
+dist
 playwright-report
 .playwright-cli
 *.zip

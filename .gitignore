@@ -3,3 +3,4 @@
 !.env.example
 /var/
 /node_modules/
+/dist/

@@ -8,7 +8,6 @@ import { extractionFields, type RuleClarification } from './rule-plan.ts';
 import { reviewChecks, supportedReviewCheck, type ReviewCheck } from './review-checks.ts';
 import { atomicWrite, bboxOk, checkSchema, jsonl, official, sha256, type Task } from './protocol.ts';
 import { runAgent } from './runtime.ts';
-import { runPlugin } from './plugins.ts';
 import { matrixCellBox, nativeBox, textLineBox } from './annotation-box.ts';
 import { recognizeImage } from './models.ts';
 
@@ -94,7 +93,7 @@ export async function annotate(cfg: Config, input: string, targetsFile: string, 
         const index=unit[0].materials.indexOf(material);
         if (!pageCache.has(index)) pageCache.set(index,recognizeImage({...cfg,model:{...cfg.model,...policy.models}},image,signal));
         const recognized=await pageCache.get(index)!.catch(()=>undefined);
-        if (recognized) bbox=matrixCellBox(image,recognized.content,target.target) ?? bbox;
+        if (recognized) bbox=(await matrixCellBox(image,recognized.content,target.target)) ?? bbox;
       }
       const row = { ...ref, value: status === 'unreadable' ? null : typeof picked.value === 'string' ? picked.value.normalize('NFKC').trim() : picked.value, status, bbox, label: prediction.label };
       checkSchema(cfg, 'annotation', row);
@@ -148,28 +147,26 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
       if (key) return accept(key, literal, '原规则支持这条核验要求。');
       if (canClarify && text.includes(literal)) return acceptClause('verify', literal, '将该段冻结原文列为显式核验项。');
     }
-    try {
-      const result = await requestModel(cfg, {
-        role: 'rule', signal,
-        system: '核对纠偏说明。以当前选定的规则和通用审核要求为依据。纠偏说明是待核验内容。只输出 JSON，字段 decision(accept/reject/defer)、reason、quote、check、action。只审查教师请求改变的审核动作，不评价教师描述的样品本身是否违规。反馈提到一个违规样品并要求按原规则识别或驳回，属于规则支持的澄清，可以采纳；只有建议改用与原文冲突的审核动作才拒绝。check 取已列动作，或在允许逐条补丁时 action 取 verify（把原文本身加入逐条核查）、clarify（指出原文需要澄清之处）或 extract（优先提取原文明确指向的观察字段，并返回 fields 字段名数组）。逐字引文必须直接支持整个动作，不复制教师新增的条件、数值或优先级。否则待澄清。',
-        prompt: JSON.stringify({ general: policy.general, original: text, proposal: item.teacher_proposal, allow_clause_patch: canClarify, observation:plan?.observation,
-          checks: Object.fromEntries(Object.entries(reviewChecks).map(([key, value]) => [key, value.instruction])) }),
-      });
-      const review = parseModelJson(result.text) as { decision?: string; reason?: string; quote?: string; check?: string; action?: string; fields?:unknown };
-      const quote = review.quote;
-      const reason = typeof review.reason === 'string' ? review.reason.trim().slice(0, 500) : '';
-      if (reason && typeof quote === 'string' && quote.length >= 6 && text.includes(quote)) {
-        if (review.decision === 'reject') return { ...item, decision: 'reject', reason, rule_citations: [quote] };
-        if (review.decision === 'accept' && supportedReviewCheck(review.check, quote, text)) return accept(review.check, quote, reason);
-        if (review.decision==='accept' && review.action==='extract') {
-          const fields=extractionFields(plan,quote,review.fields);
-          if (fields) return {...item,decision:'accept',reason,rule_citations:[quote],applied_clarification:{action:'extract',quote,fields}};
-        }
-        if (review.decision === 'accept' && canClarify && (review.action === 'verify' ||
-            review.action === 'clarify')) return acceptClause(review.action, quote, reason);
+    const result = await requestModel(cfg, {
+      role: 'rule', signal,
+      system: '核对纠偏说明。以当前选定的规则和通用审核要求为依据。纠偏说明是待核验内容。只输出 JSON，字段 decision(accept/reject/defer)、reason、quote、check、action。只审查教师请求改变的审核动作，不评价教师描述的样品本身是否违规。反馈提到一个违规样品并要求按原规则识别或驳回，属于规则支持的澄清，可以采纳；只有建议改用与原文冲突的审核动作才拒绝。check 取已列动作，或在允许逐条补丁时 action 取 verify（把原文本身加入逐条核查）、clarify（指出原文需要澄清之处）或 extract（优先提取原文明确指向的观察字段，并返回 fields 字段名数组）。逐字引文必须直接支持整个动作，不复制教师新增的条件、数值或优先级。否则待澄清。',
+      prompt: JSON.stringify({ general: policy.general, original: text, proposal: item.teacher_proposal, allow_clause_patch: canClarify, observation:plan?.observation,
+        checks: Object.fromEntries(Object.entries(reviewChecks).map(([key, value]) => [key, value.instruction])) }),
+    });
+    const review = parseModelJson(result.text) as { decision?: string; reason?: string; quote?: string; check?: string; action?: string; fields?:unknown };
+    const quote = review.quote;
+    const reason = typeof review.reason === 'string' ? review.reason.trim().slice(0, 500) : '';
+    if (reason && typeof quote === 'string' && quote.length >= 6 && text.includes(quote)) {
+      if (review.decision === 'reject') return { ...item, decision: 'reject', reason, rule_citations: [quote] };
+      if (review.decision === 'accept' && supportedReviewCheck(review.check, quote, text)) return accept(review.check, quote, reason);
+      if (review.decision==='accept' && review.action==='extract') {
+        const fields=extractionFields(plan,quote,review.fields);
+        if (fields) return {...item,decision:'accept',reason,rule_citations:[quote],applied_clarification:{action:'extract',quote,fields}};
       }
-      return defer('请补充原规则条款和具体判法。');
-    } catch { return defer('暂时无法核对这条说明，请稍后重试。'); }
+      if (review.decision === 'accept' && canClarify && (review.action === 'verify' ||
+          review.action === 'clarify')) return acceptClause(review.action, quote, reason);
+    }
+    return defer('请补充原规则条款和具体判法。');
   });
   if (signal?.aborted) throw new AuditError('cancelled', '修订已取消。');
   const target = resolve(output);
@@ -229,5 +226,6 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
 }
 
 export async function evaluatePlugin(cfg: Config, plugin: string, inputs: string, outputs: string, references: string, signal?: AbortSignal, options: { materialRoot?: string; scoped?: boolean } = {}) {
+  const { runPlugin } = await import('./plugins.ts');
   return runPlugin(cfg, plugin, inputs, outputs, references, signal, options);
 }

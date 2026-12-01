@@ -2,6 +2,7 @@ import { installSelects, installTextSizing, installTooltips, formatTools } from 
 import { markOpeningLines, materialPageInput } from './material-input.js';
 import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
 import { adminPortal, api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
+import { dissolveElement } from './dissolve.js';
 import { createThemeTransition } from './theme.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installAccount } from './account.js';
@@ -772,7 +773,13 @@ function renderRun(target, row) {
     }
     if (row.test_run && row.run_id && row.state !== 'running') links.append(button('清理验证记录', () => confirmAction(links, '移除这条验证记录？', async () => {
       await api('/api/runs/' + row.run_id, {}, 'DELETE');
-      closeDrawer(); notify('验证记录已移除');
+      await dissolveElement(heading);
+      if (drawerPanel.contains(target)) closeDrawer();
+      else if (target.id==='audit-result' && lastAuditRun?.run_id===row.run_id) {
+        lastAuditRun = null;
+        stateView(target,'empty',{title:'暂无审核结果',compact:true});
+      }
+      notify('验证记录已移除');
       if (page === 'history') await history();
     }), 'button small'));
   } else {
@@ -1049,13 +1056,24 @@ async function prepareProduct(row) {
           if (lines.length) values.opening_cut_lines=lines;
           if (!materials.length) throw new Error('请添加至少一份原件。');
           const item = rulesByVersion.get(rule.value);
-          importedProducts = await api(endpoint,{rule:item.rule_id,version:item.rule_version,review_date:dateField.value,metadata:values,materials},'PATCH');
+          importedProducts = await api(endpoint,{rule:item.rule_id,version:item.rule_version,review_date:dateField.value,metadata:values,materials,revision:row.revision},'PATCH');
           closeDrawer();
           activeTaskId = 'product-'+row.id;
           populateTasks();
           await selectedTask();
-        } catch (error) { message.textContent = error.message; }
-        finally { submit.disabled = false; }
+        } catch (error) {
+          message.textContent = error.message;
+          if (error.code === 'revision_conflict') {
+            message.append(' ', button('重新打开', async () => {
+              try {
+                await loadCatalog();
+                const updated = importedProducts.find(product => product.id === row.id);
+                if (!updated) throw new Error('找不到这件商品。');
+                prepareProduct(updated);
+              } catch (refreshError) { message.textContent = refreshError.message; }
+            }, 'button small'));
+          }
+        } finally { submit.disabled = false; }
       });
       target.replaceChildren(form);
     });
@@ -1174,6 +1192,13 @@ async function watchBatch(id) {
     const done = batch.items.filter(item=>['completed','error','cancelled'].includes(item.state)).length;
     const controls = $('employee-batch-actions');
     controls.replaceChildren();
+    const exportedCount = batch.items.filter(item => item.prediction).length;
+    if (exportedCount) {
+      const link = element('a','导出本批结果','button small');
+      link.href = apiPath('/api/audit-batches/' + batch.id + '/export');
+      controls.append(link);
+      if (exportedCount < batch.items.length) controls.append(element('span',`可导出 ${exportedCount} / ${batch.items.length} 件`,'muted'));
+    }
     if (done < batch.items.length) controls.append(button('取消批次', event => void batchAction(batch.id,'cancel',event.currentTarget),'button small'));
     if (done === batch.items.length && batch.items.some(row=>['error','cancelled'].includes(row.state)))
       controls.append(button('重试未完成', event => void batchAction(batch.id,'retry',event.currentTarget),'button small'));
@@ -1846,6 +1871,7 @@ async function history() {
             actions.append(button('查看', () => runDetail(row.run_id)));
             if (inspect && row.test_run && row.state !== 'running') actions.append(button('清理', () => confirmAction(actions, '移除这条验证记录？', async () => {
               await api('/api/runs/' + row.run_id, {}, 'DELETE');
+              await dissolveElement(actions.closest('tr'));
               notify('验证记录已移除'); await history();
             })));
             return actions;
@@ -2108,6 +2134,8 @@ function draftForm(target, entry = {}) {
       confirm.disabled = true; cancel.disabled = true;
       try {
         await api(`/api/drafts/${entry.id}`, { revision: entry.revision }, 'DELETE');
+        if (inline) await dissolveElement([...$('rules-data').querySelectorAll('[data-draft-id]')].find(item=>item.dataset.draftId===entry.id));
+        else await dissolveElement(form);
         notify('草稿已删除');
         await returnToList();
       } catch (error) {
@@ -2501,6 +2529,10 @@ function batchDraftControls(entries, list) {
       const draft = await api(path);
       return api(path,{...draft,status:'review',revision:row.revision},'PATCH');
     }));
+    if (archive) {
+      const rows = new Map([...list.children].map(item=>[item.dataset.draftId,item]));
+      await Promise.all(items.map((row,index)=>outcomes[index].status==='fulfilled' && dissolveElement(rows.get(row.id))));
+    }
     const success = outcomes.filter(outcome => outcome.status === 'fulfilled').length;
     notify('已处理 ' + success + ' 条' + (success < items.length ? '，' + (items.length-success) + ' 条需重试' : ''), success < items.length ? 'error' : 'info');
     await rulesPage();
@@ -2588,6 +2620,7 @@ async function operatorRulesPage() {
         row.rule_code + ' · ' + (row.status === 'review' ? '待审' : '草稿') : ruleVersionLabel(row.rule_id, row.rule_version), 'muted'));
       if (tab === 'feedback') text.append(element('small', row.author + ' · ' + feedbackStates[row.status], 'muted'));
       control.append(text);
+      if (tab === 'draft') item.dataset.draftId = row.id;
       item.append(control);
       list.append(item);
     }
@@ -2635,6 +2668,7 @@ async function rulesPage() {
       const text = element('span');
       text.append(element('strong',rule.title),element('small',ruleVersionLabel(rule.rule_id,rule.rule_version),'muted'));
       control.append(text);
+      if (tab === 'draft') item.dataset.draftId = row.id;
       item.append(control);
       list.append(item);
     }
@@ -2701,7 +2735,8 @@ async function workflowAction(control, action) {
 function queueRules(control, ruleId) {
   return workflowAction(control, async () => {
     const result = await api('/api/workflow/build', ruleId ? { rule_id: ruleId } : {});
-    notify(result.queued ? `已安排 ${result.queued} 条规则解析` : '这些规则已在解析列表中');
+    const skipped = result.errors?.length;
+    notify(skipped ? `已安排 ${result.queued} 条规则，${skipped} 条申报字段无效` : result.queued ? `已安排 ${result.queued} 条规则解析` : '这些规则已在解析列表中');
     await workflowPage(true);
   });
 }
@@ -2715,7 +2750,8 @@ $('build-selected').addEventListener('click', (event) => workflowAction(event.cu
   const result = await api('/api/workflow/build', { rule_ids: ids });
   buildSelection.clear();
   paintBuildSelection();
-  notify(result.queued ? `已安排 ${result.queued} 条规则解析` : '所选规则已在解析列表中');
+  const skipped = result.errors?.length;
+  notify(skipped ? `已安排 ${result.queued} 条规则，${skipped} 条申报字段无效` : result.queued ? `已安排 ${result.queued} 条规则解析` : '所选规则已在解析列表中');
   await workflowPage(true);
 }));
 $('clear-selected-builds').addEventListener('click', () => {
@@ -2783,7 +2819,8 @@ async function workflowPage(force = false) {
         if (row.error_message) stateCell.append(element('div', row.error_message, 'muted'));
         if (row.state === 'built' && row.result?.summary) {
           const parsed = row.result.summary;
-          const dimensions = [parsedCheckNames[parsed.structured_check], parsed.has_steps && '分步核验',
+          const steps = row.rule_id === 'B001' ? (parsed.has_steps ? '已识别 B001 专用条款' : '未识别 B001 专用条款') : parsed.has_steps && '分步核验';
+          const dimensions = [parsedCheckNames[parsed.structured_check], steps,
             parsed.guidance_count && `已提取 ${parsed.guidance_count} 项核验要点`, parsed.has_visual_model && '已准备视觉核验'].filter(Boolean);
           if (dimensions.length) {
             const details = element('small', dimensions.join(' · '), 'muted build-dimensions');

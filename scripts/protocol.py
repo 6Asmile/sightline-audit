@@ -16,7 +16,7 @@ def rule_group(row):
     match = re.fullmatch(r'R(0[0-5][0-9]|060)', key)
     number = int(match[1]) if match else 0
     if number:
-        bounds = (6, 12, 18, 24, 30, 36, 42, 49, 54, 60)
+        bounds = (6, 12, 18, 24, 30, 36, 42, 48, 54, 60)
         return f'F{next(i for i, bound in enumerate(bounds, 1) if number <= bound):02}'
     return key + '@' + row['rule_version']
 
@@ -61,27 +61,42 @@ def compare(inputs, baseline, candidate, references, plan=None):
         outputs = {f'{version}_{name}': [row for row in predictions if row['audit_unit_id'] in ids]
                    for version, predictions in [('baseline', baseline), ('candidate', candidate)]
                    for name, ids in [('repair', repair), ('protected', protected)]}
-        if plan.get('allow_new'):
-            comparable = [r for r in groups['repair'] if r['rule_id']+'@'+r['rule_version'] in versions.get('baseline', {})]
-            old_repair = metric(comparable, outputs['baseline_repair'], tasks, versions.get('baseline'))
-            new_repair = metric(comparable, outputs['candidate_repair'], tasks, versions.get('candidate'))
-            new_rules = [r for r in groups['repair'] if r not in comparable]
-            new_rule_metric = metric(new_rules, outputs['candidate_repair'], tasks, versions.get('candidate'))
-            initial = metric(groups['protected'], outputs['baseline_protected'], tasks, versions.get('baseline'))
-            current = metric(groups['protected'], outputs['candidate_protected'], tasks, versions.get('candidate'))
-            dropped = sorted(set(initial['correct_ids']) - set(current['correct_ids']))
-            failures = [uid for uid,outcome in new['outcomes'].items() if outcome in ('invalid','missing','error')
-                        and old['outcomes'].get(uid) not in ('invalid','missing','error')]
-            valid = not (new['invalid'] or new['missing'] or old['invalid'] or old_repair['missing'] or initial['missing'])
-            stable = not comparable or new_repair['accuracy'] >= old_repair['accuracy']
-            result['gate'] = {'comparison_inputs_valid': valid, 'promotion_eligible': valid and stable and not dropped and not failures
-                and new_rule_metric['correct']==len(new_rules), 'new_execution_failure_ids': failures,
-                'sets': {'repair': {'baseline': old_repair, 'candidate': new_repair},
-                         'protected': {'baseline': initial, 'candidate': current, 'new_error_ids': dropped}}}
+        new_rules = [r for r in groups['repair']
+                     if r['rule_id']+'@'+r['rule_version'] not in versions['baseline']] if 'baseline' in versions else []
+        if protected and not new_rules:
+            formal = gate(groups['repair'], tasks, groups['protected'], tasks, outputs, versions)
+            result.update(gate=formal, formal_eligible=formal['promotion_eligible'])
         else:
-            result['gate'] = gate(groups['repair'], tasks, groups['protected'], tasks, outputs, versions)
-        result['gate']['promotion_eligible'] &= not result['new_error_ids'] and not any(
-            old[k] or new[k] for k in ('extraneous', 'unidentified_invalid_records'))
+            result['formal_eligible'] = False
+            if not plan.get('workbench') or (new_rules and not plan.get('allow_new')):
+                result['gate'] = {'comparison_inputs_valid': False, 'promotion_eligible': False,
+                                  'new_execution_failure_ids': [], 'sets': {}}
+            else:
+                comparable = [r for r in groups['repair'] if r not in new_rules]
+                old_repair = metric(comparable, outputs['baseline_repair'], tasks, versions.get('baseline'))
+                new_repair = metric(comparable, outputs['candidate_repair'], tasks, versions.get('candidate'))
+                new_rule_metric = metric(new_rules, outputs['candidate_repair'], tasks, versions.get('candidate'))
+                initial = metric(groups['protected'], outputs['baseline_protected'], tasks, versions.get('baseline'))
+                current = metric(groups['protected'], outputs['candidate_protected'], tasks, versions.get('candidate'))
+                dropped = sorted(set(initial['correct_ids']) - set(current['correct_ids']))
+                failures = [uid for uid, outcome in new['outcomes'].items() if outcome in ('invalid','missing','error')
+                            and old['outcomes'].get(uid) not in ('invalid','missing','error')]
+                valid = not (new['invalid'] or new['missing'] or old['invalid'] or old_repair['missing'] or initial['missing'] or
+                             any(row[key] for row in (old, new) for key in ('extraneous', 'unidentified_invalid_records')))
+                if comparable and protected:
+                    comparable_ids = {row['audit_unit_id'] for row in comparable}
+                    comparable_outputs = dict(outputs)
+                    for name in ('baseline_repair', 'candidate_repair'):
+                        comparable_outputs[name] = [row for row in outputs[name] if row['audit_unit_id'] in comparable_ids]
+                    existing_eligible = gate(comparable, tasks, groups['protected'], tasks, comparable_outputs, versions)['promotion_eligible']
+                else:
+                    existing_eligible = (not comparable or new_repair['accuracy'] >= old_repair['accuracy'] - 1e-12) and not dropped
+                result['gate'] = {'comparison_inputs_valid': valid,
+                                  'promotion_eligible': valid and existing_eligible and not failures
+                                  and new_rule_metric['correct'] == len(new_rules),
+                                  'new_execution_failure_ids': failures,
+                                  'sets': {'repair': {'baseline': old_repair, 'candidate': new_repair},
+                                           'protected': {'baseline': initial, 'candidate': current, 'new_error_ids': dropped}}}
     return result
 
 

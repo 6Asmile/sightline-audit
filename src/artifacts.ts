@@ -4,7 +4,7 @@ import { dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { AuditError, type Config } from './config.ts';
 import { compileB001, type B001Sop } from './b001-sop.ts';
 import { atomicWrite, official, readContained, sha256 } from './protocol.ts';
-import { capabilityDefinition, compileRulePlan, dependencyOrder, extractionFields, manifestFile, type Capability, type DependencyMode, type RulePlan } from './rule-plan.ts';
+import { capabilityDefinition, compileRulePlan, dependencyOrder, extractionFields, manifestFile, validRequiredMetadata, type Capability, type DependencyMode, type RulePlan } from './rule-plan.ts';
 import { reviewChecks, type ReviewCheck } from './review-checks.ts';
 import { compileVerification, reviewGuidance, type Verification } from './verification.ts';
 
@@ -48,6 +48,9 @@ type Entry = { rule_id: string; rule_version: string; artifact_version: string; 
 
 export async function build(cfg: Config, source: string, settingsFile: string, output: string, options: BuildOptions = {}) {
   const rules = official<Rule[]>(cfg, 'rows', [source]);
+  if (rules.some(rule => !validRequiredMetadata(rule?.required_metadata))) {
+    throw new AuditError('invalid_required_metadata', '所需申报字段须为非空字段名组成的数组');
+  }
   const settings = official<{ general?: string; supplement?: string; model?: string; executor?: BuildExecutor; capability_versions?: Partial<Record<Capability,string>> }>(cfg, 'json', [settingsFile]);
   if (!rules.length || !settings || typeof settings.general !== 'string' || !settings.general.trim()) {
     throw new AuditError('invalid_build_input', '请提供规则正文和通用审核要求。');
@@ -98,7 +101,7 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
         sop: structured && (hasObservationPlan(executor) || rule.rule_id==='B001') ? compileB001(rule.version,rule.rule_text) : undefined,
       };
       if (hasPolicyPlan(executor)) {
-        const { plan, capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, hasObservationPlan(executor), dependencyMode(executor),executor===currentExecutor);
+        const { plan, capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, hasObservationPlan(executor), dependencyMode(executor),executor===currentExecutor,Boolean(policy.sop));
         policy.plan = await writeAsset(manifestFile('sop', rule.rule_id + '-' + rule.version, plan));
         policy.atomic_capabilities = capabilities;
         const dependencyFiles = new Map<Capability, Dependency>();
@@ -125,9 +128,13 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
         affected.push(key);
       }
       const artifactVersion = 'pi-' + digest.slice(0, 20);
-      entries.push({ rule_id: rule.rule_id, rule_version: rule.version, path, sha256: digest, artifact_version: artifactVersion });
-      if (policy.plan) ledger.push([rule.rule_id, rule.version, 'completed', artifactVersion, digest, policy.plan.path,
-        policy.atomic_capabilities!.join('|'), '', '0', '', '']);
+      const entry = { rule_id: rule.rule_id, rule_version: rule.version, path, sha256: digest, artifact_version: artifactVersion };
+      entries.push(entry);
+      if (policy.plan) {
+        const tracePath = await writeBuildTrace(staging, entry, policy);
+        ledger.push([rule.rule_id, rule.version, 'completed', artifactVersion, digest, tracePath,
+          policy.atomic_capabilities!.join('|'), '', '0', '', '']);
+      }
       measurements.push({rule_id:rule.rule_id,rule_version:rule.version,build_seconds:(performance.now()-started)/1000});
     }
     entries.sort((a, b) => a.path.localeCompare(b.path, 'en'));
@@ -156,13 +163,26 @@ async function writeLedger(root: string, rows: string[][]) {
   await atomicWrite(join(root, 'build_ledger.csv'), [ledgerHeader, ...rows.map(row => row.join(','))].join('\n') + '\n');
 }
 
+async function writeBuildTrace(root: string, entry: Entry, policy: RulePolicy) {
+  const tracePath = `build-traces/${entry.rule_id}-${entry.rule_version}.json`;
+  await atomicWrite(join(root, tracePath), JSON.stringify({
+    rule_id: entry.rule_id, rule_version: entry.rule_version, source_sha256: policy.ruleSourceSha,
+    executor: policy.executor, artifact_version: entry.artifact_version, artifact_sha256: entry.sha256,
+    policy_path: entry.path, plan: policy.plan, dependencies: policy.dependencies,
+  }) + '\n');
+  return tracePath;
+}
+
 export async function refreshBuildLedger(root: string) {
   const artifacts = loadArtifacts(root);
-  const rows = artifacts.entries.flatMap(entry => {
+  const rows: string[][] = [];
+  for (const entry of artifacts.entries) {
     const { policy } = artifacts.resolve(entry.rule_id, entry.rule_version);
-    return policy.plan ? [[entry.rule_id, entry.rule_version, 'completed', entry.artifact_version, entry.sha256, policy.plan.path,
-      policy.atomic_capabilities!.join('|'), '', String(policy.clarifications?.length ?? 0), '', '']] : [];
-  });
+    if (!policy.plan) continue;
+    const tracePath = await writeBuildTrace(root, entry, policy);
+    rows.push([entry.rule_id, entry.rule_version, 'completed', entry.artifact_version, entry.sha256, tracePath,
+      policy.atomic_capabilities!.join('|'), '', String(policy.clarifications?.length ?? 0), '', '']);
+  }
   if (rows.length) await writeLedger(root, rows);
 }
 
@@ -204,8 +224,14 @@ export function loadArtifacts(root: string, allowEmpty = false) {
         || JSON.stringify(policy.guidance) !== JSON.stringify(reviewGuidance(policy.rule.rule_text, structured)))) {
         throw new AuditError('artifact_policy_mismatch', '核验要点与规则正文不一致，请重新解析规则。');
       }
-      const expectedSop = structured && (hasObservationPlan(policy.executor) || ruleId==='B001') ? compileB001(version, policy.rule.rule_text) : undefined;
-      if (JSON.stringify(policy.sop) !== JSON.stringify(expectedSop)) throw new AuditError('artifact_policy_mismatch', '这条规则的核验步骤与正文不一致，请重新解析。');
+      const usesSop = structured && (hasObservationPlan(policy.executor) || ruleId==='B001');
+      const storedSop = JSON.stringify(policy.sop);
+      const expectedSop = usesSop ? compileB001(version,policy.rule.rule_text) : undefined;
+      const legacySop = usesSop ? compileB001(version,policy.rule.rule_text,true) : undefined;
+      const matchesCurrentSop = storedSop === JSON.stringify(expectedSop);
+      if (!matchesCurrentSop && storedSop !== JSON.stringify(legacySop)) {
+        throw new AuditError('artifact_policy_mismatch', '这条规则的核验步骤与正文不一致，请重新解析。');
+      }
       if (policy.review && (!Array.isArray(policy.review) || policy.review.some((check) => !Object.hasOwn(reviewChecks, check)))) {
         throw new AuditError('artifact_policy_mismatch', '规则包含无法识别的复核步骤。');
       }
@@ -214,7 +240,7 @@ export function loadArtifacts(root: string, allowEmpty = false) {
       if (hasPolicyPlan(policy.executor)) {
         if (!policy.plan || !policy.dependencies?.length || !policy.atomic_capabilities?.length)
           throw new AuditError('artifact_policy_mismatch', '规则缺少执行计划或共享依赖。');
-        const expected = compileRulePlan(policy.rule.rule_text, policy.rule.required_metadata, hasObservationPlan(policy.executor), dependencyMode(policy.executor),policy.executor===currentExecutor);
+        const expected = compileRulePlan(policy.rule.rule_text, policy.rule.required_metadata, hasObservationPlan(policy.executor), dependencyMode(policy.executor),policy.executor===currentExecutor,Boolean(policy.sop) && matchesCurrentSop);
         const stored = JSON.parse(dependencyBytes(root, policy.plan));
         if (JSON.stringify(stored) !== JSON.stringify(expected.plan) ||
             JSON.stringify(policy.atomic_capabilities) !== JSON.stringify(expected.capabilities))
