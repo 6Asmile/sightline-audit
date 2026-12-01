@@ -1,5 +1,6 @@
 import { api, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
 import { annotateImage, conversationCard, proofSource } from './chat-cards.js';
+import { dissolveElement } from './dissolve.js';
 import { auditActivity, dismissDialog, motionReduced, updateMetricValue } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
@@ -79,6 +80,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   let railNoticeTimer;
   let menuAnchor;
   const organizing = new Set();
+  const departing = new Set();
   const drafts = new Map();
   const turnNodes = new Map();
   const tracePositions = new Map();
@@ -210,6 +212,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   }
 
   function renderRail(opening) {
+    if (departing.size) return;
     onSessions(sessions);
     const list = $('chat-threads');
     const today = new Date().toDateString();
@@ -341,6 +344,12 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     controls();
     try {
       const updated = await api(endpoint(session.id) + '/organize', patch, 'PATCH');
+      const line = document.getElementById('chat-row-' + updated.id);
+      if (patch.archived===true && !archiveView && line && !rail.hidden && !rail.inert) {
+        departing.add(updated.id);
+        try { await dissolveElement(line); }
+        finally { departing.delete(updated.id); }
+      }
       sessions = sessions.map((item) => item.id === updated.id ? updated : item);
       if (selected?.id === updated.id) selected = updated;
       if (selected?.id === updated.id && patch.archived === false) archiveView = false;

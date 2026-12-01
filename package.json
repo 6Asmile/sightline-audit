@@ -43,7 +43,7 @@
     "appId": "com.shein.o2client",
     "productName": "SHEIN O2",
     "directories": { "app": "desktop", "output": "dist" },
-    "files": ["main.mjs", "preload.cjs", "connection.mjs", "connect.*", "package.json", "!**/node_modules/**", "!src/**", "!scripts/**", "!plugins/**", "!test/**", "!var/**", "!web/**"],
+    "files": ["main.mjs", "preload.cjs", "connection.mjs", "defaults.json", "window-state.mjs", "shell.*", "dissolve.js", "package.json", "!**/node_modules/**"],
     "win": { "target": ["nsis"] },
     "mac": { "target": ["dmg"], "category": "public.app-category.productivity" }
   }

@@ -1,15 +1,20 @@
-const {contextBridge,ipcRenderer}=require('electron');
+const { contextBridge, ipcRenderer } = require('electron');
 
-const url=window.location;
-if (url.protocol==='file:' && url.pathname.endsWith('/connect.html')) {
-  contextBridge.exposeInMainWorld('o2Connection',{
-    state:()=>ipcRenderer.invoke('client:state'),
-    probe:serverUrl=>ipcRenderer.invoke('client:probe',serverUrl),
-    connect:serverUrl=>ipcRenderer.invoke('client:connect',serverUrl),
-    reset:()=>ipcRenderer.invoke('client:reset'),
+const argument = name => process.argv.find(value=>value.startsWith(name+'='))?.slice(name.length+1);
+const invoke = channel => (...args)=>ipcRenderer.invoke(channel,...args);
+const subscribe = channel => listener=>{
+  const receive = (_event,value)=>listener(value);
+  ipcRenderer.on(channel,receive);
+  return ()=>ipcRenderer.removeListener(channel,receive);
+};
+
+const url = window.location;
+if (process.isMainFrame && url.protocol==='file:' && url.href===argument('--o2-shell-url')) {
+  contextBridge.exposeInMainWorld('o2Shell',{
+    state:invoke('shell:state'), probe:invoke('shell:probe'), connect:invoke('shell:connect'), remove:invoke('shell:remove'),
+    reconnect:invoke('shell:reconnect'), overlay:invoke('shell:overlay'), action:invoke('shell:action'), theme:invoke('shell:theme'),
+    onState:subscribe('shell:state'), onCommands:subscribe('shell:commands'),
   });
+} else if (process.isMainFrame && ['https:','http:'].includes(url.protocol) && url.origin===argument('--o2-workbench-origin')) {
+  contextBridge.exposeInMainWorld('o2Desktop',{ notify:invoke('client:notify'), openExternal:invoke('client:external') });
 }
-contextBridge.exposeInMainWorld('o2Desktop',{
-  notify:(title,body)=>ipcRenderer.invoke('client:notify',title,body),
-  openExternal:url=>ipcRenderer.invoke('client:external',url),
-});

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:">
+  <title>SHEIN O2 审单工作台</title>
+  <link rel="stylesheet" href="./shell.css">
+  <script type="module" src="./shell.js"></script>
+</head>
+<body>
+  <header class="titlebar">
+    <div class="title-start">
+      <span class="brand">SHEIN <b>O2</b></span>
+      <button class="environment" id="environment" aria-haspopup="dialog" title="切换服务器">
+        <span class="dot" aria-hidden="true"></span><span id="environment-name">正在连接</span><span class="numbers" id="environment-time"></span><span class="chevron" aria-hidden="true"></span>
+      </button>
+    </div>
+    <button id="command-trigger" class="command-trigger" aria-haspopup="dialog"><i class="search-icon" aria-hidden="true"></i><span>搜索命令</span><kbd class="shortcut"></kbd></button>
+    <div class="title-end">
+      <button id="theme-toggle" class="top-action" title="切换外观" aria-label="切换外观"><span id="theme-icon" aria-hidden="true">☼</span></button>
+      <button id="reload" class="top-action" title="刷新页面" aria-label="刷新页面"><span aria-hidden="true">↻</span></button>
+      <button id="settings" class="top-action" title="连接设置" aria-label="连接设置"><span aria-hidden="true">⚙</span></button>
+    </div>
+  </header>
+  <main id="workspace" aria-label="审单工作台">
+    <section class="landing" id="landing">
+      <span class="workspace-mark" aria-hidden="true">O<span>2</span></span>
+      <h1 id="landing-title">正在连接工作台</h1>
+      <p id="landing-message" role="status"></p>
+      <button id="landing-settings" class="button" hidden>连接设置</button>
+    </section>
+  </main>
+  <footer class="statusbar">
+    <div class="status-left"><span class="dot" aria-hidden="true"></span><span id="status-label">正在连接</span><span id="status-address"></span></div>
+    <div class="status-right"><span id="status-time" class="numbers"></span><button id="status-commands"><kbd class="shortcut"></kbd> 命令</button><button id="reconnect">重连</button></div>
+  </footer>
+
+  <dialog id="commands" class="commands" aria-label="搜索命令">
+    <div class="command-input"><i class="search-icon" aria-hidden="true"></i>
+      <input id="command-query" type="search" placeholder="搜索命令…" aria-label="搜索命令" autocomplete="off">
+      <button class="dismiss" type="button" data-close aria-label="关闭命令面板">Esc</button>
+    </div>
+    <ul id="command-list"></ul>
+    <p id="command-empty" hidden>没有匹配的命令</p>
+    <footer class="command-help"><span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span><span><kbd>↵</kbd> 执行</span></footer>
+  </dialog>
+
+  <dialog id="connections" class="connections" aria-labelledby="connection-title">
+    <header class="panel-heading"><div><h2 id="connection-title">服务器连接</h2><p id="connection-message" role="status"></p></div>
+      <button class="dismiss" type="button" data-close aria-label="关闭连接面板">×</button>
+    </header>
+    <section class="server-section" aria-labelledby="servers-title">
+      <h3 id="servers-title">可用地址与历史记录</h3>
+      <ul id="servers"></ul>
+    </section>
+    <form id="server-form" novalidate>
+      <h3>添加服务器</h3>
+      <label for="server-url">服务器地址</label>
+      <input id="server-url" type="url" inputmode="url" maxlength="2048" autocomplete="url" placeholder="https://audit.example.com" required>
+      <label for="server-name">名称 <span>选填</span></label>
+      <input id="server-name" maxlength="60" autocomplete="off" placeholder="例如：团队工作台">
+      <p id="form-feedback" role="status"></p>
+      <div class="form-actions">
+        <button id="probe" class="button" type="button">测试连接</button>
+        <button class="button primary" type="submit">连接</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

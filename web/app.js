@@ -2,6 +2,7 @@ import { installSelects, installTextSizing, installTooltips, formatTools } from 
 import { markOpeningLines, materialPageInput } from './material-input.js';
 import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
 import { adminPortal, api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
+import { dissolveElement } from './dissolve.js';
 import { createThemeTransition } from './theme.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installAccount } from './account.js';
@@ -772,7 +773,13 @@ function renderRun(target, row) {
     }
     if (row.test_run && row.run_id && row.state !== 'running') links.append(button('清理验证记录', () => confirmAction(links, '移除这条验证记录？', async () => {
       await api('/api/runs/' + row.run_id, {}, 'DELETE');
-      closeDrawer(); notify('验证记录已移除');
+      await dissolveElement(heading);
+      if (drawerPanel.contains(target)) closeDrawer();
+      else if (target.id==='audit-result' && lastAuditRun?.run_id===row.run_id) {
+        lastAuditRun = null;
+        stateView(target,'empty',{title:'暂无审核结果',compact:true});
+      }
+      notify('验证记录已移除');
       if (page === 'history') await history();
     }), 'button small'));
   } else {
@@ -1864,6 +1871,7 @@ async function history() {
             actions.append(button('查看', () => runDetail(row.run_id)));
             if (inspect && row.test_run && row.state !== 'running') actions.append(button('清理', () => confirmAction(actions, '移除这条验证记录？', async () => {
               await api('/api/runs/' + row.run_id, {}, 'DELETE');
+              await dissolveElement(actions.closest('tr'));
               notify('验证记录已移除'); await history();
             })));
             return actions;
@@ -2126,6 +2134,8 @@ function draftForm(target, entry = {}) {
       confirm.disabled = true; cancel.disabled = true;
       try {
         await api(`/api/drafts/${entry.id}`, { revision: entry.revision }, 'DELETE');
+        if (inline) await dissolveElement([...$('rules-data').querySelectorAll('[data-draft-id]')].find(item=>item.dataset.draftId===entry.id));
+        else await dissolveElement(form);
         notify('草稿已删除');
         await returnToList();
       } catch (error) {
@@ -2519,6 +2529,10 @@ function batchDraftControls(entries, list) {
       const draft = await api(path);
       return api(path,{...draft,status:'review',revision:row.revision},'PATCH');
     }));
+    if (archive) {
+      const rows = new Map([...list.children].map(item=>[item.dataset.draftId,item]));
+      await Promise.all(items.map((row,index)=>outcomes[index].status==='fulfilled' && dissolveElement(rows.get(row.id))));
+    }
     const success = outcomes.filter(outcome => outcome.status === 'fulfilled').length;
     notify('已处理 ' + success + ' 条' + (success < items.length ? '，' + (items.length-success) + ' 条需重试' : ''), success < items.length ? 'error' : 'info');
     await rulesPage();
@@ -2606,6 +2620,7 @@ async function operatorRulesPage() {
         row.rule_code + ' · ' + (row.status === 'review' ? '待审' : '草稿') : ruleVersionLabel(row.rule_id, row.rule_version), 'muted'));
       if (tab === 'feedback') text.append(element('small', row.author + ' · ' + feedbackStates[row.status], 'muted'));
       control.append(text);
+      if (tab === 'draft') item.dataset.draftId = row.id;
       item.append(control);
       list.append(item);
     }
@@ -2653,6 +2668,7 @@ async function rulesPage() {
       const text = element('span');
       text.append(element('strong',rule.title),element('small',ruleVersionLabel(rule.rule_id,rule.rule_version),'muted'));
       control.append(text);
+      if (tab === 'draft') item.dataset.draftId = row.id;
       item.append(control);
       list.append(item);
     }

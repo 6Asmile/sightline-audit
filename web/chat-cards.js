@@ -1,4 +1,4 @@
-import { api, apiPath, element, ruleVersionLabel } from './states.js';
+import { api, apiPath, element, refreshSession, ruleVersionLabel } from './states.js';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const verdicts = { pass:'通过', reject:'驳回', ambiguous:'待确认' };
@@ -212,12 +212,33 @@ function supplierCard(id,ctx) {
   const run=actionState(root,feedback,ctx.signal);
   root.append(heading('供应商补证'),feedback);
   const path=caseRoot+'/'+id;
-  let rechecked;
-  async function refresh() {
+  let rechecked, timer, rendered;
+  ctx.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
+  function poll(rechecking) {
+    clearTimeout(timer);
+    if (!rechecking || ctx.signal.aborted) return;
+    timer=setTimeout(()=>{
+      void refresh(true).catch(error=>{
+        if (ctx.signal.aborted) return;
+        feedback.textContent=error.message;
+        poll(true);
+      });
+    },1800);
+  }
+  async function refresh(fromPoll = false) {
+    if (ctx.signal.aborted) return;
     const row=await api(path);
-    if (!ctx.signal.aborted) render(row);
+    if (ctx.signal.aborted) return;
+    if (fromPoll && JSON.stringify(row)===rendered) { poll(row.rechecking); return; }
+    if (fromPoll) feedback.textContent='';
+    render(row);
   }
   function render(row) {
+    if (ctx.signal.aborted) return;
+    rendered=JSON.stringify(row);
+    poll(row.rechecking);
+    const noteDraft=root.querySelector('.chat-card-form textarea')?.value;
+    const pageDraft=root.querySelector('.chat-card-form input[type=number]')?.value;
     const brief=row.brief;
     const body=[heading('供应商补证',supplierStates[row.state]),
       element('p',ruleVersionLabel(brief.rule,brief.version)+' · 原页第 '+brief.page+' 页','chat-card-meta'),
@@ -241,7 +262,13 @@ function supplierCard(id,ctx) {
       input.accept='image/*,.pdf,.docx,.xlsx,.txt';
       input.setAttribute('aria-label','选择供应商回件');
       const upload=file=>void run('正在登记回件…',async()=>{
-        const response=await fetch(apiPath(change('receipt',{name:file.name})),{method:'POST',body:file,signal:ctx.signal});
+        if (file.size>8*1024*1024) throw new Error('单个文件不能超过 8 MB。');
+        const receiptPath=apiPath(change('receipt',{name:file.name}));
+        const upload=()=>fetch(receiptPath,{method:'POST',body:file,
+          signal:AbortSignal.any([ctx.signal,AbortSignal.timeout(45000)])});
+        let response=await upload();
+        if (response.status===401 && !ctx.signal.aborted && await refreshSession() && !ctx.signal.aborted)
+          response=await upload();
         const data=await response.json();
         if (!response.ok) throw new Error(data.message);
         if (!ctx.signal.aborted) render(data);
@@ -269,6 +296,7 @@ function supplierCard(id,ctx) {
       note.required=true;
       note.maxLength=500;
       note.rows=2;
+      if (noteDraft!==undefined) note.value=noteDraft;
       const controls=element('div','','actions');
       const accept=submit('确认结单');
       const reject=submit('要求重补');
@@ -285,7 +313,7 @@ function supplierCard(id,ctx) {
           page.type='number';
           page.min='1';
           if (row.receipt.pages) page.max=String(row.receipt.pages);
-          page.value=String(row.recheck_page ?? 1);
+          page.value=pageDraft ?? String(row.recheck_page ?? 1);
           form.append(field('回件页码',page));
         }
         controls.append(recheck);

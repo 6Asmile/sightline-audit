@@ -552,6 +552,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/supplier.js', ['supplier.js', 'text/javascript; charset=utf-8']],
     ['/chat.js', ['chat.js', 'text/javascript; charset=utf-8']],
     ['/chat-cards.js', ['chat-cards.js', 'text/javascript; charset=utf-8']],
+    ['/dissolve.js', ['dissolve.js', 'text/javascript; charset=utf-8']],
     ['/chat.css', ['chat.css', 'text/css; charset=utf-8']],
     ['/releases.js', ['releases.js', 'text/javascript; charset=utf-8']],
     ['/inspection.js', ['inspection.js', 'text/javascript; charset=utf-8']],

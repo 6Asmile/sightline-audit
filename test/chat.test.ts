@@ -480,7 +480,9 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(closed.recheck_run_id,latest.run_id);
 
     // Two requests start from the same product snapshot. A stale review must not replace the accepted page.
-    const multiProduct = (await value('/api/catalog',{rows:[{audit_unit_id:'',sku:'MULTI-01',product_name:'双页补拍',rule_id:'R001'}]}))[0];
+    const multiProduct = (await value('/api/catalog',{rows:[{audit_unit_id:'',sku:'MULTI-01',product_name:'双页补拍',rule_id:'R001'}]}))
+      .find((row:{sku:string})=>row.sku==='MULTI-01');
+    assert.ok(multiProduct);
     async function productFile(name:string) {
       const response = await fetch(app!.url+'/api/catalog/'+multiProduct.id+'/upload?name='+name,{method:'POST',headers:{cookie},body:pixel});
       assert.equal(response.status,201);

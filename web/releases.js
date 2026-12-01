@@ -1,6 +1,7 @@
 import { api, apiPath, element, errorView, ruleVersionLabel, stateView } from './states.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installFileDrop, installSwipeDismiss } from './motion.js';
+import { dissolveElement } from './dissolve.js';
 import { definitionList, familyMetrics, imageEvidence, percent } from './inspection.js';
 
 const $ = (id) => document.getElementById(id);
@@ -67,6 +68,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
   let loading;
   let actionActive = false;
   let pendingFeedback;
+  let removingCandidate = false;
   let feedbackRead = 0;
 
   const confirm = $('release-confirm');
@@ -183,7 +185,19 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
         busy(save,true);
         try {
           await api('/api/releases/candidate/' + version.id, discard ? {} : {note:note.value}, discard ? 'DELETE' : 'PATCH');
-          $('close-drawer').click();
+          const close = $('close-drawer');
+          if (discard) {
+            removingCandidate = true;
+            const dialog = form.closest('dialog');
+            try {
+              if (dialog?.open) {
+                const closed = new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+                close.click();
+                await closed;
+              }
+              await dissolveElement($('candidate-'+version.id));
+            } finally { removingCandidate = false; }
+          } else close.click();
           notify(discard ? '版本已废弃' : '备注已保存');
           await load();
         } catch (error) { message.textContent = error.message; }
@@ -239,6 +253,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     const selectedCandidate = new URLSearchParams(location.hash.split('?')[1]).get('candidate');
     for (const version of state.candidates.items) {
       const card = element('article', '', 'release-card');
+      card.id = 'candidate-'+version.id;
       const active = version.id === state.active;
       const title = versionTitle(version);
       const needsRecheck = version.check?.mode === 'trial' && !version.check.coverage_checked;
@@ -637,6 +652,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
   }
 
   async function load(refreshing = false) {
+    if (removingCandidate) return;
     clearTimeout(poll);
     clearTimeout(loading);
     const ticket = ++request;
@@ -655,7 +671,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       const query = pageQuery('candidate-data', { key: candidate, q: $('candidate-filter').value.trim(), state: $('candidate-state').value });
       if (candidate && candidate !== lastCandidateLink) query.set('candidate', candidate);
       const state = await api('/api/releases?' + query);
-      if (ticket !== request || !isVisible()) return;
+      if (ticket !== request || removingCandidate || !isVisible()) return;
       lastCandidateLink = candidate;
       $('active-release').setAttribute('aria-busy', 'false');
       if (JSON.stringify(cachedState) !== JSON.stringify(state)) {
@@ -787,9 +803,10 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     const card = element('div', '', 'feedback-card');
     const info = element('div', '', 'feedback-card-title');
     info.append(element('strong', next.name), element('span', `${next.payload.items.length} 条反馈`));
-    const remove = () => {
-      if (actionActive || pendingFeedback !== next) return;
-      showDraft(undefined);
+    const remove = async () => {
+      if (actionActive || pendingFeedback !== next || card.inert) return;
+      await dissolveElement(card);
+      if (pendingFeedback===next) showDraft(undefined);
       notify('已清除预览', 'info', () => { if (!pendingFeedback) showDraft(next); });
       $('upload-feedback').focus();
     };
