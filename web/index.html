@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>O2 审核 Agent</title>
+  <title>O2 审单工作台</title>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/workbench.css">
@@ -16,7 +16,7 @@
     <button class="focus-theme auth-focus-theme" type="button" data-focus-theme hidden></button>
     <div class="auth-stage">
       <aside class="auth-story" aria-labelledby="story-title">
-        <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span>商品审核 Agent</div>
+        <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span><span id="auth-brand-name">O2 审单工作台</span></div>
         <div class="auth-story-copy"><h2 id="story-title">从商品原件，<br>看到审单结论。</h2></div>
         <a class="auth-product-link" href="/product" data-product-link>了解产品 <span aria-hidden="true">↗</span></a>
         <a class="photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">服装包装实拍 · Ron Lach / Pexels</a>
@@ -89,7 +89,7 @@
   </section>
   <header class="topbar">
     <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><span></span><span></span></button>
-    <a href="#audit" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a><span class="workspace-role" id="workspace-role"></span><span id="employee-page-title" class="employee-crumb" data-employee hidden></span>
+    <a href="#chat" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审单工作台</span></a><span class="workspace-role" id="workspace-role"></span><span id="employee-page-title" class="employee-crumb" data-employee hidden></span>
     <div class="top-right">
       <button id="employee-new-audit" class="button primary employee-create" type="button" data-employee hidden><span aria-hidden="true">＋</span> 新建审单</button>
       <button id="employee-inbox-toggle" class="icon-button employee-inbox-toggle" type="button" popovertarget="employee-inbox" aria-label="待办通知" data-employee hidden><i class="chat-icon" data-glyph="bell" aria-hidden="true"></i><span id="employee-inbox-dot" hidden></span></button>
@@ -111,7 +111,7 @@
   <aside id="navigation" class="sidebar">
     <nav class="employee-nav" aria-label="员工导航" data-employee hidden>
       <div class="employee-nav-items">
-        <a href="#chat"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span>智能审单</span><small id="background-reply" role="status" hidden></small></a>
+        <a href="#chat"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span>审单助手</span><small id="background-reply" role="status" hidden></small></a>
         <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品清单</span></a>
         <a href="#supplier"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>供应商补拍</span></a>
         <a href="#memory"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>合规规则库</span></a>
@@ -162,7 +162,7 @@
   </aside>
 
   <main id="main">
-    <section id="view-chat" class="view chat-layout" data-reactive aria-label="Agent 会话" hidden>
+    <section id="view-chat" class="view chat-layout" data-reactive aria-label="审单助手会话" hidden>
       <div class="chat-conversation">
         <header class="chat-bar">
           <h1 id="chat-title">新会话</h1>
@@ -514,11 +514,15 @@
             <div class="section-body form-stack">
               <label for="employee-default-model">新会话默认模式</label>
               <select id="employee-default-model"><option value="vision">图片与文件审核</option><option value="rule">规则解读</option></select>
+              <small id="employee-default-model-feedback" class="employee-preference-feedback" role="status"></small>
               <label for="employee-default-approval">新会话默认授权</label>
               <select id="employee-default-approval"><option value="llm">关键操作先确认</option><option value="manual">每一步都确认</option><option value="full">全自动审单</option><option value="dialogue">只讨论，不审单</option></select>
+              <small id="employee-default-approval-feedback" class="employee-preference-feedback" role="status"></small>
               <div class="employee-notification-settings">
-                <label><input id="employee-notice-dot" type="checkbox" checked>待办红点提醒</label>
-                <label><input id="employee-notice-sound" type="checkbox">新消息提示音</label>
+                <div><label><input id="employee-notice-dot" type="checkbox" checked>待办红点提醒</label>
+                  <small id="employee-notice-dot-feedback" class="employee-preference-feedback" role="status"></small></div>
+                <div><label><input id="employee-notice-sound" type="checkbox">新消息提示音</label>
+                  <small id="employee-notice-sound-feedback" class="employee-preference-feedback" role="status"></small></div>
               </div>
             </div>
           </section>

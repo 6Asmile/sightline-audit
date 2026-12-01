@@ -69,7 +69,6 @@ body[data-role=operator] .photo-heading h1 {letter-spacing: -.042em;}
 }
 @media (max-width: 760px) {
   body[data-role=operator] .workspace-role {display: none;}
-  body[data-role=operator] > main {transition: none;}
   body[data-role=operator] .view:not(.chat-layout) > .page-heading {align-items: flex-start; margin-block-end: 14px;}
   body[data-role=operator] .page-heading p {font-size: 13px;}
 }
@@ -163,9 +162,6 @@ body[data-role=operator] #profile-work-data .work-feed {border-color: var(--work
   --header: 56px;
   color: var(--ink); background: var(--desk-canvas);
 }
-:root[data-employee-theme] :is(.auth-screen,body[data-role=employee]) {
-  transition: color 150ms ease-out,background-color 150ms ease-out;
-}
 :root[data-employee-theme=dark] :is(.auth-screen,body[data-role=employee]) {
   font-weight: 350; letter-spacing: .01em;
 }
@@ -179,8 +175,8 @@ body[data-role=operator] #profile-work-data .work-feed {border-color: var(--work
 :root[data-employee-theme] :is(.auth-screen,body[data-role=employee]) {
   --control-ring: color-mix(in srgb, var(--blue) 24%, transparent);
 }
-:root[data-employee-theme] :is(.auth-screen,body[data-role=employee]) :is(button,a):not(:disabled) {
-  transition: scale 205ms cubic-bezier(.2,1.42,.42,1), background-color 120ms ease-out,
+:root[data-employee-theme] :is(.auth-screen,body[data-role=employee]) :is(button,a):is(:not(:disabled),[aria-busy=true]) {
+  transition: scale 160ms var(--desk-ease), transform 160ms var(--desk-ease), background-color 120ms ease-out,
     color 120ms ease-out, border-color 120ms ease-out, box-shadow 150ms ease-out;
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -243,7 +239,7 @@ body[data-role=employee] #avatar-initial {
 body[data-role=employee] .sidebar {
   background: var(--desk-nav); color: var(--ink); border-color: var(--desk-line);
   display: flex; flex-direction: column; gap: 14px; overflow: hidden;
-  backdrop-filter: none; padding: 14px 12px; transition: width 240ms var(--desk-ease),transform 240ms var(--desk-ease),visibility 240ms;
+  backdrop-filter: none;
 }
 body[data-role=employee]:not([data-page=chat]) .sidebar { overflow-y: auto; }
 body[data-role=employee] .employee-nav { display: flex; flex-direction: column; gap: 12px; }
@@ -274,7 +270,7 @@ body[data-role=employee] .sidebar .chat-rail { flex: 1; }
 body[data-role=employee] > main {
   margin-inline-start: var(--nav);
   color: var(--ink); background: var(--desk-canvas); box-shadow: none; border: 0; border-radius: 0;
-  padding: 27px clamp(18px,3.2vw,44px) 48px; transition: margin-inline-start 240ms var(--desk-ease);
+  padding: 27px clamp(18px,3.2vw,44px) 48px;
 }
 body[data-role=employee][data-page=chat] > main { padding: 0; }
 body[data-role=employee]:not([data-page=chat]) > main { background: var(--desk-canvas); }
@@ -302,6 +298,7 @@ body[data-role=employee] .button.primary,
 body[data-role=employee] .chat-send:not(:disabled) { color: var(--desk-on-blue); background: var(--blue); border-color: transparent; }
 body[data-role=employee] .button.primary:hover:not(:disabled),
 body[data-role=employee] .chat-send:hover:not(:disabled) { background: color-mix(in srgb,var(--blue) 88%,var(--ink)); }
+#save-profile:disabled[aria-busy=true] { opacity: 1; cursor: progress; }
 body[data-role=employee] :is(input,textarea,select):not([type=checkbox],[type=radio],[type=file]) {
   color: var(--ink); background: var(--desk-slot); border: 1px solid var(--desk-line);
   border-radius: 10px; box-shadow: var(--desk-inset);
@@ -585,6 +582,9 @@ body[data-role=employee] #rules-data .memory-list { max-height: none; overflow: 
 :root[data-motion=reduced] :is(.auth-screen,body[data-role]) :is(button,a):not(:disabled):active {
   scale: 1; translate: none;
 }
+:root[data-motion=reduced][data-employee-theme] body[data-role=employee] :is(button,a):not(:disabled):active {
+  transform: none; filter: brightness(.94);
+}
 :root[data-motion=reduced] body[data-role] :is(.trace-card,.memory-list .memory-rule,.employee-rule-content .button):is(:hover,:active) {
   transform: none; translate: none;
 }
@@ -726,6 +726,8 @@ body[data-role=employee] .employee-profile-header .profile-nav-group a[aria-curr
 .employee-theme-choices [data-employee-theme-choice=dark] i { background: linear-gradient(90deg,#1b1c27 27%,#0d0e16 27%); }
 .employee-notification-settings { display: grid; gap: 12px; }
 .employee-notification-settings label { display: flex; align-items: center; gap: 9px; }
+.employee-preference-feedback { display: block; color: var(--desk-error-text); }
+.employee-preference-feedback:empty { position: absolute; }
 body[data-role=employee] #profile-activity { display: grid; gap: 14px; }
 .employee-stats-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
 .employee-stats-grid div { display: grid; gap: 4px; padding: 10px 12px; border-radius: 11px; background: var(--desk-slot); }
@@ -1046,7 +1048,7 @@ body[data-role] :is(.sidebar a,.sidebar summary,.drawer .button,.metric-action,.
 @keyframes control-tip-in { from {opacity:0} to {opacity:1} }
 
 :root[data-employee-theme] body[data-role] .sidebar {
-  padding:14px 12px; transition: width 230ms var(--desk-ease), transform 230ms var(--desk-ease), visibility 230ms;
+  padding:14px 12px; transition: transform 230ms var(--desk-ease), visibility 230ms;
 }
 body[data-role] { --nav:256px; }
 body[data-role].nav-collapsed { --nav:68px; }

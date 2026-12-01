@@ -363,7 +363,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       for (const turn of detail.turns) {
         lines.push('## 提问', '', turn.prompt, '');
         if (turn.files.length) lines.push('附件：' + turn.files.map(({ name }) => name.replace(/[\r\n]+/g, ' ')).join('、'), '');
-        lines.push('## Agent', '', turn.answer || turn.error || '此轮暂无回复。', '');
+        lines.push('## 审单助手', '', turn.answer || turn.error || '此轮暂无回复。', '');
       }
       if (!detail.turns.length) lines.push('（此会话暂无消息。）');
       const filename = detail.session.title.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 72) || '会话';
@@ -658,7 +658,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const assistant = element('div', '', 'chat-message chat-agent');
     const assistantMeta = element('div', '', 'chat-msg-meta');
     const finishTime = element('time');
-    assistantMeta.append(element('span', 'O2 审核 Agent', 'chat-voice'), finishTime);
+    assistantMeta.append(element('span', '审单助手', 'chat-voice'), finishTime);
     const answer = element('div', '', 'chat-bubble');
     const responseMeta = element('div', '', 'chat-msg-meta chat-response-meta');
     responseMeta.append(responseTrace);
@@ -1241,7 +1241,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
           model.value = 'rule';
           controls();
         }
-        if (!configured) message('尚未配置模型，请联系管理员在服务配置中保存模型密钥。');
+        if (!configured) message('暂时无法开始审单，请联系管理员。');
       } catch (error) { if (shown) message(error.message, 'error'); }
     },
     leave() {
