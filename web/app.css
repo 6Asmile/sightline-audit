@@ -226,11 +226,71 @@ main {
 .chart-frame { position: relative; height: 195px; padding: 9px 17px 11px; }
 .chart-frame canvas { display: block; width: 100%; height: 100%; }
 .chart-frame #chart-empty { position: absolute; inset: 9px 17px 25px 40px; display: grid; align-content: center; justify-items: center; }
-:root[data-palette-transition] body .topbar { view-transition-name: none; }
-:root[data-palette-transition]::view-transition-group(root) { animation-duration: 400ms; }
+:root {
+  --palette-duration: 900ms;
+  --palette-ease: cubic-bezier(.27,.4,.47,.95);
+  --palette-reveal-mask: radial-gradient(circle closest-side,
+    #000 calc(100% - 44px),
+    rgb(0 0 0 / .63) calc(100% - 36px),
+    #000 calc(100% - 29px),
+    #000 calc(100% - 20px),
+    rgb(0 0 0 / .40) calc(100% - 13px),
+    #000 calc(100% - 6px),
+    transparent 100%);
+}
+:root[data-palette-transition] :is(.topbar,.auth-story,.auth-panel) { view-transition-name: none; }
+:root[data-palette-transition] body,
+:root[data-palette-transition] body * { transition: none !important; }
+:root[data-palette-transition]::view-transition-group(root) { animation-duration: var(--palette-duration); }
+:root[data-palette-transition]::view-transition-image-pair(root) { isolation: isolate; }
 :root[data-palette-transition]::view-transition-old(root),
-:root[data-palette-transition]::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
-:root[data-palette-transition]::view-transition-new(root) { z-index: 1; }
+:root[data-palette-transition]::view-transition-new(root) { animation: none; mix-blend-mode: normal; opacity: 1; }
+:root[data-palette-transition]::view-transition-old(root) { background-color: var(--palette-before); }
+:root[data-palette-transition]::view-transition-new(root) {
+  z-index: 1;
+  animation: palette-reveal var(--palette-duration) var(--palette-ease) both;
+  mask-repeat: no-repeat;
+  mask-image: var(--palette-reveal-mask);
+}
+@keyframes palette-reveal {
+  from {
+    clip-path: circle(0 at var(--palette-x) var(--palette-y));
+    mask-size: 0px 0px;
+    mask-position: var(--palette-x) var(--palette-y);
+  }
+  to {
+    clip-path: circle(var(--palette-radius) at var(--palette-x) var(--palette-y));
+    mask-size: calc(2 * var(--palette-radius)) calc(2 * var(--palette-radius));
+    mask-position: calc(var(--palette-x) - var(--palette-radius)) calc(var(--palette-y) - var(--palette-radius));
+  }
+}
+@property --palette-edge {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+.palette-cover {
+  position: fixed; inset: 0; z-index: 20; pointer-events: none; overflow: hidden;
+  margin: 0; padding: 0; border: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  background: transparent;
+  /* Keep the original palette opaque outside the front of the wave. */
+  mask-image: radial-gradient(circle at var(--palette-x, 0px) var(--palette-y, 0px),
+    transparent calc(var(--palette-edge) - 44px),
+    rgb(0 0 0 / .37) calc(var(--palette-edge) - 36px),
+    transparent calc(var(--palette-edge) - 29px),
+    transparent calc(var(--palette-edge) - 20px),
+    rgb(0 0 0 / .60) calc(var(--palette-edge) - 13px),
+    transparent calc(var(--palette-edge) - 6px),
+    #000 var(--palette-edge));
+}
+.palette-cover[data-cover-ready] { animation: palette-uncover var(--palette-duration) var(--palette-ease) both; }
+.palette-cover iframe { display: block; width: 100%; height: 100%; border: 0; }
+.palette-cover:not([data-cover-ready]) { visibility: hidden; }
+@keyframes palette-uncover { to { --palette-edge: var(--palette-radius); } }
+:root[data-palette-copy] { scroll-behavior: auto !important; }
+:root[data-palette-copy] * { animation: none !important; transition: none !important; }
+:root:has(> body > .palette-cover[data-cover-ready]) body,
+:root:has(> body > .palette-cover[data-cover-ready]) body * { transition: none !important; }
 .chart-frame .view-state { width: max-content; max-width: 100%; background: #fbfdfff6; box-shadow: 0 4px 16px #15345518; }
 .legend { display: flex; gap: 13px; flex-wrap: wrap; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .legend span, .signal { display: inline-flex; align-items: center; gap: 7px; }
@@ -290,13 +350,21 @@ summary { color: var(--blue); cursor: pointer; font-size: 13px; font-weight: 650
 .analysis-surface { max-width: 920px; }
 #session { margin-bottom: 14px; }
 .drawer { margin: 0 0 0 auto; top: 0; right: 0; left: unset; width: min(610px, 100%); max-width: 100%; height: 100%; max-height: 100%; border: 0; padding: 0; background: #fff; color: var(--ink); box-shadow: -18px 0 50px #02020a27; }
-.drawer[open] { animation: drawer-in 240ms cubic-bezier(.22,1,.36,1) both; }
-.drawer.closing[open] { animation: drawer-out .18s var(--ease-out) both; }
+.drawer[open] { animation: drawer-in 300ms both; }
+.drawer.closing[open] { animation: drawer-out 190ms cubic-bezier(.5,.03,.82,.64) both; }
 .drawer::backdrop { background: linear-gradient(125deg,#02020aa3,color-mix(in srgb,var(--blue) 48%,transparent) 67%,color-mix(in srgb,var(--accent) 24%,transparent)); backdrop-filter: blur(6px) saturate(120%); }
 .drawer[open]::backdrop { animation: backdrop-in .22s var(--ease-out) both; }
 .drawer.closing[open]::backdrop { animation: backdrop-out .18s var(--ease-out) both; }
-@keyframes drawer-in { from { transform: translateX(30px); opacity: .5; } to { transform: translateX(0); opacity: 1; } }
-@keyframes drawer-out { to { transform: translateX(46px); opacity: 0; } }
+@keyframes drawer-in {
+  0% { transform:translate3d(101%,0,0); animation-timing-function:cubic-bezier(.16,.8,.27,1); }
+  79% { transform:translate3d(-5px,0,0); animation-timing-function:ease-out; }
+  92% { transform:translate3d(1px,0,0); }
+  100% { transform:translate3d(0,0,0); }
+}
+@keyframes drawer-out {
+  from { transform:translate3d(var(--drawer-exit-from,0px),0,0); }
+  to { transform:translate3d(105%,0,0); }
+}
 @keyframes backdrop-in { from { opacity: 0; } }
 @keyframes backdrop-out { to { opacity: 0; } }
 .drawer-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 69px; padding: 14px 21px; border-bottom: 1px solid var(--line); background: #eaf6fff0; backdrop-filter: blur(15px); }

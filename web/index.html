@@ -100,7 +100,6 @@
     <a href="#profile">个人中心</a>
     <a href="#settings">设置</a>
     <a href="#profile?tab=settings" data-operator hidden>服务配置</a>
-    <button type="button" data-focus-theme data-operator hidden></button>
     <a href="/product" data-product-link>产品介绍 <span aria-hidden="true">↗</span></a>
     <button id="employee-sign-out" type="button">退出登录</button>
   </section>
@@ -545,10 +544,6 @@
               <div id="profile-feedback" role="status"></div>
             </form></div>
             <div class="profile-preference">
-              <div><h3>界面外观</h3></div>
-              <div class="profile-appearance-actions"><a class="button" href="#settings" data-employee hidden>外观设置</a><span data-operator hidden class="profile-appearance-actions"><button class="button" type="button" data-focus-theme></button><label class="motion-option"><input type="checkbox" data-motion-toggle>减少动态效果</label></span></div>
-            </div>
-            <div class="profile-preference">
               <div><h3>恢复邮箱</h3><p id="profile-recovery-state">未绑定</p></div>
               <a href="#profile?tab=security" class="button">管理账号安全</a>
             </div>
@@ -640,12 +635,12 @@
     <section id="view-not-found" class="view" hidden><div id="missing-page" class="surface"></div></section>
   </main>
   <dialog id="employee-rule-feedback" class="drawer rule-feedback" aria-labelledby="employee-feedback-title">
-    <form method="dialog" class="drawer-head"><h2 id="employee-feedback-title">反馈这条规则的问题</h2><button class="icon-button" aria-label="关闭" value="close">×</button></form>
+    <header class="drawer-head"><button class="button small drawer-back" type="button" data-drawer-back>返回</button><h2 id="employee-feedback-title">反馈这条规则的问题</h2><button class="icon-button" type="button" aria-label="关闭反馈" data-drawer-close>×</button></header>
     <div id="employee-feedback-body" class="drawer-body"></div>
   </dialog>
-  <dialog id="inspector" class="drawer" aria-labelledby="drawer-title"><div class="drawer-head"><h2 id="drawer-title"></h2><button id="close-drawer" class="icon-button" type="button" aria-label="关闭详情">×</button></div><div id="drawer-body" class="drawer-body"></div></dialog>
+  <dialog id="inspector" class="drawer" aria-labelledby="drawer-title"><header class="drawer-head"><button class="button small drawer-back" type="button" data-drawer-back>返回</button><h2 id="drawer-title"></h2><button id="close-drawer" class="icon-button" type="button" aria-label="关闭详情" data-drawer-close>×</button></header><div id="drawer-body" class="drawer-body"></div></dialog>
   <dialog id="rule-reader" class="drawer" aria-labelledby="rule-reader-title">
-    <header class="drawer-head"><button id="rule-reader-back" class="button small" type="button">‹ 返回</button><h2 id="rule-reader-title">完整规则</h2><button id="rule-reader-close" class="icon-button" type="button" aria-label="关闭规则">×</button></header>
+    <header class="drawer-head"><button id="rule-reader-back" class="button small drawer-back" type="button" data-drawer-back>返回</button><h2 id="rule-reader-title">完整规则</h2><button class="icon-button" type="button" aria-label="关闭规则" data-drawer-close>×</button></header>
     <div id="rule-reader-body" class="drawer-body rule-reading"></div>
   </dialog>
   <dialog id="evidence-viewer" class="image-viewer" aria-labelledby="viewer-title"><header><h2 id="viewer-title">源材料</h2><button class="icon-button" id="viewer-close" type="button" aria-label="关闭图片">×</button></header><div id="viewer-body"></div></dialog>

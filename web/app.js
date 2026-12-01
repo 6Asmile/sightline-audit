@@ -54,12 +54,18 @@ let approvalRead = 0;
 let drawerRequest = 0;
 let toastTimer;
 const renderRequests = new Map();
+let actionSource;
 
 function set(id, value) { $(id).textContent = value; }
 function button(text, onClick, className = 'text-link') {
   const node = element('button', text, className);
   node.type = 'button';
-  node.addEventListener('click', onClick);
+  node.addEventListener('click', event => {
+    const previous = actionSource;
+    actionSource = node;
+    try { onClick(event); }
+    finally { actionSource = previous; }
+  });
   return node;
 }
 function pill(kind, label = labels[kind] || kind || '—') {
@@ -749,8 +755,6 @@ function renderRun(target, row) {
     const secondary = needsSupplement ? follow : supplement;
     primary.className = 'button primary';
     secondary.className = 'text-link';
-    follow.addEventListener('click', () => { if (drawerPanel.open) drawerPanel.close(); });
-    supplement.addEventListener('click', () => { if (drawerPanel.open) drawerPanel.close(); });
     links.append(primary, secondary);
     if (target.id === 'audit-result') {
       links.append(button('重新审单', () => {
@@ -1317,14 +1321,23 @@ $('preflight').addEventListener('click', async () => {
   finally { busy($('preflight'), false); setRunControls(false); }
 });
 
-function drawer(title) {
+function drawer(title, opener = actionSource ?? document.activeElement) {
+  const body = $('drawer-body');
+  if (drawerPanel.open && body.contains(opener) && $('drawer-title').textContent !== title) {
+    drawerFrames.push({
+      title: $('drawer-title').textContent,
+      content: [...body.childNodes],
+      scroll: drawerPanel.scrollTop,
+      opener,
+    });
+    pushDrawerLayer('detail');
+  } else openWorkbenchDrawer(drawerPanel, 'detail', opener);
   const ticket = ++drawerRequest;
   set('drawer-title', title);
-  stateView($('drawer-body'), 'loading');
-  if (!$('inspector').open) $('inspector').showModal();
+  stateView(body, 'loading');
+  drawerPanel.scrollTop = 0;
   return (render) => {
-    const body = $('drawer-body');
-    if (!$('inspector').open || $('inspector').classList.contains('closing') || ticket !== drawerRequest) return;
+    if (!drawerPanel.open || drawerPanel.classList.contains('closing') || ticket !== drawerRequest) return;
     body.setAttribute('aria-busy', 'false');
     render(body);
     animateDamped(body, [{ opacity: .5 }, { opacity: 1 }], 180);
@@ -1332,54 +1345,85 @@ function drawer(title) {
 }
 const drawerPanel = $('inspector');
 const ruleReader = $('rule-reader');
+const feedbackDrawer = $('employee-rule-feedback');
+const drawerFrames = [];
+const drawerOpeners = new WeakMap();
+const drawerClosing = new WeakSet();
+const drawerStackId = crypto.randomUUID();
 let ruleRead = 0;
-let auditOpener, ruleOpener;
-const overlayState = () => window.history.state?.o2Overlay;
-function rememberOverlay(layer) {
-  if (overlayState() !== layer) window.history.pushState({...window.history.state,o2Overlay:layer},'',location.href);
+function drawerLayers() {
+  const state = window.history.state;
+  return state?.o2DrawerStack === drawerStackId ? state.o2DrawerLayers : [];
 }
-function dismissOverlay(dialog, layer) {
-  if (dialog.open && overlayState() === layer) window.history.back();
-  else void dismissDialog(dialog,'drawer-out');
+function pushDrawerLayer(layer, url = location.href) {
+  window.history.pushState({
+    ...window.history.state, o2DrawerStack: drawerStackId, o2DrawerLayers: [...drawerLayers(), layer],
+  }, '', url);
 }
-const closeDrawer = () => dismissOverlay(drawerPanel,'audit');
-const closeRuleReader = () => dismissOverlay(ruleReader,'rule');
-$('close-drawer').addEventListener('click',closeDrawer);
-$('rule-reader-back').addEventListener('click',closeRuleReader);
-$('rule-reader-close').addEventListener('click',closeRuleReader);
-for (const [dialog,close] of [[drawerPanel,closeDrawer],[ruleReader,closeRuleReader]]) {
-  dialog.addEventListener('cancel',event => {event.preventDefault();close();});
-  dialog.addEventListener('click',event => {if (event.target===dialog) close();});
+function openWorkbenchDrawer(dialog, layer, opener, url) {
+  if (dialog.open) return;
+  if (opener instanceof HTMLElement) drawerOpeners.set(dialog, opener);
+  pushDrawerLayer(layer, url);
+  dialog.showModal();
 }
-drawerPanel.addEventListener('close',() => {
-  if (auditOpener?.isConnected) auditOpener.focus({preventScroll:true});
-  auditOpener=undefined;
+function dismissWorkbenchDrawer(dialog, layer) {
+  if (!dialog.open || drawerClosing.has(dialog) || dialog.classList.contains('closing')) return;
+  if (drawerLayers().at(-1) === layer) {
+    drawerClosing.add(dialog);
+    window.history.back();
+  } else dismissDialog(dialog, 'drawer-out');
+}
+const closeDrawer = () => dismissWorkbenchDrawer(drawerPanel, 'detail');
+const closeRuleReader = () => dismissWorkbenchDrawer(ruleReader, 'rule');
+const closeRuleFeedback = () => dismissWorkbenchDrawer(feedbackDrawer, 'feedback');
+const drawers = [[drawerPanel,'detail'], [ruleReader,'rule'], [feedbackDrawer,'feedback']];
+for (const [dialog, layer] of drawers) {
+  const close = () => dismissWorkbenchDrawer(dialog, layer);
+  for (const control of dialog.querySelectorAll('[data-drawer-back],[data-drawer-close]')) control.addEventListener('click', close);
+  dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close();
+  });
+  dialog.addEventListener('close', () => {
+    drawerClosing.delete(dialog);
+    if (dialog === drawerPanel) drawerFrames.length = 0;
+    const opener = drawerOpeners.get(dialog);
+    if (opener?.isConnected && opener.getClientRects().length) opener.focus({ preventScroll:true });
+    drawerOpeners.delete(dialog);
+  });
+}
+window.addEventListener('popstate', () => {
+  const layers = drawerLayers();
+  for (const [dialog, layer] of [...drawers].reverse()) {
+    drawerClosing.delete(dialog);
+    if (dialog.open && !layers.includes(layer)) dismissDialog(dialog, 'drawer-out');
+  }
+  const depth = layers.filter(layer => layer === 'detail').length;
+  if (drawerPanel.open && depth > 0 && drawerFrames.length >= depth) {
+    let frame;
+    while (drawerFrames.length >= depth) frame = drawerFrames.pop();
+    ++drawerRequest;
+    set('drawer-title', frame.title);
+    $('drawer-body').replaceChildren(...frame.content);
+    drawerPanel.scrollTop = frame.scroll;
+    frame.opener.focus({ preventScroll:true });
+  }
 });
-ruleReader.addEventListener('close',() => {
-  if (ruleOpener?.isConnected) ruleOpener.focus({preventScroll:true});
-  ruleOpener=undefined;
-});
-window.addEventListener('popstate',() => {
-  const layer=overlayState();
-  if (layer!=='rule' && ruleReader.open) void dismissDialog(ruleReader,'drawer-out');
-  if (!['audit','rule'].includes(layer) && drawerPanel.open && auditOpener) void dismissDialog(drawerPanel,'drawer-out');
-});
-function readRuleDrawer() {
+function readRuleDrawer(opener) {
   const target=$('rule-reader-body');
   const ticket=++ruleRead;
   if (!ruleReader.open) {
-    const parent=drawerPanel.open && Boolean(auditOpener);
+    const parent = drawerPanel.open;
     const catalog = operator ? '#rules' : '#memory';
     const direct = ['#rules', '#memory'].some(route => location.hash.startsWith(route + '?rule='));
-    $('rule-reader-back').textContent = parent ? '‹ 返回审单详情' : direct ? '‹ 返回规则库' : '‹ 返回';
-    ruleOpener = direct ? $('rule-filter') : document.activeElement;
-    if (direct && overlayState() !== 'rule') {
-      const ruleUrl = location.href;
+    $('rule-reader-back').textContent = parent && $('drawer-title').textContent.includes('审') ? '返回审单详情' : direct ? '返回规则库' : '返回';
+    const ruleUrl = location.href;
+    if (direct && !drawerLayers().length) {
       window.history.replaceState(null, '', catalog);
-      window.history.pushState({ o2Overlay: 'rule' }, '', ruleUrl);
     }
-    rememberOverlay('rule');
-    ruleReader.showModal();
+    openWorkbenchDrawer(ruleReader, 'rule', direct ? $('rule-filter') : opener, ruleUrl);
   }
   ruleReader.scrollTop=0;
   stateView(target,'loading');
@@ -1723,12 +1767,8 @@ async function traces(force = false) {
     if (ticket === traceListRead) list.setAttribute('aria-busy','false');
   }
 }
-async function runDetail(id) {
-  if (!drawerPanel.open || overlayState() !== 'audit') {
-    auditOpener=document.activeElement;
-    rememberOverlay('audit');
-  }
-  const show = drawer(inOperations() ? '审核执行详情' : '审单详情');
+async function runDetail(id, opener) {
+  const show = drawer(inOperations() ? '审核执行详情' : '审单详情', opener);
   try { const run = await api(`/api/runs/${id}`); show((target) => renderRun(target, run)); }
   catch (error) { show((target) => errorView(target, error, { retry: () => runDetail(id), missingTitle: '审核记录不存在' })); }
 }
@@ -1778,7 +1818,9 @@ async function history() {
     if (!operator) [...target.querySelectorAll('tbody tr')].forEach((line, index) => {
       line.classList.add('history-row');
       line.addEventListener('click', event => {
-        if (!event.target.closest('button,a') && !window.getSelection()?.toString()) void runDetail(rows[index].run_id);
+        if (!event.target.closest('button,a') && !window.getSelection()?.toString()) {
+          void runDetail(rows[index].run_id, line.querySelector('button'));
+        }
       });
     });
   });
@@ -1801,7 +1843,7 @@ function logDetail(row) {
     const meta = element('p', time(row.time), 'muted');
     const actions = element('div', '', 'actions');
     actions.append(button('复制事件', () => copyValue(JSON.stringify(row, null, 2), '事件已复制')));
-    if (row.trace_id) actions.append(button('查看运行链路', () => { closeDrawer(); traceDetail(row.trace_id); }));
+    if (row.trace_id) actions.append(button('查看运行链路', () => traceDetail(row.trace_id)));
     const technical = element('details');
     technical.setAttribute('data-optional-detail', '');
     technical.append(element('summary', '完整事件'), element('pre', JSON.stringify(row, null, 2)));
@@ -2283,19 +2325,19 @@ function completeRuleLink(rule) {
   action.addEventListener('click', event => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    void ruleDetail(rule);
+    void ruleDetail(rule, false, false, event.currentTarget);
   });
   return action;
 }
 
-async function ruleDetail(rule, inline = false, openHistory = false) {
+async function ruleDetail(rule, inline = false, openHistory = false, opener = actionSource ?? document.activeElement) {
   const detail = $('employee-rule-detail');
   const ticket = inline ? ++employeeRuleRequest : 0;
   const show = inline ? render => {
     if (ticket !== employeeRuleRequest || page !== 'rules') return;
     detail.setAttribute('aria-busy', 'false');
     render(detail);
-  } : readRuleDrawer();
+  } : readRuleDrawer(opener);
   if (inline) stateView(detail, 'loading');
   const lookup = new URLSearchParams({ id: rule.rule_id, version: rule.rule_version });
   if (rule.artifact_version) lookup.set('artifact', rule.artifact_version);
@@ -3134,7 +3176,11 @@ function navigate(event) {
   if (previousPage !== 'traces' || page !== 'traces' || mobile.matches) window.scrollTo(0, 0);
   if (event && (previousPage !== page || previousArea !== area) && !drawerPanel.open && (mobile.matches || !focus?.matches('[aria-current=page]'))) {
     const heading = [...$('view-' + page).querySelectorAll('h1')].find(node => node.getClientRects().length);
-    if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
+    if (heading) {
+      heading.dataset.pageHeading = '';
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+    }
   }
   if (operator && page === 'rules') {
     if (params.has('draft')) { ruleTab = 'draft'; operatorRuleSelection = params.get('draft'); }
@@ -3169,10 +3215,10 @@ function installEmployeeTheme() {
   const authControl = controls[0];
   const focusKey = adminPortal ? 'o2-admin-focus' : 'o2-employee-focus';
   authControl.hidden = false;
-  let dark = localStorage.getItem(focusKey) === 'dark';
-  const reveal = createThemeTransition();
-  function paint() {
-    root.dataset.employeeTheme = dark ? 'dark' : 'light';
+  let theme = localStorage.getItem(focusKey) === 'dark' ? 'dark' : 'light';
+  function paint(value) {
+    const dark = value === 'dark';
+    root.dataset.employeeTheme = value;
     drawTrend();
     for (const choice of choices) choice.setAttribute('aria-pressed', String(choice.dataset.employeeThemeChoice === root.dataset.employeeTheme));
     for (const control of controls) {
@@ -3183,22 +3229,22 @@ function installEmployeeTheme() {
       control.title = control.getAttribute('aria-label');
     }
   }
-  for (const control of controls) control.addEventListener('click', () => {
-    dark = !dark;
-    localStorage.setItem(focusKey, dark ? 'dark' : 'light');
-    reveal(control, paint);
+  const reveal = createThemeTransition('employeeTheme', paint);
+  for (const control of controls) control.addEventListener('click', event => {
+    theme = theme === 'dark' ? 'light' : 'dark';
+    localStorage.setItem(focusKey, theme);
+    reveal(control, theme, event);
   });
-  for (const choice of choices) choice.addEventListener('click', () => {
-    const next = choice.dataset.employeeThemeChoice === 'dark';
-    if (dark === next) return;
-    dark = next;
-    localStorage.setItem(focusKey, dark ? 'dark' : 'light');
-    reveal(choice, paint);
+  for (const choice of choices) choice.addEventListener('click', event => {
+    const next = choice.dataset.employeeThemeChoice;
+    if (theme === next) return;
+    theme = next;
+    localStorage.setItem(focusKey, theme);
+    reveal(choice, theme, event);
   });
-  paint();
+  paint(theme);
 }
 
-const feedbackDrawer = $('employee-rule-feedback');
 function showRuleFeedback({ rule_id, rule_version, artifact_version }) {
   const form = element('form', '', 'form-stack');
   const input = element('textarea');
@@ -3228,7 +3274,7 @@ function showRuleFeedback({ rule_id, rule_version, artifact_version }) {
       const confirm = () => notify('反馈已提交');
       if (feedbackDrawer.open && form.isConnected) {
         feedbackDrawer.addEventListener('close', confirm, { once: true });
-        dismissDialog(feedbackDrawer, 'drawer-out');
+        closeRuleFeedback();
       } else confirm();
     } catch (error) {
       message.textContent = error.status === 404 ? '找不到这版规则，请返回规则库再试。' : '反馈未提交，请重试。';
@@ -3238,14 +3284,11 @@ function showRuleFeedback({ rule_id, rule_version, artifact_version }) {
   });
   form.append(label, input, save, message);
   $('employee-feedback-body').replaceChildren(form);
-  if (!feedbackDrawer.open) feedbackDrawer.showModal();
+  $('employee-feedback-title').textContent = '反馈规则问题';
+  feedbackDrawer.querySelector('[data-drawer-back]').textContent =
+    drawerPanel.open && !ruleReader.open ? '返回审单详情' : '返回';
+  openWorkbenchDrawer(feedbackDrawer, 'feedback', actionSource ?? document.activeElement);
 }
-function closeRuleFeedback(event) {
-  event.preventDefault();
-  dismissDialog(feedbackDrawer, 'drawer-out');
-}
-feedbackDrawer.addEventListener('cancel', closeRuleFeedback);
-feedbackDrawer.querySelector('form[method=dialog]').addEventListener('submit', closeRuleFeedback);
 $('employee-account').addEventListener('click', event => {
   if (event.target.closest('a')) $('employee-account').hidePopover();
 });

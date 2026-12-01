@@ -125,15 +125,19 @@ body[data-role=operator] .state-skeleton i { animation-duration: 1.3s; }
 .ops-queue a:hover { background: var(--desk-slot); }
 .ops-queue strong { color: var(--blue); font-size: 18px; font-variant-numeric: tabular-nums; }
 .pagination {
-  display: flex; gap: 7px; align-items: center; justify-content: flex-end; flex-wrap: wrap;
-  flex: none; padding: 9px 12px; border-top: 1px solid var(--desk-line); font-size: 13px;
+  display: flex; gap: 8px 12px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  flex: none; padding: 8px 12px; border-top: 1px solid var(--desk-line); font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
-.pagination > :is(button,select) { min-height: 34px; font-size: inherit; }
-.page-total { margin-inline-end: auto; color: var(--muted); }
-.page-index { white-space: nowrap; color: var(--muted); min-width: 5ch; text-align: center; }
-#traces-data + .pagination { justify-content: center; }
-#traces-data + .pagination .page-total { margin-inline-end: 0; }
+.pagination[data-single-page=true] { min-height:44px; }
+.page-total { white-space: nowrap; color: var(--muted); }
+.page-controls, .page-steps { display:flex; align-items:center; gap:6px; }
+.page-controls { flex-wrap:wrap; justify-content:flex-end; margin-inline-start:auto; max-width:100%; }
+.page-controls .select-trigger { width:max-content; max-width:100%; gap:8px; padding-inline:10px; font-size:13px; }
+.page-controls .select-label { white-space:nowrap; }
+.page-index { white-space:nowrap; color:var(--muted); min-width:5ch; text-align:center; }
+.page-steps .page-step { display:grid; place-items:center; flex:0 0 44px; width:44px; height:44px; padding:0; font-size:23px; line-height:1; }
+h1[data-page-heading]:focus, .pagination :is(.page-index,.page-total):focus { outline:none; box-shadow:none; }
 body[data-role=operator] :is(#rules-data,#workflow-data,#history-data,#logs-data,#traces-data,#employees-data,#comparison-results,#candidate-data) {
   position: relative; scroll-margin-top: calc(var(--header) + 10px);
 }
