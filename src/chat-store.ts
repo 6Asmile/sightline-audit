@@ -5,23 +5,23 @@ import type { SupplierBrief } from './supplier.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import { AuditError } from './config.ts';
-import type { ChatRole } from './models.ts';
 
 export type ChatMode = 'full' | 'llm' | 'manual' | 'dialogue';
 export type ChatFile = { id: string; name: string; media_type: string; size: number; pages?: number };
 export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string; cancelled?: true };
-export type ChatApproval = { id: string; tool: string; detail: string };
+export type ApprovalPreview = { target: string; current_state: string; after_state: string; risk?: string };
+export type ChatApproval = { id: string; tool: string; detail: string; preview?: ApprovalPreview };
 export type ChatSession = {
-  id: string; title: string; mode: ChatMode; model: ChatRole; fork_id: string | null; updated_at: Date;
+  id: string; title: string; mode: ChatMode; model: string; fork_id: string | null; updated_at: Date;
   pinned_at: Date | null; archived_at: Date | null;
 };
 export type ChatTurn = {
-  id: string; prompt: string; answer: string; files: ChatFile[]; steps: ChatStep[]; mode: ChatMode; model: ChatRole;
+  id: string; prompt: string; answer: string; files: ChatFile[]; steps: ChatStep[]; mode: ChatMode; model: string;
   state: 'running' | 'completed' | 'error' | 'cancelled'; error: string | null; started_at: Date; finished_at: Date | null;
 };
 
 export type ChatSubmission = { prompt: string } & (
-  { kind: 'append'; files: string[]; mode: ChatMode; model: ChatRole; product?: string } |
+  { kind: 'append'; files: string[]; mode: ChatMode; model: string; product?: string } |
   { kind: 'replace'; target: string }
 );
 
@@ -119,6 +119,7 @@ export class ChatStore {
         state text NOT NULL DEFAULT 'pending', expires_at timestamptz NOT NULL, decided_at timestamptz,
         PRIMARY KEY(turn_id,request_id)
       );
+      ALTER TABLE o2_chat_approvals ADD COLUMN IF NOT EXISTS preview jsonb;
       CREATE INDEX IF NOT EXISTS o2_chat_turns_order_idx ON o2_chat_turns(session_id,seq);
       CREATE UNIQUE INDEX IF NOT EXISTS o2_chat_turns_running_idx ON o2_chat_turns(session_id) WHERE state='running';
       CREATE TABLE IF NOT EXISTS o2_chat_files (
@@ -148,7 +149,7 @@ export class ChatStore {
     return (await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND NOT internal ORDER BY updated_at DESC,id`, [owner])).rows;
   }
 
-  async create(owner: string, title: string, mode: ChatMode, model: ChatRole) {
+  async create(owner: string, title: string, mode: ChatMode, model: string) {
     await this.open();
     const { rows: [session] } = await this.pool.query<ChatSession>(
       `INSERT INTO o2_chat_sessions(id,owner,title,mode,model) VALUES ($1,$2,$3,$4,$5) RETURNING ${fields}`,
@@ -172,6 +173,17 @@ export class ChatStore {
     return (await this.pool.query(`SELECT id,state,updated_at,
       jsonb_build_object('unit',brief->>'unit','product',brief->>'product','note',brief->>'note','rule',brief->>'rule','version',brief->>'version','issue',brief->>'issue') AS brief
       FROM o2_supplier_cases WHERE owner=$1 ORDER BY updated_at DESC,id`,[owner])).rows;
+  }
+
+  async supplierTodos(owner: string) {
+    await this.open();
+    return (await this.pool.query<{id:string;state:'to_send'|'waiting'|'review';rule_id:string;rule_version:string;total:number}>(
+      `SELECT id,state,rule_id,rule_version,total FROM (
+        SELECT id,state,brief->>'rule' AS rule_id,brief->>'version' AS rule_version,
+          count(*) OVER(PARTITION BY state)::int AS total,
+          row_number() OVER(PARTITION BY state ORDER BY updated_at DESC,id) AS position
+        FROM o2_supplier_cases WHERE owner=$1 AND state IN ('to_send','waiting','review')
+      ) ranked WHERE position<=5 ORDER BY state,position`,[owner])).rows;
   }
 
   async supplierCase(owner: string, id: string) {
@@ -410,8 +422,8 @@ export class ChatStore {
     if (!session) throw missing();
     await this.reconcile(this.pool, id);
     const { rows: turns } = await this.pool.query<ChatTurn>(`SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL ORDER BY seq`, [id]);
-    const pending=(await this.pool.query<{id:string;tool:string;detail:string;rememberable:boolean;expires_at:string}>(
-      `SELECT a.request_id AS id,a.tool,a.detail,a.rememberable,a.expires_at FROM o2_chat_approvals a
+    const pending=(await this.pool.query<ChatApproval & {rememberable:boolean;expires_at:string}>(
+      `SELECT a.request_id AS id,a.tool,a.detail,a.preview,a.rememberable,a.expires_at FROM o2_chat_approvals a
       JOIN o2_chat_turns t ON t.id=a.turn_id WHERE t.session_id=$1 AND t.state='running' AND a.state='pending'`,[id])).rows;
     return { session, turns, pending };
   }
@@ -505,7 +517,7 @@ export class ChatStore {
 
       let seq: string | null = null;
       let files: ChatFile[];
-      let mode: ChatMode, model: ChatRole, product: string | null;
+      let mode: ChatMode, model: string, product: string | null;
       if (submission.kind === 'replace') {
         const { rows: [original] } = await client.query<Pick<ChatTurn,'mode'|'model'|'files'> & {
           seq: string; replaced_by: string | null; product_ref: string | null;
@@ -548,8 +560,8 @@ export class ChatStore {
 
   async waitApproval(turnId:string,approval:ChatApproval,rememberable:boolean) {
     await this.open();
-    await this.pool.query(`INSERT INTO o2_chat_approvals(turn_id,request_id,tool,detail,rememberable,expires_at)
-      VALUES($1,$2,$3,$4,$5,now()+interval '2 minutes')`,[turnId,approval.id,approval.tool,approval.detail,rememberable]);
+    await this.pool.query(`INSERT INTO o2_chat_approvals(turn_id,request_id,tool,detail,rememberable,preview,expires_at)
+      VALUES($1,$2,$3,$4,$5,$6,now()+interval '2 minutes')`,[turnId,approval.id,approval.tool,approval.detail,rememberable,approval.preview ?? null]);
   }
 
   async decideApproval(turnId:string,id:string,state:'allowed'|'skipped'|'expired') {

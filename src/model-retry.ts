@@ -4,6 +4,7 @@ import { AuditError } from './config.ts';
 export function retriableModelError(error: unknown) {
   return error instanceof AuditError && (
     ['model_failed','model_rate_limited','model_timeout','ocr_timeout','ocr_transport_error'].includes(error.code) ||
+    /^model_http_5\d\d$/.test(error.code) ||
     /^ocr_http_(?:408|429|5\d\d)$/.test(error.code)
   );
 }

@@ -1,7 +1,7 @@
 import { adminPortal, isAdminPath, api, apiPath, errorView, refreshSession, stateView } from './states.js';
 import { animateDamped, settleBlockSize } from './motion.js';
 
-export function installAccount(onReady) {
+export function installAccount(loadWorkbench, onPortalChange) {
   const $ = (id) => document.getElementById(id);
   const screen = $('auth-screen');
   const title = $('auth-title');
@@ -31,15 +31,16 @@ export function installAccount(onReady) {
   const reload = $('auth-reload');
   const code = $('auth-code');
   const image = $('auth-image');
-  let policy;
-  let recoveryConfigured = false;
+  let policy = { min: 8, max: 64 };
+  let recoveryConfigured = screen.dataset.recovery === 'true';
   let resetTicket;
   let mailTicket;
   let resendTimer;
   let challenge;
   let submitting = false;
   let loadingCode = false;
-  let checking;
+  const challengeRequests = new Map();
+  let checkVersion = 0;
   let authRouteVersion = 0;
   let feedbackSize = 0;
   title.textContent = adminPortal ? '管理员登录' : '员工登录';
@@ -52,8 +53,8 @@ export function installAccount(onReady) {
   function syncPortal() {
     entry = isAdminPath() ? '/admin' : '';
     const selected = admin();
-    document.title = selected ? 'O2 审核 Agent' : 'O2 审单工作台';
-    $('auth-brand-name').textContent = selected ? '商品审核 Agent' : 'O2 审单工作台';
+    document.title = selected ? 'O2 Agent 管理' : 'O2 审核 Agent';
+    $('auth-brand-name').textContent = document.title;
     document.documentElement.toggleAttribute('data-admin-portal',selected);
     for (const link of document.querySelectorAll('[data-product-link]')) link.href = entry + '/product';
     loginForm.action = apiPath('/api/auth/login');
@@ -68,7 +69,8 @@ export function installAccount(onReady) {
     invite.closest('.auth-field').hidden = !selected;
     otherPortal.href = selected ? '/login' : '/admin/login';
     otherPortal.textContent = selected ? '员工登录' : '管理员登录';
-    title.textContent = selected ? '管理员登录' : '员工登录';
+    recoveryConfigured = screen.dataset.recovery === 'true';
+    onPortalChange?.();
   }
   syncPortal();
   $('forgot-link').addEventListener('click', () => sessionStorage.setItem(recoveryUsername(), $('login-user').value));
@@ -119,17 +121,26 @@ export function installAccount(onReady) {
 
   async function refreshChallenge() {
     if (loadingCode) return;
+    const version = authRouteVersion;
     loadingCode = true;
     challenge = undefined;
     code.value = '';
     image.removeAttribute('src');
     syncControls();
     try {
-      const issued = await api('/api/auth/challenge?mode=register');
+      const portal = entry;
+      if (!challengeRequests.has(portal)) {
+        const request = api('/api/auth/challenge?mode=register').finally(() => challengeRequests.delete(portal));
+        challengeRequests.set(portal, request);
+      }
+      const issued = await challengeRequests.get(portal);
+      if (version !== authRouteVersion) return;
       challenge = issued.id;
       image.src = issued.image;
-    } catch (error) { if (!registerForm.hidden) authError(error, refreshChallenge); }
-    finally { loadingCode = false; syncControls(); }
+    } catch (error) { if (version === authRouteVersion && !registerForm.hidden) authError(error, refreshChallenge); }
+    finally {
+      if (version === authRouteVersion) { loadingCode = false; syncControls(); }
+    }
   }
 
   image.addEventListener('load', syncControls);
@@ -190,13 +201,21 @@ export function installAccount(onReady) {
     switchLink.href = entry + '/login';
     switcher.hidden = false;
     if (!recoveryConfigured) {
-      intro.textContent = '请联系工作台维护人员协助重置密码。';
+      intro.textContent = '请联系维护人员协助重置密码。';
     }
   }
 
   function renderAuthRoute(animate = false) {
     const before = authPanel.getBoundingClientRect().height;
     authRouteVersion++;
+    checkVersion++;
+    submitting = false;
+    loginButton.textContent = '登录';
+    registerButton.textContent = '注册';
+    loginButton.removeAttribute('aria-busy');
+    registerButton.removeAttribute('aria-busy');
+    loadingCode = false;
+    challenge = undefined;
     clearInterval(resendTimer);
     resetTicket = undefined;
     resetConfirm.reset();
@@ -219,28 +238,27 @@ export function installAccount(onReady) {
       showForm(location.pathname.endsWith('/register'));
       if (new URLSearchParams(location.search).get('password') === 'changed') notice(feedback, '密码已更新，请重新登录。');
     }
+    syncControls();
     if (animate) settleBlockSize(authPanel, before);
   }
 
   screen.addEventListener('click', event => {
     const link = event.target.closest('a[href]');
-    if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || !policy || screen.hidden) return;
+    if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || screen.hidden) return;
     const url = new URL(link.href, location.href);
     if (url.origin !== location.origin || !/^\/(admin\/)?(login|register|forgot-password)$/.test(url.pathname)) return;
     event.preventDefault();
-    if (submitting || checking) return;
     if (url.pathname.endsWith('/forgot-password')) sessionStorage.setItem(recoveryUsername(), $('login-user').value);
     const changeRole = admin() !== isAdminPath(url.pathname);
     history.pushState(null, '', url.pathname + url.search + (url.hash || (changeRole ? '' : location.hash)));
     if (changeRole) swapPortal();
-    else renderAuthRoute(true);
+    else { renderAuthRoute(true); void check(); }
     title.tabIndex = -1;
     title.focus({ preventScroll:true });
   });
 
   function swapPortal() {
     const size = authPanel.getBoundingClientRect().height;
-    authRouteVersion++;
     challenge = resetTicket = undefined;
     loginForm.reset();
     registerForm.reset();
@@ -249,58 +267,65 @@ export function installAccount(onReady) {
     syncPortal();
     renderAuthRoute();
     settleBlockSize(authPanel,size,215);
-    void check(true);
+    void check();
   }
 
   window.addEventListener('popstate', () => {
-    if (screen.hidden || !policy) return;
+    if (screen.hidden) return;
     if (admin() !== isAdminPath()) swapPortal();
-    else if (!checking) renderAuthRoute(true);
+    else { renderAuthRoute(true); void check(); }
   });
 
-  function check(keepForm = false) {
-    if (checking) return checking;
+  async function check() {
     const requestedPortal = entry;
-    checking = (async () => {
-      if (!keepForm) {
-        loginForm.hidden = registerForm.hidden = resetRequest.hidden = resetConfirm.hidden = switcher.hidden = true;
-        stateView(feedback, 'loading', { compact: true, title: '正在打开工作台' });
+    const version = ++checkVersion;
+    const current = () => version === checkVersion && entry === requestedPortal && !screen.hidden;
+    try {
+      const status = await api('/api/auth/status');
+      if (!current()) return;
+      policy = status.registration_password;
+      const mailChanged = recoveryConfigured !== status.recovery_mail;
+      recoveryConfigured = status.recovery_mail;
+      $('forgot-link').hidden = false;
+      for (const field of ['reset-password', 'reset-repeat', 'profile-new-password', 'profile-password-repeat']) {
+        $(field).maxLength = policy.max * 2;
       }
-      try {
-        const status = await api('/api/auth/status');
-        if (entry !== requestedPortal) return;
-        policy = status.registration_password;
-        recoveryConfigured = status.recovery_mail;
-        $('forgot-link').hidden = false;
-        for (const field of ['reset-password', 'reset-repeat', 'profile-new-password', 'profile-password-repeat']) {
-          $(field).maxLength = policy.max * 2;
-        }
-        const user = status.user ?? await refreshSession();
-        const scope = status.session_scope ?? (user && (await api('/api/auth/status')).session_scope);
-        feedback.replaceChildren();
-        feedback.removeAttribute('aria-busy');
-        const home = entry || '/';
-        if (entry !== requestedPortal) return;
-        if (user) {
-          if (admin() !== adminPortal) {
-            location.replace((home === '/' ? '/login' : home) + (location.hash || (admin() ? '#overview' : '#chat')));
-            return;
-          }
-          if (location.pathname !== home || (adminPortal && !location.hash)) {
-            history.replaceState(history.state, '', home + (location.hash || (adminPortal ? '#overview' : '')));
-          }
-          showProfile(user);
-          screen.hidden = true;
-          document.body.classList.remove('locked');
-          onReady(user, scope);
-        } else if (!keepForm || !location.pathname.endsWith('/login')) renderAuthRoute();
-      } catch (error) { if (entry===requestedPortal) authError(error, check); }
-      finally {
-        checking = undefined;
-        if (entry !== requestedPortal && !screen.hidden) void check(true);
+      if (!registerForm.hidden) {
+        $('password-range').textContent = policy.min + '–' + policy.max + ' 个字符';
+        registerPassword.maxLength = confirmation.maxLength = policy.max * 2;
       }
-    })();
-    return checking;
+      if (mailChanged && location.pathname.endsWith('/forgot-password') && !resetTicket) showForgot();
+      const user = status.user ?? await refreshSession();
+      if (!current() || !user) return;
+      const scope = status.session_scope ?? (await api('/api/auth/status')).session_scope;
+      if (!current()) return;
+      const home = entry || '/';
+      if (admin() !== adminPortal) {
+        location.replace((home === '/' ? '/login' : home) + (location.hash || (admin() ? '#overview' : '#chat')));
+        return;
+      }
+      let startWorkbench;
+      try { startWorkbench = await loadWorkbench(); }
+      catch {
+        if (current()) authError(new Error('暂时无法打开 O2 Agent。'), () => location.reload());
+        return;
+      }
+      if (!current()) return;
+      if (location.pathname !== home || (adminPortal && !location.hash)) {
+        history.replaceState(history.state, '', home + (location.hash || (adminPortal ? '#overview' : '')));
+      }
+      showProfile(user);
+      screen.hidden = true;
+      document.body.classList.remove('locked');
+      try { await startWorkbench(user, scope); }
+      catch {
+        screen.hidden = false;
+        document.body.classList.add('locked');
+        authError(new Error('暂时无法打开 O2 Agent。'), () => location.reload());
+      }
+    } catch (error) {
+      if (current() && !submitting && !feedback.childElementCount) authError(error, check);
+    }
   }
 
   function validPasswordPair(field, repeat) {
@@ -362,6 +387,7 @@ export function installAccount(onReady) {
     const password = form.elements.namedItem('password');
     const usernameField = form.elements.namedItem('username');
     const username = usernameField.value;
+    const route = authRouteVersion;
     submitting = true;
     syncControls();
     button.setAttribute('aria-busy', 'true');
@@ -369,9 +395,11 @@ export function installAccount(onReady) {
     feedback.replaceChildren();
     try {
       await api(register ? '/api/auth/register' : '/api/auth/login', { username, password: password.value, ...extra });
+      if (route !== authRouteVersion) return;
       form.reset();
       await check();
     } catch (error) {
+      if (route !== authRouteVersion) return;
       if (!register && error.code === 'invalid_credentials') {
         password.value = '';
         markInvalid([usernameField, password]);
@@ -393,10 +421,12 @@ export function installAccount(onReady) {
         }
       }
     } finally {
-      submitting = false;
-      syncControls();
-      button.removeAttribute('aria-busy');
-      button.textContent = register ? '注册' : '登录';
+      if (route === authRouteVersion) {
+        submitting = false;
+        syncControls();
+        button.removeAttribute('aria-busy');
+        button.textContent = register ? '注册' : '登录';
+      }
     }
   }
 
@@ -460,10 +490,11 @@ export function installAccount(onReady) {
   resetConfirm.addEventListener('submit', (event) => {
     event.preventDefault();
     if (!resetTicket || !validPasswordPair($('reset-password'), $('reset-repeat'))) return;
+    const route = authRouteVersion;
     void securityAction(resetConfirm, feedback, async () => {
       await api('/api/auth/password/reset/confirm', { id: resetTicket.id, code: $('reset-code').value,
         password: $('reset-password').value, password_confirm: $('reset-repeat').value });
-      signInAgain();
+      if (route === authRouteVersion) signInAgain();
     });
   });
   mailRequest.addEventListener('submit', (event) => {
@@ -546,6 +577,6 @@ export function installAccount(onReady) {
     document.body.classList.add('locked');
     location.reload();
   });
-  title.textContent = `${admin() ? '管理员' : '员工'}${location.pathname.endsWith('/register') ? '注册' : '登录'}`;
+  renderAuthRoute();
   void check();
 }

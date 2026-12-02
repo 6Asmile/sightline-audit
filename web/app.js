@@ -1,20 +1,19 @@
 import { installSelects, installTextSizing, installTooltips, formatTools } from './controls.js';
 import { markOpeningLines, materialPageInput } from './material-input.js';
 import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
-import { adminPortal, api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
+import { api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
 import { dissolveElement } from './dissolve.js';
-import { createThemeTransition } from './theme.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
-import { installAccount } from './account.js';
 import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
+import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
 
 const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'profile', 'not-found']);
-const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onSessions: renderRecentSessions, onReply: playReplySound, isOperator: () => operator });
+const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onReply: playReplySound, isOperator: () => operator });
 const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify, isOperator: () => operator });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '待确认', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
@@ -51,7 +50,7 @@ let selectedRule;
 let favoriteRulesOnly = false;
 let employeeRuleRequest = 0;
 let replyAudio;
-const employeePages = { chat:'审单助手', audit:'商品清单', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'个人中心', settings:'设置' };
+const employeePages = { chat:'审单助手', audit:'商品清单', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'设置', settings:'设置' };
 let lastAuditRun;
 let approvalRead = 0;
 let drawerRequest = 0;
@@ -194,18 +193,6 @@ for (const [id, key] of Object.entries({
 $('chat-compose').addEventListener('submit', prepareReplySound, { capture: true });
 $('chat-prompt').addEventListener('keydown', event => { if (event.key === 'Enter') prepareReplySound(); });
 
-function renderRecentSessions(sessions) {
-  const latest = sessions.filter(item => !item.archived_at).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at)).slice(0, 4);
-  const target = $('employee-recent-list');
-  target.replaceChildren(...latest.map(item => {
-    const link = element('a', '', 'employee-recent-link');
-    link.href = '#chat?' + qs({ session: item.id });
-    link.title = item.title;
-    link.append(element('span', item.title), element('time', time(item.updated_at)));
-    return link;
-  }));
-  if (!latest.length) target.append(element('p', '暂无进行中的会话', 'muted'));
-}
 function employeeTemplate(id) {
   return employeeStorage('templates', []).find(item => item.id === id)?.prompt || '';
 }
@@ -354,11 +341,14 @@ function indicator(id, text, tone) { $(id).dataset.tone = tone; set(id, text); }
 async function services() {
   try {
     status = await api('/api/status');
-    const ready = status.postgres.reachable && status.modelReady;
+    const health = status.modelHealth;
+    const ready = status.postgres.reachable && health.state==='ready';
+    const label = {ready:'模型可用',failed:'模型连接异常',unverified:'模型待验证',unconfigured:'未配置模型'};
     indicator('overall-status', ready ? '服务就绪' : '服务需检查', ready ? 'ok' : 'warn');
     indicator('database-status', status.postgres.reachable ? '已连接' : '未连接', status.postgres.reachable ? 'ok' : 'warn');
-    indicator('model-status', status.modelReady ? '已配置' : '未配置模型密钥', status.modelReady ? 'ok' : 'warn');
-    $('configure-model').hidden = status.modelReady;
+    indicator('model-status', label[health.state], health.state==='ready' ? 'ok' : 'warn');
+    $('model-status').title = health.message ?? '';
+    $('configure-model').hidden = health.state==='ready';
     set('task-count', number.format(status.taskCount));
     set('rule-count', number.format(status.ruleCount));
     set('active-count', `${status.active} / ${status.concurrency}`);
@@ -370,6 +360,11 @@ async function services() {
     return false;
   }
 }
+// Refresh the badge after calls made in other sessions as well as after this settings page tests a model.
+setInterval(() => {
+  if (inOperations() && !document.hidden && !document.body.classList.contains('locked')) void services();
+}, 15000);
+
 function drawTrend() {
   const canvas = $('trend');
   const width = canvas.clientWidth;
@@ -3078,10 +3073,9 @@ $('build-all').addEventListener('click', (event) => void queueRules(event.curren
 $('build-state').addEventListener('change', () => void workflowPage(true));
 
 const settingsForm = $('service-settings');
+settingsForm.dataset.selected='settings-model';
 const settingInputs = [...settingsForm.querySelectorAll('input[name],textarea[name]')];
-const modelPickers = [...settingsForm.querySelectorAll('select[data-model]')];
-const modelRegion = $('model-region');
-const regions = { beijing: 'https://dashscope.aliyuncs.com', singapore: 'https://dashscope-intl.aliyuncs.com' };
+const supplierFields = $('model-suppliers');
 const settingsTabs = [...settingsForm.querySelectorAll('[role=tab]')];
 let savedSettings;
 let savingSettings = false;
@@ -3102,7 +3096,9 @@ function updateSettingsControls() {
   const dirty = Object.keys(settingsChanges()).length > 0;
   $('save-settings').disabled = !savedSettings || !dirty || savingSettings || readingSettings;
   $('reload-settings').disabled = savingSettings || readingSettings;
-  for (const input of [...settingInputs, ...modelPickers, modelRegion]) input.disabled = !savedSettings || savingSettings || readingSettings;
+  const blocked = !savedSettings || savingSettings || readingSettings;
+  for (const input of settingInputs) input.disabled = blocked;
+  supplierFields.disabled = blocked;
   return dirty;
 }
 
@@ -3110,45 +3106,35 @@ function settingsEdited() {
   settingsMessage(updateSettingsControls() ? '有未保存的更改。' : '');
 }
 
-function syncRegion() {
-  const compatible = settingsForm.elements.namedItem('OPENAI_BASE_URL').value;
-  const native = settingsForm.elements.namedItem('DASHSCOPE_BASE_URL').value;
-  modelRegion.value = Object.keys(regions).find((key) => compatible === `${regions[key]}/compatible-mode/v1` && native === `${regions[key]}/api/v1`) || 'custom';
-}
-
-modelRegion.addEventListener('change', () => {
-  const endpoint = regions[modelRegion.value];
-  if (endpoint) {
-    settingsForm.elements.namedItem('OPENAI_BASE_URL').value = `${endpoint}/compatible-mode/v1`;
-    settingsForm.elements.namedItem('DASHSCOPE_BASE_URL').value = `${endpoint}/api/v1`;
-  } else {
-    settingsForm.elements.namedItem('OPENAI_BASE_URL').focus();
-  }
-  settingsEdited();
+const modelSettings=installModelSettings({
+  updateHealth: services,
+  async save(suppliers) {
+    if (!savedSettings || savingSettings || readingSettings) throw new Error('配置正在更新，请稍后再试。');
+    savingSettings=true;
+    updateSettingsControls();
+    try {
+      const result=await api('/api/settings',{revision:savedSettings.revision,values:{},suppliers},'PATCH');
+      savedSettings=result;
+      modelSettings.render(result);
+      localStorage.setItem('o2-model-settings',result.revision);
+      void chat.reloadModels();
+      void services();
+      settingsEdited();
+      return result;
+    } finally {
+      savingSettings=false;
+      updateSettingsControls();
+    }
+  },
 });
-
-for (const picker of modelPickers) {
-  picker.addEventListener('change', () => {
-    const custom = settingsForm.elements.namedItem(picker.dataset.model);
-    custom.hidden = picker.value !== 'custom';
-    if (custom.hidden) custom.value = picker.value;
-    else custom.focus();
-    settingsEdited();
-  });
-}
 
 function showSavedSettings(result, message) {
   savedSettings = result;
   for (const input of settingInputs) input.value = input.type === 'password' ? '' : result.values[input.name] ?? '';
-  for (const picker of modelPickers) {
-    const custom = settingsForm.elements.namedItem(picker.dataset.model);
-    picker.value = [...picker.options].some((choice) => choice.value === custom.value && choice.value !== 'custom') ? custom.value : 'custom';
-    custom.hidden = picker.value !== 'custom';
-  }
-  syncRegion();
+  modelSettings.render(result);
   $('settings-load').replaceChildren();
   $('settings-load').setAttribute('aria-busy', 'false');
-  for (const [id, key] of [['settings-model-secret', 'DASHSCOPE_API_KEY'], ['settings-db-secret', 'PGPASSWORD'], ['settings-mail-secret','AUDIT_SMTP_PASSWORD']]) {
+  for (const [id, key] of [['settings-db-secret', 'PGPASSWORD'], ['settings-mail-secret','AUDIT_SMTP_PASSWORD']]) {
     const configured = result.configured[key];
     indicator(id, configured ? '已保存' : '待配置', configured ? 'ok' : 'warn');
   }
@@ -3169,6 +3155,7 @@ async function settingsPage(reload = false) {
 }
 
 function selectSettingsTab(selected) {
+  settingsForm.dataset.selected=selected.getAttribute('aria-controls');
   settingsForm.querySelector('.settings-tabs').dataset.index = String(settingsTabs.indexOf(selected));
   for (const tab of settingsTabs) {
     const active = tab === selected;
@@ -3213,10 +3200,7 @@ for (const control of settingsForm.querySelectorAll('[data-test-service]')) cont
     status.dataset.tone = 'error';
   } finally { busy(control, false); }
 });
-settingsForm.addEventListener('input', (event) => {
-  if (['OPENAI_BASE_URL', 'DASHSCOPE_BASE_URL'].includes(event.target.name)) syncRegion();
-  settingsEdited();
-});
+settingsForm.addEventListener('input',settingsEdited);
 settingsForm.noValidate = true;
 settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -3261,20 +3245,23 @@ detailSwitch.addEventListener('change',() => {
   paintDetails();
 });
 function profilePage() {
-  const [route,search] = location.hash.slice(1).split('?');
-  const query = new URLSearchParams(search);
-  const requested = query.get('tab') ?? (route === 'profile' && detailSwitch.checked ? 'activity' : '');
+  const query = new URLSearchParams(location.hash.split('?')[1]);
+  const requested = query.get('tab');
   const allowed=['info','security','appearance',operator ? 'settings' : 'preferences',...(detailSwitch.checked ? ['activity'] : [])];
   const selected=allowed.includes(requested) ? requested : 'info';
+  const group = !operator && selected === 'security' ? 'info'
+    : !operator && selected === 'preferences' ? 'appearance' : selected;
+  const shown = !operator && group === 'info' ? ['info','security']
+    : !operator && group === 'appearance' ? ['appearance','preferences'] : [selected];
   $('view-profile').toggleAttribute('data-section',query.has('tab'));
   for (const [tab, content] of [['activity','profile-activity'],['info','profile-info'],['security','profile-security'],
     ['appearance','profile-appearance'],['preferences','profile-preferences'],['settings','service-settings']]) {
-    $(content).hidden = tab !== selected;
-    if (tab === selected) $('profile-'+tab+'-tab').setAttribute('aria-current','page');
+    $(content).hidden = !shown.includes(tab);
+    if (tab === group) $('profile-'+tab+'-tab').setAttribute('aria-current','page');
     else $('profile-'+tab+'-tab').removeAttribute('aria-current');
   }
   if (selected === 'security' && query.get('focus') === 'email') $('profile-recovery-detail').open = true;
-  if (selected === 'preferences') { renderEmployeeSettings(); renderEmployeeTemplates(); }
+  if (shown.includes('preferences')) { renderEmployeeSettings(); renderEmployeeTemplates(); }
   if (selected === 'activity') return profileWork({operator,panel,runDetail,button,time,renderStats:renderEmployeeStats});
   if (selected === 'settings') return settingsPage();
 }
@@ -3367,8 +3354,9 @@ function navigate(event) {
   const wantsSettings = requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings';
   const wantsOperations = (operator && !requested) || (operationsPages.has(requested) && (requested !== 'rules' || operator)) || operator && wantsSettings || params.get('area') === 'operations';
   page = requested === 'settings' ? 'profile' : !requested ? operator ? 'overview' : 'chat' : views.has(requested) ? requested : 'not-found';
-  if (!operator && requested === 'profile' && params.get('tab') === 'settings') {
-    window.history.replaceState(window.history.state, '', '#settings');
+  if (requested === 'profile') {
+    if (!operator && params.get('tab') === 'settings') params.delete('tab');
+    window.history.replaceState(window.history.state, '', '#settings' + (params.size ? '?' + params : ''));
   }
   if (!operator && wantsOperations) {
     page = 'chat';
@@ -3377,9 +3365,9 @@ function navigate(event) {
   if (previousPage === 'chat' && page !== 'chat') chat.leave();
   document.body.dataset.page = page;
   $('workspace-role').textContent = operator ? '管理端' : '';
-  set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || '工作台');
-  $('chat-rail').hidden = page !== 'chat';
-  $('employee-recent').hidden = operator || page === 'chat';
+  set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || 'O2 Agent');
+  $('chat-rail').hidden = operator && page !== 'chat';
+  if (!operator && (previousPage!==page || !event)) $('employee-archive-nav').open = ['audit','supplier','rules','history'].includes(page);
   if (previousPage !== page) {
     for (const id of ['employee-inbox', 'employee-account']) {
       if ($(id).matches(':popover-open')) $(id).hidePopover();
@@ -3452,48 +3440,6 @@ function navigate(event) {
     void ruleDetail({ rule_id: params.get('rule'), rule_version: params.get('version'), artifact_version: params.get('artifact') });
   }
   if (inOperations() && (previousArea !== area || !event)) void services();
-}
-function installEmployeeTheme() {
-  const controls = [...document.querySelectorAll('[data-focus-theme]')];
-  const choices = [...document.querySelectorAll('[data-employee-theme-choice]')];
-  const root = document.documentElement;
-  const authControl = controls[0];
-  const focusKey = adminPortal ? 'o2-admin-focus' : 'o2-employee-focus';
-  authControl.hidden = false;
-  let theme = localStorage.getItem(focusKey) === 'dark' ? 'dark' : 'light';
-  function paint(value) {
-    const dark = value === 'dark';
-    root.dataset.employeeTheme = value;
-    drawTrend();
-    for (const choice of choices) choice.setAttribute('aria-pressed', String(choice.dataset.employeeThemeChoice === root.dataset.employeeTheme));
-    for (const control of controls) {
-      control.replaceChildren(element('i', dark ? '☾' : '☼', 'focus-theme-icon'),
-        element('span', dark ? '暗夜护眼' : '浅色专注'));
-      control.firstChild.setAttribute('aria-hidden', 'true');
-      control.setAttribute('aria-label', dark ? '切到浅色专注' : '切到暗夜护眼');
-      control.title = control.getAttribute('aria-label');
-    }
-  }
-  const reveal = createThemeTransition('employeeTheme', paint);
-  for (const control of controls) control.addEventListener('click', event => {
-    theme = theme === 'dark' ? 'light' : 'dark';
-    localStorage.setItem(focusKey, theme);
-    reveal(control, theme, event);
-  });
-  for (const choice of choices) choice.addEventListener('click', event => {
-    const next = choice.dataset.employeeThemeChoice;
-    if (theme === next) return;
-    theme = next;
-    localStorage.setItem(focusKey, theme);
-    reveal(choice, theme, event);
-  });
-  window.o2Desktop?.onTheme?.(next => {
-    if ((next !== 'dark' && next !== 'light') || theme === next) return;
-    theme = next;
-    localStorage.setItem(focusKey, theme);
-    paint(theme);
-  });
-  paint(theme);
 }
 
 function showRuleFeedback({ rule_id, rule_version, artifact_version }) {
@@ -3636,11 +3582,10 @@ $('employee-new-audit').addEventListener('click', () => {
   else location.hash = '#chat?new=1';
 });
 
-if (location.pathname === '/' && !location.hash) {
-  location.replace('/product' + location.search);
-} else {
+export async function startWorkbench(user, scope) {
   installMotion();
-  installEmployeeTheme();
+  addEventListener('workbench:theme',drawTrend);
+  if (user.role === 'employee') $('chat-model').before($('chat-mode'));
   installSelects();
   installTooltips();
   installTextSizing();
@@ -3648,49 +3593,43 @@ if (location.pathname === '/' && !location.hash) {
   stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
   updateSettingsControls();
   menuState(!mobile.matches);
-  installAccount(async (user, scope) => {
-    operator = user.role === 'operator';
-    document.body.dataset.role = user.role;
-    $('operator-navigation').hidden = !operator;
-    document.querySelectorAll('[data-employee]').forEach(control => { control.hidden = operator; });
-    employeeScope = scope ?? user.username;
-    paintDetails();
-    employeeSidebarOpen=localStorage.getItem('o2-nav-rail:'+operator)!=='closed';
-    menuState(!mobile.matches && employeeSidebarOpen);
-    $('employee-audit-materials').append($('task-detail'));
-    if (!operator) {
-      $('workspace-role').hidden = true;
-      set('audit-pick-title', '商品清单');
-      set('audit-result-heading', '审单进度与结论');
-      set('rules-title', '合规规则库');
-      try { await loadEmployeeWorkspace(); }
-      catch (error) { notify('工作台设置暂时无法同步。' + error.message, 'error'); }
-      if (location.hash.slice(1).split('?')[0] !== 'audit') {
-        try { await loadCatalog(); }
-        catch (error) { notify('商品清单暂时无法同步。' + error.message, 'error'); }
-      }
-      startEmployeeNotices();
-      if (location.hash && !location.hash.startsWith('#chat')) {
-        void api('/api/chat').then(renderRecentSessions).catch(() => {
-          $('employee-recent-list').replaceChildren(element('p', '暂时无法读取会话', 'muted'));
-        });
-      }
-    } else {
-      set('run', '开始审核');
-      set('audit-pick-label', '选择商品');
-      $('task-filter').setAttribute('aria-label', '搜索商品');
-      set('audit-pick-title', '商品与材料');
-      set('audit-result-heading', '审核结果');
-      $('employee-task-list').setAttribute('aria-label', '审核商品');
-      set('rules-title', '规则管理');
-      installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
+  operator = user.role === 'operator';
+  document.body.dataset.role = user.role;
+  $('operator-navigation').hidden = !operator;
+  document.querySelectorAll('[data-employee]').forEach(control => { control.hidden = operator; });
+  employeeScope = scope ?? user.username;
+  paintDetails();
+  employeeSidebarOpen=localStorage.getItem('o2-nav-rail:'+operator)!=='closed';
+  menuState(!mobile.matches && employeeSidebarOpen);
+  $('employee-audit-materials').append($('task-detail'));
+  if (!operator) {
+    $('workspace-role').hidden = true;
+    set('profile-info-tab','账号与安全');
+    set('profile-appearance-tab','外观与偏好');
+    set('audit-pick-title', '商品清单');
+    set('audit-result-heading', '审单进度与结论');
+    set('rules-title', '合规规则库');
+    void loadEmployeeWorkspace().catch(error => notify('设置暂时无法同步。' + error.message, 'error')).finally(startEmployeeNotices);
+    if (location.hash.slice(1).split('?')[0] !== 'audit') {
+      void loadCatalog().catch(error => notify('商品清单暂时无法同步。' + error.message, 'error'));
     }
-    const brand = document.querySelector('.topbar .brand');
-    brand.href = operator ? '#overview' : '#chat';
-    brand.lastElementChild.textContent = operator ? 'O2 运营工作台' : 'O2 审单工作台';
-    for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
-    window.addEventListener('hashchange', navigate);
-    navigate();
-    setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
-  });
+    if (!location.hash) window.history.replaceState(window.history.state, '', '#chat');
+    else if (!location.hash.startsWith('#chat')) void chat.loadSidebar();
+  } else {
+    set('run', '开始审核');
+    set('audit-pick-label', '选择商品');
+    $('task-filter').setAttribute('aria-label', '搜索商品');
+    set('audit-pick-title', '商品与材料');
+    set('audit-result-heading', '审核结果');
+    $('employee-task-list').setAttribute('aria-label', '审核商品');
+    set('rules-title', '规则管理');
+    installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
+  }
+  const brand = document.querySelector('.topbar .brand');
+  brand.href = operator ? '#overview' : '#chat';
+  brand.lastElementChild.textContent = operator ? 'O2 Agent 管理' : 'O2 审核 Agent';
+  for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
+  window.addEventListener('hashchange', navigate);
+  navigate();
+  setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
 }

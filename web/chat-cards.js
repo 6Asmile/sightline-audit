@@ -40,6 +40,23 @@ function heading(title, state, tone) {
   return head;
 }
 
+function confirmAction(at, preview, work) {
+  const previous = at.parentElement.querySelector('.chat-card-confirm');
+  if (previous) previous.remove();
+  const card = element('div','','chat-card-confirm chat-approval-row');
+  card.append(element('strong','确认操作'));
+  const fields = element('dl','','chat-approval-preview');
+  for (const [label,value] of [['操作对象',preview.target],['当前状态',preview.current],['执行结果',preview.after],['影响',preview.risk]]) {
+    if (value) fields.append(element('dt',label),element('dd',value));
+  }
+  const controls = element('div','','actions');
+  const skip=button('跳过',()=>{card.remove(); at.focus();});
+  controls.append(skip,button('确认执行',()=>{card.remove(); work();},'chat-action chat-save'));
+  card.append(fields,controls);
+  at.parentElement.append(card);
+  skip.focus();
+}
+
 function field(label, input) {
   const wrapper=element('label',label,'chat-card-field');
   wrapper.append(input);
@@ -270,13 +287,16 @@ function supplierCard(id,ctx) {
       if (!ctx.signal.aborted) actions.querySelector('button').textContent='已复制';
     })),link(ctx.isOperator ? '在补正管理打开' : '在补证中心打开','#supplier?id='+encodeURIComponent(id)));
     const change=(operation,params={})=>urlWith(path+'/'+operation,{revision:row.revision,...params});
-    if (!ctx.isOperator && row.state==='to_send') actions.append(button('标记已发出',()=>void run('正在更新…',async()=>{
-      render(await api(change('sent'),{}));
-    }),'chat-action chat-save'));
+    const target='补拍单 '+id+' · '+brief.rule+'@'+brief.version;
+    if (!ctx.isOperator && row.state==='to_send') actions.append(button('标记已发出',event=>confirmAction(event.currentTarget,{
+      target,current:supplierStates[row.state],after:'待回件',risk:'只登记进度，由员工自行发送补拍函。',
+    },()=>void run('正在更新…',async()=>{render(await api(change('sent'),{}));})),'chat-action chat-save'));
     if (['to_send','waiting','review'].includes(row.state) && !row.rechecking) {
-      actions.append(button('取消补拍',()=>{
-        if (!window.confirm('取消这次补拍？已收到的材料会保留。')) return;
-        void run('正在取消…',async()=>{ render(await api(change('cancel'),{})); });
+      actions.append(button('取消补拍',event=>{
+        const work=()=>void run('正在取消…',async()=>{ render(await api(change('cancel'),{})); });
+        if (!ctx.isOperator) confirmAction(event.currentTarget,{target,current:supplierStates[row.state],
+          after:'已取消，不再跟进回件',risk:'已收到的材料会保留。'},work);
+        else if (window.confirm('取消这次补拍？已收到的材料会保留。')) work();
       }));
     }
     body.push(actions);
@@ -356,10 +376,10 @@ function supplierCard(id,ctx) {
       form.append(field('复核意见',note),controls);
       form.addEventListener('submit',event=>{
         event.preventDefault();
-        void run(event.submitter===accept?'正在结单…':'正在提交重补要求…',async()=>{
-          const text=note.value.trim();
+        const text=note.value.trim();
+        const accepted=event.submitter===accept;
+        const work=()=>void run(accepted?'正在结单…':'正在提交重补要求…',async()=>{
           if(!text) throw new Error('请填写复核意见。');
-          const accepted=event.submitter===accept;
           const args={accept:accepted,note:text,...(accepted && visual && row.recheck_run_id ? {run_id:row.recheck_run_id} : {})};
           if (!accepted && brief.language==='bilingual') {
             const translated=await api(rootPath+'/translate',{note:text});
@@ -368,6 +388,10 @@ function supplierCard(id,ctx) {
           }
           if (!ctx.signal.aborted) render(await api(change('review'),args));
         });
+        if (ctx.isOperator || !text) { work(); return; }
+        confirmAction(event.submitter ?? accept,{target,current:supplierStates[row.state],
+          after:(accepted ? '结单' : '退回并等待重补')+' · '+text,
+          risk:accepted ? '通过核验的回件将作为后续审核材料。' : '请将新的复核意见交给供应商。'},work);
       });
       if (row.recheck_error) body.push(element('p',row.recheck_error,'chat-card-status'));
       body.push(form);
@@ -445,11 +469,13 @@ function batchCard(id,ctx) {
         }
         items.append(element('summary','查看 '+counts.total+' 件商品'),list);
         const actions=element('div','','actions');
-        if (counts.done<counts.total) actions.append(button('取消批次',()=>{
-          if (!window.confirm('取消尚未完成的批次项目？')) return;
-          void mutate('cancel');
-        }));
-        if (counts.done===counts.total && counts.failed+counts.cancelled) actions.append(button('重试未完成项',()=>void mutate('retry')));
+        const target='批次 '+current;
+        if (counts.done<counts.total) actions.append(button('取消批次',event=>confirmAction(event.currentTarget,{
+          target,current:counts.done+' / '+counts.total+' 件已处理',after:'取消未完成项，保留已有结果',
+        },()=>void mutate('cancel'))));
+        if (counts.done===counts.total && counts.failed+counts.cancelled) actions.append(button('重试未完成项',event=>confirmAction(event.currentTarget,{
+          target,current:(counts.failed+counts.cancelled)+' 件失败或取消',after:'建立新批次，重试未完成项',risk:'将再次调用模型。',
+        },()=>void mutate('retry'))));
         if (batch.items.some(row=>row.prediction)) actions.append(link('导出结果',apiPath(batchRoot+current+'/export')));
         root.replaceChildren(heading('批量审单',counts.done===counts.total?'本批已结束':'处理中'),meta,progress,items,actions,feedback);
       }
@@ -503,6 +529,120 @@ function ruleCorrectionCard(item) {
   return root;
 }
 
+function employeeCard(kind, title, badge) {
+  const root = element('section','','chat-card');
+  root.dataset.card = kind;
+  root.append(heading(title,badge));
+  return root;
+}
+
+function workbenchSummaryCard(data,ctx) {
+  const root = employeeCard('workbench_summary','今日待办与补拍进度');
+  const metrics = element('dl','','chat-approval-preview');
+  for (const [label,value] of [
+    ['待发出',data.counts?.to_send],['待回件',data.counts?.waiting],['待复核',data.counts?.review],
+    ['今日已审商品',data.today?.products],['通过',data.today?.pass],['驳回',data.today?.reject],['待确认',data.today?.ambiguous],
+  ]) metrics.append(element('dt',label),element('dd',String(value ?? 0)));
+  root.append(metrics);
+  const items = element('ul','','chat-card-items chat-employee-todos');
+  for (const item of data.supplier ?? []) {
+    const row=element('li');
+    row.append(element('span',supplierStates[item.state]+' · '+item.rule_id+'@'+item.rule_version),
+      button('查看这条补拍单',()=>ctx.prefill('请查看补拍单 '+item.id+' 的当前进度。')));
+    items.append(row);
+  }
+  for (const item of data.failed ?? []) {
+    const row=element('li');
+    row.append(element('span','失败审单 · '+(item.product_name || item.audit_unit_id)),
+      button('重试这条失败审单',()=>ctx.prefill('请重试失败审单 '+item.run_id+'。')));
+    items.append(row);
+  }
+  for (const item of data.reviews ?? []) {
+    const row=element('li');
+    const outcome=item.decision==='return_for_supplement' ? '退回补正' : verdicts[item.decision] ?? '已处理';
+    const action=item.supplier_case_id
+      ? button('查看这条补拍单',()=>ctx.prefill('请查看补拍单 '+item.supplier_case_id+'。'))
+      : button('查看这条终审记录',()=>ctx.prefill('请查看审单记录 '+item.run_id+' 的运营人工终审。'));
+    row.append(element('span','人工终审 · '+outcome+' · '+item.rule_id+(item.note ? ' · '+item.note : '')),action);
+    items.append(row);
+  }
+  root.append(items.childElementCount ? items : element('p','当前无需跟进。'));
+  root.append(button('重新查询',()=>ctx.prefill('请重新查询我的今日待办与补拍进度。')));
+  return root;
+}
+
+const feedbackStates = {pending:'待运营处理',accepted:'已采纳',resolved:'已处理',ignored:'已忽略'};
+function ruleFeedbackCard(data,ctx) {
+  const entries = data.entries ?? [];
+  const root = employeeCard('rule_feedback','我的规则反馈',String(data.total ?? entries.length)+' 条');
+  const list = element('ul','','chat-card-items chat-feedback-items');
+  const statuses = new Map();
+  const paint = (entry, view) => {
+    view.badge.textContent = feedbackStates[entry.status] ?? '状态待同步';
+    view.reply.textContent = entry.resolution ? '运营回复 · '+entry.resolution : '';
+    view.reply.hidden = !entry.resolution;
+  };
+  for (const entry of entries) {
+    if (!entry?.id) continue;
+    const row=element('li');
+    const badge=element('span','','chat-card-state');
+    const reply=element('p');
+    statuses.set(entry.id,{badge,reply});
+    paint(entry,{badge,reply});
+    row.append(heading(entry.rule_id+'@'+entry.rule_version),badge,element('p',entry.note),reply,
+      button('补充反馈',()=>ctx.prefill('请对 '+entry.rule_id+'@'+entry.rule_version+' 追加一条规则反馈：')));
+    list.append(row);
+  }
+  root.append(list.childElementCount ? list : element('p','暂无匹配的规则反馈。'));
+  const notice=status();
+  const refresh=async()=>{
+    const query=new URLSearchParams();
+    for (const id of statuses.keys()) query.append('ids',id);
+    if (!query.size || ctx.signal.aborted) return;
+    try {
+      const rows=await api('/api/rule-feedback?'+query);
+      if (ctx.signal.aborted) return;
+      for (const row of rows) paint(row,statuses.get(row.id));
+      notice.textContent='';
+    } catch (error) { if (!ctx.signal.aborted) notice.textContent=error.message; }
+  };
+  const controls=element('div','','actions');
+  if (statuses.size) controls.append(button('刷新进度',()=>void refresh()));
+  controls.append(button('在会话里查反馈',()=>ctx.prefill('请查询我的规则反馈与运营回复。')));
+  root.append(controls,notice);
+  void refresh();
+  return root;
+}
+
+function catalogImportCard(data,ctx) {
+  const root=employeeCard('catalog_import','商品清单导入',data.total+' 件');
+  const items=element('ul','','chat-card-items');
+  const ready=new Set();
+  for (const item of data.items ?? []) {
+    if (item.audit_ref) ready.add(item.audit_ref);
+    const row=element('li');
+    row.append(element('span',item.product_name || item.sku || item.audit_unit_id),
+      element('span',item.audit_ref ? '可审单' : '待补材料'));
+    items.append(row);
+  }
+  const details=element('details','','chat-card-details');
+  details.open=data.total<=8;
+  details.append(element('summary','查看 '+data.total+' 件商品'),items);
+  root.append(details);
+  const refs=[...ready];
+  if (refs.length) {
+    const actions=element('div','','actions');
+    for (let start=0;start<refs.length;start+=50) {
+      const group=refs.slice(start,start+50);
+      actions.append(button(refs.length>50 ? '批量审单第 '+(start/50+1)+' 组 · '+group.length+' 件' : '在会话中发起批量审单',
+        ()=>ctx.prefill('请对以下 '+group.length+' 个审核单元发起批量审单：'+group.join('、')+'。')));
+    }
+    root.append(actions);
+    if (data.total>refs.length) root.append(element('p','仅包含材料已就绪的审核单元。'));
+  }
+  return root;
+}
+
 export function conversationCard(step,ctx) {
   if (step.kind==='audit_result') {
     try { return auditCard(JSON.parse(step.detail),ctx); }
@@ -515,6 +655,14 @@ export function conversationCard(step,ctx) {
   if (step.kind==='rule_correction') {
     try { return ruleCorrectionCard(JSON.parse(step.detail)); }
     catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  }
+  if (['workbench_summary','rule_feedback','catalog_import'].includes(step.kind)) {
+    let data;
+    try { data=JSON.parse(step.detail); }
+    catch (error) { if (error instanceof SyntaxError) return; throw error; }
+    if (step.kind==='workbench_summary') return workbenchSummaryCard(data,ctx);
+    if (step.kind==='rule_feedback') return ruleFeedbackCard(data,ctx);
+    return catalogImportCard(data,ctx);
   }
   if (!uuid.test(step.detail)) return;
   if (step.kind==='supplier_case') return supplierCard(step.detail,ctx);

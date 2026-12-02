@@ -7,7 +7,7 @@ import { AuditError, type Config } from './config.ts';
 import { currentExecutor, loadArtifacts } from './artifacts.ts';
 import { aggregateConflicts, conflictObservation, hasPagedCertificates } from './b001-conflicts.ts';
 import { b001Applicability, b001Instructions } from './b001-sop.ts';
-import { recognizeImage } from './models.ts';
+import { auditModels, recognizeImage } from './models.ts';
 import { runAgent, type RunEvent } from './runtime.ts';
 import { retryModel, retriableModelError } from './model-retry.ts';
 import { readPageObservations } from './page-observations.ts';
@@ -120,7 +120,8 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
     artifactSha = entry.sha256;
     let verdict = checkApplicability(task, policy.sop?.applicability) ?? (plan && evaluateApplicability(task, plan));
     if (!verdict) {
-      modelId = policy.models.vision;
+      const modelCfg = auditModels(cfg, policy.models);
+      modelId = modelCfg.model.vision;
       policyChecks = policy.review;
       const current=policy.executor===currentExecutor;
       const indexes=task.materials.map((_,index)=>index);
@@ -143,7 +144,6 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         for (const index of selected) source.push(await getImage(index));
         return source;
       };
-      const modelCfg = { ...cfg, model: { ...cfg.model, ...policy.models } };
       const cached = tracking?.ocr ?? new Map<number, ReturnType<typeof recognizeImage>>();
       const runOcr = (index: number, toolSignal?: AbortSignal) => {
         if (!cached.has(index)) {
@@ -274,7 +274,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           }
         }
         if (possible || crossPage || loosePages) {
-          verdict = policy.models.ocrTask==='advanced_recognition' ? aggregateConflicts(policy.sop,pages,await readPages(),executorVersion >= 17 ? task : undefined) : possible;
+          verdict = modelCfg.model.ocrTask==='advanced_recognition' ? aggregateConflicts(policy.sop,pages,await readPages(),executorVersion >= 17 ? task : undefined) : possible;
           if (verdict) verification = 'material_conflict';
         }
       }
@@ -301,7 +301,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       }
       if (confirmModelField && policy.sop && selectedPackage !== undefined && packaging &&
         (packaging.model === 'occluded' || executorVersion >= 14 && packaging.model !== 'absent')
-        && policy.models.ocrTask === 'advanced_recognition') {
+        && modelCfg.model.ocrTask === 'advanced_recognition') {
         const packageLines = await readPages([selectedPackage]);
         const observedField = packageLines.some(({text}) => /^型号(?:\s*[:：]|\s|$)/.test(text.normalize('NFKC').trim()));
         if (packageLines.length && !observedField) {
@@ -312,7 +312,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         }
       }
       if (confirmSources && policy.sop && packaging?.model === 'occluded' && packaging.carrier === 'outer'
-        && packaging.carrierBox && selectedPackage !== undefined && (current || imageCount===2) && policy.models.ocrTask === 'advanced_recognition') {
+        && packaging.carrierBox && selectedPackage !== undefined && (current || imageCount===2) && modelCfg.model.ocrTask === 'advanced_recognition') {
         const certificates=indexes.filter(index=>task.materials[index].role==='certificate_pages');
         if (certificates.length) {
           const stamped=await readPages([selectedPackage]);
@@ -337,7 +337,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           else if ((other.label === 'reject' || (other.label === 'ambiguous' && other.reason_code === 'material_conflict'))
             && other.applicability === 'applicable' && other.evidence?.length) verdict = other;
           if (corroborate && verdict?.label === 'reject' && [coverageCode, 'model_mismatch'].includes(other.reason_code)
-            && policy.models.ocrTask === 'advanced_recognition') {
+            && modelCfg.model.ocrTask === 'advanced_recognition') {
             const certificate = task.materials.flatMap((material, index) => material.role === 'certificate_pages' ? [index] : []);
             if (certificate.length && (current || certificate.length===1) && certificateCoversDeclaredModel(await readPages(certificate), metadata.declared_model)) {
               verdict = occludedModelVerdict(policy.sop, packaging);
@@ -373,7 +373,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
           else if (!outcome.has('reject')) verdict=findings.find(item=>item.label==='pass');
         }
       }
-      const useOcrHints = policy.models.ocrTask === 'advanced_recognition'
+      const useOcrHints = modelCfg.model.ocrTask === 'advanced_recognition'
         && ((preRead && (policy.sop || supplemental || sameLabel)) || (focused && supplemental) || (executorVersion >= 15 && policy.sop));
       const ocrHints = useOcrHints && verification !== 'material_conflict' ? await readPages() : [];
       const contextualReadings = ocrHints.length ? `逐页 OCR 原文（作为资料斟酌）：${JSON.stringify(materials.map((material) => ({
@@ -431,16 +431,16 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       const check: Verification | undefined = carrier ? { kind: 'threshold_carrier' } : refined ? policy.verification : undefined;
       if (!verdict && check && imageCount) {
         const lines: ReturnType<typeof sourceText> = [];
-        if (current && check.kind==='exact' && policy.models.ocrTask==='advanced_recognition') {
+        if (current && check.kind==='exact' && modelCfg.model.ocrTask==='advanced_recognition') {
           const exact=extractExactFields(check,task,await readPages());
           if (exact) verdict=verifyReadings(check,exact,task,policy.rule.rule_text);
         }
-        if (literalOcr && policy.models.ocrTask === 'advanced_recognition' && ['primary_model', 'language_phrase', 'threshold_carrier'].includes(check.kind)) {
+        if (literalOcr && modelCfg.model.ocrTask === 'advanced_recognition' && ['primary_model', 'language_phrase', 'threshold_carrier'].includes(check.kind)) {
           lines.push(...await readPages());
           const extracted = extractLiteralFields(check, task, lines, executorVersion >= 14);
           if (extracted) verdict = verifyReadings(check, extracted, task, policy.rule.rule_text);
         }
-        if (executorVersion >= 14 && check.kind === 'weight_tolerance' && policy.models.ocrTask === 'advanced_recognition') {
+        if (executorVersion >= 14 && check.kind === 'weight_tolerance' && modelCfg.model.ocrTask === 'advanced_recognition') {
           const contexts = metadata.material_context as Record<string, {face_id?: string}> | undefined;
           const indexed = ['front','back'].map(face => packageIndexes.filter(index => contexts?.[task.materials[index].material_id]?.face_id === face));
           if (indexed.every(group => group.length)) {
@@ -452,13 +452,13 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
             if (fieldReadings.every(Boolean)) verdict = verifyReadings(check,{readings:fieldReadings},task,policy.rule.rule_text);
           }
         }
-        if (executorVersion >= 14 && check.kind === 'batch_date' && policy.models.ocrTask === 'advanced_recognition') {
+        if (executorVersion >= 14 && check.kind === 'batch_date' && modelCfg.model.ocrTask === 'advanced_recognition') {
           const candidates = literalFieldValues(await readPages(packageIndexes.length ? packageIndexes : undefined), '批次号', /^[0-9][A-Za-z0-9_-]{3,31}$/);
           if (candidates.length && new Set(candidates.map(item => item.value)).size === 1) {
             const {line,value} = candidates[0];
             verdict = verifyReadings(check,{readings:[{...line, field:'batch_code', state:'readable', value}]},task,policy.rule.rule_text);
           }
-        } else if (modern && check.kind === 'batch_date' && imageCount === 1 && policy.models.ocrTask === 'advanced_recognition') {
+        } else if (modern && check.kind === 'batch_date' && imageCount === 1 && modelCfg.model.ocrTask === 'advanced_recognition') {
           const recognized = await preReadOcr(0);
           const hits = textLines(await getImage(0), recognized.content).flatMap((line) => {
             const value = /^批次号\s*[:：]\s*(\S+)\s*$/.exec(line.text)?.[1];
@@ -499,7 +499,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
         }
         if (verdict) verification = check.kind;
       }
-      if (!verdict && executorVersion >= 16 && policy.models.ocrTask==='advanced_recognition') {
+      if (!verdict && executorVersion >= 16 && modelCfg.model.ocrTask==='advanced_recognition') {
         if (policy.verification?.kind==='exact' && policy.verification.program==='six_chars') {
           const title=policy.verification.parameters?.phrase ?? '仅供练习使用';
           for (const index of packageIndexes) {
@@ -560,7 +560,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       if (!verdict && current && plan?.observation && imageCount) {
         verdict=await readPageObservations({task,plan:plan.observation,image:getImage,
           inspect:async(index,question)=>inspect(question,[await getImage(index)]),
-          ocr:index=>policy.models.ocrTask==='advanced_recognition'?readPages([index]):Promise.resolve([])});
+          ocr:index=>modelCfg.model.ocrTask==='advanced_recognition'?readPages([index]):Promise.resolve([])});
       }
       if (!verdict && plan?.observation && imageCount) {
         const priority = new Set(plan.clarifications.flatMap(item=>item.action==='extract'?item.fields:[]));
@@ -662,7 +662,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       }
       if (executorVersion >= 15 && verdict.evidence?.length) {
         const evidence = verdict.evidence;
-        const transcribedPages = executorVersion >= 16 && policy.models.ocrTask==='advanced_recognition'
+        const transcribedPages = executorVersion >= 16 && modelCfg.model.ocrTask==='advanced_recognition'
           ? task.materials.map(material=>evidence.filter(item=>
             item.material_id===material.material_id && item.page_index===material.page_index &&
             /(?:主型号|覆盖型号|型号|材料编号|签发日|有效起始日|有效截止日)\s*[:：]/u.test(item.fact))) : [];

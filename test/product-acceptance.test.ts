@@ -115,7 +115,7 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
     }
     throw new Error('timed out polling product state');
   }
-  const boot = () => startWorkbench(cfg, { input, artifacts, port: 0, captchaCode: testCaptcha });
+  const boot = () => startWorkbench(cfg, { input, artifacts, port: 0, captchaCode: testCaptcha, settingsFile:join(root,'workbench.env') });
   async function stop() { if (app) { app.close(); await app.closed; app = undefined; } }
   const infer = (id = unit.audit_unit_id) => get('/api/runs', { audit_unit_id: id, run_id: randomUUID() });
   const versions = () => get('/api/releases');
@@ -359,10 +359,12 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       await get('/api/releases/active',{ id:staged.id },'PATCH');
       assert.equal((await get('/api/memory/history?rule=R060'))[0].release,staged.id);
       const unchangedRule = (await get('/api/memory?q=R001@3.0'))[0].artifact_version;
-      const previousVision = cfg.model.vision;
-      cfg.model.vision = 'distinct-build-fixture';
+      const { revision, suppliers } = await get('/api/settings');
+      const changed = structuredClone(suppliers);
+      changed.profiles.find((profile: {id:string}) => profile.id === changed.active).vision = 'distinct-build-fixture';
+      const updated = await get('/api/settings', { revision, values:{}, suppliers:changed }, 'PATCH');
       try { assert.equal((await get('/api/workflow/build',{rule_id:'R001'},'POST',202)).queued,1); }
-      finally { cfg.model.vision = previousVision; }
+      finally { await get('/api/settings', { revision:updated.revision, values:{}, suppliers }, 'PATCH'); }
       const builds = await wait(rows,list => list.some(row=>row.rule_id==='R001' && row.id!==firstId && row.state==='built'));
       const built = builds.find(row=>row.rule_id==='R001')!;
       const fromBuild = await get('/api/releases/build-candidate',{id:built.id},'POST',201);

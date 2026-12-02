@@ -11,7 +11,8 @@ import { auditInputs } from './operations.ts';
 import { auditUnit, readImage } from './audit.ts';
 import { analyze } from './sessions.ts';
 import { mapPage, paginate, readPage } from './pagination.ts';
-import { modelUrl } from './models.ts';
+import { fetchModelList, ModelHttpError, probeChat } from './models.ts';
+import type { ModelConnection } from './config.ts';
 import { databaseStatus, PgRuns, type ManualReviewDecision, type ReceiptReview, type SavedAuditTask, type RuleDraft } from './store.ts';
 import { Telemetry } from './telemetry.ts';
 import type { RunEvent } from './runtime.ts';
@@ -65,6 +66,20 @@ function productIdentity(task?: Pick<Task, 'metadata'>) {
   };
 }
 
+function catalogRows(rows: unknown) {
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) throw new AuditError('bad_request','每次导入 1 至 500 件商品。');
+  const products = new Map<string,{id:string;key:string;source:Record<string,string>}>();
+  const fields = ['audit_unit_id','sku','product_name','rule_id'];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || fields.some(field => typeof row[field] !== 'string' || row[field].length > 240) ||
+        !(row.audit_unit_id.trim() || row.sku.trim())) throw new AuditError('bad_request','请检查商品编号和 SKU。');
+    const source = Object.fromEntries(fields.map(field=>[field,row[field].trim()]));
+    const key = JSON.stringify([(source.audit_unit_id || source.sku).toLowerCase(),source.rule_id.toLowerCase()]);
+    products.set(key,{id:randomUUID(),key,source});
+  }
+  return [...products.values()];
+}
+
 function draftInput(payload: Record<string, unknown>): RuleDraft {
   const title = typeof payload.title === 'string' ? payload.title.trim() : '';
   const ruleCode = typeof payload.rule_code === 'string' ? payload.rule_code.trim().toUpperCase() : '';
@@ -83,8 +98,62 @@ function revision(value: unknown) {
   return value;
 }
 
+function authDocument(html:string, path:string, mail:boolean) {
+  const admin = path === '/admin' || path.startsWith('/admin/');
+  const prefix = admin ? '/admin' : '';
+  const register = path.endsWith('/register');
+  const recovery = path.endsWith('/forgot-password');
+  const role = admin ? '管理员' : '员工';
+  const form = register ? 'register-form' : recovery ? mail ? 'reset-request' : '' : 'login-form';
+  const title = recovery ? '找回密码' : role + (register ? '注册' : '登录');
+  const switchLabel = register || recovery ? '返回登录' : admin ? '邀请码注册' : '注册账号';
+  return html
+    .replace('<html lang="zh-CN">','<html lang="zh-CN"'+(admin ? ' data-admin-portal' : '')+'>')
+    .replaceAll('O2 审核 Agent', admin ? 'O2 Agent 管理' : 'O2 审核 Agent')
+    .replace(/(<section class="auth-screen" id="auth-screen")/, '$1 data-recovery="'+mail+'"')
+    .replace(/(<h1 id="auth-title">)[^<]*/, '$1'+title)
+    .replace(/(<form id="(login-form|register-form|reset-request)"[^>]*?)(?: hidden)?>/g, (_,tag,id)=>tag+(id===form ? '' : ' hidden')+'>')
+    .replace('<p class="auth-intro" id="auth-intro" hidden></p>', recovery && !mail
+      ? '<p class="auth-intro" id="auth-intro">请联系维护人员协助重置密码。</p>'
+      : '<p class="auth-intro" id="auth-intro" hidden></p>')
+    .replace(/(<p class="auth-switch" id="auth-switch"><span>)[^<]*(<\/span> <a href=")[^"]*(">)[^<]*/,
+      (_,a,b,c)=>a+(recovery?'':register?'已有账号？':'没有账号？')+b+prefix+(register || recovery ? '/login' : '/register')+c+switchLabel)
+    .replace('href="/admin/login">管理员登录',admin ? 'href="/login">员工登录' : 'href="/admin/login">管理员登录')
+    .replace('href="/forgot-password">忘记密码', 'href="'+prefix+'/forgot-password">忘记密码')
+    .replaceAll('action="/api/auth/', 'action="'+(admin ? '/api/admin/auth/' : '/api/auth/'))
+    .replace('<div class="auth-field" hidden>\n            <label for="admin-invite">','<div class="auth-field"'+(admin ? '' : ' hidden')+'>\n            <label for="admin-invite">');
+}
+
 export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
-  let liveConfig = cfg;
+  const settings = new WorkbenchSettings(options.settingsFile ?? join(projectDir, '.env'));
+  const modelChecks = new Map<string, {state:'ready'|'failed'; code?:string; message?:string; at:string}>();
+  const modelCheckKey = (model: ModelConnection, id: string) =>
+    sha256(JSON.stringify([model.providerId,model.compatibleUrl,model.key,model.protocol ?? 'openai_chat',model.authHeader ?? 'bearer',
+      Boolean(model.fullUrl),model.headers,model.extraBody,id]));
+  const recordModelCheck: NonNullable<ModelConnection['onHealth']> = (model, id, code, message) => {
+    const key = modelCheckKey(model, id);
+    modelChecks.delete(key);
+    modelChecks.set(key,{state:code ? 'failed' : 'ready', code, message, at:new Date().toISOString()});
+    if (modelChecks.size > 1024) modelChecks.delete(modelChecks.keys().next().value!);
+  };
+  function modelHealth(model: ModelConnection) {
+    if (!model.key) return {state:'unconfigured',message:'未配置当前供应商的 API Key。'};
+    const ids = [...new Set([model.vision,model.rule].filter(Boolean))];
+    const checks = ids.map(id=>modelChecks.get(modelCheckKey(model,id)));
+    if (model.fixed) {
+      for (const id of new Set([model.vision, ...snapshotVisionIds])) {
+        if (ids.includes(id)) continue;
+        const checked = modelChecks.get(modelCheckKey(model,id));
+        if (checked?.state==='failed') checks.push(checked);
+      }
+    }
+    return checks.find(check=>check?.state==='failed') ??
+      (!model.vision ? {state:'unverified',message:'当前供应商只配置了文本模型。'} :
+        ids.length && checks.length && checks.every(Boolean) ? checks.at(-1)! :
+          {state:'unverified',message:'已配置，等待测试连接或实际调用。'});
+  }
+  const snapshotVisionIds = new Set<string>();
+  let liveConfig = settings.loadModels({...cfg,model:{...cfg.model,onHealth:recordModelCheck}});
   if (Boolean(options.input) !== Boolean(options.artifacts)) throw new AuditError('input_not_configured', '请同时传入 --input 和 --artifacts');
   const inputRoot = options.input ? dirname(options.input) : undefined;
   const tasks = new Map(options.input ? auditInputs(cfg, options.input).map((row) => [row[0].audit_unit_id, row]) : []);
@@ -167,6 +236,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     const trace = { trace_id: id, unit_id: task.audit_unit_id, entrypoint };
     telemetry.record({ level: 'info', action: 'audit.start', message: '商品审单开始', ...trace });
     try {
+      if (runtime.model.fixed) snapshotVisionIds.add(snapshot.resolve(task.rule_id,task.rule_version).policy.models.vision);
       const result = await auditUnit(runtime, task, visual, inputRoot ?? '', snapshot, stop, {
         traceId: id, ...(artifact && { image: (material: Material) => sourceImage(actor, material) }),
         onEvent: event=>telemetry.runtime('audit.agent',event,id,task.audit_unit_id),
@@ -308,7 +378,88 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     return {audit_unit_id:'product-'+id,sample_id:sampleId ?? randomUUID(),rule_id:rule,rule_version:version,review_date:date,
       materials,metadata:{...details,sku:source.sku,product_name:source.product_name}};
   }
+  async function retrySource(owner:string, id:string) {
+    const previous = await store.get(id,owner);
+    if (!previous?.chat_task || previous.state!=='error' || previous.chat_task.receipt)
+      throw new AuditError('revision_conflict','只能继续本人的中断审单。');
+    return {previous,saved:previous.chat_task};
+  }
+
+  async function retryEmployeeAudit(runtime:Config, owner:string, id:string, signal?:AbortSignal) {
+    const {previous,saved} = await retrySource(owner,id);
+    const snapshot = await activeArtifacts(saved.artifact);
+    if (!snapshot || snapshot.resolve(saved.task.rule_id,saved.task.rule_version).entry.artifact_version!==saved.artifact)
+      throw new AuditError('revision_conflict','未找到这次审单使用的规则版本。');
+    if (active>=runtime.modelConcurrency) throw new AuditError('busy','当前正在处理其他审核，请稍后再试。');
+    active += 1;
+    try {
+      const row=await submitAudit(runtime,owner,actionId('audit retry',owner,previous.run_id),saved.task,saved.visual ?? true,snapshot,signal,
+        {product:saved.product,materialRevision:saved.material_revision,retryOf:previous.run_id});
+      return { row,task:saved.task };
+    } finally {active -= 1;}
+  }
+
+  async function feedbackRule(rule:string, version:string) {
+    if (!ruleIdentifier.test(rule) || !/^\d+(\.\d+)*$/.test(version)) throw new AuditError('bad_request','请填写有效的规则编号和版本。');
+    const snapshot = await activeArtifacts();
+    if (!snapshot?.entries.some(entry=>entry.rule_id===rule && entry.rule_version===version))
+      throw new AuditError('task_missing','找不到当前生效的这版规则。');
+    const {entry,policy}=snapshot.resolve(rule,version);
+    return {rule_id:entry.rule_id,rule_version:entry.rule_version,artifact_version:entry.artifact_version,title:policy.rule.title};
+  }
+
   const chatTools = {
+    feedbackRule,
+    async submitFeedback(owner:string, author:string, id:string, target:Awaited<ReturnType<typeof feedbackRule>>, note:string) {
+      const current=await feedbackRule(target.rule_id,target.rule_version);
+      if (current.artifact_version!==target.artifact_version) throw new AuditError('revision_conflict','规则已更新，请重新核对后提交。');
+      const saved=await store.recordRuleFeedback(id,owner,author,current,note);
+      if (!saved) throw new AuditError('revision_conflict','请重新确认反馈内容。');
+      return {entries:[await store.feedbackById(id,owner)]};
+    },
+    async employeeFeedback(owner:string, status?:string) {
+      const page=await store.ruleFeedback(status,owner,'',{page:1,pageSize:20});
+      return {entries:page.items,total:page.total,status};
+    },
+    async summary(owner:string) {
+      const [todos,reviews,today,failed,workspace]=await Promise.all([
+        chat.supplierTodos(owner),store.recentReviewsForActor(owner),store.auditSummary(owner,true),
+        store.recentRetryableRuns(owner),store.workspace(owner),
+      ]);
+      const counts={to_send:0,waiting:0,review:0};
+      const supplier=todos.map(({total,...row})=>{ counts[row.state]=total; return row; });
+      return {counts,today,supplier,failed,reviews:reviews.filter(review=>!(workspace.inbox ?? []).includes('review:'+review.id)).slice(0,5)
+        .map(({run_id,decision,rule_id,rule_version,note,supplier_case_id})=>({run_id,decision,rule_id,rule_version,note,supplier_case_id}))};
+    },
+    async planCatalogImport(owner:string, input:Record<string,string>[]) {
+      const rows=catalogRows(input);
+      const existing=await store.catalogImportCount(owner,rows.map(row=>row.key));
+      const first=rows[0].source;
+      return {rows,target:first.product_name || first.audit_unit_id || first.sku,
+        current_state:existing+' 件已有清单记录 · '+(rows.length-existing)+' 件待新增'};
+    },
+    async importCatalog(owner:string, plan:{rows:ReturnType<typeof catalogRows>}) {
+      const imported=await store.importProducts(owner,plan.rows);
+      const items=imported.map(row=>{
+        const {audit_unit_id,sku,rule_id}=row.source;
+        const exact=tasks.get(audit_unit_id)?.[0];
+        const matches=!audit_unit_id && sku ? chatUnits.filter(unit=>unit.sku?.toLowerCase()===sku.toLowerCase() &&
+          (!rule_id || unit.rule_id.toLowerCase()===rule_id.toLowerCase())) : [];
+        const unit=exact ?? (matches.length===1 ? tasks.get(matches[0].audit_unit_id)?.[0] : undefined);
+        const resolved=unit?.materials.length && (!rule_id || unit.rule_id.toLowerCase()===rule_id.toLowerCase()) ? unit.audit_unit_id : null;
+        return {id:row.id,...row.source,audit_ref:row.ready ? 'product-'+row.id : resolved};
+      });
+      return {total:items.length,items};
+    },
+    async retryTarget(owner:string, id:string) {
+      const {previous,saved}=await retrySource(owner,id);
+      const {product_name,sku}=productIdentity(saved.task);
+      return (product_name || sku || previous.audit_unit_id)+' · 审单 '+id;
+    },
+    async retryRun(runtime:Config, owner:string, id:string, signal?:AbortSignal) {
+      const {row,task}=await retryEmployeeAudit(runtime,owner,id,signal);
+      return chatAuditResult(row,owner,task);
+    },
     createBatch: enqueueBatch,
     readBatch: employeeBatch,
     manageBatch,
@@ -576,7 +727,6 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     });
   }
 
-  const settings = new WorkbenchSettings(options.settingsFile ?? join(projectDir, '.env'));
   const entry = ['index.html', 'text/html; charset=utf-8'];
   const files = new Map([
     ['/', entry],
@@ -598,9 +748,11 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/admin/login', entry],
     ['/admin/register', entry],
     ['/admin/forgot-password', entry],
+    ['/workbench-entry.js', ['workbench-entry.js', 'text/javascript; charset=utf-8']],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/pagination.js', ['pagination.js', 'text/javascript; charset=utf-8']],
     ['/audit-list.js', ['audit-list.js', 'text/javascript; charset=utf-8']],
+    ['/model-settings.js', ['model-settings.js', 'text/javascript; charset=utf-8']],
     ['/material-input.js', ['material-input.js', 'text/javascript; charset=utf-8']],
     ['/app.css', ['app.css', 'text/css; charset=utf-8']],
     ['/admin.css', ['admin.css', 'text/css; charset=utf-8']],
@@ -667,20 +819,28 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const listed = <T>(result: { items: T[] }) => page() ? result : result.items;
       operation = path.startsWith('/api/') ? path.split('/').slice(1, 3).join('.') : operation;
       if (request.method === 'GET' || request.method === 'HEAD') {
+        if (address.pathname === '/admin/') {
+          response.writeHead(302, { location: '/admin' + address.search });
+          return response.end();
+        }
         const asset = files.get(address.pathname);
         if (asset) {
           const file = await open(join(projectDir, 'web', asset[0]), 'r');
           try {
             const stat = await file.stat({ bigint: true });
-            const etag = '"' + stat.mtimeNs + '-' + stat.size + '"';
+            const authEntry = asset === entry;
+            const authVariant = authEntry ? address.pathname + (auth.mailConfigured ? '-mail' : '') : '';
+            const etag = '"' + stat.mtimeNs + '-' + stat.size + authVariant + '"';
             response.setHeader('etag', etag);
             if (request.headers['if-none-match'] === etag) {
               response.writeHead(304);
               return response.end();
             }
-            const body = request.method === 'HEAD' ? undefined : await file.readFile();
+            const body = authEntry
+              ? Buffer.from(authDocument(await file.readFile('utf8'), address.pathname, auth.mailConfigured))
+              : request.method === 'HEAD' ? undefined : await file.readFile();
             response.writeHead(200, { 'content-type': asset[1], 'content-length': body?.length ?? Number(stat.size) });
-            return response.end(body);
+            return response.end(request.method === 'HEAD' ? undefined : body);
           } finally {
             await file.close();
           }
@@ -749,7 +909,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       const catalogRoute = /^\/api\/catalog\/([a-f0-9-]+)(\/upload)?$/.exec(path);
       if (path === '/api/catalog' || catalogRoute) {
-        if (operator) return json(response,403,{code:'employee_required',message:'请从员工工作台管理商品清单。'});
+        if (operator) return json(response,403,{code:'employee_required',message:'请从员工端管理商品清单。'});
         const catalogView = async () => {
           const products = await store.products(dataKey);
           const states = await productProgress(dataKey,products.flatMap(row=>row.task ? [row.task.audit_unit_id] : []));
@@ -761,16 +921,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         if (path === '/api/catalog' && request.method === 'GET') return json(response,200,await catalogView());
         if (path === '/api/catalog' && request.method === 'POST') {
           const {rows} = await requestBody(request,2*1024*1024);
-          if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) throw new AuditError('bad_request','每次导入 1 至 500 件商品。');
-          const products = new Map<string,{id:string;key:string;source:Record<string,string>}>();
-          for (const row of rows) {
-            const fields = ['audit_unit_id','sku','product_name','rule_id'];
-            if (!row || typeof row !== 'object' || fields.some(field => typeof row[field] !== 'string' || row[field].length > 240) ||
-                !(row.audit_unit_id.trim() || row.sku.trim())) throw new AuditError('bad_request','请检查商品编号和 SKU。');
-            const key = JSON.stringify([(row.audit_unit_id.trim() || row.sku.trim()).toLowerCase(),row.rule_id.toLowerCase()]);
-            products.set(key,{id:randomUUID(),key,source:Object.fromEntries(fields.map(field=>[field,row[field].trim()]))});
-          }
-          await store.importProducts(dataKey,[...products.values()]);
+          await store.importProducts(dataKey,catalogRows(rows));
           return json(response,201, await catalogView());
         }
         if (catalogRoute && uuid.test(catalogRoute[1])) {
@@ -802,7 +953,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const batchRoute = /^\/api\/audit-batches\/([a-f0-9-]+)(?:\/(cancel|retry|export))?$/.exec(path);
       const batchId = batchRoute?.[1];
       if (path === '/api/audit-batches' || batchRoute) {
-        if (operator) return json(response,403,{code:'employee_required',message:'批量审核在员工工作台运行。'});
+        if (operator) return json(response,403,{code:'employee_required',message:'批量审核在员工端运行。'});
         if (batchId && !uuid.test(batchId)) throw new AuditError('bad_request','批次编号无效。');
         if (request.method === 'GET' && batchId && batchRoute?.[2] === 'export') return await exportBatch(response,batchId,dataKey);
         if (request.method === 'POST' && batchId && (batchRoute?.[2] === 'cancel' || batchRoute?.[2] === 'retry')) {
@@ -824,7 +975,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return json(response,405,{code:'method_not_allowed',message:'无法执行这个批次操作。'});
       }
       if (path === '/api/preferences' || path === '/api/inbox/read') {
-        if (operator) return json(response, 403, { code: 'employee_required', message: '请从员工工作台操作。' });
+        if (operator) return json(response, 403, { code: 'employee_required', message: '请从员工端操作。' });
         if (path === '/api/preferences' && request.method === 'GET') return json(response, 200, await store.workspace(dataKey));
         if (path === '/api/preferences' && request.method === 'PATCH') {
           const { migrate, ...input } = await requestBody(request);
@@ -834,7 +985,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             if (!value || !['vision','rule'].includes(String(value.model)) ||
                 !['full','llm','manual','dialogue'].includes(String(value.mode)) ||
                 typeof value.dot !== 'boolean' || typeof value.sound !== 'boolean')
-              throw new AuditError('bad_request', '请选择有效的工作台偏好。');
+              throw new AuditError('bad_request', '请选择有效的偏好设置。');
             changes.preferences = { model:value.model, mode:value.mode, dot:value.dot, sound:value.sound };
           }
           if (Object.hasOwn(input, 'favorite-rules')) {
@@ -869,6 +1020,11 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (operator) {
             if (address.searchParams.has('summary')) return json(response, 200, { pending: await store.pendingFeedbackCount() });
             return json(response, 200, listed(await store.ruleFeedback(status, undefined, query, page())));
+          }
+          if (address.searchParams.has('ids')) {
+            const ids = address.searchParams.getAll('ids');
+            if (ids.length>20 || ids.some(id=>!uuid.test(id))) throw new AuditError('bad_request','请选择有效的规则反馈。');
+            return json(response,200,await store.feedbackForEmployee(dataKey,ids));
           }
           return json(response, 200, listed(await store.ruleFeedback(status, dataKey, query, page())));
         }
@@ -1085,7 +1241,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           },
         } : undefined;
         return await chat.request(request, response, address, runtime, dataKey, chatTools,
-          () => requestBody(request), (status, value) => json(response, status, value), operatorChatTools);
+          () => requestBody(request), (status, value) => json(response, status, value), operatorChatTools, user.display_name);
       }
       if (path === '/api/employees') {
         if (request.method === 'GET') {
@@ -1269,7 +1425,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return json(response, 404, { code: 'not_found', message: '找不到该入口' });
       }
       if (request.method === 'GET' || (request.method === 'HEAD' && path === '/api/material')) {
-        if (path === '/api/status') return json(response, 200, { postgres: await store.status(), modelReady: Boolean(runtime.model.key), taskCount: tasks.size,
+        if (path === '/api/status') return json(response, 200, { postgres: await store.status(), modelReady: Boolean(runtime.model.key) && modelHealth(runtime.model).state !== 'failed', modelHealth:modelHealth(runtime.model), taskCount: tasks.size,
           ruleCount: artifacts?.entries.length ?? 0, active, concurrency: runtime.modelConcurrency });
         if (path === '/api/settings') return json(response, 200, settings.read(runtime));
         if (path === '/api/workflow') {
@@ -1501,7 +1657,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
       }
       if (request.method === 'POST' && path === '/api/settings/test') {
-        const { service, values, recipient } = await requestBody(request);
+        const { service, values, recipient, suppliers, profile, action } = await requestBody(request,512 * 1024);
         if (service==='mail') {
           const to=emailAddress(recipient);
           const mail=options.authMailer ?? smtpMailer(settings.mailEnvironment(values));
@@ -1516,17 +1672,38 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             message: !ok ? '无法连接数据库，请检查地址和密码。' : pending ? '新连接可用。保存后将切换数据库。' : '数据库连接成功。' });
         }
         if (service !== 'model') throw new AuditError('bad_request', '请选择要测试的服务。');
-        if (!runtime.model.key) return json(response, 200, { ok: false, message: '请先保存模型密钥。' });
+        const started=performance.now();
+        const latency=()=>Math.round(performance.now()-started);
+        const diagnostic=(error:AuditError)=>({ok:false as const,status:error instanceof ModelHttpError ? error.status : null,
+          code:error.code,message:error.message});
         try {
-          const probe = await fetch(modelUrl(runtime.model.compatibleUrl) + '/models', {
-            headers: { Authorization: `Bearer ${runtime.model.key}` }, redirect: 'error', signal: AbortSignal.timeout(4500),
-          });
-          await probe.body?.cancel();
-          const message = probe.ok ? '模型服务连接成功。' : [401, 403].includes(probe.status)
-            ? '模型服务拒绝了访问，请检查密钥和权限。' : '模型服务未返回可用的模型列表，请检查接入地址。';
-          return json(response, 200, { ok: probe.ok, message });
-        } catch {
-          return json(response, 200, { ok: false, message: '无法连接模型服务，请检查接入地址和网络。' });
+          const target=settings.modelCandidate(runtime,suppliers,profile);
+          if (action==='list') {
+            const {models,status}=await fetchModelList(target,AbortSignal.timeout(8000));
+            return json(response,200,{ok:true,models,status,latency_ms:latency(),message:'已获取模型列表。'});
+          }
+          const ids=[...new Set([target.vision,target.rule].filter(Boolean))];
+          if (!ids.length) throw new AuditError('model_not_configured','请至少填写一个要测试的模型 ID。');
+          const results=await Promise.all(ids.map(async id=>{
+            const began=performance.now();
+            try {
+              const status=await probeChat(target,id,AbortSignal.timeout(12000));
+              recordModelCheck(target,id);
+              return {id,ok:true as const,status,latency_ms:Math.round(performance.now()-began)};
+            } catch (error) {
+              if (!(error instanceof AuditError)) throw error;
+              recordModelCheck(target,id,error.code,error.message);
+              return {id,...diagnostic(error),latency_ms:Math.round(performance.now()-began)};
+            }
+          }));
+          const failed=results.find(result=>!result.ok);
+          const duration=latency();
+          return json(response,200,{ok:!failed,results,status:failed ? failed.status : results[0].status,
+            latency_ms:duration,...(failed?.code && {code:failed.code}),
+            message:failed ? failed.id+' · '+failed.message : '连接成功 · '+duration+' ms'});
+        } catch (error) {
+          if (!(error instanceof AuditError)) throw error;
+          return json(response,200,{...diagnostic(error),latency_ms:latency()});
         }
       }
       if (request.method === 'PATCH' && path === '/api/settings') {
@@ -1535,7 +1712,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         let nextRuns:Awaited<ReturnType<PgRuns['prepareDatabase']>>|undefined;
         let nextChat:Awaited<ReturnType<EmployeeChat['prepareDatabase']>>|undefined;
         try {
-          const payload=await requestBody(request);
+          const payload=await requestBody(request,512 * 1024);
           const database=settings.databaseCandidate(payload.values);
           if (database) {
             if (payload.revision!==settings.read(liveConfig).revision) throw new AuditError('settings_conflict','配置已更新，请刷新。');
@@ -1668,29 +1845,18 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         for (const material of unit[0].materials) await readImage(inputRoot, material);
         telemetry.record({ level: 'info', action: 'material.verify', message: `已读取 ${unit[0].materials.length} 份源材料`, trace_id: traceId, unit_id: unitId });
         const postgres = await store.status();
-        const ready = postgres.reachable && Boolean(runtime.model.key);
+        const health = modelHealth(runtime.model);
+        const ready = postgres.reachable && health.state==='ready';
         telemetry.record({ level: ready ? 'info' : 'warn', action: 'preflight.finish', message: ready ? '审核依赖已就绪' : '请检查数据库和模型服务',
           trace_id: traceId, unit_id: unitId, duration_ms: performance.now() - started, state: 'completed' });
         return json(response, 200, { trace_id: traceId, artifact_version: entry.artifact_version, materials: unit[0].materials.length,
-          postgres: postgres.reachable, modelConfigured: Boolean(runtime.model.key) });
+          postgres: postgres.reachable, modelConfigured: Boolean(runtime.model.key), modelHealth:health });
       }
       const retryAudit = /^\/api\/runs\/([a-f0-9-]+)\/retry$/.exec(path);
       if (request.method==='POST' && retryAudit && uuid.test(retryAudit[1])) {
-        const previous = await store.get(retryAudit[1],dataKey);
-        const saved: SavedAuditTask | undefined = previous?.chat_task;
-        if (!saved || previous.state!=='error' || saved.receipt || operator)
-          throw new AuditError('revision_conflict','只能继续本人的中断审单。');
-        const snapshot = await activeArtifacts(saved.artifact);
-        if (!snapshot || snapshot.resolve(saved.task.rule_id,saved.task.rule_version).entry.artifact_version!==saved.artifact)
-          throw new AuditError('revision_conflict','未找到这次审单使用的规则版本。');
-        if (active>=runtime.modelConcurrency) throw new AuditError('busy','当前正在处理其他审核，请稍后再试。');
-        active += 1;
-        try {
-          const id=actionId('audit retry',dataKey,previous.run_id);
-          const row=await submitAudit(runtime,dataKey,id,saved.task,saved.visual ?? true,snapshot,options.signal,
-            {product:saved.product,materialRevision:saved.material_revision,retryOf:previous.run_id});
-          return json(response,200,await auditResponse(row,dataKey,operator));
-        } finally {active -= 1;}
+        if (operator) throw new AuditError('revision_conflict','只能继续本人的中断审单。');
+        const {row}=await retryEmployeeAudit(runtime,dataKey,retryAudit[1],options.signal);
+        return json(response,200,await auditResponse(row,dataKey,operator));
       }
       if (request.method === 'POST' && ['/api/analyze', '/api/runs'].includes(path)) {
         let acquired = false;

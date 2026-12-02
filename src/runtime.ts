@@ -34,7 +34,7 @@ type RunOptions = {
 };
 
 function modelFailure(message: string) {
-  if (/model_not_found|model\s+(?:does not exist|not found)/i.test(message)) {
+  if (/^404\b|model_not_found|model\s+(?:does not exist|not found)/i.test(message)) {
     return new AuditError('model_not_found', '当前接入点无法调用该模型。请核对模型 ID、地域与权限。');
   }
   if (/^(?:401|403)\b|invalid_api_key|permission_denied/i.test(message)) {
@@ -113,6 +113,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     if (event.type === 'message_end' && event.message.role === 'assistant') {
       lastStop = event.message.stopReason;
       providerError = lastStop === 'error' ? modelFailure(event.message.errorMessage ?? '') : undefined;
+      if (lastStop !== 'aborted') cfg.model.onHealth?.(cfg.model, model.id, providerError?.code, providerError?.message);
       const usage = event.message.usage;
       const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',

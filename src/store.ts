@@ -338,6 +338,17 @@ export class PgRuns {
       [runId])).rows;
   }
 
+  async recentRetryableRuns(owner: string) {
+    await this.reconcileRuns();
+    return (await this.pool.query(`SELECT run_id,audit_unit_id,rule_id,rule_version,
+        chat_task#>>'{task,metadata,product_name}' AS product_name
+      FROM audit_runs WHERE actor=$1 AND state='error' AND archived_at IS NULL AND NOT test_run
+        AND chat_task->'task' IS NOT NULL AND chat_task->'receipt' IS NULL
+        AND NOT EXISTS (SELECT 1 FROM audit_runs newer WHERE newer.actor=$1 AND newer.chat_task->>'retry_of'=audit_runs.run_id::text
+          AND newer.state IN ('running','completed'))
+      ORDER BY created_at DESC,run_id LIMIT 5`,[owner])).rows;
+  }
+
   async recentReviewsForActor(actor: string) {
     await this.ensureTable();
     return (await this.pool.query<AuditRunReview & { rule_id: string; rule_version: string }>(
@@ -368,17 +379,18 @@ export class PgRuns {
     return new Map<string, { runs: number; last_run: string }>(rows.map(row => [row.actor, row]));
   }
 
-  async auditSummary(actor: string) {
+  async auditSummary(actor: string, today = false) {
     await this.ensureTable();
     const { rows } = await this.pool.query(`WITH latest AS (
       SELECT DISTINCT ON (audit_unit_id) prediction FROM audit_runs WHERE actor=$1 AND state='completed' AND archived_at IS NULL AND NOT test_run
+      AND (NOT $2::boolean OR finished_at >= date_trunc('day',now(),'Asia/Shanghai'))
       ORDER BY audit_unit_id, finished_at DESC NULLS LAST, created_at DESC, run_id DESC
     )
     SELECT count(*)::int AS products,
       count(*) FILTER (WHERE prediction->>'label'='pass')::int AS pass,
       count(*) FILTER (WHERE prediction->>'label'='reject')::int AS reject,
       count(*) FILTER (WHERE prediction->>'label'='ambiguous')::int AS ambiguous
-      FROM latest`, [actor]);
+      FROM latest`, [actor,today]);
     return rows[0];
   }
 
@@ -580,12 +592,25 @@ export class PgRuns {
       WHERE id=$1 AND state='running'`, [id, failure ? 'error' : 'built', JSON.stringify(result), failure?.code, failure?.message]);
   }
 
+  async catalogImportCount(actor: string, keys: string[]) {
+    await this.ensureTable();
+    return (await this.pool.query<{count:number}>(
+      'SELECT count(*)::int AS count FROM employee_audit_products WHERE actor=$1 AND import_key=ANY($2::text[])',[actor,keys])).rows[0].count;
+  }
+
   async importProducts(actor: string, rows: {id:string; key:string; source:Record<string,string>}[]) {
     await this.ensureTable();
-    await this.pool.query(`INSERT INTO employee_audit_products(id,actor,import_key,source)
-      SELECT id,$1,key,source FROM jsonb_to_recordset($2::jsonb) AS product(id uuid,key text,source jsonb)
-      ON CONFLICT(actor,import_key) DO UPDATE SET source=excluded.source`,[actor,JSON.stringify(rows)]);
-    return this.products(actor);
+    const result = await this.pool.query<{id:string;import_key:string;source:Record<string,string>;ready:boolean}>(`
+      WITH changed AS (
+        INSERT INTO employee_audit_products(id,actor,import_key,source)
+        SELECT id,$1,key,source FROM jsonb_to_recordset($2::jsonb) AS product(id uuid,key text,source jsonb)
+        ON CONFLICT(actor,import_key) DO UPDATE SET source=excluded.source RETURNING id,actor,import_key,source,task
+      )
+      SELECT c.id,c.import_key,c.source,coalesce(jsonb_array_length(coalesce(h.task,r.chat_task->'task',c.task)->'materials'),0)>0 AS ready
+      FROM changed c LEFT JOIN o2_product_material_heads h ON h.owner=c.actor AND h.product_unit='product-'||c.id
+      LEFT JOIN audit_runs r ON r.run_id=h.run_id`,[actor,JSON.stringify(rows)]);
+    const byKey = new Map(result.rows.map(row=>[row.import_key,row]));
+    return rows.map(row=>byKey.get(row.key)!);
   }
 
   async products(actor: string) {
@@ -810,9 +835,16 @@ export class PgRuns {
     return (await this.pool.query(`SELECT count(*)::int AS count FROM rule_feedback WHERE status='pending'`)).rows[0].count;
   }
 
-  async feedbackById(id: string) {
+  async feedbackById(id: string, actor?: string) {
     await this.ensureTable();
-    return (await this.pool.query('SELECT * FROM rule_feedback WHERE id=$1', [id])).rows[0];
+    return (await this.pool.query(`SELECT id,author,rule_id,rule_version,artifact_version,title,note,created_at,status,draft_id,resolution,handled_at
+      FROM rule_feedback WHERE id=$1 AND ($2::text IS NULL OR actor=$2)`, [id, actor ?? null])).rows[0];
+  }
+
+  async feedbackForEmployee(actor:string, ids:string[]) {
+    await this.ensureTable();
+    return (await this.pool.query(`SELECT id,status,resolution,handled_at FROM rule_feedback
+      WHERE actor=$1 AND id=ANY($2::uuid[])`,[actor,ids])).rows;
   }
 
   async resolveFeedback(id: string, status: 'resolved' | 'ignored', note: string) {

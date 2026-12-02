@@ -33,7 +33,7 @@
 .product-header {
   position: sticky; top: 8px; z-index: 10; display: flex; align-items: center; justify-content: space-between;
   width: min(1380px, calc(100% - 28px)); min-height: 56px; margin: 8px auto 0; padding: 5px clamp(10px, 2.3vw, 34px); gap: 10px;
-  background: #13141ddc; backdrop-filter: blur(10px); border: 1px solid var(--hairline); border-radius: 999px;
+  background: #13141df5; border: 1px solid var(--hairline); border-radius: 999px;
 }
 .product-brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 650; white-space: nowrap; }
 .product-brand .brand-mark { background: #161722; border-color: #ffffff39; box-shadow: none; }
@@ -60,15 +60,7 @@
   color: var(--rim); text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px;
 }
 
-/* Opening with compact, composited pointer light */
-.product-atmosphere { position: fixed; z-index: -1; inset: 0; overflow: clip; pointer-events: none; }
-.product-pointer-core,.product-pointer-wake {
-  position: absolute; inset: 0 auto auto 0; opacity: 0; pointer-events: none;
-  transition: opacity 330ms var(--product-ease);
-}
-.product-pointer-core { width: 360px; aspect-ratio: 1; background: radial-gradient(circle, color-mix(in srgb,var(--rim) 29%,transparent), transparent 70%); }
-.product-pointer-wake { width: 440px; height: 340px; background: radial-gradient(ellipse, color-mix(in srgb,var(--palette-accent) 28%,transparent), transparent 71%); }
-.product-atmosphere[data-tracking] :is(.product-pointer-core,.product-pointer-wake) { opacity: 1; will-change: transform; transition-duration: 150ms; }
+/* Opening */
 .studio-opening {
   position: relative; display: grid; grid-template-columns: minmax(0,.94fr) minmax(0,1.06fr); gap: clamp(24px,4.2vw,64px);
   align-items: center; min-height: min(716px, calc(100svh - 93px)); width: min(1470px, calc(100% - 36px));
@@ -95,7 +87,7 @@
 .finding-status::before { content: ''; flex: 0 0 7px; height: 7px; border-radius: 50%; background: #ff828d; }
 .opening-finding strong em { color: #ffb5bc; font-style: normal; white-space: nowrap; }
 .opening-finding strong { font-size: clamp(13px,1.23vw,17px); font-variant-numeric: tabular-nums; font-weight: 630; }
-.emblem-space { position: absolute; z-index: 2; inset: 14px 14px auto auto; width: clamp(74px,9.6vw,123px); aspect-ratio: 1; filter: drop-shadow(0 7px 12px #10121e9e); }
+.emblem-space { position: absolute; z-index: 2; inset: 14px 14px auto auto; width: clamp(74px,9.6vw,123px); aspect-ratio: 1; }
 .emblem-object { position: relative; display: grid; place-items: center; width: 100%; height: 100%; padding: 0; border: 0; border-radius: 18px; background: transparent; cursor: grab; touch-action: pan-y; }
 .emblem-object:active { cursor: grabbing; }
 .emblem-object canvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
@@ -298,15 +290,10 @@ html:has(.case-view[open]) { overflow: hidden; }
 .product-footer nav { display: flex; gap: 15px; font-size: 13px; }
 .product-footer nav a { color: var(--soft); }
 
-/* Only the selected and visible surface gets an animated edge. */
-@property --product-orbit { syntax: '<angle>'; inherits: false; initial-value: 30deg; }
-:root[data-motion=full] [data-edge-active]::after {
-  content: ''; position: absolute; z-index: 1; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none;
-  mask: linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0); mask-composite: exclude;
-  background: conic-gradient(from var(--product-orbit),transparent 18%,#ffffff12 33%,var(--rim) 48%,#ffffff15 57%,transparent 69%);
-  animation: product-edge-orbit 4.8s linear infinite; opacity: .65;
+.studio-opening { box-shadow:inset 0 1px 0 #ffffff0e; }
+@media (hover:hover) {
+  .case-cover:hover { box-shadow:inset 0 0 0 1px #ffffff35; }
 }
-@keyframes product-edge-orbit { to { --product-orbit: 390deg; } }
 @keyframes case-detail-in { from { opacity: 0; translate: 0 5px; } }
 @keyframes product-reveal { from { opacity: 0; translate: 0 18px; } }
 @keyframes product-appear { from { opacity: .52; translate: 0 8px; } }
@@ -319,10 +306,6 @@ html:has(.case-view[open]) { overflow: hidden; }
   }
   :root[data-motion=full] .product-page [data-reveal].is-visible.reveal-quiet { animation: none; }
 }
-@media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
-  :root[data-motion=full] .opening-photo { transform: perspective(900px) rotateX(calc(var(--tilt-x,0deg)*2.5)) rotateY(calc(var(--tilt-y,0deg)*2.5)); transition: transform 300ms var(--product-ease); }
-  :root[data-motion=full] .opening-photo[data-pointer] { transition: none; }
-}
 @media (min-width:981px) {
   .demo-studio > .chapter { min-block-size: 500px; }
 }
@@ -333,7 +316,7 @@ html:has(.case-view[open]) { overflow: hidden; }
 }
 @media (min-width:981px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
   :root[data-motion=full] .case-list { display: flex; block-size: 420px; gap: 11px; }
-  :root[data-motion=full] .folio-row { flex: 1 1 0; transition: flex-grow 440ms var(--product-ease); }
+  :root[data-motion=full] .folio-row { flex: 1 1 0; }
   :root[data-motion=full] .folio-row[data-expanded] { flex-grow: 2.8; }
   :root[data-motion=full] .folio-row[data-expanded] .case-cover>img { transform: scale(1.035); }
   :root[data-motion=full] .folio-row:not([data-expanded]) .case-label { visibility: hidden; }
@@ -359,7 +342,7 @@ html:has(.case-view[open]) { overflow: hidden; }
 @media (max-width:740px) {
   .product-page { --story-width: calc(100% - 36px); }
   .chapter,.case-gallery,.demo-studio,.inspection { padding-block: 56px; }
-  .product-header { width: calc(100% - 14px); min-height: 50px; padding: 4px 7px; gap: 6px; backdrop-filter: none; background: #12131cee; }
+  .product-header { width: calc(100% - 14px); min-height: 50px; padding: 4px 7px; gap: 6px; background: #12131cee; }
   .product-header .product-brand { font-size: 12px; gap: 5px; }
   .product-header :is(.product-login,.chapter-toggle) { padding-inline: 8px; font-size: 12px; min-height: 38px; }
   .product-header .studio-theme { width: 34px; height: 34px; }

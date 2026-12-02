@@ -29,10 +29,14 @@ function imageSize(image: ImageContent) {
 
 export function textLines(image: ImageContent, ocr: unknown[]) {
   const dimensions = imageSize(image);
-  if (!dimensions?.[0] || !dimensions[1]) return [];
-  const [width, height] = dimensions;
+  const [width, height] = dimensions ?? [];
   const lines: { text: string; bbox: number[] }[] = [];
   for (const item of ocr) {
+    const normalized = (item as { lines?: unknown } | null)?.lines;
+    if (Array.isArray(normalized)) {
+      for (const row of normalized) if (typeof row?.text === 'string' && bboxOk(row.bbox)) lines.push(row);
+    }
+    if (!width || !height) continue;
     const words = (item as { ocr_result?: { words_info?: unknown } } | null)?.ocr_result?.words_info;
     if (!Array.isArray(words)) continue;
     for (const row of words) {

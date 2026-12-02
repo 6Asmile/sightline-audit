@@ -93,8 +93,10 @@ export async function runPlugin(cfg: Config, plugin: string, inputs: string, out
     const env: NodeJS.ProcessEnv = { PATH:process.env.PATH, LANG:process.env.LANG, AUDIT_PACKAGE_DIR:cfg.pack, AUDIT_PLUGIN_DIR:pluginRoot,
       AUDIT_DATA_DIR:work, AUDIT_MODEL_CONCURRENCY:String(cfg.modelConcurrency),
       AUDIT_PLUGIN_TIMEOUT_SECONDS:String(Math.ceil(cfg.pluginTimeout/1000)), AUDIT_MODEL_TIMEOUT_SECONDS:String(Math.ceil(cfg.modelTimeout/1000)) };
-    if (manifest.needs_model) Object.assign(env,{DASHSCOPE_API_KEY:cfg.model.key, OPENAI_BASE_URL:cfg.model.compatibleUrl,
-      DASHSCOPE_BASE_URL:cfg.model.nativeUrl,AUDIT_VISION_MODEL:cfg.model.vision,AUDIT_OCR_MODEL:cfg.model.ocr,AUDIT_OCR_TASK:cfg.model.ocrTask});
+    if (manifest.needs_model) {
+      const {onHealth: _observe, ...model} = cfg.model;
+      env.AUDIT_PLUGIN_MODEL_CONNECTION = JSON.stringify(model);
+    }
     const child = spawn(process.execPath,[join(projectDir,'src','plugin-worker.ts'),plugin,copies[0],copies[1],copies[2] ?? '',
       options.materialRoot ?? dirname(inputs),options.scoped ? 'scoped' : ''],{cwd:work,env,stdio:['ignore','pipe','ignore'],signal:stop});
     let stdout = '';

@@ -89,7 +89,7 @@ function paint(next) {
   $('theme-toggle').title = appearance;
   $('theme-toggle').setAttribute('aria-label',appearance);
   $('landing').hidden = Boolean(connected && !open);
-  $('landing-title').textContent = starting ? '正在连接工作台' : '连接审单工作台';
+  $('landing-title').textContent = starting ? '正在连接 Agent' : '连接审核 Agent';
   $('landing-message').textContent = connected?.url || message;
   $('landing-settings').hidden = Boolean(starting || connected);
   $('connection-message').textContent = connected ? '' : message;

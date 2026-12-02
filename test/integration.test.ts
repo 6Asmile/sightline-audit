@@ -349,7 +349,27 @@ test('local workbench serves status and denies a foreign Origin', async (t) => {
   const input = packagePath(cfg, '03_公开开发集', 'inputs', 'audit_inputs.jsonl');
   const app = await startWorkbench(cfg, { port: 0, artifacts, input, captchaCode: testCaptcha });
   t.after(async () => { app.close(); await app.closed; });
-  assert.match(await (await fetch(app.url)).text(), /<title>O2 审单工作台<\/title>/);
+  assert.match(await (await fetch(app.url)).text(), /<title>O2 审核 Agent<\/title>/);
+  for (const [path, title, form, switchPath] of [
+    ['/', '员工登录', 'login-form', '/register'],
+    ['/login', '员工登录', 'login-form', '/register'],
+    ['/register', '员工注册', 'register-form', '/login'],
+    ['/admin/login', '管理员登录', 'login-form', '/admin/register'],
+    ['/admin/register', '管理员注册', 'register-form', '/admin/login'],
+    ['/forgot-password', '找回密码', '', '/login'],
+  ]) {
+    const response = await fetch(app.url + path);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, new RegExp('id="auth-title">' + title + '<'));
+    assert.match(html, new RegExp('id="auth-switch"><span>[^<]*</span> <a href="' + switchPath + '"'));
+    assert.match(html, /<script src="\/workbench-entry\.js" type="module"><\/script>/);
+    const visible = [...html.matchAll(/<form id="(login-form|register-form|reset-request|reset-confirm)"[^>]*>/g)]
+      .filter(([tag]) => !tag.endsWith(' hidden>')).map(([, id]) => id);
+    assert.deepEqual(visible, form ? [form] : []);
+  }
+  const entry = await (await fetch(app.url + '/workbench-entry.js')).text();
+  assert.match(entry, /import\('\.\/app\.js'\)/);
   assert.equal((await fetch(app.url + '/api/settings')).status, 401);
   assert.equal((await fetch(app.url + '/api/drafts')).status, 401);
   const client = await workbenchClient(app.url, cfg.data);
@@ -615,4 +635,106 @@ test('employee login limits and session capacity do not affect the administrator
   for (let i = 0; i < 64; i++) access(employee);
   assert.equal(await sessions.user(oldestEmployeeAccess, 'employee', async (identity) => identity), undefined);
   assert.equal(await sessions.user(adminAccess, 'operator', async (identity) => identity.username), administrator.username);
+});
+
+test('supplier drafts probe chat, isolate saved keys and route OCR through the chosen compatible model', async (t) => {
+  const {cfg, root} = await workspace(t);
+  const calls: {path:string; key:string | undefined; payload?:Record<string, unknown>}[] = [];
+  const gateway = createServer(async (request,response) => {
+    const body: Buffer[] = [];
+    for await (const part of request) body.push(part);
+    const payload = body.length ? JSON.parse(Buffer.concat(body).toString()) : undefined;
+    calls.push({path:request.url ?? '',key:request.headers.authorization,payload});
+    if (!['Bearer relay-test-key','Bearer alternate-test-key'].includes(request.headers.authorization ?? '')) { response.writeHead(401).end(); return; }
+    if (request.url === '/v1/models') {
+      response.end(JSON.stringify({data:[{id:'relay-vision'},{id:'relay-text'}]}));
+    } else if (request.url === '/v1/chat/completions' && payload.stream && payload.model !== 'denied') {
+      assert.equal(payload.enable_thinking,undefined);
+      response.setHeader('content-type','text/event-stream');
+      const chunk = {id:'relay-stream',object:'chat.completion.chunk',created:1,model:payload.model,
+        choices:[{index:0,delta:{role:'assistant',content:'Alternate supplier response'},finish_reason:'stop'}]};
+      response.end('data: '+JSON.stringify(chunk)+'\n\ndata: [DONE]\n\n');
+    } else if (request.url === '/v1/chat/completions' && payload.model !== 'denied') {
+      const image = JSON.stringify(payload).includes('image_url');
+      response.end(JSON.stringify({choices:[{message:{content:image ? '{"lines":[{"text":"SKU 123","bbox_2d":[100,200,600,700]}]}' : 'OK'}}]}));
+    } else response.writeHead(404).end();
+  });
+  gateway.listen(0,'127.0.0.1');
+  await once(gateway,'listening');
+  t.after(() => gateway.close());
+  const address = gateway.address();
+  assert.ok(address && typeof address !== 'string');
+  const settingsFile = join(root,'settings.env');
+  const app = await startWorkbench(cfg,{port:0,settingsFile,captchaCode:testCaptcha});
+  t.after(async () => {app.close(); await app.closed;});
+  assert.equal((await fetch(app.url+'/admin/?from=test',{redirect:'manual'})).headers.get('location'),'/admin?from=test');
+  const client = await workbenchClient(app.url,cfg.data);
+  const initial = await (await client.fetch('/api/settings')).json();
+  assert.equal(initial.presets[0].id,'custom');
+  assert.ok(initial.presets.length>=22);
+  assert.equal(initial.suppliers.profiles.length,1);
+  const draft = structuredClone(initial.suppliers);
+  const relay = {id:'custom-test',kind:'compatible',name:'测试网关',url:'http://127.0.0.1:'+address.port+'/v1',
+    key:'relay-test-key',vision:'relay-vision',rule:'relay-text',ocr:'',models:[]};
+  const alternate = {...relay,id:'custom-alternate',name:'另一供应商',key:'alternate-test-key',rule:'alternate-text'};
+  draft.profiles.push(relay,alternate);
+  draft.active = draft.ocr = relay.id;
+  const send = (path:string,data:unknown,method='POST') => client.fetch(path,{method,headers:{'content-type':'application/json'},body:JSON.stringify(data)});
+  const probe = (action:string,suppliers = draft) => send('/api/settings/test',{service:'model',action,profile:relay.id,suppliers});
+  const tested = await (await probe('probe')).json();
+  assert.equal(tested.ok,true);
+  assert.equal(tested.status,200);
+  assert.ok(Number.isInteger(tested.latency_ms));
+  const guestAssets=await fetch(app.url+'/model-settings.js');
+  assert.match(guestAssets.headers.get('content-type') ?? '',/javascript/);
+  assert.deepEqual(calls.map(call=>[call.path,call.payload?.model]).sort(),[
+    ['/v1/chat/completions','relay-text'],['/v1/chat/completions','relay-vision'],
+  ]);
+  assert.equal((await (await client.fetch('/api/status')).json()).modelHealth.state,'unverified');
+  assert.deepEqual((await (await probe('list')).json()).models,['relay-vision','relay-text']);
+  const patch = await send('/api/settings',{revision:initial.revision,values:{},suppliers:draft},'PATCH');
+  assert.equal(patch.status,200);
+  const body = await patch.text();
+  assert.ok(!body.includes(relay.key) && !body.includes(alternate.key));
+  const saved = JSON.parse(body);
+  assert.equal(saved.suppliers.profiles.find((entry:{id:string})=>entry.id===relay.id).configured,true);
+  const health = async () => (await (await client.fetch('/api/status')).json()).modelHealth.state;
+  assert.equal(await health(),'ready');
+  const models = await (await client.fetch('/api/chat/models')).json();
+  assert.ok(models.models.some((entry:{id:string})=>entry.id==='custom-test:vision:relay-vision'));
+  const {WorkbenchSettings} = await import('../src/settings.ts');
+  const {auditModels,recognizeImage,modelUrl} = await import('../src/models.ts');
+  const {textLines} = await import('../src/annotation-box.ts');
+  const reloaded = new WorkbenchSettings(settingsFile).loadModels(cfg);
+  assert.equal(auditModels(reloaded,{vision:'old-frozen-id',ocr:'old-ocr',ocrTask:'old-task'}).model.vision,'relay-vision');
+  const image = {type:'image',mimeType:'image/png',data:'YQ=='} as const;
+  const recognized = await recognizeImage(reloaded,image);
+  assert.deepEqual(textLines(image,recognized.content),[{text:'SKU 123',bbox:[.1,.2,.6,.7]}]);
+  assert.equal(calls.at(-1)?.payload?.model,'relay-vision');
+  const {resolveChatModel} = await import('../src/model-profiles.ts');
+  const selected = resolveChatModel(reloaded, 'custom-alternate:rule:alternate-text');
+  const result = await runAgent(selected.cfg,{role:selected.role,modelId:selected.id,system:'Fixture',prompt:'Check configured provider.'});
+  assert.equal(result.text,'Alternate supplier response');
+  assert.equal(calls.at(-1)?.key,'Bearer alternate-test-key');
+  assert.equal(calls.at(-1)?.payload?.model,'alternate-text');
+  for (const host of ['localhost','192.168.1.2','172.31.0.2','10.1.0.2','host.docker.internal'])
+    assert.equal(modelUrl('http://'+host+'/v1'),'http://'+host+'/v1');
+  assert.throws(()=>modelUrl('http://example.com/v1'),{code:'invalid_model_url'});
+  const moved = structuredClone(saved.suppliers);
+  moved.profiles.find((entry:{id:string})=>entry.id===relay.id).url += '/other';
+  const movedProbe = await (await probe('probe',moved)).json();
+  assert.equal(movedProbe.code,'bad_request');
+  assert.notEqual(calls.at(-1)?.path,'/v1/other/chat/completions');
+  const deny = structuredClone(saved.suppliers);
+  deny.profiles.find((entry:{id:string})=>entry.id===relay.id).rule = 'denied';
+  const updated = await send('/api/settings',{revision:saved.revision,values:{},suppliers:deny},'PATCH');
+  assert.equal(updated.status,200);
+  const failed = await (await probe('probe',(await updated.json()).suppliers)).json();
+  assert.equal(failed.code,'model_not_found');
+  assert.equal(failed.status,404);
+  const draftProbe = await (await send('/api/settings/test',{service:'model',action:'probe',
+    profile:{...relay,id:'custom-unsaved',name:'Unsaved',fullUrl:true,url:relay.url+'/chat/completions'}})).json();
+  assert.equal(draftProbe.ok,true);
+  assert.equal((await (await client.fetch('/api/settings')).json()).suppliers.profiles.some((row:{id:string})=>row.id==='custom-unsaved'),false);
+  assert.equal(await health(),'failed');
 });

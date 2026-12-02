@@ -4,6 +4,11 @@ const operations: Record<string, RegExp> = {
   create_audit_batch: /批量|批次|一起审|集中审/,
   manage_audit_batch: /取消|停止|重试|再跑/,
   cancel_audit_run: /取消|停止|中止/,
+  mark_supplier_case_sent: /标记(?:为)?已发|已发给供应商|已发送|确认发出/,
+  cancel_supplier_case: /取消|撤销|终止/,
+  submit_rule_feedback: /反馈|提交规则问题/,
+  retry_audit_run: /重试|重新审|再跑|继续审单/,
+  import_catalog_products: /导入|批量入库/,
   save_catalog_product: /保存|入库|归档|加入|更新|录入/,
   open_supplier_case: /补拍|补证|补件|工单/,
   register_supplier_receipt: /登记|上传|录入|替换|回件/,
@@ -18,8 +23,8 @@ const operations: Record<string, RegExp> = {
 };
 
 const inquiry = /(?:只想|先)?(?:看看|查看|查询|了解|解释|说明|告诉我|给我看)|还缺|缺什么|需要(?:哪些|什么|补|注意|审核吗|结单吗)|有哪些|是什么|是什么时候|如何|怎么|能否|要不要|是否|为什么|第一步|咨询|只(?:问|想了解|查看)|仅(?:查询|查看|了解)/;
-const veto = /(?:不要|别|无需|不必|暂不|先不|禁止|不用)(?:先|再|继续|替我|直接|去|给我|把|执行)*/g;
-const imperative = /(?:^|[，,。；;]\s*)(?:请|帮我|直接|现在|开|开始|执行|继续|重新|用|对|把|登记|录入|接纳|结单|退回|创建|新建|建立|复核|审单|审核|核验|督办|催办|终审|采纳|忽略|纠偏|发起|触发|提交|改判)/;
+const veto = /(?:不要|别|无需|不必|暂不|暂缓|先不|禁止|不用)(?:先|再|继续|替我|直接|去|给我|把|执行)*/g;
+const imperative = /(?:^|[，,。；;]\s*)(?:请|帮我|直接|现在|开|开始|执行|继续|重新|用|对|把|登记|录入|接纳|结单|退回|创建|新建|建立|取消|撤销|重试|导入|标记|反馈|复核|审单|审核|核验|督办|催办|终审|采纳|忽略|纠偏|发起|触发|提交|改判)/;
 
 export function toolIntent(prompt: string, tool: string, accepts?: boolean): 'read' | 'denied' | 'requested' | 'confirm' {
   const match = (tool === 'review_supplier_receipt' || tool === 'operator_review_supplier_case') && accepts !== undefined
@@ -28,7 +33,9 @@ export function toolIntent(prompt: string, tool: string, accepts?: boolean): 're
       ? accepts ? /重试|再跑|重新审/ : /取消|停止|中止/
       : operations[tool];
   if (!match) return 'read';
-  const message = prompt.trim().normalize('NFKC');
+  const normalized = prompt.trim().normalize('NFKC');
+  // A question within the feedback body should not turn an explicit submit command into a lookup.
+  const message = tool==='submit_rule_feedback' ? normalized.split(':',1)[0] : normalized;
   if (/(?:不要|别|禁止)(?:替我|给我|执行)?(?:任何操作|任何变更|动任何东西)/.test(message)) return 'denied';
   const clauses = message.split(/[，,。；;！？!?\n]+/);
   for (const clause of clauses) {

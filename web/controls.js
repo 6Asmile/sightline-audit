@@ -41,7 +41,8 @@ export function installSelects() {
     const below = bottom - rect.bottom - 20;
     const above = rect.top - top - 20;
     const lift = below < Math.min(192, menu.scrollHeight) && above > below;
-    const menuWidth = Math.min(width - 24, Math.max(rect.width, menu.scrollWidth, 176));
+    const minimum = menu.dataset.chatControl === 'chat-mode' ? 206 : menu.dataset.chatControl === 'chat-model' ? 286 : 176;
+    const menuWidth = Math.min(width - 24, Math.max(rect.width, menu.scrollWidth, minimum));
     const room = Math.min(320, lift ? above : below);
     menu.dataset.side = lift ? 'top' : 'bottom';
     menu.style.width = menuWidth + 'px';
@@ -52,10 +53,10 @@ export function installSelects() {
   }
 
   function highlight(next, reveal = false) {
-    list.children[index]?.removeAttribute('data-active');
+    list.querySelector('#select-option-' + index)?.removeAttribute('data-active');
     index = next;
     for (const target of [search, list]) target.removeAttribute('aria-activedescendant');
-    const item = list.children[index];
+    const item = list.querySelector('#select-option-' + index);
     if (!item) return;
     item.dataset.active = '';
     (search.hidden ? list : search).setAttribute('aria-activedescendant', item.id);
@@ -72,15 +73,32 @@ export function installSelects() {
     const terms = normalize(search.value.trim()).split(/\s+/);
     options = [...select.options].filter(option => !option.hidden && terms.every(term =>
       normalize([option.label, option.dataset.subtitle, option.dataset.search].filter(Boolean).join(' ')).includes(term)));
-    list.replaceChildren(...options.map((option, i) => {
+    const compactModel = menu.dataset.chatControl === 'chat-model';
+    const showGroups = !compactModel || [...select.children].filter(node => node instanceof HTMLOptGroupElement && [...node.children].some(option => !option.hidden && !optionDisabled(option))).length > 1;
+    let previousGroup;
+    list.replaceChildren(...options.flatMap((option, i) => {
+      const group = option.closest('optgroup');
+      const header = showGroups && group && group !== previousGroup ? element('div', group.label, 'select-group') : undefined;
+      header?.setAttribute('role','presentation');
+      previousGroup = group;
       const item = element('div', '', 'select-option');
       item.id = 'select-option-' + i;
       item.setAttribute('role','option');
       item.setAttribute('aria-selected', String(option.selected));
       item.setAttribute('aria-disabled', String(optionDisabled(option)));
-      appendOption(item, option);
+      if (menu.dataset.chatControl === 'chat-mode') {
+        const icon = element('i', '', 'chat-icon');
+        icon.dataset.glyph = permissionIcons[option.value];
+        icon.setAttribute('aria-hidden','true');
+        item.append(icon,element('span',option.label,'select-label'));
+      } else if (compactModel) {
+        const label = element('span',option.label,'select-label');
+        label.title = option.label;
+        item.append(label);
+        if (option.dataset.subtitle) item.append(element('span',option.dataset.subtitle,'select-model-kind'));
+      } else appendOption(item, option);
       item.addEventListener('click', () => choose(i));
-      return item;
+      return header ? [header,item] : [item];
     }));
     empty.hidden = Boolean(options.length);
     list.hidden = !options.length;
@@ -90,6 +108,17 @@ export function installSelects() {
     place();
   }
 
+  const permissionIcons = { llm:'shield', manual:'rule', full:'audit', dialogue:'analysis' };
+  function canSearch(select) {
+    if (employeeChatControl(select) && select.id === 'chat-model') {
+      return [...select.options].filter(option => !option.hidden && !optionDisabled(option)).length > 12;
+    }
+    return select.hasAttribute('data-select-search') || select.options.length >= 15;
+  }
+  function employeeChatControl(select) {
+    return document.body.dataset.role === 'employee' && document.body.dataset.page === 'chat'
+      && ['chat-model','chat-mode'].includes(select.id);
+  }
   function optionDisabled(option) { return option.disabled || Boolean(option.closest('optgroup:disabled')); }
   function appendOption(target, option) {
     target.append(element('span', option?.label || '请选择', 'select-label'));
@@ -139,12 +168,13 @@ export function installSelects() {
     exit?.cancel();
     layer.style.removeProperty('pointer-events');
     typed='';
-    search.placeholder=control.select.dataset.selectSearch || '搜索选项';
+    menu.dataset.chatControl = employeeChatControl(control.select) ? control.select.id : '';
+    search.placeholder=menu.dataset.chatControl === 'chat-model' ? '搜索模型' : control.select.dataset.selectSearch || '搜索选项';
     search.setAttribute('aria-label',search.placeholder);
     search.value = '';
-    menu.style.width = '0px';
+    menu.style.width = menu.dataset.chatControl ? '' : '0px';
     menu.inert = false;
-    search.hidden = !control.select.hasAttribute('data-select-search') && control.select.options.length < 15;
+    search.hidden = !canSearch(control.select);
     menu.setAttribute('role',search.hidden ? 'presentation' : 'dialog');
     menu.setAttribute('aria-label',control.label);
     list.setAttribute('aria-label',control.label);
@@ -203,6 +233,12 @@ export function installSelects() {
     trigger.setAttribute('aria-controls', menu.id);
     trigger.setAttribute('aria-expanded', 'false');
     const value = element('span','','select-caption');
+    if (['chat-mode','chat-model'].includes(select.id)) {
+      const icon = element('i','','chat-icon select-chat-icon');
+      icon.dataset.glyph = select.id === 'chat-mode' ? 'shield' : 'bolt';
+      icon.setAttribute('aria-hidden','true');
+      trigger.append(icon);
+    }
     trigger.append(value, element('i','','select-chevron'));
     const named = select.labels?.[0]?.cloneNode(true);
     named?.querySelectorAll('select,button,input,.select-wrap').forEach(node=>node.remove());
@@ -222,7 +258,7 @@ export function installSelects() {
       value.replaceChildren();
       appendOption(value,option);
       trigger.setAttribute('aria-label', control.label + (option ? ' · ' + option.label : ''));
-      trigger.setAttribute('aria-haspopup', select.hasAttribute('data-select-search') || select.options.length >= 15 ? 'dialog' : 'listbox');
+      trigger.setAttribute('aria-haspopup', canSearch(select) ? 'dialog' : 'listbox');
       wrap.hidden = select.hidden;
       if (select.dataset.employee !== undefined && document.body.dataset.role==='operator') wrap.hidden=true;
       wrap.classList.toggle('select-with-subtitle', Boolean(option?.dataset.subtitle));
@@ -230,7 +266,17 @@ export function installSelects() {
       if (select.validity.valid) trigger.removeAttribute('aria-invalid');
       if (active === control) {
         if (trigger.disabled || wrap.hidden) close(false,false);
-        else render();
+        else {
+          const hasSearch = canSearch(select);
+          if (search.hidden === hasSearch) {
+            const focused = layer.contains(document.activeElement);
+            search.hidden = !hasSearch;
+            if (!hasSearch) search.value = '';
+            menu.setAttribute('role',hasSearch ? 'dialog' : 'presentation');
+            if (focused) (hasSearch ? search : list).focus({ preventScroll:true });
+          }
+          render();
+        }
       }
     }
     for (const name of ['value','selectedIndex']) {

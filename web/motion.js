@@ -111,8 +111,8 @@ function watchLocalFrontend() {
   });
 }
 
-export function installMotion({ revealThreshold } = {}) {
-  watchLocalFrontend();
+export function installMotion({ revealThreshold, liveReload = true } = {}) {
+  if (liveReload) watchLocalFrontend();
   const root = document.documentElement;
   const hideBeforeReveal = revealThreshold !== undefined;
   for (const [name, duration] of Object.entries(motionTiming)) root.style.setProperty(`--motion-${name}`, `${duration}ms`);
@@ -200,20 +200,22 @@ export function installMotion({ revealThreshold } = {}) {
 
 
   const progress = document.querySelector('.topbar');
-  let scrollFrame = 0;
-  const draw = () => {
-    if (scrollFrame || motionReduced()) return;
-    scrollFrame = requestAnimationFrame(() => {
-      scrollFrame = 0;
-      if (motionReduced()) return;
-      const travel = document.documentElement.scrollHeight - innerHeight;
-      progress?.style.setProperty('--scroll-progress', travel > 0 ? String(Math.min(1, Math.max(0, scrollY / travel))) : '0');
-    });
-  };
-  window.addEventListener('scroll', draw, { passive: true });
-  window.addEventListener('resize', draw, { passive: true });
-  window.addEventListener('hashchange', draw);
-  draw();
+  if (progress) {
+    let scrollFrame = 0;
+    const draw = () => {
+      if (scrollFrame || motionReduced()) return;
+      scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0;
+        if (motionReduced()) return;
+        const travel = document.documentElement.scrollHeight - innerHeight;
+        progress.style.setProperty('--scroll-progress', travel > 0 ? String(Math.min(1, Math.max(0, scrollY / travel))) : '0');
+      });
+    };
+    window.addEventListener('scroll', draw, { passive: true });
+    window.addEventListener('resize', draw, { passive: true });
+    window.addEventListener('hashchange', draw);
+    draw();
+  }
 
   if (typeof IntersectionObserver === 'function') {
     if (hideBeforeReveal) root.dataset.revealReady = '';
@@ -374,7 +376,7 @@ export function installSwipeDismiss(card, dismiss) {
 
 const auditPhases = ['匹配合规规则', '读取商品原件', '核对字段与细节', '汇总证据结论'];
 
-export function auditActivity() {
+export function auditActivity(compact = false) {
   const region = document.createElement('details');
   region.className = 'audit-activity';
   const summary = document.createElement('summary');
@@ -384,29 +386,32 @@ export function auditActivity() {
   summary.append(status, clock);
   const body = document.createElement('div');
   body.className = 'activity-body';
-  const stages = document.createElement('ol');
-  const detail = document.createElement('p');
-  detail.setAttribute('role', 'status');
-  const items = auditPhases.map((label, index) => {
-    const step = document.createElement('li');
-    const number = document.createElement('b');
-    number.textContent = '0' + (index + 1);
-    number.setAttribute('aria-hidden', 'true');
-    step.append(number, label);
-    stages.append(step);
-    return step;
-  });
-  body.append(stages, detail);
+  const detail = compact ? null : document.createElement('p');
+  const items = [];
+  if (detail) {
+    const stages = document.createElement('ol');
+    detail.setAttribute('role', 'status');
+    auditPhases.forEach((label, index) => {
+      const step = document.createElement('li');
+      const number = document.createElement('b');
+      number.textContent = '0' + (index + 1);
+      number.setAttribute('aria-hidden', 'true');
+      step.append(number, label);
+      stages.append(step);
+      items.push(step);
+    });
+    body.append(stages, detail);
+  }
   region.append(summary, body);
   let previous;
   function update(phase, state, note, title = '正在审单', visited) {
     if (state !== previous) {
-      region.open = state === 'running';
+      region.open = !compact && state === 'running';
       previous = state;
     }
     region.dataset.state = state;
     if (status.textContent !== title) status.textContent = title;
-    if (detail.textContent !== note) detail.textContent = note;
+    if (detail && detail.textContent !== note) detail.textContent = note;
     items.forEach((item, index) => {
       const done = visited ? visited.has(index) : index < phase;
       item.dataset.status = index === phase && state === 'running' ? 'active' : done ? 'done' : 'waiting';
