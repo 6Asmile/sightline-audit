@@ -28,10 +28,13 @@ function webOrigins(env: NodeJS.ProcessEnv) {
   return list;
 }
 
+export type OcrVision = {kind:'vision'; url:string; key?:string; id:string; provider:ProviderKind; providerId?:string};
+export type OcrConnection = OcrVision | (Omit<OcrVision,'kind'> & {kind:'native'; fallback?:OcrVision});
+
 export type ModelConnection = {
   key?: string; compatibleUrl: string; nativeUrl: string; vision: string; rule: string; ocr: string; ocrTask: string;
   provider?: ProviderKind; providerId?: string; fixed?: boolean;
-  ocrConnection?: {kind: 'native' | 'vision'; url: string; key?: string; id: string; provider: ProviderKind};
+  ocrConnection?: OcrConnection;
   onHealth?: (connection: ModelConnection, id: string, code?: string, message?: string) => void;
 };
 

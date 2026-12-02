@@ -76,6 +76,15 @@ export async function readDeclaration(name: string, bytes: Buffer, offset: numbe
   return { name, text: text.slice(offset, end), next_offset: end < text.length ? end : null };
 }
 
+export async function readCatalogTable(name: string, bytes: Buffer): Promise<Record<string,string>[]> {
+  const extension = extname(name).toLowerCase();
+  if (extension !== '.csv' && extension !== '.xlsx') throw new AuditError('bad_request', '请选择本会话中的 CSV 或 XLSX 清单。');
+  const source = extension === '.csv' ? Buffer.from(decodeText(bytes)) : bytes;
+  const result = JSON.parse(await pythonOutput('chat_office.py', [extension.slice(1), 'catalog'], source, 3 * mb));
+  if (result.error) throw new AuditError('bad_request', result.error);
+  return result.rows;
+}
+
 async function expand(name: string, bytes: Buffer) {
   if (unpacking >= 2) throw new AuditError('busy', '正在处理其他材料包，请稍后重试。');
   unpacking++;

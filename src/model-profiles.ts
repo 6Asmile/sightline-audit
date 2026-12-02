@@ -1,4 +1,4 @@
-import type { Config } from './config.ts';
+import type { Config, OcrConnection, OcrVision } from './config.ts';
 import { AuditError } from './config.ts';
 import { modelUrl } from './models.ts';
 
@@ -18,7 +18,7 @@ export const presets: Profile[] = [
     vision: 'qwen3-vl-plus', rule: 'qwen-plus', ocr: 'qwen3.5-ocr', models: [],
   })),
   { id:'openai', name:'OpenAI', kind:'openai', url:'https://api.openai.com/v1', vision:'gpt-4o', rule:'gpt-4.1', ocr:'', models:[] },
-  { id:'deepseek', name:'DeepSeek', kind:'deepseek', url:'https://api.deepseek.com', vision:'deepseek-flash', rule:'deepseek-flash', ocr:'', models:[] },
+  { id:'deepseek', name:'DeepSeek', kind:'deepseek', url:'https://api.deepseek.com', vision:'', rule:'deepseek-chat', ocr:'', models:[] },
   { id:'glm', name:'智谱 GLM', kind:'glm', url:'https://open.bigmodel.cn/api/paas/v4', vision:'glm-4.6v', rule:'glm-4.7', ocr:'', models:[] },
 ];
 
@@ -85,19 +85,28 @@ export function publicProfiles(settings: Profiles) {
   return { ...settings, profiles:settings.profiles.map(({key,...p})=>({...p, configured:Boolean(key)})) };
 }
 
+function chooseOcr(profiles: Profiles, active: Profile, vision = active.vision): OcrConnection {
+  const explicit = profiles.profiles.find(row=>row.id===profiles.ocr);
+  const native = (active.kind==='dashscope' && active.key && active.ocr ? active : undefined)
+    ?? profiles.profiles.find(row=>row.kind==='dashscope' && row.key && row.ocr);
+  const ocr = explicit ?? native ?? active;
+  const visionRoute = (profile:Profile,id:string):OcrVision =>
+    ({kind:'vision',url:profile.url,id,key:profile.key,provider:profile.kind,providerId:profile.id});
+  if (ocr.kind==='dashscope' && ocr.nativeUrl && ocr.ocr) {
+    return {kind:'native',url:ocr.nativeUrl,id:ocr.ocr,key:ocr.key,provider:ocr.kind,providerId:ocr.id,
+      ...(profiles.ocr==='auto' && active.id!==ocr.id && active.key && vision && {fallback:visionRoute(active,vision)})};
+  }
+  return visionRoute(ocr,ocr.ocr || (ocr.id===active.id ? vision : ocr.vision));
+}
+
 export function applyProfiles(cfg: Config, profiles: Profiles): Config {
   const active = profiles.profiles.find(p=>p.id===profiles.active)!;
-  const explicit = profiles.profiles.find(p=>p.id===profiles.ocr);
-  const dash = (active.kind === 'dashscope' && active.key && active.ocr ? active : undefined)
-    ?? profiles.profiles.find(p=>p.kind==='dashscope' && p.key && p.ocr);
-  const ocr = explicit ?? dash ?? active;
+  const ocrConnection = chooseOcr(profiles,active);
   const previous = cfg.modelProfiles?.active ?? defaultProfiles(cfg).active;
   const chatModels = active.id === previous ? cfg.chatModels : {vision:undefined,rule:undefined};
   return { ...cfg, chatModels, modelProfiles:profiles, model:{...cfg.model, provider:active.kind, providerId:active.id,
     key:active.key, compatibleUrl:active.url, nativeUrl:active.nativeUrl ?? active.url, vision:active.vision, rule:active.rule,
-    ocr:ocr.ocr || ocr.vision, fixed:profiles.fixed,
-    ocrConnection:{kind:ocr.kind === 'dashscope' && ocr.nativeUrl && ocr.ocr ? 'native' : 'vision',
-      url:ocr.kind==='dashscope' && ocr.ocr ? ocr.nativeUrl ?? ocr.url : ocr.url, key:ocr.key, id:ocr.ocr || ocr.vision, provider:ocr.kind}
+    ocr:ocrConnection.id, fixed:profiles.fixed, ocrConnection,
   }};
 }
 
@@ -121,15 +130,23 @@ export function modelOptions(cfg: Config) {
 export function resolveChatModel(cfg: Config, selection: string) {
   if (selection==='vision' || selection==='rule') {
     const id = cfg.chatModels[selection] || cfg.model[selection];
-    if (id) return {cfg, role:selection, id} as const;
+    if (id) {
+      const profiles=cfg.modelProfiles;
+      const active=profiles?.profiles.find(profile=>profile.id===profiles.active);
+      if (selection==='vision' && profiles?.ocr==='auto' && active && id!==active.vision) {
+        const ocrConnection=chooseOcr(profiles,active,id);
+        return {cfg:{...cfg,model:{...cfg.model,ocr:ocrConnection.id,ocrConnection}},role:selection,id} as const;
+      }
+      return {cfg, role:selection, id} as const;
+    }
   }
   const choice = modelOptions(cfg).choices.find(m=>m.id===selection);
   const p = choice?.profile;
   if (!choice || !p?.key) throw new AuditError('model_selection_unavailable','该会话选择的模型已不可用，请重新选择模型。');
   const model = {...cfg.model, provider:p.kind, providerId:p.id, key:p.key, compatibleUrl:p.url,
     vision:p.vision, rule:p.rule, nativeUrl:p.nativeUrl ?? p.url};
-  if (cfg.modelProfiles?.ocr === 'auto' && cfg.model.ocrConnection?.kind === 'vision') {
-    model.ocrConnection = {kind:'vision', url:p.url, key:p.key, id:choice.role==='vision' ? choice.label : p.vision, provider:p.kind};
+  if (cfg.modelProfiles?.ocr === 'auto') {
+    model.ocrConnection = chooseOcr(cfg.modelProfiles,p,choice.role==='vision' ? choice.label : p.vision);
     model.ocr = model.ocrConnection.id;
   }
   return {cfg:{...cfg,model},role:choice.role,id:choice.label};

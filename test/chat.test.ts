@@ -118,7 +118,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     await writeFile(sourceRules,basic.trimEnd()+'\n'+photo+'\n');
     await build(cfg,sourceRules,packagePath(cfg,'04_最小对接样例','config.json'),artifacts);
     const input = packagePath(cfg,'03_公开开发集','inputs','audit_inputs.jsonl');
-    const boot = () => startWorkbench(cfg, { port: 0, artifacts, input, captchaCode: testCaptcha });
+    const boot = () => startWorkbench(cfg, { port: 0, artifacts, input, settingsFile:join(root,'settings.env'), captchaCode: testCaptcha });
     const stoppedPid = spawnSync(process.execPath,['-e','']).pid;
     await db.query('UPDATE '+schema+'.audit_runs SET worker_pid=$1 WHERE run_id=$2',[stoppedPid,legacyAdminRun]);
     app = await boot();
@@ -200,11 +200,13 @@ test('employee conversations preserve history, branches, private uploads, and en
     const ruleForFeedback = (await value('/api/memory?q=R001@3.0')).find((rule: {rule_id:string}) => rule.rule_id === 'R001');
     assert.ok(ruleForFeedback);
     const feedback = { ...ruleForFeedback, id: randomUUID(), note: '外箱与可拆吊牌都拍到了，哪张能作为依据？' };
-    assert.equal((await call('/api/rule-feedback')).status, 403);
+    assert.deepEqual(await value('/api/rule-feedback'), []);
     assert.equal((await call('/api/rule-feedback', feedback)).status, 201);
     assert.equal((await call('/api/rule-feedback', feedback)).status, 201);
     assert.equal((await call('/api/rule-feedback', feedback, { cookie: other })).status, 409);
     assert.equal((await call('/api/rule-feedback', { ...feedback, id: randomUUID(), note: ' ' })).status, 400);
+    assert.equal((await value('/api/rule-feedback'))[0].id, feedback.id);
+    assert.deepEqual(await (await call('/api/rule-feedback?ids=' + feedback.id, undefined, {cookie:other})).json(), []);
     const inboxReply = await call('/api/admin/rule-feedback', undefined, { cookie: admin });
     assert.equal(inboxReply.status, 200);
     const inboxItems = await inboxReply.json();
@@ -358,7 +360,14 @@ test('employee conversations preserve history, branches, private uploads, and en
     const uploadReceipt = (revision:number) => fetch(app!.url+ticket+'/receipt?name=label.txt&revision='+revision,
       {method:'POST',headers:{cookie},body:'Model AX-17, lot 4B'});
     assert.equal(pair[0].id,supplierId);
-    assert.equal((await value(ticket+'/sent?revision=1',{})).state,'waiting');
+    requested = {name:'mark_supplier_case_sent',arguments:{case_id:supplierId}};
+    await send('请标记补拍单已发给供应商。业务链夹具','full');
+    const sentApproval=(await wait(route,row=>row.approvals.length || row.turns.at(-1)?.state!=='running')).approvals[0];
+    assert.equal(sentApproval?.preview?.current_state,'待发出');
+    assert.equal(sentApproval?.preview?.after_state,'待供应商回件');
+    await value(route+'/approval',{id:sentApproval.id,allow:true});
+    await done();
+    assert.equal((await value(ticket)).state,'waiting');
     const stages = (await value('/api/tasks')).find((t:any)=>t.audit_unit_id===unit.audit_unit_id);
     assert.equal(stages.supplier_case_id,supplierId);
     assert.equal(stages.workflow_status,'waiting_supplier');
@@ -386,6 +395,16 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(caseDetail.turns.length,6);
     assert.equal(caseDetail.turns[2].files[0].id,record.receipt.id);
 
+    const forCancellation=await value(inbox,{...draft,request_id:randomUUID()});
+    requested={name:'cancel_supplier_case',arguments:{case_id:forCancellation.id}};
+    await send('请取消这张补拍单。业务链夹具','full');
+    const cancelApproval=(await wait(route,row=>row.approvals.length || row.turns.at(-1)?.state!=='running')).approvals[0];
+    assert.equal(cancelApproval?.rememberable,false);
+    assert.match(cancelApproval?.preview?.target,new RegExp(forCancellation.id));
+    await value(route+'/approval',{id:cancelApproval.id,allow:true});
+    await done();
+    assert.equal((await value(inbox+'/'+forCancellation.id)).state,'cancelled');
+
     const packed = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c',
       "import io,zipfile,sys; b=io.BytesIO(); z=zipfile.ZipFile(b,'w'); z.writestr('pack/label.png',sys.stdin.buffer.read()); z.writestr('fields.tsv','sku\\tA17'); z.writestr('other.bin','skip'); z.close(); sys.stdout.buffer.write(b.getvalue())"], {input:pixel});
     assert.equal(packed.status,0);
@@ -412,6 +431,13 @@ test('employee conversations preserve history, branches, private uploads, and en
         run_product_audit:'请审核这件商品',
       };
       await send((requests[name] ?? '请查询')+'。业务链夹具','full','vision',attachments);
+      if (name==='review_supplier_receipt') {
+        const detail=await wait(route,row=>row.approvals.length || row.turns.at(-1)?.state!=='running');
+        const [approval]=detail.approvals;
+        assert.equal(approval?.rememberable,false);
+        assert.equal(approval?.preview?.current_state,'待复核');
+        await value(route+'/approval',{id:approval.id,allow:true});
+      }
       const turn = (await done()).turns.at(-1);
       assert.equal(turn.state,'completed');
       assert.ok(turn.steps.some((s: {tool:string}) => s.tool === name));
@@ -422,7 +448,7 @@ test('employee conversations preserve history, branches, private uploads, and en
       artifact:taskDetails.version,metadata:{},files:[{id:label.id,role:'package_photos'}]}, [label.id]);
     const resultOf = (turn: any) => JSON.parse(turn.steps.find((s: {kind:string}) => s.kind==='audit_result').detail);
     const original = resultOf(firstRun);
-    const writeTools = new Set(['create_audit_batch','manage_audit_batch','cancel_audit_run','save_catalog_product']);
+    const writeTools = new Set(['create_audit_batch','manage_audit_batch','cancel_audit_run','save_catalog_product','retry_audit_run']);
     async function invokeNew(name: string, args: Record<string,unknown>, attachments: string[] = [], allow = true) {
       requested={ name, arguments:args };
       await send('请执行业务链夹具', 'full', 'vision', attachments);
@@ -433,6 +459,42 @@ test('employee conversations preserve history, branches, private uploads, and en
       }
       return (await done()).turns.at(-1);
     }
+    const cardDetail = (turn: any, kind: string) => JSON.parse(turn.steps.find((step:{kind:string})=>step.kind===kind).detail);
+    const summary = cardDetail(await invokeNew('get_my_workbench_summary',{}),'workbench_summary');
+    assert.equal(typeof summary.counts.review,'number');
+    assert.equal(typeof summary.today.pass,'number');
+    requested={name:'submit_rule_feedback',arguments:{rule_id:ruleForFeedback.rule_id,rule_version:ruleForFeedback.rule_version,note:'会话反馈夹具'}};
+    await send('请提交规则问题反馈。业务链夹具','full');
+    let pending=await wait(route,row=>row.approvals.length || row.turns.at(-1)?.state!=='running');
+    let approval=pending.approvals[0];
+    assert.equal(approval?.rememberable,false);
+    assert.match(approval?.preview?.target,/R001/);
+    assert.equal(approval.preview.current_state,'这条反馈尚未提交');
+    assert.match(approval.preview.after_state,/会话反馈夹具/);
+    await value(route+'/approval',{id:approval.id,allow:false});
+    await done();
+    assert.equal((await value('/api/rule-feedback')).length,1);
+    await send('请提交规则问题反馈。业务链夹具','full');
+    pending=await wait(route,row=>row.approvals.length || row.turns.at(-1)?.state!=='running');
+    approval=pending.approvals[0];
+    await value(route+'/approval',{id:approval.id,allow:true});
+    const submittedFeedback=cardDetail((await done()).turns.at(-1),'rule_feedback').entries[0];
+    assert.equal(submittedFeedback.status,'pending');
+    assert.equal((await value('/api/rule-feedback?ids='+submittedFeedback.id))[0].status,'pending');
+    const adminFeedback = await call('/api/admin/rule-feedback',undefined,{cookie:admin});
+    assert.equal(adminFeedback.status,200);
+    assert.ok((await adminFeedback.json()).some((row:{id:string})=>row.id===submittedFeedback.id));
+
+    const catalogCsv=await fetch(app.url+route+'/upload?name=catalog.csv',{
+      method:'POST',headers:{cookie},body:'sku,product_name,rule_id\nAGENT-FIXTURE,会话导入商品,R001\n',
+    });
+    assert.equal(catalogCsv.status,201);
+    const csvId=(await catalogCsv.json()).id;
+    writeTools.add('import_catalog_products');
+    const importedCatalog=cardDetail(await invokeNew('import_catalog_products',{file_id:csvId},[csvId]),'catalog_import');
+    assert.equal(importedCatalog.total,1);
+    assert.equal(importedCatalog.items[0].sku,'AGENT-FIXTURE');
+    assert.equal((await value('/api/catalog')).some((row:{sku:string})=>row.sku==='AGENT-FIXTURE'),true);
     const listed=await invokeNew('list_supplier_cases',{state:'review'});
     assert.ok(listed.steps.some((step:{tool:string;ok:boolean})=>step.tool==='list_supplier_cases' && step.ok));
     const deniedBatch=await invokeNew('create_audit_batch',{unit_ids:[unit.audit_unit_id]},[],false);
@@ -637,6 +699,10 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.ok(cancelledRun.steps.some((step:{tool:string;ok:boolean})=>step.tool==='cancel_audit_run' && step.ok));
     assert.equal((await pendingRun).prediction.error_code,'cancelled');
     holdVisual=false;
+    const retriedRun=resultOf(await invokeNew('retry_audit_run',{run_id:runId}));
+    assert.notEqual(retriedRun.run_id,runId);
+    assert.equal(retriedRun.label,'pass');
+    assert.equal((await value('/api/runs/'+runId)).prediction.error_code,'cancelled');
     const ownFinished=await invokeNew('cancel_audit_run',{run_id:submission.run_id});
     assert.ok(ownFinished.steps.some((step:{tool:string;ok:boolean})=>step.tool==='cancel_audit_run' && !step.ok));
     const newCatalogFile = await productFile('corrected-original.png');

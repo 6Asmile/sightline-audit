@@ -534,3 +534,15 @@ a.chat-document:hover { background: var(--chat-surface); }
   .chat-tool-card { padding: 12px; }
   .chat-tool-card .actions { flex-wrap: wrap; }
 }
+
+.chat-approval-preview {
+  display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 6px 12px; margin: 8px 0; font-size: 13px;
+}
+.chat-approval-preview dt { color: var(--chat-muted); }
+.chat-approval-preview dd { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.chat-card-confirm { flex: 1 0 100%; min-width: 0; padding: 12px; border: 1px solid var(--chat-line); border-radius: 10px; }
+.chat-feedback-items li { display: grid; justify-items: start; gap: 6px; }
+.chat-feedback-items .chat-card-head h3 { font-size: 13px; }
+.chat-feedback-items p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-employee-todos li { flex-wrap: wrap; }
+.chat-employee-todos li > span { overflow-wrap: anywhere; }

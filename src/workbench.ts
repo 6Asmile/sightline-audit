@@ -66,6 +66,20 @@ function productIdentity(task?: Pick<Task, 'metadata'>) {
   };
 }
 
+function catalogRows(rows: unknown) {
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) throw new AuditError('bad_request','每次导入 1 至 500 件商品。');
+  const products = new Map<string,{id:string;key:string;source:Record<string,string>}>();
+  const fields = ['audit_unit_id','sku','product_name','rule_id'];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || fields.some(field => typeof row[field] !== 'string' || row[field].length > 240) ||
+        !(row.audit_unit_id.trim() || row.sku.trim())) throw new AuditError('bad_request','请检查商品编号和 SKU。');
+    const source = Object.fromEntries(fields.map(field=>[field,row[field].trim()]));
+    const key = JSON.stringify([(source.audit_unit_id || source.sku).toLowerCase(),source.rule_id.toLowerCase()]);
+    products.set(key,{id:randomUUID(),key,source});
+  }
+  return [...products.values()];
+}
+
 function draftInput(payload: Record<string, unknown>): RuleDraft {
   const title = typeof payload.title === 'string' ? payload.title.trim() : '';
   const ruleCode = typeof payload.rule_code === 'string' ? payload.rule_code.trim().toUpperCase() : '';
@@ -337,7 +351,88 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     return {audit_unit_id:'product-'+id,sample_id:sampleId ?? randomUUID(),rule_id:rule,rule_version:version,review_date:date,
       materials,metadata:{...details,sku:source.sku,product_name:source.product_name}};
   }
+  async function retrySource(owner:string, id:string) {
+    const previous = await store.get(id,owner);
+    if (!previous?.chat_task || previous.state!=='error' || previous.chat_task.receipt)
+      throw new AuditError('revision_conflict','只能继续本人的中断审单。');
+    return {previous,saved:previous.chat_task};
+  }
+
+  async function retryEmployeeAudit(runtime:Config, owner:string, id:string, signal?:AbortSignal) {
+    const {previous,saved} = await retrySource(owner,id);
+    const snapshot = await activeArtifacts(saved.artifact);
+    if (!snapshot || snapshot.resolve(saved.task.rule_id,saved.task.rule_version).entry.artifact_version!==saved.artifact)
+      throw new AuditError('revision_conflict','未找到这次审单使用的规则版本。');
+    if (active>=runtime.modelConcurrency) throw new AuditError('busy','当前正在处理其他审核，请稍后再试。');
+    active += 1;
+    try {
+      const row=await submitAudit(runtime,owner,actionId('audit retry',owner,previous.run_id),saved.task,saved.visual ?? true,snapshot,signal,
+        {product:saved.product,materialRevision:saved.material_revision,retryOf:previous.run_id});
+      return { row,task:saved.task };
+    } finally {active -= 1;}
+  }
+
+  async function feedbackRule(rule:string, version:string) {
+    if (!ruleIdentifier.test(rule) || !/^\d+(\.\d+)*$/.test(version)) throw new AuditError('bad_request','请填写有效的规则编号和版本。');
+    const snapshot = await activeArtifacts();
+    if (!snapshot?.entries.some(entry=>entry.rule_id===rule && entry.rule_version===version))
+      throw new AuditError('task_missing','找不到当前生效的这版规则。');
+    const {entry,policy}=snapshot.resolve(rule,version);
+    return {rule_id:entry.rule_id,rule_version:entry.rule_version,artifact_version:entry.artifact_version,title:policy.rule.title};
+  }
+
   const chatTools = {
+    feedbackRule,
+    async submitFeedback(owner:string, author:string, id:string, target:Awaited<ReturnType<typeof feedbackRule>>, note:string) {
+      const current=await feedbackRule(target.rule_id,target.rule_version);
+      if (current.artifact_version!==target.artifact_version) throw new AuditError('revision_conflict','规则已更新，请重新核对后提交。');
+      const saved=await store.recordRuleFeedback(id,owner,author,current,note);
+      if (!saved) throw new AuditError('revision_conflict','请重新确认反馈内容。');
+      return {entries:[await store.feedbackById(id,owner)]};
+    },
+    async employeeFeedback(owner:string, status?:string) {
+      const page=await store.ruleFeedback(status,owner,'',{page:1,pageSize:20});
+      return {entries:page.items,total:page.total,status};
+    },
+    async summary(owner:string) {
+      const [todos,reviews,today,failed,workspace]=await Promise.all([
+        chat.supplierTodos(owner),store.recentReviewsForActor(owner),store.auditSummary(owner,true),
+        store.recentRetryableRuns(owner),store.workspace(owner),
+      ]);
+      const counts={to_send:0,waiting:0,review:0};
+      const supplier=todos.map(({total,...row})=>{ counts[row.state]=total; return row; });
+      return {counts,today,supplier,failed,reviews:reviews.filter(review=>!(workspace.inbox ?? []).includes('review:'+review.id)).slice(0,5)
+        .map(({run_id,decision,rule_id,rule_version,note,supplier_case_id})=>({run_id,decision,rule_id,rule_version,note,supplier_case_id}))};
+    },
+    async planCatalogImport(owner:string, input:Record<string,string>[]) {
+      const rows=catalogRows(input);
+      const existing=await store.catalogImportCount(owner,rows.map(row=>row.key));
+      const first=rows[0].source;
+      return {rows,target:first.product_name || first.audit_unit_id || first.sku,
+        current_state:existing+' 件已有清单记录 · '+(rows.length-existing)+' 件待新增'};
+    },
+    async importCatalog(owner:string, plan:{rows:ReturnType<typeof catalogRows>}) {
+      const imported=await store.importProducts(owner,plan.rows);
+      const items=imported.map(row=>{
+        const {audit_unit_id,sku,rule_id}=row.source;
+        const exact=tasks.get(audit_unit_id)?.[0];
+        const matches=!audit_unit_id && sku ? chatUnits.filter(unit=>unit.sku?.toLowerCase()===sku.toLowerCase() &&
+          (!rule_id || unit.rule_id.toLowerCase()===rule_id.toLowerCase())) : [];
+        const unit=exact ?? (matches.length===1 ? tasks.get(matches[0].audit_unit_id)?.[0] : undefined);
+        const resolved=unit?.materials.length && (!rule_id || unit.rule_id.toLowerCase()===rule_id.toLowerCase()) ? unit.audit_unit_id : null;
+        return {id:row.id,...row.source,audit_ref:row.ready ? 'product-'+row.id : resolved};
+      });
+      return {total:items.length,items};
+    },
+    async retryTarget(owner:string, id:string) {
+      const {previous,saved}=await retrySource(owner,id);
+      const {product_name,sku}=productIdentity(saved.task);
+      return (product_name || sku || previous.audit_unit_id)+' · 审单 '+id;
+    },
+    async retryRun(runtime:Config, owner:string, id:string, signal?:AbortSignal) {
+      const {row,task}=await retryEmployeeAudit(runtime,owner,id,signal);
+      return chatAuditResult(row,owner,task);
+    },
     createBatch: enqueueBatch,
     readBatch: employeeBatch,
     manageBatch,
@@ -793,16 +888,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         if (path === '/api/catalog' && request.method === 'GET') return json(response,200,await catalogView());
         if (path === '/api/catalog' && request.method === 'POST') {
           const {rows} = await requestBody(request,2*1024*1024);
-          if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) throw new AuditError('bad_request','每次导入 1 至 500 件商品。');
-          const products = new Map<string,{id:string;key:string;source:Record<string,string>}>();
-          for (const row of rows) {
-            const fields = ['audit_unit_id','sku','product_name','rule_id'];
-            if (!row || typeof row !== 'object' || fields.some(field => typeof row[field] !== 'string' || row[field].length > 240) ||
-                !(row.audit_unit_id.trim() || row.sku.trim())) throw new AuditError('bad_request','请检查商品编号和 SKU。');
-            const key = JSON.stringify([(row.audit_unit_id.trim() || row.sku.trim()).toLowerCase(),row.rule_id.toLowerCase()]);
-            products.set(key,{id:randomUUID(),key,source:Object.fromEntries(fields.map(field=>[field,row[field].trim()]))});
-          }
-          await store.importProducts(dataKey,[...products.values()]);
+          await store.importProducts(dataKey,catalogRows(rows));
           return json(response,201, await catalogView());
         }
         if (catalogRoute && uuid.test(catalogRoute[1])) {
@@ -901,6 +987,11 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (operator) {
             if (address.searchParams.has('summary')) return json(response, 200, { pending: await store.pendingFeedbackCount() });
             return json(response, 200, listed(await store.ruleFeedback(status, undefined, query, page())));
+          }
+          if (address.searchParams.has('ids')) {
+            const ids = address.searchParams.getAll('ids');
+            if (ids.length>20 || ids.some(id=>!uuid.test(id))) throw new AuditError('bad_request','请选择有效的规则反馈。');
+            return json(response,200,await store.feedbackForEmployee(dataKey,ids));
           }
           return json(response, 200, listed(await store.ruleFeedback(status, dataKey, query, page())));
         }
@@ -1117,7 +1208,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           },
         } : undefined;
         return await chat.request(request, response, address, runtime, dataKey, chatTools,
-          () => requestBody(request), (status, value) => json(response, status, value), operatorChatTools);
+          () => requestBody(request), (status, value) => json(response, status, value), operatorChatTools, user.display_name);
       }
       if (path === '/api/employees') {
         if (request.method === 'GET') {
@@ -1723,21 +1814,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       const retryAudit = /^\/api\/runs\/([a-f0-9-]+)\/retry$/.exec(path);
       if (request.method==='POST' && retryAudit && uuid.test(retryAudit[1])) {
-        const previous = await store.get(retryAudit[1],dataKey);
-        const saved: SavedAuditTask | undefined = previous?.chat_task;
-        if (!saved || previous.state!=='error' || saved.receipt || operator)
-          throw new AuditError('revision_conflict','只能继续本人的中断审单。');
-        const snapshot = await activeArtifacts(saved.artifact);
-        if (!snapshot || snapshot.resolve(saved.task.rule_id,saved.task.rule_version).entry.artifact_version!==saved.artifact)
-          throw new AuditError('revision_conflict','未找到这次审单使用的规则版本。');
-        if (active>=runtime.modelConcurrency) throw new AuditError('busy','当前正在处理其他审核，请稍后再试。');
-        active += 1;
-        try {
-          const id=actionId('audit retry',dataKey,previous.run_id);
-          const row=await submitAudit(runtime,dataKey,id,saved.task,saved.visual ?? true,snapshot,options.signal,
-            {product:saved.product,materialRevision:saved.material_revision,retryOf:previous.run_id});
-          return json(response,200,await auditResponse(row,dataKey,operator));
-        } finally {active -= 1;}
+        if (operator) throw new AuditError('revision_conflict','只能继续本人的中断审单。');
+        const {row}=await retryEmployeeAudit(runtime,dataKey,retryAudit[1],options.signal);
+        return json(response,200,await auditResponse(row,dataKey,operator));
       }
       if (request.method === 'POST' && ['/api/analyze', '/api/runs'].includes(path)) {
         let acquired = false;

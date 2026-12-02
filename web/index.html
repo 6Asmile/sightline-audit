@@ -112,15 +112,7 @@
     <nav class="employee-nav" aria-label="员工导航" data-employee hidden>
       <div class="employee-nav-items">
         <a href="#chat"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span>审单助手</span><small id="background-reply" role="status" hidden></small></a>
-        <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品清单</span></a>
-        <a href="#supplier"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>供应商补拍</span></a>
-        <a href="#memory"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>合规规则库</span></a>
-        <a href="#history"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span>审单记录</span></a>
       </div>
-      <section class="employee-recent" id="employee-recent" aria-labelledby="employee-recent-title" hidden>
-        <div class="employee-recent-head"><h2 id="employee-recent-title">最近会话</h2><a href="#chat?new=1" class="text-link">＋ 新建会话</a></div>
-        <div id="employee-recent-list"></div>
-      </section>
     </nav>
     <nav id="operator-navigation" aria-label="运营导航" hidden>
       <div class="nav-items operator-home">
@@ -159,6 +151,17 @@
         </div>
       <div id="chat-thread-menu" class="chat-thread-menu" popover role="dialog" aria-label="会话操作"></div>
     </section>
+    <nav class="employee-archive" aria-label="工作台档案" data-employee hidden>
+      <details id="employee-archive-nav">
+        <summary title="工作台档案"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>工作台档案</span><b aria-hidden="true"></b></summary>
+        <div class="employee-nav-items">
+        <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品清单</span></a>
+        <a href="#supplier"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>供应商补拍</span></a>
+        <a href="#memory"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>合规规则库</span></a>
+        <a href="#history"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span>审单记录</span></a>
+        </div>
+      </details>
+    </nav>
     <nav class="employee-footer-nav" aria-label="工作台设置" data-employee hidden>
       <a href="#settings"><i aria-hidden="true">⚙</i><span>设置</span></a>
       <a class="employee-product" href="/product" data-product-link><i class="chat-icon" data-glyph="external" aria-hidden="true"></i><span>产品介绍</span></a>
@@ -182,8 +185,10 @@
 
             <div class="chat-starters" id="chat-starters" aria-label="审核入口">
               <button type="button" data-intake data-chat-start="请核对这件商品的材料，告诉我还缺什么。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>审一件新商品</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查需要准备哪些材料</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" id="chat-start-upload"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>上传商品资料包</strong></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-chat-start="请查我的今日待办、补拍进度和今日审单统计。"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span><strong>今日待办与补拍进度</strong></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-chat-start="请查询对应的合规规则及需要准备的材料。"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查询合规规则与所需材料</strong></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-chat-start="请查看我的最近审单记录，列出可以重试的失败审单。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>最近审单与失败重试</strong></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-chat-start="请查看我的规则反馈进度。"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span><strong>反馈规则问题 / 查看进度</strong></span><b aria-hidden="true">↗</b></button>
             </div>
           </div>
           <div id="chat-messages" class="chat-messages" aria-label="消息列表"></div>

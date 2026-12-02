@@ -1,6 +1,7 @@
 """Extract declaration text from OOXML. Never execute workbook formulas or fetch external data."""
 from datetime import datetime, timedelta
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
+import csv
 import io
 import json
 import re
@@ -60,7 +61,7 @@ def excel_display(raw, format_id, custom, date_1904):
     return raw
 
 
-def read_office(raw, kind):
+def read_office(raw, kind, catalog=False):
     end = raw.rfind(b"PK\x05\x06", max(0, len(raw) - 65557))
     if end < 0 or len(raw) < end + 22 or struct.unpack_from("<I", raw, end + 12)[0] > 256 * 1024:
         raise ValueError("Office 文档目录无效或过大。")
@@ -106,13 +107,13 @@ def read_office(raw, kind):
             sheets = [(path, path) for path in sorted(z.namelist()) if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", path)]
 
         lines = []
-        for sheet, name in sheets:
-            lines.append(name)
+
+        def rows(sheet):
             for row in xml(sheet).iterfind(".//{*}row"):
                 cells = []
                 for c in row.iterfind("{*}c"):
                     value = c.findtext("{*}v", "")
-                    if c.get("t") == "s":
+                    if c.get("t") == "s" and value:
                         value = shared[int(value)]
                     elif c.get("t") == "inlineStr":
                         value = "".join(t.text or "" for t in c.iterfind(".//{*}t"))
@@ -121,18 +122,66 @@ def read_office(raw, kind):
                         if 0 <= index < len(formats):
                             displayed = excel_display(value, formats[index], custom, date_1904)
                             if displayed != value:
-                                value = displayed + "（原值：" + value + "）"
+                                value = displayed if catalog else displayed + "（原值：" + value + "）"
                     if value:
-                        cells.append(c.get("r", "") + "=" + value)
+                        cells.append((c.get("r", ""), value))
                 if cells:
-                    lines.append("\t".join(cells))
+                    yield cells
+
+        if catalog:
+            def column(ref):
+                return re.sub(r"\d+$", "", ref)
+
+            return catalog_rows((dict((column(ref), value) for ref, value in row)
+                                 for row in rows(sheets[0][0]))) if sheets else catalog_rows(())
+        for sheet, name in sheets:
+            lines.append(name)
+            for row in rows(sheet):
+                lines.append("\t".join(ref + "=" + value for ref, value in row))
         return "\n".join(lines)
 
 
+def catalog_rows(source):
+    rows = iter(source)
+    header = next((row for row in rows if any(value.strip() for value in row.values())), {})
+    fields = ("audit_unit_id", "sku", "product_name", "rule_id")
+    names = [value.strip().lower() for value in header.values()]
+    if not ({"audit_unit_id", "sku"} & set(names)) or any(names.count(field) > 1 for field in fields):
+        raise ValueError("清单表头须包含 audit_unit_id 或 sku，识别列不可重名。")
+    columns = {value.strip().lower(): column for column, value in header.items()}
+    result = []
+    for row in rows:
+        record = {field: row.get(columns.get(field), "").strip() for field in fields}
+        if not any(record.values()):
+            continue
+        if len(result) >= 500:
+            raise ValueError("每次导入 1 至 500 件商品。")
+        if not (record["sku"] or record["audit_unit_id"]) or any(len(value) > 240 for value in record.values()):
+            raise ValueError("清单第 %d 条缺少商品编号或 SKU，或字段超过 240 字。" % (len(result) + 1))
+        result.append(record)
+    if not result:
+        raise ValueError("清单至少需要一条商品。")
+    return result
+
+
 if __name__ == "__main__":
+    kind, mode = sys.argv[1:3]
+    raw = sys.stdin.buffer.read(8 * 1024 * 1024 + 1)
     try:
-        text = read_office(sys.stdin.buffer.read(8 * 1024 * 1024 + 1), sys.argv[1])
-        start = int(sys.argv[2])
-        print(json.dumps({"text": text[start:start+6000], "next_offset": start+6000 if len(text) > start+6000 else None}))
-    except Exception:
-        print(json.dumps({"error": "无法读取 Office 正文，请检查文档是否损坏、加密或过大，也可导出 PDF。"}))
+        if mode == "catalog":
+            if len(raw) > 8 * 1024 * 1024:
+                raise ValueError("请上传 8 MiB 以内的商品清单。")
+            if kind == "csv":
+                records = catalog_rows((dict(enumerate(row)) for row in csv.reader(io.StringIO(raw.decode("utf-8")), strict=True)))
+            else:
+                records = read_office(raw, kind, catalog=True)
+            print(json.dumps({"rows": records}, ensure_ascii=False))
+        else:
+            text = read_office(raw, kind)
+            start = int(mode)
+            print(json.dumps({"text": text[start:start+6000], "next_offset": start+6000 if len(text) > start+6000 else None}))
+    except Exception as error:
+        message = str(error) if mode == "catalog" and isinstance(error, ValueError) and re.match("[\u4e00-\u9fff]", str(error)) else (
+            "无法读取商品清单，请检查表格格式。" if mode == "catalog" else
+            "无法读取 Office 正文，请检查文档是否损坏、加密或过大，也可导出 PDF。")
+        print(json.dumps({"error": message}))

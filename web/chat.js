@@ -13,6 +13,10 @@ const toolNames = {
   list_supplier_cases: '查看我的补证单', create_audit_batch: '发起批量审单', read_audit_batch: '查看批次进度',
   manage_audit_batch: '取消或重试批次', cancel_audit_run: '取消正在运行的审单', save_catalog_product: '保存到商品清单',
   find_audit_units: '查找待审商品', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件',
+  mark_supplier_case_sent: '标记补拍已发出', cancel_supplier_case: '取消补拍',
+  submit_rule_feedback: '提交规则反馈', list_my_rule_feedback: '查看我的规则反馈',
+  retry_audit_run: '重试中断审单', get_my_workbench_summary: '查看今日待办',
+  import_catalog_products: '导入商品清单',
   analyze_rule_text: '深度分析规则条款', list_all_supplier_cases: '查询全员补拍记录',
   operator_recheck_supplier_case: '发起回件重审', operator_review_supplier_case: '运营复核补拍回件',
   operator_remind_supplier_case: '发送补证督办提醒', search_audit_runs: '检索全员审单台账',
@@ -24,7 +28,7 @@ const toolName = tool => toolNames[tool] || (tool === 'supplier_progress' ? '更
 const eventNames = { model_start: '开始分析', model_end: '分析完成', tool_start: '开始处理', tool_end: '处理完成',
   approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断',
   audit_result: '审核结论', supplier_case: '关联补拍记录', audit_batch: '批量审单', catalog_product: '保存商品',
-  manual_review: '人工终审', rule_correction: '规则纠偏' };
+  manual_review: '人工终审', rule_correction: '规则纠偏', workbench_summary: '员工待办', rule_feedback: '规则反馈', catalog_import: '商品导入' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '待确认' };
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/bmp']);
 const fileUrl = (id) => apiPath('/api/chat/files/' + encodeURIComponent(id));
@@ -55,7 +59,7 @@ function replyText(answer) {
   return paragraph;
 }
 
-export function installChat({ preferences, getTemplate, onSessions, onReply, isOperator = () => false }) {
+export function installChat({ preferences, getTemplate, onReply, isOperator = () => false }) {
   const layout = $('view-chat');
   const prompt = $('chat-prompt');
   const composer = $('chat-compose');
@@ -280,7 +284,6 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
 
   function renderRail(opening) {
     if (departing.size) return;
-    onSessions(sessions);
     const list = $('chat-threads');
     const today = new Date().toDateString();
     const term = search.value.trim().toLocaleLowerCase();
@@ -518,9 +521,9 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
   }
 
   function stageFor(tool = '') {
-    if (/find_audit_rules|read_audit_rule|find_audit_units|list_releases|list_rule_feedback|search_audit_runs|list_all_supplier_cases|查找.*(?:商品|规则)|读取.*规则/.test(tool)) return 0;
-    if (/read_chat_attachment|read_supplier_case|read_audit_run|analyze_rule_text|OCR|读取.*(?:原件|附件|档案)/.test(tool)) return 1;
-    if (/audit_uploaded|run_product_audit|recheck_supplier|operator_(?:recheck|review|remind|submit_manual|handle_rule|propose_rule)|执行.*审核|重审/.test(tool)) return 2;
+    if (/find_audit_rules|read_audit_rule|find_audit_units|list_releases|list_rule_feedback|list_my_rule_feedback|get_my_workbench_summary|search_audit_runs|list_all_supplier_cases|查找.*(?:商品|规则)|读取.*规则/.test(tool)) return 0;
+    if (/read_chat_attachment|read_supplier_case|read_audit_run|analyze_rule_text|import_catalog_products|OCR|读取.*(?:原件|附件|档案)/.test(tool)) return 1;
+    if (/audit_uploaded|run_product_audit|recheck_supplier|retry_audit_run|mark_supplier_case_sent|cancel_supplier_case|submit_rule_feedback|operator_(?:recheck|review|remind|submit_manual|handle_rule|propose_rule)|执行.*审核|重审/.test(tool)) return 2;
     return undefined;
   }
 
@@ -697,6 +700,11 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
     if (tool === 'manage_audit_batch') return '取消未完成项，或为选定批次重试未完成项。';
     if (tool === 'cancel_audit_run') return '停止正在运行的审核。';
     if (tool === 'save_catalog_product') return '把指定原件和申报信息保存到商品清单。';
+    if (tool === 'mark_supplier_case_sent') return '把补拍单转为待回件。';
+    if (tool === 'cancel_supplier_case') return '停止跟进这张补拍单。';
+    if (tool === 'submit_rule_feedback') return '把这条规则反馈交给运营处理。';
+    if (tool === 'retry_audit_run') return '重试这条中断的审单。';
+    if (tool === 'import_catalog_products') return '把附件中的商品写入本人的清单。';
     if (tool === 'read_chat_attachment') return '读取指定附件内容，供本轮核验使用。';
     return '把查询结果带入本轮会话。';
   }
@@ -709,11 +717,19 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
       const row = element('div', '', 'chat-approval-row');
       const actions = element('div', '', 'actions');
       actions.append(button('跳过', event => void decision(request.id, false, event.currentTarget)),
-        button('允许执行', event => void decision(request.id, true, event.currentTarget), 'chat-action chat-save'));
+        button(request.preview ? '确认执行' : '允许执行', event => void decision(request.id, true, event.currentTarget), 'chat-action chat-save'));
       if (request.rememberable) actions.append(button('此会话内允许同类读取',
         event => void decision(request.id, true, event.currentTarget, true)));
-      row.append(element('strong', toolName(request.tool) || '核验操作'),
-        element('p', [request.detail && readableRuleReferences(request.detail), approvalImpact(request.tool)].filter(Boolean).join(' · ')), actions);
+      row.append(element('strong', toolName(request.tool) || '核验操作'));
+      if (request.preview) {
+        const fields = element('dl', '', 'chat-approval-preview');
+        for (const [label, value] of [['操作对象',request.preview.target],['当前状态',request.preview.current_state],
+          ['执行结果',request.preview.after_state],['影响',request.preview.risk]]) {
+          if (value) fields.append(element('dt',label),element('dd',readableRuleReferences(value)));
+        }
+        row.append(fields);
+      } else row.append(element('p', [request.detail && readableRuleReferences(request.detail), approvalImpact(request.tool)].filter(Boolean).join(' · ')));
+      row.append(actions);
       section.append(row);
     }
     const decided = items.filter(item => item.kind === 'approval_decision');
@@ -931,7 +947,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
       if (card) { nodes.cards.set(key,controller); nodes.cardSlot.append(card); }
     };
     for (const step of nodes.turn.steps) {
-      if (step.detail && ['audit_result','supplier_case','audit_batch','manual_review','rule_correction'].includes(step.kind)) add(step);
+      if (step.detail && ['audit_result','supplier_case','audit_batch','manual_review','rule_correction','workbench_summary','rule_feedback','catalog_import'].includes(step.kind)) add(step);
     }
   }
 
@@ -1061,6 +1077,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
   }
 
   async function select(id) {
+    if (!shown) { location.hash = '#chat?' + new URLSearchParams({session:id}); return; }
     const next = sessions.find((item) => item.id === id);
     if (!next) return;
     const focusedRow = document.activeElement?.matches('.chat-thread');
@@ -1265,7 +1282,10 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
     finally { sending = false; controls(); }
   }
 
-  $('chat-new').addEventListener('click', () => void newChat());
+  $('chat-new').addEventListener('click', () => {
+    if (!shown) { location.hash = '#chat?new=1'; return; }
+    void newChat();
+  });
   $('chat-recent').addEventListener('click', () => { archiveView = false; renderRail(); });
   $('chat-archived').addEventListener('click', () => { archiveView = true; renderRail(); });
   search.addEventListener('input', () => renderRail());
@@ -1344,7 +1364,6 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
     }
     prompt.focus({ preventScroll:true });
   });
-  $('chat-start-upload').addEventListener('click', () => $('chat-file').click());
   for (const picker of [$('chat-file'), $('chat-folder')]) picker.addEventListener('change', (event) => {
     const items = [...event.currentTarget.files];
     event.currentTarget.value = '';
@@ -1469,6 +1488,10 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
   }
 
   return { newChat,
+    async loadSidebar() {
+      try { await loadList(); }
+      catch { railNotice('暂时无法读取会话。','error'); }
+    },
     async enter() {
       shown = true;
       configureOperatorEmpty();

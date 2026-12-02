@@ -253,19 +253,25 @@ body[data-role=employee] .sidebar .chat-rail { flex: 1; }
 :is(.employee-nav-items,.employee-footer-nav) a:hover { background: var(--desk-slot); }
 :is(.employee-nav-items,.employee-footer-nav) a[aria-current] { color: var(--blue); background: var(--desk-tint); }
 .employee-footer-nav { margin-top: auto; padding-block-start: 10px; flex: none; border-top: 1px solid var(--desk-line); }
-.employee-recent { display: grid; gap: 6px; padding: 11px 3px 2px; border-top: 1px solid var(--desk-line); }
-.employee-recent-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding-inline: 8px; }
-.employee-recent-head h2 { font-size: 13px; margin: 0; }
-.employee-recent-head a { font-size: 12px; white-space: nowrap; }
-#employee-recent-list { display: grid; gap: 3px; }
-#employee-recent-list p { margin: 6px 8px; font-size: 12px; }
-.employee-recent-link { display: grid; gap: 2px; padding: 6px 8px; border-radius: 9px; color: var(--ink); }
-.employee-recent-link:hover { color: var(--blue); background: var(--desk-tint); }
-.employee-recent-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.employee-recent-link time { color: var(--muted); font-size: 11px; }
+.employee-archive { flex: none; }
+.employee-archive summary {
+  display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px 12px;
+  border-radius: 10px; color: var(--ink); cursor: pointer; list-style: none; font-size: 14px; font-weight: 600;
+}
+.employee-archive summary::-webkit-details-marker { display: none; }
+.employee-archive summary:hover { background: var(--desk-slot); }
+.employee-archive summary b {
+  margin-inline-start: auto; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg); transition: transform 180ms; margin-inline-end: 3px;
+}
+.employee-archive details[open] summary b { transform: rotate(225deg); }
+.employee-archive .employee-nav-items { margin-block-start: 4px; }
 @media (min-width: 761px) {
   body[data-role=employee].nav-collapsed :is(.employee-nav-items,.employee-footer-nav) a { justify-content: center; padding-inline: 0; }
-  body[data-role=employee].nav-collapsed :is(#chat-rail,#employee-recent) { display: none; }
+  body[data-role=employee].nav-collapsed :is(#chat-rail,.employee-archive) { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .employee-archive summary b { transition: none; }
 }
 body[data-role=employee] > main {
   margin-inline-start: var(--nav);

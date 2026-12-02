@@ -14,7 +14,7 @@ import { matchAuditItem, parseAuditList } from './audit-list.js';
 
 const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'profile', 'not-found']);
-const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onSessions: renderRecentSessions, onReply: playReplySound, isOperator: () => operator });
+const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onReply: playReplySound, isOperator: () => operator });
 const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify, isOperator: () => operator });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '待确认', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
@@ -194,18 +194,6 @@ for (const [id, key] of Object.entries({
 $('chat-compose').addEventListener('submit', prepareReplySound, { capture: true });
 $('chat-prompt').addEventListener('keydown', event => { if (event.key === 'Enter') prepareReplySound(); });
 
-function renderRecentSessions(sessions) {
-  const latest = sessions.filter(item => !item.archived_at).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at)).slice(0, 4);
-  const target = $('employee-recent-list');
-  target.replaceChildren(...latest.map(item => {
-    const link = element('a', '', 'employee-recent-link');
-    link.href = '#chat?' + qs({ session: item.id });
-    link.title = item.title;
-    link.append(element('span', item.title), element('time', time(item.updated_at)));
-    return link;
-  }));
-  if (!latest.length) target.append(element('p', '暂无进行中的会话', 'muted'));
-}
 function employeeTemplate(id) {
   return employeeStorage('templates', []).find(item => item.id === id)?.prompt || '';
 }
@@ -3467,8 +3455,8 @@ function navigate(event) {
   document.body.dataset.page = page;
   $('workspace-role').textContent = operator ? '管理端' : '';
   set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || '工作台');
-  $('chat-rail').hidden = page !== 'chat';
-  $('employee-recent').hidden = operator || page === 'chat';
+  $('chat-rail').hidden = operator && page !== 'chat';
+  if (!operator && (previousPage!==page || !event)) $('employee-archive-nav').open = ['audit','supplier','rules','history'].includes(page);
   if (previousPage !== page) {
     for (const id of ['employee-inbox', 'employee-account']) {
       if ($(id).matches(':popover-open')) $(id).hidePopover();
@@ -3759,11 +3747,8 @@ if (location.pathname === '/' && !location.hash) {
         catch (error) { notify('商品清单暂时无法同步。' + error.message, 'error'); }
       }
       startEmployeeNotices();
-      if (location.hash && !location.hash.startsWith('#chat')) {
-        void api('/api/chat').then(renderRecentSessions).catch(() => {
-          $('employee-recent-list').replaceChildren(element('p', '暂时无法读取会话', 'muted'));
-        });
-      }
+      if (!location.hash) window.history.replaceState(window.history.state, '', '#chat');
+      else if (!location.hash.startsWith('#chat')) void chat.loadSidebar();
     } else {
       set('run', '开始审核');
       set('audit-pick-label', '选择商品');
