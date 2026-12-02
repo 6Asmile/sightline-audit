@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/workbench.css">
   <link rel="stylesheet" href="/inspection.css">
   <link rel="stylesheet" href="/admin.css">
-  <script src="/app.js" type="module"></script>
+  <script src="/workbench-entry.js" type="module"></script>
 </head>
 <body class="locked">
   <section class="auth-screen" id="auth-screen" aria-labelledby="auth-title">
@@ -22,9 +22,9 @@
         <a class="photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">服装包装实拍 · Ron Lach / Pexels</a>
       </aside>
       <div class="auth-panel">
-        <h1 id="auth-title">登录</h1>
+        <h1 id="auth-title">员工登录</h1>
         <p class="auth-intro" id="auth-intro" hidden></p>
-        <form id="login-form" class="auth-form" method="post" action="/api/auth/login" aria-labelledby="auth-title" hidden>
+        <form id="login-form" class="auth-form" method="post" action="/api/auth/login" aria-labelledby="auth-title">
           <div class="auth-field">
             <label for="login-user">账号</label>
             <input id="login-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
@@ -82,7 +82,7 @@
           <div class="auth-recovery-actions"><button type="button" id="reset-edit">修改账号或邮箱</button><button type="button" id="reset-resend">重发验证码</button></div>
         </form>
         <div class="auth-feedback-slot"><div id="auth-feedback"></div></div>
-        <p class="auth-switch" id="auth-switch" hidden><span></span> <a href="/register">注册账号</a></p>
+        <p class="auth-switch" id="auth-switch"><span>没有账号？</span> <a href="/register">注册账号</a></p>
         <p class="auth-portal"><a id="auth-portal" class="button small" href="/admin/login">管理员登录</a></p>
       </div>
     </div>
@@ -140,8 +140,15 @@
         <div class="chat-rail-heading">
           <button type="button" class="chat-action chat-new" id="chat-new" aria-label="新会话" title="新会话"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i><span>新会话</span></button>
           <div class="chat-library">
-            <div class="chat-library-heading"><h2>我的会话</h2><span id="chat-thread-count" class="chat-thread-count"></span></div>
-            <div class="chat-thread-search"><label class="sr-only" for="chat-search">搜索会话标题</label><input id="chat-search" type="search" placeholder="搜索会话标题" autocomplete="off" maxlength="80"></div>
+            <div class="chat-library-heading">
+              <h2><span class="chat-library-full">我的会话</span><span class="chat-library-short">会话</span></h2>
+              <span id="chat-thread-count" class="chat-thread-count"></span>
+              <div class="chat-library-tools">
+                <button type="button" class="chat-action" id="chat-search-toggle" aria-label="搜索会话" title="搜索会话" aria-expanded="false" aria-controls="chat-thread-search"><i class="chat-icon" data-glyph="search" aria-hidden="true"></i></button>
+                <button type="button" class="chat-action" id="chat-archive-toggle" aria-label="已归档会话" title="已归档会话" aria-pressed="false"><i class="chat-icon" data-glyph="archive" aria-hidden="true"></i></button>
+              </div>
+            </div>
+            <div class="chat-thread-search" id="chat-thread-search"><label class="sr-only" for="chat-search">搜索会话标题</label><input id="chat-search" type="search" placeholder="搜索会话标题" autocomplete="off" maxlength="80"></div>
             <div class="chat-library-tabs" role="group" aria-label="会话分组"><button type="button" id="chat-recent" aria-pressed="true">进行中</button><button type="button" id="chat-archived" aria-pressed="false">已归档</button></div>
           </div>
         </div>
@@ -181,14 +188,14 @@
         <div class="chat-scroll" id="chat-scroll">
           <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
           <div class="chat-empty" id="chat-empty" hidden>
-            <h2 id="chat-empty-title">开始一件商品的审单</h2>
+            <i class="chat-icon chat-empty-mark" data-glyph="audit" aria-hidden="true"></i>
+            <h2 id="chat-empty-title">今天要审核哪件商品？</h2>
 
             <div class="chat-starters" id="chat-starters" aria-label="审核入口">
               <button type="button" data-intake data-chat-start="请核对这件商品的材料，告诉我还缺什么。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>审一件新商品</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="请查我的今日待办、补拍进度和今日审单统计。"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span><strong>今日待办与补拍进度</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="请查询对应的合规规则及需要准备的材料。"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查询合规规则与所需材料</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="请查看我的最近审单记录，列出可以重试的失败审单。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>最近审单与失败重试</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="请查看我的规则反馈进度。"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span><strong>反馈规则问题 / 查看进度</strong></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-chat-start="请查我的今日待办、补拍进度和今日审单统计。"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span><strong>今日待办</strong></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-chat-start="请查询对应的合规规则及需要准备的材料。"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查合规规则</strong></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-chat-start="请查看我的规则反馈进度。"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span><strong>规则反馈进度</strong></span><b aria-hidden="true">↗</b></button>
             </div>
           </div>
           <div id="chat-messages" class="chat-messages" aria-label="消息列表"></div>
@@ -213,7 +220,7 @@
                 <button type="button" id="chat-attach" popovertarget="chat-add-menu" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
                 <select id="chat-model" aria-label="会话模型" data-select-search><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
                 <select id="chat-mode" aria-label="工具授权"><option value="llm">关键操作先确认</option><option value="manual">每一步都确认</option><option value="full">全自动审单</option><option value="dialogue">只讨论，不审单</option></select>
-                <button type="button" id="chat-cancel" class="chat-action chat-stop" hidden>停止</button>
+                <button type="button" id="chat-cancel" class="chat-action chat-stop" aria-label="停止" title="停止" hidden><span>停止</span></button>
                 <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
               </div>
               <div id="chat-drop" class="chat-drop" aria-hidden="true">松开即可添加附件</div>
@@ -616,12 +623,17 @@
               <fieldset id="model-suppliers" class="model-workspace" disabled>
                 <header class="model-workspace-head">
                   <h2>模型供应商</h2>
-                  <button class="button primary" id="add-model-profile" type="button">＋ 添加供应商</button>
+                  <div class="actions model-workspace-actions">
+                    <details class="model-more">
+                      <summary class="button small">更多</summary>
+                      <div class="model-global-options">
+                        <label class="setting-field">文字识别来源<select id="model-ocr-provider"></select></label>
+                        <label class="model-check"><input type="checkbox" id="model-fixed">沿用规则自带模型</label>
+                      </div>
+                    </details>
+                    <button class="button primary" id="add-model-profile" type="button">＋ 添加供应商</button>
+                  </div>
                 </header>
-                <div class="model-global-options">
-                  <label class="setting-field">独立 OCR 策略<select id="model-ocr-provider"></select></label>
-                  <label class="model-check"><input type="checkbox" id="model-fixed">审单遵循规则产物固定快照</label>
-                </div>
                 <p class="model-status" id="model-settings-status" role="status" hidden></p>
                 <div id="model-profile-cards" class="model-profile-cards"></div>
               </fieldset>
@@ -674,70 +686,75 @@
         <details class="model-section" id="model-presets">
           <summary>预设供应商</summary>
           <div class="model-preset-tools">
-            <input id="model-preset-search" type="search" placeholder="搜索名称、厂商或域名" aria-label="搜索预设供应商">
-            <button type="button" class="button small" id="model-preset-sort" aria-pressed="false">按名称排序</button>
+            <input id="model-preset-search" type="search" placeholder="搜索预设" aria-label="搜索预设供应商">
+            <button type="button" class="model-icon-action" id="model-preset-sort" aria-label="按名称排序" title="按名称排序" aria-pressed="false"></button>
           </div>
           <div id="model-preset-grid" class="model-preset-grid"></div>
-          <p class="model-status" id="model-preset-status" role="status" hidden></p>
         </details>
         <section class="model-section" aria-labelledby="model-basic-title">
           <h3 id="model-basic-title">基础配置</h3>
           <div class="model-fields">
-            <label class="setting-field">供应商名称<input name="name" maxlength="80" required></label>
-            <label class="setting-field">备注<input name="note" maxlength="240" placeholder="公司主账号或中转站用途"></label>
-            <div class="model-field-wide model-website">
-              <label class="setting-field">官网或控制台<input type="url" name="website" maxlength="2048" spellcheck="false"></label>
-              <a id="model-website-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>打开控制台 ↗</a>
-            </div>
+            <label class="setting-field">名称<input name="name" maxlength="80" required></label>
+            <label class="setting-field">备注<input name="note" maxlength="240" placeholder="可选"></label>
             <div class="model-field-wide">
               <label class="setting-field" for="model-api-key">API Key</label>
-              <div class="model-inline-field"><input id="model-api-key" name="key" type="password" maxlength="2048" autocomplete="new-password"><button id="model-reveal-key" type="button" class="button small" aria-controls="model-api-key" aria-pressed="false">显示</button></div>
-              <small id="model-key-status" class="muted"></small>
+              <div class="model-secret">
+                <input id="model-api-key" name="key" type="password" maxlength="2048" autocomplete="new-password">
+                <button id="model-reveal-key" type="button" class="model-icon-action" aria-label="显示 API Key" title="显示 API Key" aria-controls="model-api-key" aria-pressed="false"></button>
+              </div>
             </div>
             <div class="model-field-wide">
-              <div class="model-field-head"><label for="model-endpoint">请求地址</label><label class="model-check"><input type="checkbox" name="fullUrl">完整 URL</label></div>
-              <div class="model-inline-field"><input id="model-endpoint" type="url" name="url" required maxlength="2048" spellcheck="false"><button id="model-test-profile" class="button small" type="button">测试连接</button></div>
-              <small class="muted" id="model-endpoint-hint"></small>
-              <p class="model-status" id="model-test-status" role="status" hidden></p>
+              <label class="setting-field" for="model-endpoint">接口地址</label>
+              <div class="model-inline-field model-endpoint-row">
+                <input id="model-endpoint" type="url" name="url" required maxlength="2048" spellcheck="false">
+                <label class="model-check"><input type="checkbox" name="fullUrl" role="switch">完整地址</label>
+                <button id="model-test-profile" class="button small" type="button">测试</button>
+                <output class="model-test-pill model-pill" id="model-test-status" role="status" hidden></output>
+              </div>
+            </div>
+            <div class="model-field-wide model-website">
+              <label class="setting-field">官网链接<input type="url" name="website" maxlength="2048" spellcheck="false" placeholder="可选"></label>
+              <a id="model-website-link" class="model-icon-action" target="_blank" rel="noopener noreferrer" aria-label="打开官网" title="打开官网" hidden>↗</a>
             </div>
           </div>
         </section>
         <section class="model-section" aria-labelledby="model-mapping-title">
           <div class="model-section-head">
-            <h3 id="model-mapping-title">模型映射</h3>
-            <div class="actions"><button class="button small" id="fetch-model-list" type="button">拉取模型列表</button><button class="button small" id="model-refill" type="button">填入预设模型</button></div>
+            <h3 id="model-mapping-title">模型</h3>
+            <div class="actions"><button class="button small" id="fetch-model-list" type="button">获取模型</button><button class="button small" id="model-refill" type="button">重置默认</button></div>
           </div>
           <div class="model-fields">
-            <label class="setting-field">视觉审单模型 ID<input name="vision" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
-            <label class="setting-field">视觉模型显示名称<input name="visionLabel" maxlength="170"></label>
-            <label class="setting-field">规则分析模型 ID<input name="rule" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
-            <label class="setting-field">规则模型显示名称<input name="ruleLabel" maxlength="170"></label>
-            <label class="setting-field">独立 OCR 模型 ID<input name="ocr" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
-            <label class="setting-field model-field-wide" id="model-native-field" hidden>百炼原生 OCR 地址<input name="nativeUrl" type="url" spellcheck="false" maxlength="2048"></label>
-            <label class="setting-field" id="model-task-field" hidden>百炼 OCR 任务类型<input name="ocrTask" spellcheck="false" maxlength="40"></label>
+            <label class="setting-field">看图模型<input name="vision" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
+            <label class="setting-field">对话与分析模型<input name="rule" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
           </div>
           <datalist id="supplier-model-list"></datalist>
           <p class="model-status" id="model-fetch-status" role="status" hidden></p>
-          <details id="model-fetched" class="model-fetched" hidden><summary>从拉取的模型中选择</summary>
-            <label class="setting-field">搜索已拉取模型<input id="model-fetched-search" type="search" placeholder="模型 ID"></label>
+          <details id="model-fetched" class="model-fetched" hidden><summary>选择模型</summary>
+            <input id="model-fetched-search" type="search" placeholder="搜索模型" aria-label="搜索已获取模型">
             <div id="model-fetched-list" class="model-fetched-list"></div>
           </details>
-          <h4>会话常用模型</h4>
-          <div id="model-chips" class="model-chips"></div>
-          <div class="model-chip-controls">
-            <input id="model-chip-id" list="supplier-model-list" maxlength="170" spellcheck="false" placeholder="模型 ID" aria-label="常用模型 ID">
-            <input id="model-chip-label" maxlength="170" placeholder="显示名称（可选）" aria-label="常用模型显示名称">
-            <select id="model-chip-role" aria-label="常用模型能力"><option value="rule">文本</option><option value="vision">视觉</option></select>
-            <button id="model-add-chip" class="button small" type="button">＋ 加入</button>
+          <div class="model-chip-heading">
+            <h4>会话可用模型</h4>
+            <div class="model-chip-controls">
+              <input id="model-chip-id" list="supplier-model-list" maxlength="170" spellcheck="false" placeholder="模型名称" aria-label="待添加的模型名称">
+              <button id="model-add-chip" class="model-icon-action" type="button" aria-label="添加模型" title="添加模型">＋</button>
+            </div>
           </div>
+          <div id="model-chips" class="model-chips"></div>
         </section>
         <details class="model-section" id="model-advanced">
-          <summary>高级配置</summary>
+          <summary>高级设置</summary>
           <div class="model-fields">
-            <label class="setting-field">协议类型<select name="protocol"><option value="openai_chat">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option><option value="anthropic_messages">Anthropic Messages</option></select></label>
-            <label class="setting-field">认证头格式<select name="authHeader"><option value="bearer">Authorization: Bearer</option><option value="x-api-key">x-api-key</option></select></label>
-            <label class="setting-field model-field-wide">自定义 Header（JSON 对象）<textarea name="headers" rows="3" maxlength="16000" spellcheck="false" placeholder='{"X-Project": "audit"}'></textarea><small>已保存的请求头值以圆点显示。删除一行可移除该请求头。</small></label>
-            <label class="setting-field model-field-wide">附加 Body（JSON 对象）<textarea name="extraBody" rows="3" maxlength="12000" spellcheck="false" placeholder='{"temperature": 0.2}'></textarea></label>
+            <label class="setting-field">接口格式<select name="protocol"><option value="openai_chat">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option><option value="anthropic_messages">Anthropic Messages</option></select></label>
+            <label class="setting-field">认证方式<select name="authHeader"><option value="bearer">Authorization: Bearer</option><option value="x-api-key">x-api-key</option></select></label>
+            <label class="setting-field">看图模型显示名称<input name="visionLabel" maxlength="170"></label>
+            <label class="setting-field">对话与分析模型显示名称<input name="ruleLabel" maxlength="170"></label>
+            <label class="setting-field">独立文字识别模型<input name="ocr" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
+            <label class="setting-field" id="model-task-field" hidden>百炼识别任务<input name="ocrTask" spellcheck="false" maxlength="40"></label>
+            <label class="setting-field model-field-wide" id="model-native-field" hidden>百炼原生地址<input name="nativeUrl" type="url" spellcheck="false" maxlength="2048"></label>
+            <div class="model-field-wide" id="model-custom-labels" hidden><h4>会话模型显示名称</h4><div class="model-fields" id="model-custom-label-fields"></div></div>
+            <label class="setting-field model-field-wide">自定义请求头<textarea name="headers" rows="3" maxlength="16000" spellcheck="false" placeholder='{"X-Project": "audit"}'></textarea></label>
+            <label class="setting-field model-field-wide">附加参数<textarea name="extraBody" rows="3" maxlength="12000" spellcheck="false" placeholder='{"temperature": 0.2}'></textarea></label>
           </div>
         </details>
       </div>

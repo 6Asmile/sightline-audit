@@ -1,11 +1,9 @@
 import { installSelects, installTextSizing, installTooltips, formatTools } from './controls.js';
 import { markOpeningLines, materialPageInput } from './material-input.js';
 import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
-import { adminPortal, api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
+import { api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
 import { dissolveElement } from './dissolve.js';
-import { createThemeTransition } from './theme.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
-import { installAccount } from './account.js';
 import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
 import { installModelSettings } from './model-settings.js';
@@ -3439,48 +3437,6 @@ function navigate(event) {
   }
   if (inOperations() && (previousArea !== area || !event)) void services();
 }
-function installEmployeeTheme() {
-  const controls = [...document.querySelectorAll('[data-focus-theme]')];
-  const choices = [...document.querySelectorAll('[data-employee-theme-choice]')];
-  const root = document.documentElement;
-  const authControl = controls[0];
-  const focusKey = adminPortal ? 'o2-admin-focus' : 'o2-employee-focus';
-  authControl.hidden = false;
-  let theme = localStorage.getItem(focusKey) === 'dark' ? 'dark' : 'light';
-  function paint(value) {
-    const dark = value === 'dark';
-    root.dataset.employeeTheme = value;
-    drawTrend();
-    for (const choice of choices) choice.setAttribute('aria-pressed', String(choice.dataset.employeeThemeChoice === root.dataset.employeeTheme));
-    for (const control of controls) {
-      control.replaceChildren(element('i', dark ? '☾' : '☼', 'focus-theme-icon'),
-        element('span', dark ? '暗夜护眼' : '浅色专注'));
-      control.firstChild.setAttribute('aria-hidden', 'true');
-      control.setAttribute('aria-label', dark ? '切到浅色专注' : '切到暗夜护眼');
-      control.title = control.getAttribute('aria-label');
-    }
-  }
-  const reveal = createThemeTransition('employeeTheme', paint);
-  for (const control of controls) control.addEventListener('click', event => {
-    theme = theme === 'dark' ? 'light' : 'dark';
-    localStorage.setItem(focusKey, theme);
-    reveal(control, theme, event);
-  });
-  for (const choice of choices) choice.addEventListener('click', event => {
-    const next = choice.dataset.employeeThemeChoice;
-    if (theme === next) return;
-    theme = next;
-    localStorage.setItem(focusKey, theme);
-    reveal(choice, theme, event);
-  });
-  window.o2Desktop?.onTheme?.(next => {
-    if ((next !== 'dark' && next !== 'light') || theme === next) return;
-    theme = next;
-    localStorage.setItem(focusKey, theme);
-    paint(theme);
-  });
-  paint(theme);
-}
 
 function showRuleFeedback({ rule_id, rule_version, artifact_version }) {
   const form = element('form', '', 'form-stack');
@@ -3622,11 +3578,10 @@ $('employee-new-audit').addEventListener('click', () => {
   else location.hash = '#chat?new=1';
 });
 
-if (location.pathname === '/' && !location.hash) {
-  location.replace('/product' + location.search);
-} else {
+export async function startWorkbench(user, scope) {
   installMotion();
-  installEmployeeTheme();
+  addEventListener('workbench:theme',drawTrend);
+  if (user.role === 'employee') $('chat-model').before($('chat-mode'));
   installSelects();
   installTooltips();
   installTextSizing();
@@ -3634,46 +3589,41 @@ if (location.pathname === '/' && !location.hash) {
   stateView($('audit-result'), 'empty', { title: '尚未执行审核' });
   updateSettingsControls();
   menuState(!mobile.matches);
-  installAccount(async (user, scope) => {
-    operator = user.role === 'operator';
-    document.body.dataset.role = user.role;
-    $('operator-navigation').hidden = !operator;
-    document.querySelectorAll('[data-employee]').forEach(control => { control.hidden = operator; });
-    employeeScope = scope ?? user.username;
-    paintDetails();
-    employeeSidebarOpen=localStorage.getItem('o2-nav-rail:'+operator)!=='closed';
-    menuState(!mobile.matches && employeeSidebarOpen);
-    $('employee-audit-materials').append($('task-detail'));
-    if (!operator) {
-      $('workspace-role').hidden = true;
-      set('audit-pick-title', '商品清单');
-      set('audit-result-heading', '审单进度与结论');
-      set('rules-title', '合规规则库');
-      try { await loadEmployeeWorkspace(); }
-      catch (error) { notify('工作台设置暂时无法同步。' + error.message, 'error'); }
-      if (location.hash.slice(1).split('?')[0] !== 'audit') {
-        try { await loadCatalog(); }
-        catch (error) { notify('商品清单暂时无法同步。' + error.message, 'error'); }
-      }
-      startEmployeeNotices();
-      if (!location.hash) window.history.replaceState(window.history.state, '', '#chat');
-      else if (!location.hash.startsWith('#chat')) void chat.loadSidebar();
-    } else {
-      set('run', '开始审核');
-      set('audit-pick-label', '选择商品');
-      $('task-filter').setAttribute('aria-label', '搜索商品');
-      set('audit-pick-title', '商品与材料');
-      set('audit-result-heading', '审核结果');
-      $('employee-task-list').setAttribute('aria-label', '审核商品');
-      set('rules-title', '规则管理');
-      installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
+  operator = user.role === 'operator';
+  document.body.dataset.role = user.role;
+  $('operator-navigation').hidden = !operator;
+  document.querySelectorAll('[data-employee]').forEach(control => { control.hidden = operator; });
+  employeeScope = scope ?? user.username;
+  paintDetails();
+  employeeSidebarOpen=localStorage.getItem('o2-nav-rail:'+operator)!=='closed';
+  menuState(!mobile.matches && employeeSidebarOpen);
+  $('employee-audit-materials').append($('task-detail'));
+  if (!operator) {
+    $('workspace-role').hidden = true;
+    set('audit-pick-title', '商品清单');
+    set('audit-result-heading', '审单进度与结论');
+    set('rules-title', '合规规则库');
+    void loadEmployeeWorkspace().catch(error => notify('工作台设置暂时无法同步。' + error.message, 'error')).finally(startEmployeeNotices);
+    if (location.hash.slice(1).split('?')[0] !== 'audit') {
+      void loadCatalog().catch(error => notify('商品清单暂时无法同步。' + error.message, 'error'));
     }
-    const brand = document.querySelector('.topbar .brand');
-    brand.href = operator ? '#overview' : '#chat';
-    brand.lastElementChild.textContent = operator ? 'O2 运营工作台' : 'O2 审单工作台';
-    for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
-    window.addEventListener('hashchange', navigate);
-    navigate();
-    setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
-  });
+    if (!location.hash) window.history.replaceState(window.history.state, '', '#chat');
+    else if (!location.hash.startsWith('#chat')) void chat.loadSidebar();
+  } else {
+    set('run', '开始审核');
+    set('audit-pick-label', '选择商品');
+    $('task-filter').setAttribute('aria-label', '搜索商品');
+    set('audit-pick-title', '商品与材料');
+    set('audit-result-heading', '审核结果');
+    $('employee-task-list').setAttribute('aria-label', '审核商品');
+    set('rules-title', '规则管理');
+    installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
+  }
+  const brand = document.querySelector('.topbar .brand');
+  brand.href = operator ? '#overview' : '#chat';
+  brand.lastElementChild.textContent = operator ? 'O2 运营工作台' : 'O2 审单工作台';
+  for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
+  window.addEventListener('hashchange', navigate);
+  navigate();
+  setInterval(() => { if (!document.hidden && inOperations() && page === 'overview') void refresh(); }, 18000);
 }

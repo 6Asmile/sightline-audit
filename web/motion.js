@@ -374,7 +374,7 @@ export function installSwipeDismiss(card, dismiss) {
 
 const auditPhases = ['匹配合规规则', '读取商品原件', '核对字段与细节', '汇总证据结论'];
 
-export function auditActivity() {
+export function auditActivity(compact = false) {
   const region = document.createElement('details');
   region.className = 'audit-activity';
   const summary = document.createElement('summary');
@@ -384,29 +384,32 @@ export function auditActivity() {
   summary.append(status, clock);
   const body = document.createElement('div');
   body.className = 'activity-body';
-  const stages = document.createElement('ol');
-  const detail = document.createElement('p');
-  detail.setAttribute('role', 'status');
-  const items = auditPhases.map((label, index) => {
-    const step = document.createElement('li');
-    const number = document.createElement('b');
-    number.textContent = '0' + (index + 1);
-    number.setAttribute('aria-hidden', 'true');
-    step.append(number, label);
-    stages.append(step);
-    return step;
-  });
-  body.append(stages, detail);
+  const detail = compact ? null : document.createElement('p');
+  const items = [];
+  if (detail) {
+    const stages = document.createElement('ol');
+    detail.setAttribute('role', 'status');
+    auditPhases.forEach((label, index) => {
+      const step = document.createElement('li');
+      const number = document.createElement('b');
+      number.textContent = '0' + (index + 1);
+      number.setAttribute('aria-hidden', 'true');
+      step.append(number, label);
+      stages.append(step);
+      items.push(step);
+    });
+    body.append(stages, detail);
+  }
   region.append(summary, body);
   let previous;
   function update(phase, state, note, title = '正在审单', visited) {
     if (state !== previous) {
-      region.open = state === 'running';
+      region.open = !compact && state === 'running';
       previous = state;
     }
     region.dataset.state = state;
     if (status.textContent !== title) status.textContent = title;
-    if (detail.textContent !== note) detail.textContent = note;
+    if (detail && detail.textContent !== note) detail.textContent = note;
     items.forEach((item, index) => {
       const done = visited ? visited.has(index) : index < phase;
       item.dataset.status = index === phase && state === 'running' ? 'active' : done ? 'done' : 'waiting';

@@ -41,7 +41,8 @@ export function installSelects() {
     const below = bottom - rect.bottom - 20;
     const above = rect.top - top - 20;
     const lift = below < Math.min(192, menu.scrollHeight) && above > below;
-    const menuWidth = Math.min(width - 24, Math.max(rect.width, menu.scrollWidth, 176));
+    const minimum = menu.dataset.chatControl === 'chat-mode' ? 258 : menu.dataset.chatControl === 'chat-model' ? 208 : 176;
+    const menuWidth = Math.min(width - 24, Math.max(rect.width, menu.scrollWidth, minimum));
     const room = Math.min(320, lift ? above : below);
     menu.dataset.side = lift ? 'top' : 'bottom';
     menu.style.width = menuWidth + 'px';
@@ -83,7 +84,16 @@ export function installSelects() {
       item.setAttribute('role','option');
       item.setAttribute('aria-selected', String(option.selected));
       item.setAttribute('aria-disabled', String(optionDisabled(option)));
-      appendOption(item, option);
+      if (menu.dataset.chatControl === 'chat-mode') {
+        const [glyph, description] = permissions[option.value];
+        const icon = element('i', '', 'chat-icon');
+        icon.dataset.glyph = glyph;
+        icon.setAttribute('aria-hidden','true');
+        const copy = element('span', '', 'select-chat-option-copy');
+        appendOption(copy,option);
+        copy.append(element('small',description));
+        item.append(icon,copy);
+      } else appendOption(item, option);
       item.addEventListener('click', () => choose(i));
       return header ? [header,item] : [item];
     }));
@@ -95,6 +105,16 @@ export function installSelects() {
     place();
   }
 
+  const permissions = {
+    llm: ['shield','查看资料自动进行，关键操作由你确认。'],
+    manual: ['rule','每次使用工具前由你确认。'],
+    full: ['audit','自动使用审单工具。'],
+    dialogue: ['analysis','只回复消息，不使用审单工具。'],
+  };
+  function employeeChatControl(select) {
+    return document.body.dataset.role === 'employee' && document.body.dataset.page === 'chat'
+      && ['chat-model','chat-mode'].includes(select.id);
+  }
   function optionDisabled(option) { return option.disabled || Boolean(option.closest('optgroup:disabled')); }
   function appendOption(target, option) {
     target.append(element('span', option?.label || '请选择', 'select-label'));
@@ -147,6 +167,7 @@ export function installSelects() {
     search.placeholder=control.select.dataset.selectSearch || '搜索选项';
     search.setAttribute('aria-label',search.placeholder);
     search.value = '';
+    menu.dataset.chatControl = employeeChatControl(control.select) ? control.select.id : '';
     menu.style.width = '0px';
     menu.inert = false;
     search.hidden = !control.select.hasAttribute('data-select-search') && control.select.options.length < 15;
@@ -208,6 +229,12 @@ export function installSelects() {
     trigger.setAttribute('aria-controls', menu.id);
     trigger.setAttribute('aria-expanded', 'false');
     const value = element('span','','select-caption');
+    if (['chat-mode','chat-model'].includes(select.id)) {
+      const icon = element('i','','chat-icon select-chat-icon');
+      icon.dataset.glyph = select.id === 'chat-mode' ? 'shield' : 'bolt';
+      icon.setAttribute('aria-hidden','true');
+      trigger.append(icon);
+    }
     trigger.append(value, element('i','','select-chevron'));
     const named = select.labels?.[0]?.cloneNode(true);
     named?.querySelectorAll('select,button,input,.select-wrap').forEach(node=>node.remove());

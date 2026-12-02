@@ -546,3 +546,18 @@ a.chat-document:hover { background: var(--chat-surface); }
 .chat-feedback-items p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-employee-todos li { flex-wrap: wrap; }
 .chat-employee-todos li > span { overflow-wrap: anywhere; }
+
+.chat-library-short,.chat-library-tools,.chat-empty-mark,.select-chat-icon { display:none; }
+.chat-icon[data-glyph=search]::before { inset:1px 4px 4px 1px; border:1.5px solid; border-radius:50%; }
+.chat-icon[data-glyph=search]::after { width:6px; height:1.5px; left:10px; top:12px; background:currentColor; transform:rotate(45deg); }
+.chat-icon[data-glyph=archive]::before { inset:1px 1px 10px; border:1.5px solid; border-radius:2px; }
+.chat-icon[data-glyph=archive]::after { inset:6px 2px 2px; border:1.5px solid; border-top:0; border-radius:0 0 2px 2px; }
+.chat-icon[data-glyph=shield]::before { inset:1px; border:1.5px solid; border-radius:3px 3px 8px 8px; }
+.chat-icon[data-glyph=shield]::after { width:6px; height:3px; top:6px; left:5px; border:solid; border-width:0 0 1.5px 1.5px; transform:rotate(-45deg); }
+.chat-icon[data-glyph=bolt]::before { inset:1px 3px; background:currentColor; clip-path:polygon(60% 0,10% 58%,46% 58%,39% 100%,98% 39%,60% 39%); }
+body[data-role=employee][data-page=chat] .chat-new .chat-icon::before {
+  inset:6px auto auto 1px; width:13px; height:4px; border:1.5px solid; transform:rotate(-45deg); background:transparent; border-radius:1px;
+}
+body[data-role=employee][data-page=chat] .chat-new .chat-icon::after {
+  inset:10px auto auto 1px; width:4px; height:1.5px; transform:rotate(-45deg);
+}

@@ -350,6 +350,26 @@ test('local workbench serves status and denies a foreign Origin', async (t) => {
   const app = await startWorkbench(cfg, { port: 0, artifacts, input, captchaCode: testCaptcha });
   t.after(async () => { app.close(); await app.closed; });
   assert.match(await (await fetch(app.url)).text(), /<title>O2 审单工作台<\/title>/);
+  for (const [path, title, form, switchPath] of [
+    ['/', '员工登录', 'login-form', '/register'],
+    ['/login', '员工登录', 'login-form', '/register'],
+    ['/register', '员工注册', 'register-form', '/login'],
+    ['/admin/login', '管理员登录', 'login-form', '/admin/register'],
+    ['/admin/register', '管理员注册', 'register-form', '/admin/login'],
+    ['/forgot-password', '找回密码', '', '/login'],
+  ]) {
+    const response = await fetch(app.url + path);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, new RegExp('id="auth-title">' + title + '<'));
+    assert.match(html, new RegExp('id="auth-switch"><span>[^<]*</span> <a href="' + switchPath + '"'));
+    assert.match(html, /<script src="\/workbench-entry\.js" type="module"><\/script>/);
+    const visible = [...html.matchAll(/<form id="(login-form|register-form|reset-request|reset-confirm)"[^>]*>/g)]
+      .filter(([tag]) => !tag.endsWith(' hidden>')).map(([, id]) => id);
+    assert.deepEqual(visible, form ? [form] : []);
+  }
+  const entry = await (await fetch(app.url + '/workbench-entry.js')).text();
+  assert.match(entry, /import\('\.\/app\.js'\)/);
   assert.equal((await fetch(app.url + '/api/settings')).status, 401);
   assert.equal((await fetch(app.url + '/api/drafts')).status, 401);
   const client = await workbenchClient(app.url, cfg.data);

@@ -98,6 +98,31 @@ function revision(value: unknown) {
   return value;
 }
 
+function authDocument(html:string, path:string, mail:boolean) {
+  const admin = path === '/admin' || path.startsWith('/admin/');
+  const prefix = admin ? '/admin' : '';
+  const register = path.endsWith('/register');
+  const recovery = path.endsWith('/forgot-password');
+  const role = admin ? '管理员' : '员工';
+  const form = register ? 'register-form' : recovery ? mail ? 'reset-request' : '' : 'login-form';
+  const title = recovery ? '找回密码' : role + (register ? '注册' : '登录');
+  const switchLabel = register || recovery ? '返回登录' : admin ? '邀请码注册' : '注册账号';
+  return html
+    .replace('<html lang="zh-CN">','<html lang="zh-CN"'+(admin ? ' data-admin-portal' : '')+'>')
+    .replace(/(<section class="auth-screen" id="auth-screen")/, '$1 data-recovery="'+mail+'"')
+    .replace(/(<h1 id="auth-title">)[^<]*/, '$1'+title)
+    .replace(/(<form id="(login-form|register-form|reset-request)"[^>]*?)(?: hidden)?>/g, (_,tag,id)=>tag+(id===form ? '' : ' hidden')+'>')
+    .replace('<p class="auth-intro" id="auth-intro" hidden></p>', recovery && !mail
+      ? '<p class="auth-intro" id="auth-intro">请联系工作台维护人员协助重置密码。</p>'
+      : '<p class="auth-intro" id="auth-intro" hidden></p>')
+    .replace(/(<p class="auth-switch" id="auth-switch"><span>)[^<]*(<\/span> <a href=")[^"]*(">)[^<]*/,
+      (_,a,b,c)=>a+(recovery?'':register?'已有账号？':'没有账号？')+b+prefix+(register || recovery ? '/login' : '/register')+c+switchLabel)
+    .replace('href="/admin/login">管理员登录',admin ? 'href="/login">员工登录' : 'href="/admin/login">管理员登录')
+    .replace('href="/forgot-password">忘记密码', 'href="'+prefix+'/forgot-password">忘记密码')
+    .replaceAll('action="/api/auth/', 'action="'+(admin ? '/api/admin/auth/' : '/api/auth/'))
+    .replace('<div class="auth-field" hidden>\n            <label for="admin-invite">','<div class="auth-field"'+(admin ? '' : ' hidden')+'>\n            <label for="admin-invite">');
+}
+
 export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const settings = new WorkbenchSettings(options.settingsFile ?? join(projectDir, '.env'));
   const modelChecks = new Map<string, {state:'ready'|'failed'; code?:string; message?:string; at:string}>();
@@ -722,6 +747,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/admin/login', entry],
     ['/admin/register', entry],
     ['/admin/forgot-password', entry],
+    ['/workbench-entry.js', ['workbench-entry.js', 'text/javascript; charset=utf-8']],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/pagination.js', ['pagination.js', 'text/javascript; charset=utf-8']],
     ['/audit-list.js', ['audit-list.js', 'text/javascript; charset=utf-8']],
@@ -801,15 +827,19 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const file = await open(join(projectDir, 'web', asset[0]), 'r');
           try {
             const stat = await file.stat({ bigint: true });
-            const etag = '"' + stat.mtimeNs + '-' + stat.size + '"';
+            const authEntry = asset === entry;
+            const authVariant = authEntry ? address.pathname + (auth.mailConfigured ? '-mail' : '') : '';
+            const etag = '"' + stat.mtimeNs + '-' + stat.size + authVariant + '"';
             response.setHeader('etag', etag);
             if (request.headers['if-none-match'] === etag) {
               response.writeHead(304);
               return response.end();
             }
-            const body = request.method === 'HEAD' ? undefined : await file.readFile();
+            const body = authEntry
+              ? Buffer.from(authDocument(await file.readFile('utf8'), address.pathname, auth.mailConfigured))
+              : request.method === 'HEAD' ? undefined : await file.readFile();
             response.writeHead(200, { 'content-type': asset[1], 'content-length': body?.length ?? Number(stat.size) });
-            return response.end(body);
+            return response.end(request.method === 'HEAD' ? undefined : body);
           } finally {
             await file.close();
           }

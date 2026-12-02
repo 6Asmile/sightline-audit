@@ -303,6 +303,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     $('chat-thread-count').textContent = term ? `${matching.length} / ${inGroup.length}` : String(inGroup.length);
     $('chat-recent').setAttribute('aria-pressed', String(!archiveView));
     $('chat-archived').setAttribute('aria-pressed', String(archiveView));
+    $('chat-archive-toggle').setAttribute('aria-pressed', String(archiveView));
     function thread(session, depth = 0) {
       const item = element('li', '', 'chat-thread-item');
       const line = element('div', '', 'chat-thread-line');
@@ -357,8 +358,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (menu.matches(':popover-open')) menu.hidePopover();
     if (!matching.length) {
       const state = element('div', '', 'chat-thread-empty');
-      state.append(element('strong', term ? '没有匹配的会话' : archiveView ? '暂无归档' : '还没有会话'),
-        element('p', term ? '换个关键词或清除筛选。' : archiveView ? '归档的会话可以随时恢复。' : '从新会话开始核对商品。'));
+      state.append(element('strong', term ? '没有匹配的会话' : archiveView ? '暂无归档' : '还没有会话'));
+      if (isOperator()) state.append(element('p', term ? '换个关键词或清除筛选。' : archiveView ? '归档的会话可以随时恢复。' : '从新会话开始核对商品。'));
       if (term) state.append(button('清除搜索', () => { search.value = ''; renderRail(); search.focus(); }));
       list.replaceChildren(state);
       return;
@@ -491,7 +492,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
 
   function syncTrace(nodes) {
     const { turn, trace, requestTrace, responseTrace, requestSlot, responseSlot, activity } = nodes;
-    const openActivity = !activity.region.hidden && activity.region.open && turn.state !== 'running';
+    const openActivity = !activity.region.hidden && activity.region.open && (!isOperator() || turn.state !== 'running');
     const position = tracePositions.get(turn.id) ?? (openActivity ? 'activity' : undefined);
     const slot = position === 'request' ? requestSlot : position === 'activity' ? activity.body : responseSlot;
     trace.hidden = !position;
@@ -516,7 +517,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (!latest) return;
     const nodes = turnNodes.get(latest.id);
     if (!nodes) return;
-    nodes.activity.time('已用 ' + elapsed(latest.started_at));
+    nodes.activity.time((isOperator()?'已用 ':'· ') + elapsed(latest.started_at));
     if (nodes.stepTime) updateMetricValue(nodes.stepTime, '本步 ' + elapsed(nodes.stepAt));
   }
 
@@ -547,10 +548,23 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       if (step.kind !== 'finish') current = step;
     }
     const audited = visited.size > 0;
-    activity.region.hidden = turn.mode === 'dialogue' || turn.state !== 'running' && !audited;
-    if (activity.region.hidden) return;
-    const pending = turn.state === 'running' ? approvals[0] : undefined;
     const running = turn.state === 'running';
+    const compact = !isOperator();
+    activity.region.hidden = turn.mode === 'dialogue' || (!compact && !running && !audited);
+    if (activity.region.hidden) return;
+    const pending = running ? approvals[0] : undefined;
+    if (compact) {
+      const action = pending ? '等待你确认' : current?.kind === 'tool_start'
+        ? '正在' + (toolName(current.tool) || '核对材料')
+        : audited && current?.kind === 'model_start' ? '正在整理结果' : '正在核对规则';
+      const seconds = Math.max(0, (+new Date(turn.finished_at || Date.now()) - +new Date(turn.started_at)) / 1000);
+      const duration = '用时 ' + seconds.toFixed(1) + ' 秒';
+      const title = running ? action : turn.state === 'completed' ? duration
+        : (turn.state === 'cancelled' ? '已停止' : '已中断') + ' · ' + duration;
+      activity.update(0, turn.state, '', title);
+      activity.time(running ? '· ' + elapsed(turn.started_at) : '');
+      return;
+    }
     const waiting = current?.kind === 'tool_start';
     const modelReply = audited && !waiting && current?.kind === 'model_start' && phase >= 1;
     const visiblePhase = modelReply ? 3 : phase;
@@ -906,11 +920,23 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     const answer = element('div', '', 'chat-bubble');
     const responseMeta = element('div', '', 'chat-msg-meta chat-response-meta');
     responseMeta.append(responseTrace);
-    const activity = auditActivity();
+    const copy = isOperator() ? undefined : button('复制', async () => {
+      try {
+        await navigator.clipboard.writeText(nodes.turn.answer);
+        message('已复制');
+      } catch {
+        message('复制失败，请重试。', 'error');
+      }
+    }, 'chat-action chat-message-action');
+    if (copy) {
+      copy.hidden = true;
+      responseMeta.prepend(copy);
+    }
+    const activity = auditActivity(!isOperator());
     const cardSlot=element('div','','chat-tool-cards');
     assistant.append(assistantMeta, activity.region, answer, cardSlot, responseMeta, responseSlot);
     block.append(user, assistant);
-    const nodes = { block, user, content, promptText, edit, fork, requestTrace, responseTrace, duration, finishTime, requestSlot, responseSlot, trace, answer, activity, cardSlot, cards:new Map(), turn };
+    const nodes = { block, user, content, promptText, edit, fork, requestTrace, responseTrace, duration, finishTime, requestSlot, responseSlot, trace, answer, activity, copy, cardSlot, cards:new Map(), turn };
     activity.region.addEventListener('toggle', () => {
       if (activity.region.open && nodes.turn.state !== 'running') tracePositions.delete(nodes.turn.id);
       syncTrace(nodes);
@@ -979,6 +1005,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       nodes.turn = turn;
       nodes.block.dataset.state = turn.state;
       updateActivity(nodes, turn);
+      if (nodes.copy) nodes.copy.hidden = !turn.answer || turn.state === 'running';
       nodes.finishTime.hidden = !turn.finished_at;
       nodes.finishTime.textContent = stamp(turn.finished_at);
       if (turn.state !== 'running') nodes.duration.textContent = elapsed(turn.started_at, turn.finished_at ?? Date.now());
@@ -1011,7 +1038,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
           pieces.push(problem);
         }
         if (!pieces.length && !pending.length) {
-          if (turn.state === 'running') {
+          if (turn.state === 'running' && (isOperator() || turn.mode === 'dialogue')) {
             const skeleton = element('div', '', 'chat-answer-pending');
             const lines = element('div', '', 'chat-skeleton');
             lines.setAttribute('aria-hidden', 'true');
@@ -1020,7 +1047,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
             note.setAttribute('role', 'status');
             skeleton.append(lines, note);
             pieces.push(skeleton);
-          } else pieces.push(element('span', '这轮已结束', 'chat-muted'));
+          } else if (turn.state !== 'running') pieces.push(element('span', '这轮已结束', 'chat-muted'));
         }
         const approval = renderApprovals(turn, pending, decide);
         if (approval) pieces.push(approval);
@@ -1288,6 +1315,24 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   });
   $('chat-recent').addEventListener('click', () => { archiveView = false; renderRail(); });
   $('chat-archived').addEventListener('click', () => { archiveView = true; renderRail(); });
+  const searchToggle = $('chat-search-toggle');
+  function showSessionSearch(open) {
+    searchToggle.setAttribute('aria-expanded', String(open));
+    searchToggle.closest('.chat-library').toggleAttribute('data-searching', open);
+    if (open) search.focus();
+    else {
+      search.value = '';
+      renderRail();
+      searchToggle.focus();
+    }
+  }
+  searchToggle.addEventListener('click', () => showSessionSearch(searchToggle.getAttribute('aria-expanded') !== 'true'));
+  $('chat-archive-toggle').addEventListener('click', () => { archiveView = !archiveView; renderRail(); });
+  search.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || document.body.dataset.page !== 'chat' || isOperator()) return;
+    event.preventDefault();
+    showSessionSearch(false);
+  });
   search.addEventListener('input', () => renderRail());
   $('chat-restore').addEventListener('click', () => void organize(selected, { archived: false }));
   $('chat-parent').addEventListener('click', () => { if (selected?.fork_id) void select(selected.fork_id); });
@@ -1505,6 +1550,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     async enter() {
       shown = true;
       configureOperatorEmpty();
+      if (!isOperator()) addMenu.querySelector('[data-pick="chat-file"] span').textContent = '上传材料';
       clearTimeout(backgroundTimer);
       background.hidden = true;
       const expected = ++visit;
