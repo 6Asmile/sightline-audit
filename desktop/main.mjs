@@ -186,6 +186,7 @@ async function loadServer(item,destination = item.url+'/#chat') {
   message = '';
   layout();
   publish();
+  view.webContents.send('client:theme',theme);
   return true;
 }
 
@@ -288,6 +289,7 @@ handle('shell:theme',true,async next=>{
   if (!Object.hasOwn(palette,next)) return;
   theme = next;
   updateColors();
+  view?.webContents.send('client:theme',theme);
   publish();
   await saveWindow();
 });

@@ -114,33 +114,45 @@ function openSupplierForm(result, materials, ctx) {
   const page=element('select');
   materials.forEach((material,index)=>page.append(new Option(ctx.proofPage(material),String(index))));
   const issue=element('select');
-  for (const [value,label] of [['blurred','看不清'],['cropped','内容被裁掉'],['mismatch','材料和商品不一致']])
-    issue.append(new Option(label,value));
+  for (const [value,label] of [
+    ['conflict','两份材料的信息不一致'],
+    ['missing','缺少材料或字段'],
+    ['blurred','文字模糊看不清'],
+    ['cropped','画面被裁切不完整'],
+    ['mismatch','无法对应到具体商品'],
+  ]) issue.append(new Option(label,value));
   const note=element('textarea');
   note.required=true;
   note.maxLength=500;
   note.rows=2;
+  const language=element('select');
+  language.append(new Option('中英双语','bilingual'),new Option('仅中文','zh'));
   const english=element('textarea');
   english.maxLength=1200;
   english.rows=2;
   const translation=element('details','','chat-card-details');
   translation.append(element('summary','填写英文说明'),field('英文说明',english));
+  const syncLanguage=()=>{translation.hidden=language.value==='zh';};
+  language.addEventListener('change',syncLanguage);
+  syncLanguage();
   const feedback=status();
   const save=submit('建立补证单');
   const run=actionState(form,feedback,ctx.signal);
   const requestId=crypto.randomUUID();
-  form.append(field('商品原页',page),field('补拍原因',issue),field('需要拍清的内容',note),translation,save,feedback);
+  form.append(field('商品原页',page),field('补拍原因',issue),field('需要拍清的内容',note),field('供应商语言',language),translation,save,feedback);
   form.addEventListener('submit',event=>{
     event.preventDefault();
     void run('正在建立补证单…',async()=>{
       const material=materials[Number(page.value)];
       const noteText=note.value.trim();
       if (!noteText) throw new Error('请说明需要拍清的内容。');
-      const note_en=english.value.trim() || (await api(caseRoot+'/translate',{note:noteText})).note_en;
+      const bilingual=language.value==='bilingual';
+      const note_en=bilingual ? (english.value.trim() || (await api(caseRoot+'/translate',{note:noteText})).note_en) : undefined;
       if (ctx.signal.aborted) return;
       const row=await api(caseRoot,{
         unit:result.id, artifact_version:result.artifact_version, material:material.material_id,
-        page:material.page_index, issue:issue.value, note:noteText, note_en, note_source:noteText, language:'bilingual',
+        page:material.page_index, issue:issue.value, note:noteText, language:language.value,
+        ...(bilingual && {note_en, note_source:noteText}),
         request_id:requestId, conversation_id:ctx.session, turn_id:ctx.turn,
       });
       if (!ctx.signal.aborted) {
@@ -229,7 +241,12 @@ function supplierCard(id,ctx) {
     if (ctx.signal.aborted) return;
     const row=await api(path);
     if (ctx.signal.aborted) return;
-    if (fromPoll && JSON.stringify(row)===rendered) { poll(row.rechecking); return; }
+    if (row.recheck_run_id && row.state==='review' && !row.rechecking && rechecked?.run_id!==row.recheck_run_id) {
+      const record=await api('/api/runs/'+encodeURIComponent(row.recheck_run_id)).catch(()=>null);
+      if (ctx.signal.aborted) return;
+      if (record?.prediction) rechecked=asResult({...record.prediction,run_id:record.run_id,materials:record.materials});
+    }
+    if (fromPoll && JSON.stringify(row)===rendered && (!row.recheck_run_id || rechecked?.run_id===row.recheck_run_id)) { poll(row.rechecking); return; }
     if (fromPoll) feedback.textContent='';
     render(row);
   }
@@ -254,8 +271,14 @@ function supplierCard(id,ctx) {
     if (row.state==='to_send') actions.append(button('标记已发出',()=>void run('正在更新…',async()=>{
       render(await api(change('sent'),{}));
     }),'chat-action chat-save'));
+    if (['to_send','waiting','review'].includes(row.state) && !row.rechecking) {
+      actions.append(button('取消补拍',()=>{
+        if (!window.confirm('取消这次补拍？已收到的材料会保留。')) return;
+        void run('正在取消…',async()=>{ render(await api(change('cancel'),{})); });
+      }));
+    }
     body.push(actions);
-    if (row.state==='waiting') {
+    if (row.state==='waiting' || row.state==='to_send') {
       const intake=element('div','','chat-card-drop');
       const input=element('input');
       input.type='file';
@@ -300,13 +323,13 @@ function supplierCard(id,ctx) {
       const controls=element('div','','actions');
       const accept=submit('确认结单');
       const reject=submit('要求重补');
-      if (/^(image\/|application\/pdf$)/.test(row.receipt.media_type)) {
-        const recheck=button(row.rechecking?'正在用回件重审':'用回件重审',()=>void run('正在用回件重审…',async()=>{
-          const result=await api(change('recheck'),page ? {page:Number(page.value)} : {});
-          rechecked=asResult(result);
-          await refresh();
-        }));
-        recheck.disabled=Boolean(row.rechecking);
+      const visual=/^(image\/|application\/pdf$)/.test(row.receipt.media_type);
+      const eligible=!visual || Boolean(
+        rechecked && rechecked.run_id===row.recheck_run_id &&
+        ['pass','reject'].includes(rechecked.label) && rechecked.applicability==='applicable' &&
+        rechecked.evidence?.some(item=>item.material_id===row.receipt.id)
+      );
+      if (visual) {
         let page;
         if (row.receipt.media_type==='application/pdf') {
           page=element('input');
@@ -316,8 +339,13 @@ function supplierCard(id,ctx) {
           page.value=pageDraft ?? String(row.recheck_page ?? 1);
           form.append(field('回件页码',page));
         }
+        const recheck=button(row.rechecking?'正在用回件重审':'用回件重审',()=>void run('正在提交回件重审…',async()=>{
+          const next=await api(change('recheck',{background:'1'}),page ? {page:Number(page.value)} : {});
+          if (!ctx.signal.aborted) render(next);
+        }));
+        recheck.disabled=Boolean(row.rechecking);
         controls.append(recheck);
-        accept.disabled=!row.recheck_run_id || Boolean(row.rechecking);
+        accept.disabled=!eligible || Boolean(row.rechecking);
       }
       controls.append(accept,reject);
       form.append(field('复核意见',note),controls);
@@ -327,7 +355,7 @@ function supplierCard(id,ctx) {
           const text=note.value.trim();
           if(!text) throw new Error('请填写复核意见。');
           const accepted=event.submitter===accept;
-          const args={accept:accepted,note:text};
+          const args={accept:accepted,note:text,...(accepted && visual && row.recheck_run_id ? {run_id:row.recheck_run_id} : {})};
           if (!accepted && brief.language==='bilingual') {
             const translated=await api(caseRoot+'/translate',{note:text});
             args.note_en=translated.note_en;
@@ -357,9 +385,14 @@ function supplierCard(id,ctx) {
 }
 
 function asResult(result) {
+  const materials=result.materials ?? [];
+  const evidence=(result.evidence ?? []).map(proof=>{
+    const source=materials.find(material=>material.material_id===proof.material_id && material.page_index===proof.page_index);
+    return {...proof,role:proof.role ?? source?.role,name:proof.name ?? source?.name};
+  });
   return {id:result.audit_unit_id,run_id:result.run_id,rule:result.rule_id,version:result.rule_version,
     artifact_version:result.artifact_version,reason:result.reason,label:result.label,
-    applicability:result.applicability,error:result.error_code,materials:result.materials,evidence:result.evidence};
+    applicability:result.applicability,error:result.error_code,materials,evidence};
 }
 
 export function batchProgress(items) {

@@ -339,7 +339,7 @@
               <select id="employee-status-filter" data-employee aria-label="按商品进度筛选"><option value="">全部进度</option><option value="pending">待审</option><option value="running">审单中</option><option value="supplier">补拍中</option><option value="pass">已通过</option><option value="reject">已驳回</option><option value="ambiguous">待确认</option><option value="error">审单中断</option></select>
               <div id="employee-task-list" class="employee-task-list" role="group" aria-label="商品清单"></div>
               <div id="employee-import-pending" class="employee-import-pending" hidden></div>
-              <div class="actions"><button id="run" class="button primary" type="submit" disabled>开始审核</button><a id="audit-supplier" hidden class="button" href="#supplier?new=1">发起供应商补拍</a><details class="candidate-options" data-operator hidden><summary>更多操作</summary><button class="button small" id="preflight" type="button" disabled>核对规则和材料</button></details></div>
+              <div class="actions"><button id="run" class="button primary" type="submit" disabled>开始审核</button><label class="ops-switch" data-operator hidden><input id="operator-test-run" type="checkbox">验证审单</label><a id="audit-supplier" hidden class="button" href="#supplier?new=1">发起供应商补拍</a><details class="candidate-options" data-operator hidden><summary>更多操作</summary><button class="button small" id="preflight" type="button" disabled>核对规则和材料</button></details></div>
             </form>
             <div id="audit-status" class="response" role="status"></div>
             <div id="task-detail" hidden>

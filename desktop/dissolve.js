@@ -125,9 +125,14 @@ async function snapshot(el,rect,dpr) {
   } else root.append(copy);
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="'+rect.width+'" height="'+rect.height+'"><foreignObject width="100%" height="100%">'+
     new XMLSerializer().serializeToString(root)+'</foreignObject></svg>';
+  const blobUrl = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
   const image = new Image();
-  image.src = 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
-  await image.decode();
+  try {
+    image.src = blobUrl;
+    await image.decode();
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
   const canvas = document.createElement('canvas');
   canvas.width = Math.ceil(rect.width*dpr);
   canvas.height = Math.ceil(rect.height*dpr);

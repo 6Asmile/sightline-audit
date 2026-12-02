@@ -12,6 +12,21 @@ function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number, max
   return value;
 }
 
+function webOrigins(env: NodeJS.ProcessEnv) {
+  const raw = [env.AUDIT_PUBLIC_ORIGIN, env.AUDIT_PUBLIC_ORIGINS].filter(Boolean).join(',');
+  if (!raw.trim()) return [] as string[];
+  const list: string[] = [];
+  for (const part of raw.split(',').map((item) => item.trim()).filter(Boolean)) {
+    const parsed = URL.canParse(part) ? new URL(part) : null;
+    const loopback = parsed && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+    if (!parsed || parsed.username || parsed.password || (parsed.protocol !== 'https:' && !loopback)) {
+      throw new Error('AUDIT_PUBLIC_ORIGINS 需要有效的 HTTPS 源地址（本机可使用 http://127.0.0.1 或 http://localhost）');
+    }
+    if (!list.includes(parsed.origin)) list.push(parsed.origin);
+  }
+  return list;
+}
+
 export function config(env: NodeJS.ProcessEnv = process.env) {
   const compatibleUrl=env.OPENAI_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
   const nativeUrl=env.DASHSCOPE_BASE_URL || 'https://dashscope.aliyuncs.com/api/v1';
@@ -21,14 +36,17 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
       'qwen-plus':{input_per_million:.8,output_per_million:2},
       'qwen3.5-ocr':{input_per_million:.5,output_per_million:2},
     }}) : undefined;
+  const webHost = env.AUDIT_WEB_HOST?.trim() || '127.0.0.1';
+  if (/[\s\x00-\x1f\x7f/]/.test(webHost)) throw new Error('AUDIT_WEB_HOST 无效');
   return {
     pack: env.AUDIT_PACKAGE_DIR ? resolve(env.AUDIT_PACKAGE_DIR) : undefined,
     data: resolve(projectDir, env.AUDIT_DATA_DIR || './var'),
     modelConcurrency: positiveInt(env, 'AUDIT_MODEL_CONCURRENCY', 4, 64),
     modelTimeout: positiveInt(env, 'AUDIT_MODEL_TIMEOUT_SECONDS', 60, 1800) * 1000,
     pluginTimeout: positiveInt(env, 'AUDIT_PLUGIN_TIMEOUT_SECONDS', 30, 1800) * 1000,
-    webHost: '127.0.0.1',
+    webHost,
     webPort: positiveInt(env, 'AUDIT_WEB_PORT', 8792, 65535),
+    webOrigins: webOrigins(env),
     costRates: env.AUDIT_COST_RATES ?? defaultCostRates,
     chatModels: {
       vision: env.AUDIT_CHAT_VISION_MODEL?.trim(),

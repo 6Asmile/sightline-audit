@@ -564,6 +564,16 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   ]);
   let active = 0;
   let host = '';
+  const allowedOrigins = new Map<string, Set<string>>();
+  const httpsHosts = new Set<string>();
+  const allowOrigin = (origin: string) => {
+    const parsed = new URL(origin);
+    const key = parsed.host.toLowerCase();
+    const list = allowedOrigins.get(key) ?? new Set<string>();
+    list.add(parsed.origin.toLowerCase());
+    allowedOrigins.set(key, list);
+    if (parsed.protocol === 'https:') httpsHosts.add(key);
+  };
   const recovery = new RecoveryCodes(options.authMailer ?? smtpMailer(settings.mailEnvironment()), () => {
     telemetry.record({level:'warn',action:'auth.mail',message:'验证码邮件发送失败',code:'mail_unavailable'});
   });
@@ -581,10 +591,14 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     let operator = false;
     const record = (event: RunEvent) => {if(traceId) telemetry.runtime('rule.agent',event,traceId,unitId);};
     try {
-      if (request.headers.host !== host || (request.headers.origin && request.headers.origin !== `http://${host}`)) {
-        return json(response, 403, { code: 'origin_denied', message: '仅允许本机 Agent 访问' });
+      const requestHost = request.headers.host?.toLowerCase();
+      const hostOrigins = requestHost ? allowedOrigins.get(requestHost) : undefined;
+      if (!hostOrigins || (request.headers.origin && !hostOrigins.has(request.headers.origin.toLowerCase()))) {
+        return json(response, 403, { code: 'origin_denied', message: '不允许从当前来源访问审核服务' });
       }
-      const address = new URL(request.url ?? '/', `http://${host}`);
+      const secureCookie = httpsHosts.has(requestHost!) || request.headers['x-forwarded-proto'] === 'https';
+      const setCookies = (cookies: string[]) => response.setHeader('set-cookie', secureCookie ? cookies.map((item) => `${item}; Secure`) : cookies);
+      const address = new URL(request.url ?? '/', `${secureCookie ? 'https' : 'http'}://${requestHost}`);
       const portal = address.pathname.startsWith('/api/admin/') ? 'operator' : 'employee';
       const path = portal === 'operator' ? '/api/' + address.pathname.slice('/api/admin/'.length) : address.pathname;
       const query = (address.searchParams.get('q') ?? '').trim().slice(0, 128);
@@ -628,16 +642,16 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         const credentials = await requestBody(request);
         const login = path.endsWith('/login');
         const result = login ? await auth.login(credentials, portal, cookie,request.socket.remoteAddress) : await auth.register(credentials, portal,cookie,request.socket.remoteAddress);
-        response.setHeader('set-cookie', result.cookies);
+        setCookies(result.cookies);
         return json(response, login ? 200 : 201, result.user);
       }
       if (path === '/api/auth/refresh' && request.method === 'POST') {
         const result = await auth.refresh(cookie, portal);
-        response.setHeader('set-cookie', result.cookies);
+        setCookies(result.cookies);
         return json(response, 200, result.user);
       }
       if (path === '/api/auth/logout' && request.method === 'POST') {
-        response.setHeader('set-cookie', auth.logout(cookie, portal));
+        setCookies(auth.logout(cookie, portal));
         return json(response, 200, { signed_out: true });
       }
       if (path === '/api/auth/password/reset/request' && request.method === 'POST') {
@@ -645,7 +659,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       if (path === '/api/auth/password/reset/confirm' && request.method === 'POST') {
         await auth.confirmPasswordReset(portal, await requestBody(request),request.socket.remoteAddress);
-        response.setHeader('set-cookie', auth.logout(cookie, portal));
+        setCookies(auth.logout(cookie, portal));
         return json(response, 200, { changed: true });
       }
       if (path === '/api/auth/setup') return json(response, 404, { code: 'not_found', message: '请选择对应角色的注册入口。' });
@@ -669,7 +683,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       if (request.method === 'POST' && path === '/api/auth/password/change') {
         await auth.changePassword(cookie, portal, await requestBody(request));
-        response.setHeader('set-cookie', auth.logout(cookie, portal));
+        setCookies(auth.logout(cookie, portal));
         return json(response, 200, { changed: true });
       }
       const catalogRoute = /^\/api\/catalog\/([a-f0-9-]+)(\/upload)?$/.exec(path);
@@ -1518,7 +1532,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   await once(server, 'listening');
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Agent 监听失败');
-  host = `${cfg.webHost}:${address.port}`;
+  host = `${cfg.webHost === '0.0.0.0' ? '127.0.0.1' : cfg.webHost}:${address.port}`;
+  allowOrigin(`http://${host}`);
+  if (['127.0.0.1', 'localhost', '0.0.0.0'].includes(cfg.webHost)) {
+    allowOrigin(`http://127.0.0.1:${address.port}`);
+    allowOrigin(`http://localhost:${address.port}`);
+  }
+  for (const origin of cfg.webOrigins) allowOrigin(origin);
   auth = new WorkbenchAuth(cfg.data, `o2_session_${address.port}`, options.captchaCode,recovery);
   await Promise.all([store.reconcileRuns(true),chat.recoverLocal()]).catch(() => telemetry.record({level:'warn',action:'postgres.reconcile',message:'暂时无法恢复审单记录',code:'postgres_unavailable'}));
   telemetry.record({ level: 'info', action: 'workbench.start', message: 'Agent 服务已启动' });

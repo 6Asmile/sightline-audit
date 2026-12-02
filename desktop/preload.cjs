@@ -16,5 +16,5 @@ if (process.isMainFrame && url.protocol==='file:' && url.href===argument('--o2-s
     onState:subscribe('shell:state'), onCommands:subscribe('shell:commands'),
   });
 } else if (process.isMainFrame && ['https:','http:'].includes(url.protocol) && url.origin===argument('--o2-workbench-origin')) {
-  contextBridge.exposeInMainWorld('o2Desktop',{ notify:invoke('client:notify'), openExternal:invoke('client:external') });
+  contextBridge.exposeInMainWorld('o2Desktop',{ notify:invoke('client:notify'), openExternal:invoke('client:external'), onTheme:subscribe('client:theme') });
 }

@@ -129,3 +129,15 @@ test('dissolve has matching desktop and web code and respects particle and reduc
   await dissolveElement(el,{reducedMotion:true});
   assert.equal(removed,1);
 });
+
+test('config parses AUDIT_WEB_HOST and validates AUDIT_PUBLIC_ORIGINS for remote desktop access',async ()=>{
+  const { config } = await import('../src/config.ts');
+  const local = config({});
+  assert.equal(local.webHost,'127.0.0.1');
+  assert.deepEqual(local.webOrigins,[]);
+  const remote = config({ AUDIT_WEB_HOST:'0.0.0.0', AUDIT_PUBLIC_ORIGINS:'https://audit.example.com/, http://localhost:8792' });
+  assert.equal(remote.webHost,'0.0.0.0');
+  assert.deepEqual(remote.webOrigins,['https://audit.example.com','http://localhost:8792']);
+  assert.throws(()=>config({ AUDIT_PUBLIC_ORIGINS:'http://audit.example.com' }));
+  assert.throws(()=>config({ AUDIT_WEB_HOST:'127.0.0.1 bad' }));
+});

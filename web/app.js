@@ -148,6 +148,9 @@ function prepareReplySound() {
   if (replyAudio.state === 'suspended') void replyAudio.resume().catch(() => {});
 }
 function playReplySound() {
+  if (document.hidden && window.o2Desktop?.notify) {
+    void window.o2Desktop.notify('审单助手', '本轮审单回复已完成。').catch(() => {});
+  }
   if (!employeePreferences().sound || replyAudio?.state !== 'running') return;
   const note = replyAudio.createOscillator();
   const level = replyAudio.createGain();
@@ -1337,7 +1340,7 @@ async function executeAudit(unit, id, approval, resume = false) {
   const retry = () => executeAudit(unit,id,approval,resume);
   try {
     const row = resume ? await api('/api/runs/'+id+'/retry',{}) :
-      await api('/api/runs', { run_id:id,audit_unit_id:unit,...(approval ? {confirmed:true} : {}) });
+      await api('/api/runs', { run_id:id,audit_unit_id:unit,...(approval ? {confirmed:true} : {}),...(operator && $('operator-test-run')?.checked ? {test_run:true} : {}) });
     if (row.state==='running') {
       await restoreProductRun(row.run_id,taskRead);
       return;
@@ -2668,7 +2671,6 @@ async function rulesPage() {
       const text = element('span');
       text.append(element('strong',rule.title),element('small',ruleVersionLabel(rule.rule_id,rule.rule_version),'muted'));
       control.append(text);
-      if (tab === 'draft') item.dataset.draftId = row.id;
       item.append(control);
       list.append(item);
     }
@@ -3330,6 +3332,12 @@ function installEmployeeTheme() {
     theme = next;
     localStorage.setItem(focusKey, theme);
     reveal(choice, theme, event);
+  });
+  window.o2Desktop?.onTheme?.(next => {
+    if ((next !== 'dark' && next !== 'light') || theme === next) return;
+    theme = next;
+    localStorage.setItem(focusKey, theme);
+    paint(theme);
   });
   paint(theme);
 }
