@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Profiles, ProviderKind } from './model-profiles.ts';
+import type { Profiles, ProviderKind, RequestOptions } from './model-profiles.ts';
 
 export const projectDir = fileURLToPath(new URL('../', import.meta.url));
 
@@ -28,10 +28,10 @@ function webOrigins(env: NodeJS.ProcessEnv) {
   return list;
 }
 
-export type OcrVision = {kind:'vision'; url:string; key?:string; id:string; provider:ProviderKind; providerId?:string};
-export type OcrConnection = OcrVision | (Omit<OcrVision,'kind'> & {kind:'native'; fallback?:OcrVision});
+export type OcrVision = RequestOptions & {kind:'vision'; url:string; key?:string; id:string; provider:ProviderKind; providerId?:string};
+export type OcrConnection = OcrVision | (Omit<OcrVision,'kind'> & {kind:'native'; task?:string; fallback?:OcrVision});
 
-export type ModelConnection = {
+export type ModelConnection = RequestOptions & {
   key?: string; compatibleUrl: string; nativeUrl: string; vision: string; rule: string; ocr: string; ocrTask: string;
   provider?: ProviderKind; providerId?: string; fixed?: boolean;
   ocrConnection?: OcrConnection;

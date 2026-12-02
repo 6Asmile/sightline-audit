@@ -1068,7 +1068,7 @@ export class EmployeeChat {
     }
     if (path === '/api/chat/models' && method === 'GET') {
       const {choices,defaults} = modelOptions(cfg);
-      const visible = ({id,label,role,provider,profile}:typeof choices[number]) => ({id,label,role,provider,profileId:profile?.id,kind:role==='vision'?'视觉':'文本'});
+      const visible = ({id,modelId,label,role,provider,profile}:typeof choices[number]) => ({id,modelId,label,role,provider,profileId:profile?.id,kind:role==='vision'?'视觉':'文本'});
       return send(200,{configured:Boolean(cfg.model.key) || choices.length > 0,
         defaults:defaults.map(visible), models:choices.map(visible)});
     }

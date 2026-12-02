@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { parseEnv } from 'node:util';
 import { AuditError, config, type Config } from './config.ts';
 import { modelUrl } from './models.ts';
-import { applyProfiles, defaultProfiles, mergeProfiles, publicProfiles } from './model-profiles.ts';
+import { applyProfiles, defaultProfiles, mergeProfiles, modelCandidate, presetCatalog, publicProfiles } from './model-profiles.ts';
 import { validateCostRates } from './costs.ts';
 import type { PoolConfig } from 'pg';
 
@@ -112,6 +112,7 @@ export class WorkbenchSettings {
     const fallback: Record<string, string | undefined> = { ...Object.fromEntries(mailFields.map(key=>[key,process.env[key]])), ...this.pgActive, ...runtimeValues(cfg) };
     return {
       revision: this.revision(source),
+      presets: presetCatalog,
       suppliers: publicProfiles(cfg.modelProfiles ?? defaultProfiles(cfg)),
       values: Object.fromEntries(fields.filter((key) => !secrets.has(key)).map((key) => [key, displayValue(key, values[key] ?? fallback[key] ?? '')])),
       configured: Object.fromEntries([...secrets].map((key) => [key, Boolean(values[key] ?? fallback[key])])),
@@ -128,10 +129,11 @@ export class WorkbenchSettings {
     let data: unknown;
     try { data = JSON.parse(Buffer.from(saved, 'base64url').toString('utf8')); }
     catch { throw new AuditError('settings_file_invalid','无法读取已保存的模型供应商配置。'); }
-    return applyProfiles(cfg, mergeProfiles(data, { ...defaults, profiles:[] }));
+    return applyProfiles(cfg, mergeProfiles(data, { ...defaults, profiles:[] }, true));
   }
 
   modelCandidate(cfg: Config, suppliers: unknown, profileId: unknown) {
+    if (profileId && typeof profileId === 'object') return modelCandidate(cfg, profileId);
     const current = cfg.modelProfiles ?? defaultProfiles(cfg);
     const draft = suppliers === undefined ? current : mergeProfiles(suppliers, current);
     if (profileId === undefined) return applyProfiles(cfg, draft).model;

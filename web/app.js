@@ -8,6 +8,7 @@ import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installAccount } from './account.js';
 import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
+import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
@@ -3074,13 +3075,9 @@ $('build-all').addEventListener('click', (event) => void queueRules(event.curren
 $('build-state').addEventListener('change', () => void workflowPage(true));
 
 const settingsForm = $('service-settings');
+settingsForm.dataset.selected='settings-model';
 const settingInputs = [...settingsForm.querySelectorAll('input[name],textarea[name]')];
 const supplierFields = $('model-suppliers');
-const supplierInputs = [...supplierFields.querySelectorAll('[data-supplier]')];
-const supplierPicker = $('model-profile');
-const supplierModels = $('supplier-model-entries');
-let supplierDraft;
-let editingSupplier;
 const settingsTabs = [...settingsForm.querySelectorAll('[role=tab]')];
 let savedSettings;
 let savingSettings = false;
@@ -3098,7 +3095,7 @@ function settingsMessage(message, tone = 'info') {
 }
 
 function updateSettingsControls() {
-  const dirty = Object.keys(settingsChanges()).length > 0 || suppliersDirty();
+  const dirty = Object.keys(settingsChanges()).length > 0;
   $('save-settings').disabled = !savedSettings || !dirty || savingSettings || readingSettings;
   $('reload-settings').disabled = savingSettings || readingSettings;
   const blocked = !savedSettings || savingSettings || readingSettings;
@@ -3111,119 +3108,32 @@ function settingsEdited() {
   settingsMessage(updateSettingsControls() ? '有未保存的更改。' : '');
 }
 
-function suppliersDirty() {
-  return Boolean(savedSettings && supplierDraft && JSON.stringify(supplierDraft) !== JSON.stringify(savedSettings.suppliers));
-}
-
-function draftProfile() {
-  return supplierDraft?.profiles.find(profile => profile.id === editingSupplier);
-}
-
-function fillSupplierPicker(target, value, automatic = false) {
-  target.replaceChildren(...(automatic ? [new Option('自动选择原生 OCR 或视觉模型','auto')] : []),
-    ...supplierDraft.profiles.map(profile=>new Option(profile.name,profile.id)));
-  target.value = value;
-}
-
-function showSupplierEditor() {
-  const profile = draftProfile();
-  fillSupplierPicker(supplierPicker, profile.id);
-  fillSupplierPicker($('model-active'),supplierDraft.active);
-  fillSupplierPicker($('model-ocr-provider'),supplierDraft.ocr,true);
-  $('model-fixed').checked = supplierDraft.fixed;
-  $('model-native-field').hidden = $('model-task-field').hidden = profile.kind !== 'dashscope';
-  $('remove-model-profile').hidden = !profile.id.startsWith('custom-');
-  $('add-model-profile').disabled = supplierDraft.profiles.length >= 20;
-  $('supplier-model-list').replaceChildren();
-  $('model-test-status').textContent = '';
-  for (const input of supplierInputs) input.value = profile[input.dataset.supplier] ?? '';
-  supplierModels.value = profile.models.map(model=>model.id+' | '+(model.role==='vision'?'视觉':'文本')).join('\n');
-  supplierKeyStatus();
-}
-
-function supplierKeyStatus() {
-  const profile = draftProfile();
-  const prior = savedSettings?.suppliers.profiles.find(entry=>entry.id===profile.id);
-  const sameAddress = prior?.url === profile.url && prior?.nativeUrl === profile.nativeUrl;
-  indicator('settings-model-secret', profile.key ? '密钥待保存' : sameAddress && profile.configured ? '密钥已保存' : '待填写密钥',
-    profile.key || (sameAddress && profile.configured) ? 'ok' : 'warn');
-}
-
-supplierPicker.addEventListener('change', () => {
-  editingSupplier = supplierPicker.value;
-  showSupplierEditor();
-});
-$('model-active').addEventListener('change', () => {
-  supplierDraft.active = editingSupplier = $('model-active').value;
-  showSupplierEditor();
-  settingsEdited();
-});
-$('model-ocr-provider').addEventListener('change', () => {supplierDraft.ocr = $('model-ocr-provider').value; settingsEdited();});
-$('model-fixed').addEventListener('change', () => {supplierDraft.fixed = $('model-fixed').checked; settingsEdited();});
-$('add-model-profile').addEventListener('click', () => {
-  editingSupplier = 'custom-' + crypto.randomUUID();
-  supplierDraft.profiles.push({id:editingSupplier,name:'自建中转站',kind:'compatible',url:'',vision:'',rule:'',ocr:'',models:[]});
-  showSupplierEditor();
-  supplierInputs.find(input=>input.dataset.supplier==='name').focus();
-  settingsEdited();
-});
-$('remove-model-profile').addEventListener('click', () => {
-  supplierDraft.profiles = supplierDraft.profiles.filter(profile=>profile.id !== editingSupplier);
-  if (supplierDraft.active === editingSupplier) supplierDraft.active = supplierDraft.profiles[0].id;
-  if (supplierDraft.ocr === editingSupplier) supplierDraft.ocr = 'auto';
-  editingSupplier = supplierDraft.active;
-  showSupplierEditor();
-  settingsEdited();
-});
-for (const input of supplierInputs) input.addEventListener('input', () => {
-  const profile = draftProfile();
-  const name = input.dataset.supplier;
-  if (name==='key' && !input.value) delete profile.key;
-  else profile[name] = input.value;
-  supplierKeyStatus();
-  $('model-test-status').textContent = '';
-});
-supplierInputs.find(input=>input.dataset.supplier==='name').addEventListener('change', () => {
-  for (const [target,value,auto] of [[supplierPicker,editingSupplier],[$('model-active'),supplierDraft.active],[$('model-ocr-provider'),supplierDraft.ocr,true]]) {
-    fillSupplierPicker(target,value,auto);
-  }
-});
-supplierModels.addEventListener('input', () => {
-  draftProfile().models = supplierModels.value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).map(line=>{
-    const split = /^(.*?)\s*\|\s*(视觉|文本)$/.exec(line);
-    return split ? {id:split[1].trim(),role:split[2]==='视觉'?'vision':'rule'} : {id:line,role:'invalid'};
-  });
-});
-
-async function testSupplier(control, action) {
-  const status = $('model-test-status');
-  const profile = editingSupplier;
-  const sent = JSON.stringify(supplierDraft);
-  busy(control,true);
-  status.textContent = action === 'list' ? '正在读取模型列表…' : '正在发送测试消息…';
-  status.removeAttribute('data-tone');
-  try {
-    const result = await api('/api/settings/test',{service:'model',action,profile,suppliers:supplierDraft});
-    if (profile===editingSupplier && sent===JSON.stringify(supplierDraft)) {
-      status.textContent = action==='list' && result.ok
-        ? '已获取 '+result.models.length+' 个模型。可在模型 ID 输入框中选择。' : result.message;
-      status.dataset.tone = result.ok ? 'ok' : 'error';
-      if (result.models) $('supplier-model-list').replaceChildren(...result.models.map(id=>new Option(id,id)));
+const modelSettings=installModelSettings({
+  updateHealth: services,
+  async save(suppliers) {
+    if (!savedSettings || savingSettings || readingSettings) throw new Error('配置正在更新，请稍后再试。');
+    savingSettings=true;
+    updateSettingsControls();
+    try {
+      const result=await api('/api/settings',{revision:savedSettings.revision,values:{},suppliers},'PATCH');
+      savedSettings=result;
+      modelSettings.render(result);
+      localStorage.setItem('o2-model-settings',result.revision);
+      void chat.reloadModels();
+      void services();
+      settingsEdited();
+      return result;
+    } finally {
+      savingSettings=false;
+      updateSettingsControls();
     }
-    if (action !== 'list') await services();
-  } catch (error) {
-    if (profile===editingSupplier) {status.textContent=error.message; status.dataset.tone='error';}
-  } finally { busy(control,false); }
-}
-
-$('fetch-model-list').addEventListener('click',event=>void testSupplier(event.currentTarget,'list'));
+  },
+});
 
 function showSavedSettings(result, message) {
   savedSettings = result;
   for (const input of settingInputs) input.value = input.type === 'password' ? '' : result.values[input.name] ?? '';
-  supplierDraft = structuredClone(result.suppliers);
-  if (!supplierDraft.profiles.some(profile=>profile.id===editingSupplier)) editingSupplier = supplierDraft.active;
-  showSupplierEditor();
+  modelSettings.render(result);
   $('settings-load').replaceChildren();
   $('settings-load').setAttribute('aria-busy', 'false');
   for (const [id, key] of [['settings-db-secret', 'PGPASSWORD'], ['settings-mail-secret','AUDIT_SMTP_PASSWORD']]) {
@@ -3234,7 +3144,7 @@ function showSavedSettings(result, message) {
 }
 
 async function settingsPage(reload = false) {
-  if (savingSettings || readingSettings || (!reload && (Object.keys(settingsChanges()).length || suppliersDirty()))) return;
+  if (savingSettings || readingSettings || (!reload && Object.keys(settingsChanges()).length)) return;
   readingSettings = true;
   updateSettingsControls();
   busy($('reload-settings'), true);
@@ -3247,6 +3157,7 @@ async function settingsPage(reload = false) {
 }
 
 function selectSettingsTab(selected) {
+  settingsForm.dataset.selected=selected.getAttribute('aria-controls');
   settingsForm.querySelector('.settings-tabs').dataset.index = String(settingsTabs.indexOf(selected));
   for (const tab of settingsTabs) {
     const active = tab === selected;
@@ -3269,13 +3180,12 @@ for (const tab of settingsTabs) {
 
 $('reload-settings').addEventListener('click', () => {
   const target = $('settings-reload-confirm');
-  if (Object.keys(settingsChanges()).length || suppliersDirty()) {
+  if (Object.keys(settingsChanges()).length) {
     confirmAction(target, '放弃未保存的修改并重新加载？', async () => { await settingsPage(true); target.replaceChildren(); });
   } else void settingsPage(true);
 });
 for (const control of settingsForm.querySelectorAll('[data-test-service]')) control.addEventListener('click', async () => {
   const service = control.dataset.testService;
-  if (service==='model') return testSupplier(control,'probe');
   const status = $(service + '-test-status');
   busy(control, true);
   status.textContent = '正在测试已生效的配置…';
@@ -3297,8 +3207,7 @@ settingsForm.noValidate = true;
 settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const values = settingsChanges();
-  const supplierChanges = suppliersDirty();
-  if ((!Object.keys(values).length && !supplierChanges) || readingSettings || savingSettings) return;
+  if (!Object.keys(values).length || readingSettings || savingSettings) return;
   const invalid = settingInputs.find((input) => Object.hasOwn(values, input.name) && !input.validity.valid);
   if (invalid) {
     selectSettingsTab(settingsTabs.find((tab) => tab.getAttribute('aria-controls') === invalid.closest('[role=tabpanel]').id));
@@ -3310,7 +3219,7 @@ settingsForm.addEventListener('submit', async (event) => {
   updateSettingsControls();
   settingsMessage('正在保存…');
   try {
-    const result = await api('/api/settings', { revision: savedSettings.revision, values, ...(supplierChanges && {suppliers:supplierDraft}) }, 'PATCH');
+    const result = await api('/api/settings', { revision: savedSettings.revision, values }, 'PATCH');
     const message = '配置已生效。';
     showSavedSettings(result, message);
     notify(message);

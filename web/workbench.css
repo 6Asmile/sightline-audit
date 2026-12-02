@@ -1185,10 +1185,6 @@ body[data-role] .chat-compose-bar :is(#chat-attach,#chat-send) { width:44px; hei
 }
 :root[data-employee-theme=dark] .auth-panel .auth-submit {color:var(--auth-on-action); background:var(--auth-action);}
 :root[data-employee-theme=dark] .auth-theme-toggle {color:var(--auth-ink);}
-.supplier-settings { border:0; margin:0; min-width:0; }
-.supplier-settings .supplier-toggle {display:flex; flex-direction:row; align-items:center; gap:8px;}
-.supplier-settings .supplier-toggle input {width:auto; min-height:0; accent-color:var(--blue);}
-.supplier-profile-actions {align-self:end;}
 :root[data-employee-theme] .auth-panel #auth-title { min-height:1.2em; }
 :root[data-employee-theme] body[data-role] :is(.audit-verdict-heading,.audit-result-primary) .button.small { min-height:44px; }
 .rule-reading blockquote,.edit-preview blockquote { margin:12px 0; padding:6px 12px; border-inline-start:2px solid var(--desk-line); color:var(--muted); }

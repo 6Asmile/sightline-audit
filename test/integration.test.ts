@@ -650,6 +650,9 @@ test('supplier drafts probe chat, isolate saved keys and route OCR through the c
   assert.equal((await fetch(app.url+'/admin/?from=test',{redirect:'manual'})).headers.get('location'),'/admin?from=test');
   const client = await workbenchClient(app.url,cfg.data);
   const initial = await (await client.fetch('/api/settings')).json();
+  assert.equal(initial.presets[0].id,'custom');
+  assert.ok(initial.presets.length>=22);
+  assert.equal(initial.suppliers.profiles.length,1);
   const draft = structuredClone(initial.suppliers);
   const relay = {id:'custom-test',kind:'compatible',name:'测试网关',url:'http://127.0.0.1:'+address.port+'/v1',
     key:'relay-test-key',vision:'relay-vision',rule:'relay-text',ocr:'',models:[]};
@@ -658,7 +661,12 @@ test('supplier drafts probe chat, isolate saved keys and route OCR through the c
   draft.active = draft.ocr = relay.id;
   const send = (path:string,data:unknown,method='POST') => client.fetch(path,{method,headers:{'content-type':'application/json'},body:JSON.stringify(data)});
   const probe = (action:string,suppliers = draft) => send('/api/settings/test',{service:'model',action,profile:relay.id,suppliers});
-  assert.equal((await (await probe('probe')).json()).ok,true);
+  const tested = await (await probe('probe')).json();
+  assert.equal(tested.ok,true);
+  assert.equal(tested.status,200);
+  assert.ok(Number.isInteger(tested.latency_ms));
+  const guestAssets=await fetch(app.url+'/model-settings.js');
+  assert.match(guestAssets.headers.get('content-type') ?? '',/javascript/);
   assert.deepEqual(calls.map(call=>[call.path,call.payload?.model]).sort(),[
     ['/v1/chat/completions','relay-text'],['/v1/chat/completions','relay-vision'],
   ]);
@@ -703,5 +711,10 @@ test('supplier drafts probe chat, isolate saved keys and route OCR through the c
   assert.equal(updated.status,200);
   const failed = await (await probe('probe',(await updated.json()).suppliers)).json();
   assert.equal(failed.code,'model_not_found');
+  assert.equal(failed.status,404);
+  const draftProbe = await (await send('/api/settings/test',{service:'model',action:'probe',
+    profile:{...relay,id:'custom-unsaved',name:'Unsaved',fullUrl:true,url:relay.url+'/chat/completions'}})).json();
+  assert.equal(draftProbe.ok,true);
+  assert.equal((await (await client.fetch('/api/settings')).json()).suppliers.profiles.some((row:{id:string})=>row.id==='custom-unsaved'),false);
   assert.equal(await health(),'failed');
 });

@@ -11,7 +11,7 @@ import { auditInputs } from './operations.ts';
 import { auditUnit, readImage } from './audit.ts';
 import { analyze } from './sessions.ts';
 import { mapPage, paginate, readPage } from './pagination.ts';
-import { fetchModelList, probeChat } from './models.ts';
+import { fetchModelList, ModelHttpError, probeChat } from './models.ts';
 import type { ModelConnection } from './config.ts';
 import { databaseStatus, PgRuns, type ManualReviewDecision, type ReceiptReview, type SavedAuditTask, type RuleDraft } from './store.ts';
 import { Telemetry } from './telemetry.ts';
@@ -102,7 +102,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const settings = new WorkbenchSettings(options.settingsFile ?? join(projectDir, '.env'));
   const modelChecks = new Map<string, {state:'ready'|'failed'; code?:string; message?:string; at:string}>();
   const modelCheckKey = (model: ModelConnection, id: string) =>
-    sha256(JSON.stringify([model.providerId, model.compatibleUrl, model.key, id]));
+    sha256(JSON.stringify([model.providerId,model.compatibleUrl,model.key,model.protocol ?? 'openai_chat',model.authHeader ?? 'bearer',
+      Boolean(model.fullUrl),model.headers,model.extraBody,id]));
   const recordModelCheck: NonNullable<ModelConnection['onHealth']> = (model, id, code, message) => {
     const key = modelCheckKey(model, id);
     modelChecks.delete(key);
@@ -724,6 +725,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/pagination.js', ['pagination.js', 'text/javascript; charset=utf-8']],
     ['/audit-list.js', ['audit-list.js', 'text/javascript; charset=utf-8']],
+    ['/model-settings.js', ['model-settings.js', 'text/javascript; charset=utf-8']],
     ['/material-input.js', ['material-input.js', 'text/javascript; charset=utf-8']],
     ['/app.css', ['app.css', 'text/css; charset=utf-8']],
     ['/admin.css', ['admin.css', 'text/css; charset=utf-8']],
@@ -1639,31 +1641,38 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             message: !ok ? '无法连接数据库，请检查地址和密码。' : pending ? '新连接可用。保存后将切换数据库。' : '数据库连接成功。' });
         }
         if (service !== 'model') throw new AuditError('bad_request', '请选择要测试的服务。');
-        const target = settings.modelCandidate(runtime, suppliers, profile);
+        const started=performance.now();
+        const latency=()=>Math.round(performance.now()-started);
+        const diagnostic=(error:AuditError)=>({ok:false as const,status:error instanceof ModelHttpError ? error.status : null,
+          code:error.code,message:error.message});
         try {
-          if (action === 'list') {
-            const models = await fetchModelList(target, AbortSignal.timeout(8000));
-            return json(response,200,{ok:true, models, message:'已获取模型列表。'});
+          const target=settings.modelCandidate(runtime,suppliers,profile);
+          if (action==='list') {
+            const {models,status}=await fetchModelList(target,AbortSignal.timeout(8000));
+            return json(response,200,{ok:true,models,status,latency_ms:latency(),message:'已获取模型列表。'});
           }
-          const ids = [...new Set([target.vision,target.rule].filter(Boolean))];
+          const ids=[...new Set([target.vision,target.rule].filter(Boolean))];
           if (!ids.length) throw new AuditError('model_not_configured','请至少填写一个要测试的模型 ID。');
-          const results = await Promise.all(ids.map(async id => {
+          const results=await Promise.all(ids.map(async id=>{
+            const began=performance.now();
             try {
-              await probeChat(target,id,AbortSignal.timeout(12000));
+              const status=await probeChat(target,id,AbortSignal.timeout(12000));
               recordModelCheck(target,id);
-              return {id,ok:true};
+              return {id,ok:true as const,status,latency_ms:Math.round(performance.now()-began)};
             } catch (error) {
               if (!(error instanceof AuditError)) throw error;
               recordModelCheck(target,id,error.code,error.message);
-              return {id,ok:false,code:error.code,message:error.message};
+              return {id,...diagnostic(error),latency_ms:Math.round(performance.now()-began)};
             }
           }));
-          const failed = results.find(result=>!result.ok);
-          return json(response,200,{ok:!failed,results,...(failed?.code && {code:failed.code}),
-            message:failed ? failed.id + ' · ' + failed.message : '已收到模型的实际聊天回复。'});
+          const failed=results.find(result=>!result.ok);
+          const duration=latency();
+          return json(response,200,{ok:!failed,results,status:failed ? failed.status : results[0].status,
+            latency_ms:duration,...(failed?.code && {code:failed.code}),
+            message:failed ? failed.id+' · '+failed.message : '连接成功 · '+duration+' ms'});
         } catch (error) {
           if (!(error instanceof AuditError)) throw error;
-          return json(response,200,{ok:false,code:error.code,message:error.message});
+          return json(response,200,{...diagnostic(error),latency_ms:latency()});
         }
       }
       if (request.method === 'PATCH' && path === '/api/settings') {

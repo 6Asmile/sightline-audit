@@ -86,7 +86,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     const items = choices.length ? choices : defaults;
     modelDefaults.clear();
     for (const preferred of defaults) {
-      const existing = items.find(item=>item.profileId===preferred.profileId && item.label===preferred.label && item.role===preferred.role) ??
+      const existing = items.find(item=>item.profileId===preferred.profileId && item.modelId===preferred.modelId && item.role===preferred.role) ??
         items.find(item=>item.role===preferred.role);
       if (existing) modelDefaults.set(preferred.id,existing.id);
     }
@@ -97,9 +97,9 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
         group.label = item.provider;
         providers.set(key,group);
       }
-      const option = new Option(item.label,item.id);
+      const option = new Option(item.label===item.modelId || !item.modelId ? item.label : item.label+' · '+item.modelId,item.id);
       option.dataset.subtitle = item.kind;
-      option.dataset.search = item.provider;
+      option.dataset.search = [item.provider,item.modelId].filter(Boolean).join(' ');
       providers.get(key).append(option);
     }
     model.replaceChildren(...providers.values());
@@ -1487,7 +1487,17 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     }));
   }
 
-  return { newChat,
+  let modelRead=0;
+  async function reloadModels() {
+    if (!shown) return;
+    const request=++modelRead;
+    try {
+      const {models,defaults}=await api('/api/chat/models');
+      if (shown && request===modelRead) {renderModels(models,defaults); controls();}
+    } catch { /* Keep the current choices during a temporary connection failure. */ }
+  }
+  window.addEventListener('storage',event=>{if (event.key==='o2-model-settings') void reloadModels();});
+  return { newChat,reloadModels,
     async loadSidebar() {
       try { await loadList(); }
       catch { railNotice('暂时无法读取会话。','error'); }
@@ -1500,11 +1510,11 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       const expected = ++visit;
       clearInterval(clock);
       clock = setInterval(updateClock, 1000);
+      const modelsRequest=++modelRead;
       try {
         const { models, defaults:defaultModels, configured } = await api('/api/chat/models');
         if (!shown || expected !== visit) return;
-        renderModels(models,defaultModels);
-        controls();
+        if (modelsRequest===modelRead) {renderModels(models,defaultModels);controls();}
         await loadList();
         if (!shown || expected !== visit) return;
         const currentSessions = sessions.filter((session) => !session.archived_at);
@@ -1569,11 +1579,12 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
           setConversationModel('rule');
           controls();
         }
-        if (!configured) message('暂时无法开始审单，请联系管理员。');
+        if (modelsRequest===modelRead && !configured) message('暂时无法开始审单，请联系管理员。');
       } catch (error) { if (shown) message(error.message, 'error'); }
     },
     leave() {
       shown = false;
+      modelRead++;
       closeEditor();
       clearCards();
       visit += 1;
