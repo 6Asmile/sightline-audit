@@ -61,6 +61,46 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
   const composer = $('chat-compose');
   const mode = $('chat-mode');
   const model = $('chat-model');
+  const modelDefaults = new Map();
+  const modelAvailable = value => [...model.options].some(option=>option.value===value && !option.disabled);
+  const modelValue = value => modelDefaults.get(value) ?? value;
+
+  function setConversationModel(value) {
+    const id = modelValue(value);
+    if (![...model.options].some(option=>option.value===id)) {
+      const unavailable = new Option('该模型已不可用，请重新选择',id);
+      unavailable.disabled = true;
+      unavailable.dataset.unavailable = '';
+      model.append(unavailable);
+    }
+    model.value = id;
+  }
+
+  function renderModels(choices, defaults) {
+    const current = model.value;
+    const providers = new Map();
+    const items = choices.length ? choices : defaults;
+    modelDefaults.clear();
+    for (const preferred of defaults) {
+      const existing = items.find(item=>item.profileId===preferred.profileId && item.label===preferred.label && item.role===preferred.role) ??
+        items.find(item=>item.role===preferred.role);
+      if (existing) modelDefaults.set(preferred.id,existing.id);
+    }
+    for (const item of items) {
+      const key = item.profileId ?? item.provider;
+      if (!providers.has(key)) {
+        const group = document.createElement('optgroup');
+        group.label = item.provider;
+        providers.set(key,group);
+      }
+      const option = new Option(item.label,item.id);
+      option.dataset.subtitle = item.kind;
+      option.dataset.search = item.provider;
+      providers.get(key).append(option);
+    }
+    model.replaceChildren(...providers.values());
+    if (current) setConversationModel(current);
+  }
   const scroll = $('chat-scroll');
   const loadStatus = $('chat-load-status');
   const rail = $('chat-rail');
@@ -1039,7 +1079,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
     $('chat-messages').replaceChildren();
     for (let parent = next.fork_id; parent; parent = sessions.find((item) => item.id === parent)?.fork_id) folded.delete(parent);
     mode.value = next.mode;
-    model.value = next.model;
+    setConversationModel(next.model);
     prompt.value = draft().text;
     message();
     if (mobile.matches) closeNavigation();
@@ -1086,7 +1126,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
     const saved = preferences();
     const availableModes = Array.from(mode.options, (option) => option.value);
     return {
-      model: Array.from(model.options).some((option) => option.value === saved.model) ? saved.model : 'vision',
+      model: [modelValue(saved.model),modelValue('vision'),modelValue('rule'),model.options[0]?.value].find(modelAvailable) ?? 'vision',
       mode: availableModes.includes(approval) ? approval : availableModes.includes(saved.mode) ? saved.mode : 'llm',
     };
   }
@@ -1280,7 +1320,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
   }
 
   mode.addEventListener('change',controls);
-  model.addEventListener('change',controls);
+  model.addEventListener('change',() => { model.querySelectorAll('[data-unavailable]').forEach(option=>option.remove()); controls(); });
 
   const addMenu = $('chat-add-menu');
   const attach = $('chat-attach');
@@ -1438,12 +1478,9 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
       clearInterval(clock);
       clock = setInterval(updateClock, 1000);
       try {
-        const { models, configured } = await api('/api/chat/models');
+        const { models, defaults:defaultModels, configured } = await api('/api/chat/models');
         if (!shown || expected !== visit) return;
-        for (const option of model.options) {
-          const id = models.find(entry=>entry.id===option.value)?.label;
-          if (id) option.dataset.search=id;
-        }
+        renderModels(models,defaultModels);
         controls();
         await loadList();
         if (!shown || expected !== visit) return;
@@ -1506,7 +1543,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
           prompt.focus({ preventScroll: true });
         }
         if (params.get('mode') === 'rule') {
-          model.value = 'rule';
+          setConversationModel('rule');
           controls();
         }
         if (!configured) message('暂时无法开始审单，请联系管理员。');

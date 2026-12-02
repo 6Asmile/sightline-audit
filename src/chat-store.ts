@@ -5,23 +5,22 @@ import type { SupplierBrief } from './supplier.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import { AuditError } from './config.ts';
-import type { ChatRole } from './models.ts';
 
 export type ChatMode = 'full' | 'llm' | 'manual' | 'dialogue';
 export type ChatFile = { id: string; name: string; media_type: string; size: number; pages?: number };
 export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string; cancelled?: true };
 export type ChatApproval = { id: string; tool: string; detail: string };
 export type ChatSession = {
-  id: string; title: string; mode: ChatMode; model: ChatRole; fork_id: string | null; updated_at: Date;
+  id: string; title: string; mode: ChatMode; model: string; fork_id: string | null; updated_at: Date;
   pinned_at: Date | null; archived_at: Date | null;
 };
 export type ChatTurn = {
-  id: string; prompt: string; answer: string; files: ChatFile[]; steps: ChatStep[]; mode: ChatMode; model: ChatRole;
+  id: string; prompt: string; answer: string; files: ChatFile[]; steps: ChatStep[]; mode: ChatMode; model: string;
   state: 'running' | 'completed' | 'error' | 'cancelled'; error: string | null; started_at: Date; finished_at: Date | null;
 };
 
 export type ChatSubmission = { prompt: string } & (
-  { kind: 'append'; files: string[]; mode: ChatMode; model: ChatRole; product?: string } |
+  { kind: 'append'; files: string[]; mode: ChatMode; model: string; product?: string } |
   { kind: 'replace'; target: string }
 );
 
@@ -148,7 +147,7 @@ export class ChatStore {
     return (await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND NOT internal ORDER BY updated_at DESC,id`, [owner])).rows;
   }
 
-  async create(owner: string, title: string, mode: ChatMode, model: ChatRole) {
+  async create(owner: string, title: string, mode: ChatMode, model: string) {
     await this.open();
     const { rows: [session] } = await this.pool.query<ChatSession>(
       `INSERT INTO o2_chat_sessions(id,owner,title,mode,model) VALUES ($1,$2,$3,$4,$5) RETURNING ${fields}`,
@@ -505,7 +504,7 @@ export class ChatStore {
 
       let seq: string | null = null;
       let files: ChatFile[];
-      let mode: ChatMode, model: ChatRole, product: string | null;
+      let mode: ChatMode, model: string, product: string | null;
       if (submission.kind === 'replace') {
         const { rows: [original] } = await client.query<Pick<ChatTurn,'mode'|'model'|'files'> & {
           seq: string; replaced_by: string | null; product_ref: string | null;

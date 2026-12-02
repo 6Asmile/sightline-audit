@@ -52,10 +52,10 @@ export function installSelects() {
   }
 
   function highlight(next, reveal = false) {
-    list.children[index]?.removeAttribute('data-active');
+    list.querySelector('#select-option-' + index)?.removeAttribute('data-active');
     index = next;
     for (const target of [search, list]) target.removeAttribute('aria-activedescendant');
-    const item = list.children[index];
+    const item = list.querySelector('#select-option-' + index);
     if (!item) return;
     item.dataset.active = '';
     (search.hidden ? list : search).setAttribute('aria-activedescendant', item.id);
@@ -72,7 +72,12 @@ export function installSelects() {
     const terms = normalize(search.value.trim()).split(/\s+/);
     options = [...select.options].filter(option => !option.hidden && terms.every(term =>
       normalize([option.label, option.dataset.subtitle, option.dataset.search].filter(Boolean).join(' ')).includes(term)));
-    list.replaceChildren(...options.map((option, i) => {
+    let previousGroup;
+    list.replaceChildren(...options.flatMap((option, i) => {
+      const group = option.closest('optgroup');
+      const header = group && group !== previousGroup ? element('div', group.label, 'select-group') : undefined;
+      header?.setAttribute('role','presentation');
+      previousGroup = group;
       const item = element('div', '', 'select-option');
       item.id = 'select-option-' + i;
       item.setAttribute('role','option');
@@ -80,7 +85,7 @@ export function installSelects() {
       item.setAttribute('aria-disabled', String(optionDisabled(option)));
       appendOption(item, option);
       item.addEventListener('click', () => choose(i));
-      return item;
+      return header ? [header,item] : [item];
     }));
     empty.hidden = Boolean(options.length);
     list.hidden = !options.length;

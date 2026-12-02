@@ -47,6 +47,10 @@ npm run web -- --input "$INPUT" --artifacts var/artifacts
 
 打开 [员工登录](http://127.0.0.1:8792/login) 或 [管理员登录](http://127.0.0.1:8792/admin/login)。员工可在登录页下方注册，管理员在独立入口使用与账号绑定的一次性邀请码注册。两种注册均使用图形验证码。可用本机 PostgreSQL，也可运行下方 Docker 数据库。项目内数据库脚本支持 Intel Mac，入口为 `npm run db:install`、`npm run db:start`、`npm run db:status` 和 `npm run db:stop`。
 
+管理端可在「设置 → 服务配置 → 模型接入」分别保存百炼北京／新加坡、OpenAI、DeepSeek、智谱 GLM 和自建中转站。可直接用表单草稿测试聊天接口。自建中转站可拉取模型列表，或手动填写模型 ID 和视觉／文本能力。更改接口地址后需为新地址填写密钥。
+
+工作台审单默认使用当前供应商的模型。复跑历史产物时可勾选「审单遵循规则产物固定模型 ID」。OCR 可单独指定供应商，自动模式优先使用已配置的百炼原生 OCR，否则使用视觉模型。员工可在会话工具栏选择已配置的供应商和具体模型。比赛 CLI 继续按规则产物指定的模型运行。
+
 使用 Docker 运行 PostgreSQL 时，将 `.env` 的连接项设为 127.0.0.1、55432、shein_o2_app 和 shein_o2_audit，并让示例里的密码与 `PGPASSWORD` 一致。
 
 ```bash

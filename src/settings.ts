@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { parseEnv } from 'node:util';
 import { AuditError, config, type Config } from './config.ts';
 import { modelUrl } from './models.ts';
+import { applyProfiles, defaultProfiles, mergeProfiles, publicProfiles } from './model-profiles.ts';
 import { validateCostRates } from './costs.ts';
 import type { PoolConfig } from 'pg';
 
@@ -91,6 +92,7 @@ function updateSource(source: string, changes: Record<string, string>) {
 
 export class WorkbenchSettings {
   private readonly path: string;
+  private static readonly maxBytes = 512 * 1024;
   private readonly revisionKey = randomBytes(32);
   private pgActive = Object.fromEntries(pgFields.map((key) => [key, process.env[key] ?? '']));
 
@@ -99,7 +101,7 @@ export class WorkbenchSettings {
   private source() {
     const stat = lstatSync(this.path, { throwIfNoEntry: false });
     if (!stat) return '';
-    if (!stat.isFile() || stat.size > 128 * 1024) throw new AuditError('settings_file_invalid', '无法读取服务配置。');
+    if (!stat.isFile() || stat.size > WorkbenchSettings.maxBytes) throw new AuditError('settings_file_invalid', '无法读取服务配置。');
     return readFileSync(this.path, 'utf8');
   }
 
@@ -110,6 +112,7 @@ export class WorkbenchSettings {
     const fallback: Record<string, string | undefined> = { ...Object.fromEntries(mailFields.map(key=>[key,process.env[key]])), ...this.pgActive, ...runtimeValues(cfg) };
     return {
       revision: this.revision(source),
+      suppliers: publicProfiles(cfg.modelProfiles ?? defaultProfiles(cfg)),
       values: Object.fromEntries(fields.filter((key) => !secrets.has(key)).map((key) => [key, displayValue(key, values[key] ?? fallback[key] ?? '')])),
       configured: Object.fromEntries([...secrets].map((key) => [key, Boolean(values[key] ?? fallback[key])])),
       postgresRestartRequired: pgFields.some((key) => Object.hasOwn(values, key) && values[key] !== this.pgActive[key]),
@@ -117,6 +120,26 @@ export class WorkbenchSettings {
   }
 
   read(cfg: Config) { return this.view(this.source(), cfg); }
+
+  loadModels(cfg: Config) {
+    const saved = parseEnv(this.source()).AUDIT_MODEL_PROFILES;
+    const defaults = defaultProfiles(cfg);
+    if (!saved) return applyProfiles(cfg, defaults);
+    let data: unknown;
+    try { data = JSON.parse(Buffer.from(saved, 'base64url').toString('utf8')); }
+    catch { throw new AuditError('settings_file_invalid','无法读取已保存的模型供应商配置。'); }
+    return applyProfiles(cfg, mergeProfiles(data, { ...defaults, profiles:[] }));
+  }
+
+  modelCandidate(cfg: Config, suppliers: unknown, profileId: unknown) {
+    const current = cfg.modelProfiles ?? defaultProfiles(cfg);
+    const draft = suppliers === undefined ? current : mergeProfiles(suppliers, current);
+    if (profileId === undefined) return applyProfiles(cfg, draft).model;
+    if (!draft.profiles.some(profile => profile.id === profileId))
+      throw new AuditError('bad_request','请选择要测试的供应商。');
+    return applyProfiles(cfg, { ...draft, active:profileId as string }).model;
+  }
+
 
   databaseProbe(input: unknown): PoolConfig | undefined {
     const values = parseEnv(this.source());
@@ -162,10 +185,18 @@ export class WorkbenchSettings {
       return [key, validate(key, value)];
     }));
     const modelCfg = config({ ...runtimeValues(cfg), ...changes });
-    const live = { ...cfg, model: modelCfg.model, modelConcurrency: modelCfg.modelConcurrency,
-      modelTimeout: modelCfg.modelTimeout, pluginTimeout: modelCfg.pluginTimeout, costRates:modelCfg.costRates };
+    let profiles = cfg.modelProfiles ?? defaultProfiles(cfg);
+    if (payload.suppliers !== undefined) {
+      profiles = mergeProfiles(payload.suppliers, profiles);
+      changes.AUDIT_MODEL_PROFILES = Buffer.from(JSON.stringify(profiles)).toString('base64url');
+    } else if (!parseEnv(source).AUDIT_MODEL_PROFILES && Object.keys(changes).some(key => modelFields.some(field=>field===key && !/TIMEOUT|CONCURRENCY/.test(key)))) {
+      profiles = defaultProfiles({ ...cfg, model:modelCfg.model });
+    }
+    const live = applyProfiles({ ...cfg, model:{...cfg.model, ocrTask:modelCfg.model.ocrTask}, modelConcurrency:modelCfg.modelConcurrency,
+      modelTimeout:modelCfg.modelTimeout, pluginTimeout:modelCfg.pluginTimeout, costRates:modelCfg.costRates }, profiles);
     if (!Object.keys(changes).length) return { live, response: this.view(source, live) };
     const next = updateSource(source, changes);
+    if (Buffer.byteLength(next) > WorkbenchSettings.maxBytes) throw new AuditError('bad_request','配置过大，请缩减模型列表。');
     const temporary = `${this.path}.${randomUUID()}.tmp`;
     try {
       writeFileSync(temporary, next, { flag: 'wx', mode: 0o600 });

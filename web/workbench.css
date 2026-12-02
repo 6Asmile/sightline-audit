@@ -1163,7 +1163,26 @@ body[data-role] .chat-compose-bar .select-wrap { flex: 0 1 auto; min-inline-size
 body[data-role] .chat-compose-bar .select-wrap:has(#chat-mode) { margin-inline-start:auto; }
 body[data-role] .chat-compose-bar .select-trigger { min-height:44px; padding-inline:10px; gap:8px; }
 body[data-role] .chat-compose-bar :is(#chat-attach,#chat-send) { width:44px; height:44px; }
-body[data-role] .auth-portal .button,#auth-portal.button { min-height:44px; text-decoration:none; }
+#auth-portal.button {
+  display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 16px; line-height:1.25;
+  text-decoration:none; color:var(--auth-action); background:var(--auth-input); border-color:var(--auth-edge);
+}
+:root[data-employee-theme=dark] .auth-screen {
+  color-scheme:dark;
+  --auth-ink:#f1f4fb; --auth-muted:#b1bed2; --auth-input:#131a2b; --auth-tint:#202b40; --auth-edge:#44516b;
+  --auth-action:#82cbff; --auth-on-action:#101827; --auth-focus:#95d3ff;
+  --auth-error:#ffc3be; --auth-error-bg:#3a252b;
+}
+:root[data-employee-theme=dark] .auth-panel :is(h1,label) {color:var(--auth-ink);}
+:root[data-employee-theme=dark] .auth-panel .auth-form input {
+  color:var(--auth-ink); background:var(--auth-input); border-color:var(--auth-edge);
+}
+:root[data-employee-theme=dark] .auth-panel .auth-submit {color:var(--auth-on-action); background:var(--auth-action);}
+:root[data-employee-theme=dark] .auth-theme-toggle {color:var(--auth-ink);}
+.supplier-settings { border:0; margin:0; min-width:0; }
+.supplier-settings .supplier-toggle {display:flex; flex-direction:row; align-items:center; gap:8px;}
+.supplier-settings .supplier-toggle input {width:auto; min-height:0; accent-color:var(--blue);}
+.supplier-profile-actions {align-self:end;}
 :root[data-employee-theme] .auth-panel #auth-title { min-height:1.2em; }
 :root[data-employee-theme] body[data-role] :is(.audit-verdict-heading,.audit-result-primary) .button.small { min-height:44px; }
 .rule-reading blockquote,.edit-preview blockquote { margin:12px 0; padding:6px 12px; border-inline-start:2px solid var(--desk-line); color:var(--muted); }
@@ -1176,3 +1195,5 @@ body[data-role] .auth-portal .button,#auth-portal.button { min-height:44px; text
   body[data-role] .chat-compose-bar { gap:4px; }
   body[data-role] .chat-compose-bar .select-trigger { font-size:13px; gap:6px; padding-inline:8px; }
 }
+
+.select-group {padding:8px 12px 4px;color:var(--desk-muted,var(--muted));font-size:.8rem;font-weight:650;}

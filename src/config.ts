@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Profiles, ProviderKind } from './model-profiles.ts';
 
 export const projectDir = fileURLToPath(new URL('../', import.meta.url));
 
@@ -27,9 +28,22 @@ function webOrigins(env: NodeJS.ProcessEnv) {
   return list;
 }
 
+export type ModelConnection = {
+  key?: string; compatibleUrl: string; nativeUrl: string; vision: string; rule: string; ocr: string; ocrTask: string;
+  provider?: ProviderKind; providerId?: string; fixed?: boolean;
+  ocrConnection?: {kind: 'native' | 'vision'; url: string; key?: string; id: string; provider: ProviderKind};
+  onHealth?: (connection: ModelConnection, id: string, code?: string, message?: string) => void;
+};
+
 export function config(env: NodeJS.ProcessEnv = process.env) {
   const compatibleUrl=env.OPENAI_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
   const nativeUrl=env.DASHSCOPE_BASE_URL || 'https://dashscope.aliyuncs.com/api/v1';
+  const hostname = URL.canParse(compatibleUrl) ? new URL(compatibleUrl).hostname : '';
+  const provider: ProviderKind = hostname === 'api.openai.com' ? 'openai' : hostname === 'api.deepseek.com' ? 'deepseek' :
+    hostname === 'open.bigmodel.cn' ? 'glm' : /(^|\.)(?:dashscope(?:-intl)?\.aliyuncs\.com|maas\.aliyuncs\.com)$/.test(hostname) ? 'dashscope' : 'compatible';
+  const key = (provider === 'dashscope' ? env.DASHSCOPE_API_KEY || env.OPENAI_API_KEY : env.OPENAI_API_KEY || env.DASHSCOPE_API_KEY)?.trim();
+  const vision = env.AUDIT_VISION_MODEL || 'qwen3-vl-plus-2025-12-19';
+  const ocr = env.AUDIT_OCR_MODEL || (provider === 'dashscope' ? 'qwen3.5-ocr' : vision);
   const defaultCostRates=compatibleUrl.startsWith('https://dashscope.aliyuncs.com/') && nativeUrl.startsWith('https://dashscope.aliyuncs.com/') ?
     JSON.stringify({version:'dashscope-cn-beijing-20261129-lowest-tier-cny',currency:'CNY',models:{
       'qwen3-vl-plus':{input_per_million:1,output_per_million:10},
@@ -52,15 +66,14 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
       vision: env.AUDIT_CHAT_VISION_MODEL?.trim(),
       rule: env.AUDIT_CHAT_RULE_MODEL?.trim(),
     },
+    modelProfiles: undefined as Profiles | undefined,
     model: {
-      key: env.DASHSCOPE_API_KEY?.trim(),
-      compatibleUrl,
-      nativeUrl,
-      vision: env.AUDIT_VISION_MODEL || 'qwen3-vl-plus-2025-12-19',
+      key, provider, compatibleUrl, nativeUrl, vision,
       rule: env.AUDIT_RULE_MODEL || 'qwen-plus-2025-07-28',
-      ocr: env.AUDIT_OCR_MODEL || 'qwen3.5-ocr',
+      ocr,
+      ...(provider !== 'dashscope' && {ocrConnection:{kind:'vision',id:ocr,url:compatibleUrl,key,provider}}),
       ocrTask: env.AUDIT_OCR_TASK || 'advanced_recognition',
-    },
+    } as ModelConnection,
   };
 }
 

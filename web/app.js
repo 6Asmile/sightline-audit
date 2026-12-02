@@ -354,11 +354,14 @@ function indicator(id, text, tone) { $(id).dataset.tone = tone; set(id, text); }
 async function services() {
   try {
     status = await api('/api/status');
-    const ready = status.postgres.reachable && status.modelReady;
+    const health = status.modelHealth;
+    const ready = status.postgres.reachable && health.state==='ready';
+    const label = {ready:'模型可用',failed:'模型连接异常',unverified:'模型待验证',unconfigured:'未配置模型'};
     indicator('overall-status', ready ? '服务就绪' : '服务需检查', ready ? 'ok' : 'warn');
     indicator('database-status', status.postgres.reachable ? '已连接' : '未连接', status.postgres.reachable ? 'ok' : 'warn');
-    indicator('model-status', status.modelReady ? '已配置' : '未配置模型密钥', status.modelReady ? 'ok' : 'warn');
-    $('configure-model').hidden = status.modelReady;
+    indicator('model-status', label[health.state], health.state==='ready' ? 'ok' : 'warn');
+    $('model-status').title = health.message ?? '';
+    $('configure-model').hidden = health.state==='ready';
     set('task-count', number.format(status.taskCount));
     set('rule-count', number.format(status.ruleCount));
     set('active-count', `${status.active} / ${status.concurrency}`);
@@ -370,6 +373,11 @@ async function services() {
     return false;
   }
 }
+// Refresh the badge after calls made in other sessions as well as after this settings page tests a model.
+setInterval(() => {
+  if (inOperations() && !document.hidden && !document.body.classList.contains('locked')) void services();
+}, 15000);
+
 function drawTrend() {
   const canvas = $('trend');
   const width = canvas.clientWidth;
@@ -3079,9 +3087,12 @@ $('build-state').addEventListener('change', () => void workflowPage(true));
 
 const settingsForm = $('service-settings');
 const settingInputs = [...settingsForm.querySelectorAll('input[name],textarea[name]')];
-const modelPickers = [...settingsForm.querySelectorAll('select[data-model]')];
-const modelRegion = $('model-region');
-const regions = { beijing: 'https://dashscope.aliyuncs.com', singapore: 'https://dashscope-intl.aliyuncs.com' };
+const supplierFields = $('model-suppliers');
+const supplierInputs = [...supplierFields.querySelectorAll('[data-supplier]')];
+const supplierPicker = $('model-profile');
+const supplierModels = $('supplier-model-entries');
+let supplierDraft;
+let editingSupplier;
 const settingsTabs = [...settingsForm.querySelectorAll('[role=tab]')];
 let savedSettings;
 let savingSettings = false;
@@ -3099,10 +3110,12 @@ function settingsMessage(message, tone = 'info') {
 }
 
 function updateSettingsControls() {
-  const dirty = Object.keys(settingsChanges()).length > 0;
+  const dirty = Object.keys(settingsChanges()).length > 0 || suppliersDirty();
   $('save-settings').disabled = !savedSettings || !dirty || savingSettings || readingSettings;
   $('reload-settings').disabled = savingSettings || readingSettings;
-  for (const input of [...settingInputs, ...modelPickers, modelRegion]) input.disabled = !savedSettings || savingSettings || readingSettings;
+  const blocked = !savedSettings || savingSettings || readingSettings;
+  for (const input of settingInputs) input.disabled = blocked;
+  supplierFields.disabled = blocked;
   return dirty;
 }
 
@@ -3110,45 +3123,122 @@ function settingsEdited() {
   settingsMessage(updateSettingsControls() ? '有未保存的更改。' : '');
 }
 
-function syncRegion() {
-  const compatible = settingsForm.elements.namedItem('OPENAI_BASE_URL').value;
-  const native = settingsForm.elements.namedItem('DASHSCOPE_BASE_URL').value;
-  modelRegion.value = Object.keys(regions).find((key) => compatible === `${regions[key]}/compatible-mode/v1` && native === `${regions[key]}/api/v1`) || 'custom';
+function suppliersDirty() {
+  return Boolean(savedSettings && supplierDraft && JSON.stringify(supplierDraft) !== JSON.stringify(savedSettings.suppliers));
 }
 
-modelRegion.addEventListener('change', () => {
-  const endpoint = regions[modelRegion.value];
-  if (endpoint) {
-    settingsForm.elements.namedItem('OPENAI_BASE_URL').value = `${endpoint}/compatible-mode/v1`;
-    settingsForm.elements.namedItem('DASHSCOPE_BASE_URL').value = `${endpoint}/api/v1`;
-  } else {
-    settingsForm.elements.namedItem('OPENAI_BASE_URL').focus();
-  }
+function draftProfile() {
+  return supplierDraft?.profiles.find(profile => profile.id === editingSupplier);
+}
+
+function fillSupplierPicker(target, value, automatic = false) {
+  target.replaceChildren(...(automatic ? [new Option('自动选择原生 OCR 或视觉模型','auto')] : []),
+    ...supplierDraft.profiles.map(profile=>new Option(profile.name,profile.id)));
+  target.value = value;
+}
+
+function showSupplierEditor() {
+  const profile = draftProfile();
+  fillSupplierPicker(supplierPicker, profile.id);
+  fillSupplierPicker($('model-active'),supplierDraft.active);
+  fillSupplierPicker($('model-ocr-provider'),supplierDraft.ocr,true);
+  $('model-fixed').checked = supplierDraft.fixed;
+  $('model-native-field').hidden = $('model-task-field').hidden = profile.kind !== 'dashscope';
+  $('remove-model-profile').hidden = !profile.id.startsWith('custom-');
+  $('add-model-profile').disabled = supplierDraft.profiles.length >= 20;
+  $('supplier-model-list').replaceChildren();
+  $('model-test-status').textContent = '';
+  for (const input of supplierInputs) input.value = profile[input.dataset.supplier] ?? '';
+  supplierModels.value = profile.models.map(model=>model.id+' | '+(model.role==='vision'?'视觉':'文本')).join('\n');
+  supplierKeyStatus();
+}
+
+function supplierKeyStatus() {
+  const profile = draftProfile();
+  const prior = savedSettings?.suppliers.profiles.find(entry=>entry.id===profile.id);
+  const sameAddress = prior?.url === profile.url && prior?.nativeUrl === profile.nativeUrl;
+  indicator('settings-model-secret', profile.key ? '密钥待保存' : sameAddress && profile.configured ? '密钥已保存' : '待填写密钥',
+    profile.key || (sameAddress && profile.configured) ? 'ok' : 'warn');
+}
+
+supplierPicker.addEventListener('change', () => {
+  editingSupplier = supplierPicker.value;
+  showSupplierEditor();
+});
+$('model-active').addEventListener('change', () => {
+  supplierDraft.active = editingSupplier = $('model-active').value;
+  showSupplierEditor();
   settingsEdited();
 });
-
-for (const picker of modelPickers) {
-  picker.addEventListener('change', () => {
-    const custom = settingsForm.elements.namedItem(picker.dataset.model);
-    custom.hidden = picker.value !== 'custom';
-    if (custom.hidden) custom.value = picker.value;
-    else custom.focus();
-    settingsEdited();
+$('model-ocr-provider').addEventListener('change', () => {supplierDraft.ocr = $('model-ocr-provider').value; settingsEdited();});
+$('model-fixed').addEventListener('change', () => {supplierDraft.fixed = $('model-fixed').checked; settingsEdited();});
+$('add-model-profile').addEventListener('click', () => {
+  editingSupplier = 'custom-' + crypto.randomUUID();
+  supplierDraft.profiles.push({id:editingSupplier,name:'自建中转站',kind:'compatible',url:'',vision:'',rule:'',ocr:'',models:[]});
+  showSupplierEditor();
+  supplierInputs.find(input=>input.dataset.supplier==='name').focus();
+  settingsEdited();
+});
+$('remove-model-profile').addEventListener('click', () => {
+  supplierDraft.profiles = supplierDraft.profiles.filter(profile=>profile.id !== editingSupplier);
+  if (supplierDraft.active === editingSupplier) supplierDraft.active = supplierDraft.profiles[0].id;
+  if (supplierDraft.ocr === editingSupplier) supplierDraft.ocr = 'auto';
+  editingSupplier = supplierDraft.active;
+  showSupplierEditor();
+  settingsEdited();
+});
+for (const input of supplierInputs) input.addEventListener('input', () => {
+  const profile = draftProfile();
+  const name = input.dataset.supplier;
+  if (name==='key' && !input.value) delete profile.key;
+  else profile[name] = input.value;
+  supplierKeyStatus();
+  $('model-test-status').textContent = '';
+});
+supplierInputs.find(input=>input.dataset.supplier==='name').addEventListener('change', () => {
+  for (const [target,value,auto] of [[supplierPicker,editingSupplier],[$('model-active'),supplierDraft.active],[$('model-ocr-provider'),supplierDraft.ocr,true]]) {
+    fillSupplierPicker(target,value,auto);
+  }
+});
+supplierModels.addEventListener('input', () => {
+  draftProfile().models = supplierModels.value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).map(line=>{
+    const split = /^(.*?)\s*\|\s*(视觉|文本)$/.exec(line);
+    return split ? {id:split[1].trim(),role:split[2]==='视觉'?'vision':'rule'} : {id:line,role:'invalid'};
   });
+});
+
+async function testSupplier(control, action) {
+  const status = $('model-test-status');
+  const profile = editingSupplier;
+  const sent = JSON.stringify(supplierDraft);
+  busy(control,true);
+  status.textContent = action === 'list' ? '正在读取模型列表…' : '正在发送测试消息…';
+  status.removeAttribute('data-tone');
+  try {
+    const result = await api('/api/settings/test',{service:'model',action,profile,suppliers:supplierDraft});
+    if (profile===editingSupplier && sent===JSON.stringify(supplierDraft)) {
+      status.textContent = action==='list' && result.ok
+        ? '已获取 '+result.models.length+' 个模型。可在模型 ID 输入框中选择。' : result.message;
+      status.dataset.tone = result.ok ? 'ok' : 'error';
+      if (result.models) $('supplier-model-list').replaceChildren(...result.models.map(id=>new Option(id,id)));
+    }
+    if (action !== 'list') await services();
+  } catch (error) {
+    if (profile===editingSupplier) {status.textContent=error.message; status.dataset.tone='error';}
+  } finally { busy(control,false); }
 }
+
+$('fetch-model-list').addEventListener('click',event=>void testSupplier(event.currentTarget,'list'));
 
 function showSavedSettings(result, message) {
   savedSettings = result;
   for (const input of settingInputs) input.value = input.type === 'password' ? '' : result.values[input.name] ?? '';
-  for (const picker of modelPickers) {
-    const custom = settingsForm.elements.namedItem(picker.dataset.model);
-    picker.value = [...picker.options].some((choice) => choice.value === custom.value && choice.value !== 'custom') ? custom.value : 'custom';
-    custom.hidden = picker.value !== 'custom';
-  }
-  syncRegion();
+  supplierDraft = structuredClone(result.suppliers);
+  if (!supplierDraft.profiles.some(profile=>profile.id===editingSupplier)) editingSupplier = supplierDraft.active;
+  showSupplierEditor();
   $('settings-load').replaceChildren();
   $('settings-load').setAttribute('aria-busy', 'false');
-  for (const [id, key] of [['settings-model-secret', 'DASHSCOPE_API_KEY'], ['settings-db-secret', 'PGPASSWORD'], ['settings-mail-secret','AUDIT_SMTP_PASSWORD']]) {
+  for (const [id, key] of [['settings-db-secret', 'PGPASSWORD'], ['settings-mail-secret','AUDIT_SMTP_PASSWORD']]) {
     const configured = result.configured[key];
     indicator(id, configured ? '已保存' : '待配置', configured ? 'ok' : 'warn');
   }
@@ -3156,7 +3246,7 @@ function showSavedSettings(result, message) {
 }
 
 async function settingsPage(reload = false) {
-  if (savingSettings || readingSettings || (!reload && Object.keys(settingsChanges()).length)) return;
+  if (savingSettings || readingSettings || (!reload && (Object.keys(settingsChanges()).length || suppliersDirty()))) return;
   readingSettings = true;
   updateSettingsControls();
   busy($('reload-settings'), true);
@@ -3191,12 +3281,13 @@ for (const tab of settingsTabs) {
 
 $('reload-settings').addEventListener('click', () => {
   const target = $('settings-reload-confirm');
-  if (Object.keys(settingsChanges()).length) {
+  if (Object.keys(settingsChanges()).length || suppliersDirty()) {
     confirmAction(target, '放弃未保存的修改并重新加载？', async () => { await settingsPage(true); target.replaceChildren(); });
   } else void settingsPage(true);
 });
 for (const control of settingsForm.querySelectorAll('[data-test-service]')) control.addEventListener('click', async () => {
   const service = control.dataset.testService;
+  if (service==='model') return testSupplier(control,'probe');
   const status = $(service + '-test-status');
   busy(control, true);
   status.textContent = '正在测试已生效的配置…';
@@ -3213,15 +3304,13 @@ for (const control of settingsForm.querySelectorAll('[data-test-service]')) cont
     status.dataset.tone = 'error';
   } finally { busy(control, false); }
 });
-settingsForm.addEventListener('input', (event) => {
-  if (['OPENAI_BASE_URL', 'DASHSCOPE_BASE_URL'].includes(event.target.name)) syncRegion();
-  settingsEdited();
-});
+settingsForm.addEventListener('input',settingsEdited);
 settingsForm.noValidate = true;
 settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const values = settingsChanges();
-  if (!Object.keys(values).length || readingSettings || savingSettings) return;
+  const supplierChanges = suppliersDirty();
+  if ((!Object.keys(values).length && !supplierChanges) || readingSettings || savingSettings) return;
   const invalid = settingInputs.find((input) => Object.hasOwn(values, input.name) && !input.validity.valid);
   if (invalid) {
     selectSettingsTab(settingsTabs.find((tab) => tab.getAttribute('aria-controls') === invalid.closest('[role=tabpanel]').id));
@@ -3233,7 +3322,7 @@ settingsForm.addEventListener('submit', async (event) => {
   updateSettingsControls();
   settingsMessage('正在保存…');
   try {
-    const result = await api('/api/settings', { revision: savedSettings.revision, values }, 'PATCH');
+    const result = await api('/api/settings', { revision: savedSettings.revision, values, ...(supplierChanges && {suppliers:supplierDraft}) }, 'PATCH');
     const message = '配置已生效。';
     showSavedSettings(result, message);
     notify(message);

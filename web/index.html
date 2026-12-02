@@ -206,7 +206,7 @@
               <textarea id="chat-prompt" rows="1" maxlength="12000" placeholder="描述商品和审核要求，或拖入材料包…"></textarea>
               <div class="chat-compose-bar">
                 <button type="button" id="chat-attach" popovertarget="chat-add-menu" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
-                <select id="chat-model" aria-label="审核模式"><option value="vision">图片与文件审核</option><option value="rule">规则解读</option></select>
+                <select id="chat-model" aria-label="会话模型" data-select-search><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
                 <select id="chat-mode" aria-label="工具授权"><option value="llm">关键操作先确认</option><option value="manual">每一步都确认</option><option value="full">全自动审单</option><option value="dialogue">只讨论，不审单</option></select>
                 <button type="button" id="chat-cancel" class="chat-action chat-stop" hidden>停止</button>
                 <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
@@ -608,17 +608,25 @@
               <button id="settings-tab-mail" role="tab" aria-selected="false" aria-controls="settings-mail" tabindex="-1" type="button">邮件</button><button id="settings-tab-runtime" type="button" role="tab" aria-selected="false" aria-controls="settings-runtime" tabindex="-1">执行参数</button>
             </div><button id="reload-settings" class="button small" type="button">重新加载</button></div>
             <section id="settings-model" class="settings-panel" aria-labelledby="settings-tab-model" role="tabpanel">
-              <div class="settings-intro"><div><h2>百炼接入</h2></div><div class="actions"><span id="settings-model-secret" class="signal" data-tone="quiet">检查中</span><button class="button small" data-test-service="model" type="button">测试连接</button><output id="model-test-status" aria-live="polite" class="connection-result"></output></div></div>
-              <div class="settings-fields">
-                <label class="setting-field">百炼接入地域<select id="model-region"><option value="beijing">中国大陆 · 北京</option><option value="singapore">新加坡</option><option value="custom">自定义端点</option></select></label>
-                <label class="setting-field">百炼 API Key<input name="DASHSCOPE_API_KEY" type="password" autocomplete="new-password" maxlength="2048" placeholder="填写所选地域的密钥"></label>
-                <label class="setting-field">聊天接口地址<input name="OPENAI_BASE_URL" type="url" spellcheck="false" maxlength="2048" required></label>
-                <label class="setting-field">OCR 接口地址<input name="DASHSCOPE_BASE_URL" type="url" spellcheck="false" maxlength="2048" required></label>
-                <div class="setting-field"><label for="vision-model-preset">视觉模型</label><select id="vision-model-preset" data-model="AUDIT_VISION_MODEL"><option value="qwen3-vl-plus-2025-12-19">Qwen3-VL Plus · 固定快照</option><option value="qwen3-vl-plus">Qwen3-VL Plus</option><option value="custom">自定义模型 ID</option></select><input aria-label="视觉模型 ID" name="AUDIT_VISION_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
-                <div class="setting-field"><label for="rule-model-preset">规则分析模型</label><select id="rule-model-preset" data-model="AUDIT_RULE_MODEL"><option value="qwen-plus-2025-07-28">Qwen Plus · 固定快照</option><option value="qwen-plus">Qwen Plus</option><option value="custom">自定义模型 ID</option></select><input aria-label="规则分析模型 ID" name="AUDIT_RULE_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
-                <div class="setting-field"><label for="ocr-model-preset">OCR 模型</label><select id="ocr-model-preset" data-model="AUDIT_OCR_MODEL"><option value="qwen3.5-ocr">Qwen3.5 OCR</option><option value="qwen-vl-ocr-2025-11-20">Qwen VL OCR · 固定快照</option><option value="custom">自定义模型 ID</option></select><input aria-label="OCR 模型 ID" name="AUDIT_OCR_MODEL" type="text" spellcheck="false" maxlength="2048" required></div>
-                <label class="setting-field">OCR 任务类型<input name="AUDIT_OCR_TASK" type="text" spellcheck="false" maxlength="2048" required></label>
-              </div>
+              <div class="settings-intro"><div><h2>模型供应商</h2></div></div>
+              <fieldset id="model-suppliers" class="settings-fields supplier-settings">
+                <label class="setting-field">工作台默认供应商<select id="model-active"></select></label>
+                <label class="setting-field">独立 OCR 供应商<select id="model-ocr-provider"></select></label>
+                <label class="setting-field wide supplier-toggle"><input type="checkbox" id="model-fixed">审单遵循规则产物固定模型 ID</label>
+                <div class="setting-field"><label for="model-profile">编辑供应商</label><select id="model-profile"></select></div>
+                <div class="actions supplier-profile-actions"><button class="button small" id="add-model-profile" type="button">添加中转站</button><button class="button small" id="remove-model-profile" type="button" hidden>移除中转站</button></div>
+                <label class="setting-field">供应商名称<input data-supplier="name" required maxlength="80"></label>
+                <label class="setting-field">API Key<input data-supplier="key" type="password" autocomplete="new-password" maxlength="2048" placeholder="填写新密钥"></label>
+                <label class="setting-field wide">聊天接口地址<input data-supplier="url" type="url" required spellcheck="false" maxlength="2048"></label>
+                <label class="setting-field wide" id="model-native-field">百炼原生 OCR 地址<input data-supplier="nativeUrl" type="url" spellcheck="false" maxlength="2048"></label>
+                <label class="setting-field">默认视觉模型 ID<input data-supplier="vision" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
+                <label class="setting-field">默认文本模型 ID<input data-supplier="rule" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
+                <label class="setting-field">独立 OCR 模型 ID<input data-supplier="ocr" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
+                <label class="setting-field" id="model-task-field">百炼 OCR 任务类型<input name="AUDIT_OCR_TASK" type="text" spellcheck="false" maxlength="40" required></label>
+                <label class="setting-field wide">会话可选模型<textarea id="supplier-model-entries" rows="4" maxlength="90000" spellcheck="false" placeholder="模型 ID | 视觉&#10;模型 ID | 文本"></textarea><small>每行一个模型和它的能力。默认视觉、文本模型会自动加入。</small></label>
+                <datalist id="supplier-model-list"></datalist>
+                <div class="actions wide"><span id="settings-model-secret" class="signal" data-tone="quiet"></span><button class="button small" data-test-service="model" type="button">测试连接</button><button class="button small" id="fetch-model-list" type="button">拉取模型列表</button><output id="model-test-status" aria-live="polite" class="connection-result"></output></div>
+              </fieldset>
             </section>
             <section id="settings-database" class="settings-panel" aria-labelledby="settings-tab-database" role="tabpanel" hidden>
               <div class="settings-intro"><div><h2>PostgreSQL</h2></div><div class="actions"><span id="settings-db-secret" class="signal" data-tone="quiet">检查中</span><button class="button small" data-test-service="database" type="button">测试连接</button><output id="database-test-status" aria-live="polite" class="connection-result"></output></div></div>

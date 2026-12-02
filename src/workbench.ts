@@ -11,7 +11,8 @@ import { auditInputs } from './operations.ts';
 import { auditUnit, readImage } from './audit.ts';
 import { analyze } from './sessions.ts';
 import { mapPage, paginate, readPage } from './pagination.ts';
-import { modelUrl } from './models.ts';
+import { fetchModelList, probeChat } from './models.ts';
+import type { ModelConnection } from './config.ts';
 import { databaseStatus, PgRuns, type ManualReviewDecision, type ReceiptReview, type SavedAuditTask, type RuleDraft } from './store.ts';
 import { Telemetry } from './telemetry.ts';
 import type { RunEvent } from './runtime.ts';
@@ -84,7 +85,34 @@ function revision(value: unknown) {
 }
 
 export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
-  let liveConfig = cfg;
+  const settings = new WorkbenchSettings(options.settingsFile ?? join(projectDir, '.env'));
+  const modelChecks = new Map<string, {state:'ready'|'failed'; code?:string; message?:string; at:string}>();
+  const modelCheckKey = (model: ModelConnection, id: string) =>
+    sha256(JSON.stringify([model.providerId, model.compatibleUrl, model.key, id]));
+  const recordModelCheck: NonNullable<ModelConnection['onHealth']> = (model, id, code, message) => {
+    const key = modelCheckKey(model, id);
+    modelChecks.delete(key);
+    modelChecks.set(key,{state:code ? 'failed' : 'ready', code, message, at:new Date().toISOString()});
+    if (modelChecks.size > 1024) modelChecks.delete(modelChecks.keys().next().value!);
+  };
+  function modelHealth(model: ModelConnection) {
+    if (!model.key) return {state:'unconfigured',message:'未配置当前供应商的 API Key。'};
+    const ids = [...new Set([model.vision,model.rule].filter(Boolean))];
+    const checks = ids.map(id=>modelChecks.get(modelCheckKey(model,id)));
+    if (model.fixed) {
+      for (const id of new Set([model.vision, ...snapshotVisionIds])) {
+        if (ids.includes(id)) continue;
+        const checked = modelChecks.get(modelCheckKey(model,id));
+        if (checked?.state==='failed') checks.push(checked);
+      }
+    }
+    return checks.find(check=>check?.state==='failed') ??
+      (!model.vision ? {state:'unverified',message:'当前供应商只配置了文本模型。'} :
+        ids.length && checks.length && checks.every(Boolean) ? checks.at(-1)! :
+          {state:'unverified',message:'已配置，等待测试连接或实际调用。'});
+  }
+  const snapshotVisionIds = new Set<string>();
+  let liveConfig = settings.loadModels({...cfg,model:{...cfg.model,onHealth:recordModelCheck}});
   if (Boolean(options.input) !== Boolean(options.artifacts)) throw new AuditError('input_not_configured', '请同时传入 --input 和 --artifacts');
   const inputRoot = options.input ? dirname(options.input) : undefined;
   const tasks = new Map(options.input ? auditInputs(cfg, options.input).map((row) => [row[0].audit_unit_id, row]) : []);
@@ -167,6 +195,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     const trace = { trace_id: id, unit_id: task.audit_unit_id, entrypoint };
     telemetry.record({ level: 'info', action: 'audit.start', message: '商品审单开始', ...trace });
     try {
+      if (runtime.model.fixed) snapshotVisionIds.add(snapshot.resolve(task.rule_id,task.rule_version).policy.models.vision);
       const result = await auditUnit(runtime, task, visual, inputRoot ?? '', snapshot, stop, {
         traceId: id, ...(artifact && { image: (material: Material) => sourceImage(actor, material) }),
         onEvent: event=>telemetry.runtime('audit.agent',event,id,task.audit_unit_id),
@@ -576,7 +605,6 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     });
   }
 
-  const settings = new WorkbenchSettings(options.settingsFile ?? join(projectDir, '.env'));
   const entry = ['index.html', 'text/html; charset=utf-8'];
   const files = new Map([
     ['/', entry],
@@ -667,6 +695,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const listed = <T>(result: { items: T[] }) => page() ? result : result.items;
       operation = path.startsWith('/api/') ? path.split('/').slice(1, 3).join('.') : operation;
       if (request.method === 'GET' || request.method === 'HEAD') {
+        if (address.pathname === '/admin/') {
+          response.writeHead(302, { location: '/admin' + address.search });
+          return response.end();
+        }
         const asset = files.get(address.pathname);
         if (asset) {
           const file = await open(join(projectDir, 'web', asset[0]), 'r');
@@ -1269,7 +1301,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return json(response, 404, { code: 'not_found', message: '找不到该入口' });
       }
       if (request.method === 'GET' || (request.method === 'HEAD' && path === '/api/material')) {
-        if (path === '/api/status') return json(response, 200, { postgres: await store.status(), modelReady: Boolean(runtime.model.key), taskCount: tasks.size,
+        if (path === '/api/status') return json(response, 200, { postgres: await store.status(), modelReady: Boolean(runtime.model.key) && modelHealth(runtime.model).state !== 'failed', modelHealth:modelHealth(runtime.model), taskCount: tasks.size,
           ruleCount: artifacts?.entries.length ?? 0, active, concurrency: runtime.modelConcurrency });
         if (path === '/api/settings') return json(response, 200, settings.read(runtime));
         if (path === '/api/workflow') {
@@ -1501,7 +1533,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         }
       }
       if (request.method === 'POST' && path === '/api/settings/test') {
-        const { service, values, recipient } = await requestBody(request);
+        const { service, values, recipient, suppliers, profile, action } = await requestBody(request,512 * 1024);
         if (service==='mail') {
           const to=emailAddress(recipient);
           const mail=options.authMailer ?? smtpMailer(settings.mailEnvironment(values));
@@ -1516,17 +1548,31 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             message: !ok ? '无法连接数据库，请检查地址和密码。' : pending ? '新连接可用。保存后将切换数据库。' : '数据库连接成功。' });
         }
         if (service !== 'model') throw new AuditError('bad_request', '请选择要测试的服务。');
-        if (!runtime.model.key) return json(response, 200, { ok: false, message: '请先保存模型密钥。' });
+        const target = settings.modelCandidate(runtime, suppliers, profile);
         try {
-          const probe = await fetch(modelUrl(runtime.model.compatibleUrl) + '/models', {
-            headers: { Authorization: `Bearer ${runtime.model.key}` }, redirect: 'error', signal: AbortSignal.timeout(4500),
-          });
-          await probe.body?.cancel();
-          const message = probe.ok ? '模型服务连接成功。' : [401, 403].includes(probe.status)
-            ? '模型服务拒绝了访问，请检查密钥和权限。' : '模型服务未返回可用的模型列表，请检查接入地址。';
-          return json(response, 200, { ok: probe.ok, message });
-        } catch {
-          return json(response, 200, { ok: false, message: '无法连接模型服务，请检查接入地址和网络。' });
+          if (action === 'list') {
+            const models = await fetchModelList(target, AbortSignal.timeout(8000));
+            return json(response,200,{ok:true, models, message:'已获取模型列表。'});
+          }
+          const ids = [...new Set([target.vision,target.rule].filter(Boolean))];
+          if (!ids.length) throw new AuditError('model_not_configured','请至少填写一个要测试的模型 ID。');
+          const results = await Promise.all(ids.map(async id => {
+            try {
+              await probeChat(target,id,AbortSignal.timeout(12000));
+              recordModelCheck(target,id);
+              return {id,ok:true};
+            } catch (error) {
+              if (!(error instanceof AuditError)) throw error;
+              recordModelCheck(target,id,error.code,error.message);
+              return {id,ok:false,code:error.code,message:error.message};
+            }
+          }));
+          const failed = results.find(result=>!result.ok);
+          return json(response,200,{ok:!failed,results,...(failed?.code && {code:failed.code}),
+            message:failed ? failed.id + ' · ' + failed.message : '已收到模型的实际聊天回复。'});
+        } catch (error) {
+          if (!(error instanceof AuditError)) throw error;
+          return json(response,200,{ok:false,code:error.code,message:error.message});
         }
       }
       if (request.method === 'PATCH' && path === '/api/settings') {
@@ -1535,7 +1581,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         let nextRuns:Awaited<ReturnType<PgRuns['prepareDatabase']>>|undefined;
         let nextChat:Awaited<ReturnType<EmployeeChat['prepareDatabase']>>|undefined;
         try {
-          const payload=await requestBody(request);
+          const payload=await requestBody(request,512 * 1024);
           const database=settings.databaseCandidate(payload.values);
           if (database) {
             if (payload.revision!==settings.read(liveConfig).revision) throw new AuditError('settings_conflict','配置已更新，请刷新。');
@@ -1668,11 +1714,12 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         for (const material of unit[0].materials) await readImage(inputRoot, material);
         telemetry.record({ level: 'info', action: 'material.verify', message: `已读取 ${unit[0].materials.length} 份源材料`, trace_id: traceId, unit_id: unitId });
         const postgres = await store.status();
-        const ready = postgres.reachable && Boolean(runtime.model.key);
+        const health = modelHealth(runtime.model);
+        const ready = postgres.reachable && health.state==='ready';
         telemetry.record({ level: ready ? 'info' : 'warn', action: 'preflight.finish', message: ready ? '审核依赖已就绪' : '请检查数据库和模型服务',
           trace_id: traceId, unit_id: unitId, duration_ms: performance.now() - started, state: 'completed' });
         return json(response, 200, { trace_id: traceId, artifact_version: entry.artifact_version, materials: unit[0].materials.length,
-          postgres: postgres.reachable, modelConfigured: Boolean(runtime.model.key) });
+          postgres: postgres.reachable, modelConfigured: Boolean(runtime.model.key), modelHealth:health });
       }
       const retryAudit = /^\/api\/runs\/([a-f0-9-]+)\/retry$/.exec(path);
       if (request.method==='POST' && retryAudit && uuid.test(retryAudit[1])) {
