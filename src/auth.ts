@@ -99,7 +99,7 @@ export class WorkbenchAuth {
     this.presenceDir = join(data, 'account-presence');
     this.operatorsDir = join(data, 'account-operators');
     this.invitesDir = join(data, 'account-invites');
-    this.sessions = new AuthSessions(cookieName);
+    this.sessions = new AuthSessions(cookieName, Date.now, join(data, 'auth-sessions', `${cookieName}.json`));
     this.code = code;
     this.recovery = recovery;
   }

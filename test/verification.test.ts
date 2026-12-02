@@ -8,6 +8,10 @@ import { observePackaging, reviewB001, reviewLabel } from '../src/visual-review.
 import type { B001Sop } from '../src/b001-sop.ts';
 import type { Verdict } from '../src/protocol.ts';
 import { toolIntent } from '../src/chat-intent.ts';
+import { AuthSessions } from '../src/auth-sessions.ts';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const task: Task = { audit_unit_id: 'fixture', sample_id: 'fixture', rule_id: 'R041', rule_version: '3.0',
   review_date: '2029-07-11', metadata: {}, materials: [{ material_id: 'page', relative_path: 'image.png', media_type: 'image/png', role: 'package_photos', page_index: 1 }] };
@@ -175,4 +179,28 @@ test('operator chat toolIntent enforces read, requested, confirm, and veto bound
   assert.equal(toolIntent('帮我看看这条审单记录，不要替我终审', 'operator_submit_manual_review'), 'denied');
   assert.equal(toolIntent('只查看补拍单，别督办也别结单', 'operator_remind_supplier_case'), 'denied');
   assert.equal(toolIntent('要不要对这条记录发起规则纠偏？', 'operator_propose_rule_correction'), 'denied');
+});
+
+test('AuthSessions persists hashed sessions across restarts and clears on logout', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'o2-auth-sessions-'));
+  try {
+    const file = join(dir, 'sessions.json');
+    let clock = 1_700_000_000_000;
+    const first = new AuthSessions('o2_test', () => clock, file);
+    const cookies = first.start({ username: 'alice', role: 'operator', revision: 'rev1' });
+    const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ');
+    const rawToken = cookies[0].split(';')[0].split('=')[1];
+    assert.equal(readFileSync(file, 'utf8').includes(rawToken), false);
+
+    const restored = new AuthSessions('o2_test', () => clock, file);
+    const found = await restored.user(cookieHeader, 'operator', async ({ username, role, revision }) => ({ username, role, revision }));
+    assert.deepEqual(found, { username: 'alice', role: 'operator', revision: 'rev1' });
+
+    restored.logout(cookieHeader, 'operator');
+    const afterLogout = new AuthSessions('o2_test', () => clock, file);
+    const gone = await afterLogout.user(cookieHeader, 'operator', async (id) => id);
+    assert.equal(gone, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

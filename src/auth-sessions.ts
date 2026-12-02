@@ -1,4 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { AuditError } from './config.ts';
 
 export type Role = 'operator' | 'employee';
@@ -23,10 +25,56 @@ export class AuthSessions {
   private readonly refresh = new Map<string, Session>();
   private readonly prefix: string;
   private readonly now: () => number;
+  private readonly storageFile?: string;
 
-  constructor(prefix: string, now = Date.now) {
+  constructor(prefix: string, now = Date.now, storageFile?: string) {
     this.prefix = prefix;
     this.now = now;
+    this.storageFile = storageFile;
+    this.load();
+  }
+
+  private load() {
+    if (!this.storageFile) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.storageFile, 'utf8'));
+      if (!Array.isArray(raw)) return;
+      const now = this.now();
+      for (const item of raw) {
+        if (!item || typeof item !== 'object') continue;
+        if ((item.role !== 'operator' && item.role !== 'employee') || typeof item.username !== 'string' || typeof item.revision !== 'string') continue;
+        if (typeof item.expires !== 'number' || item.expires <= now || typeof item.accessExpires !== 'number') continue;
+        if (typeof item.access !== 'string' || typeof item.refresh !== 'string' || !Array.isArray(item.refreshKeys)) continue;
+        const keys = new Set<string>(item.refreshKeys.filter((k: unknown): k is string => typeof k === 'string'));
+        if (item.refresh) keys.add(item.refresh);
+        const session: Session = {
+          username: item.username, role: item.role, revision: item.revision,
+          expires: item.expires, accessExpires: item.accessExpires,
+          access: item.access, refresh: item.refresh, refreshKeys: keys,
+        };
+        this.sessions.add(session);
+        if (session.access) this.access.set(session.access, session);
+        for (const key of session.refreshKeys) this.refresh.set(key, session);
+      }
+    } catch { /* ignore missing or unreadable snapshot */ }
+  }
+
+  private persist() {
+    if (!this.storageFile) return;
+    try {
+      const now = this.now();
+      const rows = [...this.sessions]
+        .filter((s) => s.expires > now)
+        .map((s) => ({
+          username: s.username, role: s.role, revision: s.revision,
+          expires: s.expires, accessExpires: s.accessExpires,
+          access: s.access, refresh: s.refresh, refreshKeys: [...s.refreshKeys],
+        }));
+      mkdirSync(dirname(this.storageFile), { recursive: true, mode: 0o700 });
+      const tmp = `${this.storageFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      writeFileSync(tmp, JSON.stringify(rows), { mode: 0o600 });
+      renameSync(tmp, this.storageFile);
+    } catch { /* best-effort persistence */ }
   }
 
   private name(role: Role, type: 'access' | 'refresh') {
@@ -49,6 +97,7 @@ export class AuthSessions {
     this.sessions.delete(session);
     this.access.delete(session.access);
     for (const key of session.refreshKeys) this.refresh.delete(key);
+    this.persist();
   }
 
   private rotate(session: Session) {
@@ -62,6 +111,7 @@ export class AuthSessions {
     this.access.set(session.access, session);
     this.refresh.set(session.refresh, session);
     session.refreshKeys.add(session.refresh);
+    this.persist();
     return [
       this.cookie(session.role, 'access', access, Math.ceil((session.accessExpires - now) / 1000)),
       this.cookie(session.role, 'refresh', refresh, Math.ceil((session.expires - now) / 1000)),

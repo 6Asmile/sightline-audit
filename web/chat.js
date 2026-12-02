@@ -722,7 +722,24 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
     const cancel = button('取消', () => closeEditor(true), 'chat-action');
     const save = element('button', '保存并重发', 'chat-action chat-save');
     save.type = 'submit';
-    actions.append(cancel, save);
+    const isEarlier = nodes.turn !== turns.at(-1);
+    if (isEarlier) {
+      feedback.textContent = '原位编辑仅替换本条回复，下方旧回复会保留；如需从此处干净重问，请点「分支重问」。';
+      const forkHere = button('分支重问', async () => {
+        const text = input.value.trim();
+        if (!text) { feedback.textContent = '请输入消息内容。'; input.focus(); return; }
+        const ok = await branch(selected, nodes.turn, true);
+        if (ok) {
+          prompt.value = text;
+          draft().text = text;
+          controls();
+          prompt.focus();
+        }
+      }, 'chat-action');
+      actions.append(cancel, forkHere, save);
+    } else {
+      actions.append(cancel, save);
+    }
     form.append(input, feedback, actions);
     form.addEventListener('submit', async event => {
       event.preventDefault();
@@ -1092,12 +1109,12 @@ export function installChat({ preferences, getTemplate, onSessions, onReply, isO
     } finally { control.disabled = false; }
   }
 
-  async function branch(from, turn) {
+  async function branch(from, turn, before = false) {
     if (!from || forkInFlight || (from.id === selected?.id && (running() || sending))) return;
     forkInFlight = true;
     message();
     try {
-      const next = await api(endpoint(from.id) + '/branch', { through: turn?.id });
+      const next = await api(endpoint(from.id) + '/branch', { through: turn?.id, ...(before && { before: true }) });
       sessions = [next, ...sessions];
       archiveView = false;
       search.value = '';
