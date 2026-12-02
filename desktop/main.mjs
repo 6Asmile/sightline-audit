@@ -6,7 +6,7 @@ import { discoverConnection, probeServer, readConnection, readJson, recordConnec
   writeConnection, writeJson } from './connection.mjs';
 import { restoreWindow } from './window-state.mjs';
 
-const title = 'SHEIN O2 审单工作台';
+const title = 'SHEIN O2 审核 Agent';
 app.setName('SHEIN O2');
 const { values } = parseArgs({ args:process.argv.slice(app.isPackaged ? 1 : 2), strict:false, options:{
   server:{type:'string'}, local:{type:'boolean'}, input:{type:'string'}, artifacts:{type:'string'}, references:{type:'string'},

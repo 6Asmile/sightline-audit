@@ -1,6 +1,26 @@
 import { installMotion, motionReduced } from './motion.js';
 import { storedPalette, installThemes } from './theme.js';
 
+const frameJobs = new Set();
+let productFrame = 0;
+function queueFrame(job) {
+  frameJobs.add(job);
+  if (productFrame) return;
+  productFrame = requestAnimationFrame(now => {
+    productFrame = 0;
+    const jobs = [...frameJobs];
+    frameJobs.clear();
+    for (const run of jobs) run(now);
+  });
+}
+function cancelFrame(job) {
+  frameJobs.delete(job);
+  if (!frameJobs.size && productFrame) {
+    cancelAnimationFrame(productFrame);
+    productFrame = 0;
+  }
+}
+
 // A machined annulus and a swept numeral share a small indexed mesh.
 function makeEmblem() {
   const points = [],
@@ -35,8 +55,9 @@ function makeEmblem() {
     [0.747, -0.14],
     [0.77, -0.13],
   ];
-  grid(profile.length - 1, 120, (i, j) => {
-    const a = (j / 120) * Math.PI * 2,
+  const ringSegments = 84;
+  grid(profile.length - 1, ringSegments, (i, j) => {
+    const a = (j / ringSegments) * Math.PI * 2,
       c = Math.cos(a),
       s = Math.sin(a);
     const before = profile[(i + profile.length - 2) % (profile.length - 1)],
@@ -58,13 +79,14 @@ function makeEmblem() {
   curve([0.43, -0.34], [0.46, -0.1], [0.84, -0.13], [0.84, -0.35]);
   curve([0.84, -0.35], [0.84, -0.48], [0.53, -0.63], [0.46, -0.73]);
   curve([0.46, -0.73], [0.6, -0.73], [0.78, -0.73], [0.91, -0.73]);
-  grid(path.length - 1, 16, (i, j) => {
+  const tubeSegments = 12;
+  grid(path.length - 1, tubeSegments, (i, j) => {
     const before = path[Math.max(0, i - 1)],
       after = path[Math.min(path.length - 1, i + 1)];
     const dx = after[0] - before[0],
       dy = after[1] - before[1],
       len = Math.hypot(dx, dy),
-      a = (j / 16) * Math.PI * 2;
+      a = (j / tubeSegments) * Math.PI * 2;
     const nx = (-dy / len) * Math.cos(a),
       ny = (dx / len) * Math.cos(a),
       nz = Math.sin(a);
@@ -154,18 +176,18 @@ function metalRenderer(canvas) {
   const u = Object.fromEntries(
     ['angle', 'size', 'tint', 'accent', 'finish'].map((name) => [name, gl.getUniformLocation(program, name)]),
   );
-  return (x, y, material, colors) => {
-    const dpr = Math.min(devicePixelRatio, 1.65),
-      w = Math.max(1, Math.round(canvas.clientWidth * dpr)),
-      h = Math.max(1, Math.round(canvas.clientHeight * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
+  let previousWidth, previousHeight;
+  return (x, y, material, colors, width, height) => {
+    if (width !== previousWidth || height !== previousHeight) {
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+      previousWidth = width;
+      previousHeight = height;
     }
-    gl.viewport(0, 0, w, h);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.uniform2f(u.angle, x, y);
-    gl.uniform2f(u.size, w, h);
+    gl.uniform2f(u.size, width, height);
     gl.uniform1f(u.finish, material);
     gl.uniform3fv(u.tint, colors[0]);
     gl.uniform3fv(u.accent, colors[1]);
@@ -206,82 +228,6 @@ function installPanels() {
     if (revealPanel(location.hash.slice(1))) studio.scrollIntoView({ behavior: 'instant' });
   });
 }
-let productEdge;
-function syncProductEdge() {
-  const next = document.querySelector('.studio-opening[data-edge-visible]')
-    || document.querySelector('.folio-row[data-expanded] .case-cover[data-edge-visible]')
-    || document.querySelector('.in-scene[data-edge-visible]')
-    || document.querySelector('.studio-finish[data-edge-visible]');
-  if (next === productEdge) return;
-  productEdge?.removeAttribute('data-edge-active');
-  next?.setAttribute('data-edge-active', '');
-  productEdge = next;
-}
-function installAtmosphere() {
-  const fine = matchMedia('(hover: hover) and (pointer: fine)');
-  const atmosphere = document.querySelector('.product-atmosphere');
-  const core = atmosphere.querySelector('.product-pointer-core');
-  const wake = atmosphere.querySelector('.product-pointer-wake');
-  const reader = document.getElementById('case-view');
-  let targetX = 0;
-  let targetY = 0;
-  let x = 0;
-  let y = 0;
-  let last = 0;
-  let frame = 0;
-
-  function clear() {
-    delete atmosphere.dataset.tracking;
-    cancelAnimationFrame(frame);
-    frame = 0;
-  }
-
-  function follow(now) {
-    frame = 0;
-    if (document.hidden || motionReduced() || reader.open || !fine.matches) {
-      clear();
-      return;
-    }
-    const blend = 1 - Math.exp(-Math.min(64, Math.max(1, now - last)) / 180);
-    last = now;
-    x += (targetX - x) * blend;
-    y += (targetY - y) * blend;
-    const moving = Math.hypot(targetX - x, targetY - y) > .6;
-    if (!moving) { x = targetX; y = targetY; }
-    wake.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
-    if (moving) frame = requestAnimationFrame(follow);
-  }
-
-  document.addEventListener('pointermove', event => {
-    if (event.pointerType === 'touch' || motionReduced() || reader.open || !fine.matches) return;
-    targetX = event.clientX;
-    targetY = event.clientY;
-    if (!atmosphere.hasAttribute('data-tracking')) {
-      x = targetX;
-      y = targetY;
-      wake.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
-      atmosphere.dataset.tracking = '';
-    }
-    core.style.transform = `translate3d(${targetX}px, ${targetY}px, 0) translate(-50%, -50%)`;
-    if (!frame) {
-      last = performance.now();
-      frame = requestAnimationFrame(follow);
-    }
-  }, { passive: true });
-  document.documentElement.addEventListener('pointerleave', clear);
-  window.addEventListener('blur', clear);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) clear(); });
-  new MutationObserver(clear).observe(reader, { attributes: true, attributeFilter: ['open'] });
-  new MutationObserver(clear).observe(document.documentElement, { attributes: true, attributeFilter: ['data-motion'] });
-  fine.addEventListener('change', clear);
-
-  const visible = new IntersectionObserver(entries => {
-    for (const entry of entries) entry.target.toggleAttribute('data-edge-visible', entry.intersectionRatio >= .25);
-    syncProductEdge();
-  }, { threshold: .25 });
-  for (const edge of document.querySelectorAll('[data-light-edge]')) visible.observe(edge);
-}
-
 function installEmblem() {
   const control = document.getElementById('emblem'),
     canvas = control.querySelector('canvas');
@@ -300,12 +246,21 @@ function installEmblem() {
     ty = y,
     release,
     finish = 0,
-    frame = 0,
     last = 0,
     tracking,
     dragged = false,
-    visible = true,
-    colors = [];
+    visible = false,
+    colors = [],
+    pendingPointer;
+  let cssWidth = 0, cssHeight = 0;
+  let enhanced = false;
+  let contextLost = false;
+  const tabVisible = () => document.visibilityState === 'visible';
+  function stop() {
+    cancelFrame(draw);
+    last = 0;
+    pendingPointer = undefined;
+  }
   function palette() {
     const style = getComputedStyle(document.documentElement);
     colors = ['--palette-primary', '--palette-accent'].map((key) => {
@@ -315,8 +270,11 @@ function installEmblem() {
     schedule();
   }
   function draw(now) {
-    frame = 0;
-    if (!visible || document.hidden) return;
+    if (!visible || !tabVisible()) return;
+    if (pendingPointer) {
+      adjustDrag(pendingPointer);
+      pendingPointer = undefined;
+    }
     const quiet = motionReduced();
     const elapsed = Math.min(80, Math.max(1, now - last));
     last = now;
@@ -325,7 +283,10 @@ function installEmblem() {
       const progress = Math.min(1, Math.max(0, (now - release.time) / 380));
       y = .17 + (release.y - .17) * (1 - progress) ** 3;
     } else y = ty;
-    if (render) render(x, y, finish, colors);
+    if (render && cssWidth && cssHeight) {
+      const ratio = Math.min(devicePixelRatio, 1.5);
+      render(x, y, finish, colors, Math.max(1, Math.round(cssWidth * ratio)), Math.max(1, Math.round(cssHeight * ratio)));
+    }
     else {
       control.style.setProperty('--rotate-x', y + 'rad');
       control.style.setProperty('--rotate-y', x + 'rad');
@@ -335,28 +296,36 @@ function installEmblem() {
     else { release = undefined; last = 0; }
   }
   function schedule() {
-    if (!frame && visible && !document.hidden) {
-      last ||= performance.now();
-      frame = requestAnimationFrame(draw);
+    if (!visible || !tabVisible()) { stop(); return; }
+    if (!enhanced && !contextLost && cssWidth && cssHeight) {
+      enhanced = true;
+      setup();
     }
+    last ||= performance.now();
+    queueFrame(draw);
   }
   new MutationObserver(palette).observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['data-theme', 'data-motion'],
   });
-  new ResizeObserver(schedule).observe(canvas);
+  new ResizeObserver(([item]) => {
+    ({ width:cssWidth, height:cssHeight } = item.contentRect);
+    schedule();
+  }).observe(canvas);
   new IntersectionObserver(([item]) => {
     visible = item.isIntersecting;
-    if (visible) schedule();
+    schedule();
   }).observe(control);
+  window.addEventListener('resize', schedule, { passive:true });
   canvas.addEventListener('webglcontextlost', (event) => {
     event.preventDefault();
+    contextLost = true;
     render = null;
     control.classList.remove('has-metal');
     schedule();
   });
   canvas.addEventListener('webglcontextrestored', () => {
-    setup();
+    contextLost = enhanced = false;
     schedule();
   });
   document.addEventListener('visibilitychange', schedule);
@@ -369,7 +338,7 @@ function installEmblem() {
     tracking = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x, y, samples: [{ x: e.clientX, time: e.timeStamp }] };
     control.setPointerCapture(e.pointerId);
   });
-  control.addEventListener('pointermove', (e) => {
+  function adjustDrag(e) {
     if (tracking?.id !== e.pointerId) return;
     const dx = e.clientX - tracking.sx,
       dy = e.clientY - tracking.sy;
@@ -381,10 +350,16 @@ function installEmblem() {
     const pitch = tracking.y + dy * .007;
     const limit = Math.min(.65, Math.max(-.65, pitch));
     ty = Math.min(.96, Math.max(-.96, limit + (pitch - limit) * .35));
+  }
+  control.addEventListener('pointermove', e => {
+    if (tracking?.id !== e.pointerId) return;
+    pendingPointer = e;
     schedule();
-  });
+  }, { passive:true });
   control.addEventListener('pointerup', e => {
     if (tracking?.id !== e.pointerId) return;
+    adjustDrag(e);
+    pendingPointer = undefined;
     if (dragged) {
       const recent = tracking.samples.find(sample => e.timeStamp - sample.time <= 80);
       if (recent && !motionReduced()) {
@@ -398,7 +373,7 @@ function installEmblem() {
     schedule();
   });
   control.addEventListener('lostpointercapture', () => {
-    tracking = undefined;
+    tracking = pendingPointer = undefined;
   });
   control.addEventListener('click', (e) => {
     if (!dragged || e.detail === 0) {
@@ -416,16 +391,9 @@ function installEmblem() {
     schedule();
   });
   palette();
-  const enhance = () => {
-    setup();
-    schedule();
-  };
-  if ('requestIdleCallback' in window) window.requestIdleCallback(enhance);
-  else setTimeout(enhance, 0);
 }
 function installHome() {
   installPanels();
-  installAtmosphere();
   installEmblem();
   installInspection();
 }
@@ -434,25 +402,28 @@ function installInspection() {
   const slider = document.getElementById('inspection-range');
   const image = slider.parentElement;
   let drag;
-  let jumpFrame = 0;
+  let queuedX;
+  let geometry;
   const apply = () => {
     image.style.setProperty('--divide', slider.value + '%');
     slider.setAttribute('aria-valuetext', '全景占 ' + slider.value + '%');
   };
   function setPosition(clientX) {
-    const rect = image.getBoundingClientRect();
-    slider.value = Math.min(100, Math.max(0, 100 * (clientX - rect.left) / rect.width));
+    if (!geometry?.width) return;
+    slider.value = String(Math.min(100, Math.max(0, 100 * (clientX - geometry.left) / geometry.width)));
     apply();
   }
+  function applyPointer() { setPosition(queuedX); }
   slider.addEventListener('input', () => {
-    cancelAnimationFrame(jumpFrame);
+    cancelFrame(applyPointer);
     delete image.dataset.inspectionJump;
     apply();
   });
   slider.addEventListener('pointerdown', event => {
     if (!event.isPrimary || event.button !== 0) return;
     event.preventDefault();
-    cancelAnimationFrame(jumpFrame);
+    cancelFrame(applyPointer);
+    geometry = image.getBoundingClientRect();
     slider.focus({ preventScroll: true });
     slider.setPointerCapture(event.pointerId);
     delete image.dataset.inspectionJump;
@@ -462,30 +433,35 @@ function installInspection() {
   slider.addEventListener('pointermove', event => {
     if (drag?.id !== event.pointerId || !drag.moved && Math.abs(event.clientX - drag.start) < 3) return;
     drag.moved = true;
-    setPosition(event.clientX);
-  });
+    queuedX = event.clientX;
+    queueFrame(applyPointer);
+  }, { passive:true });
   slider.addEventListener('pointerup', event => {
     if (drag?.id !== event.pointerId) return;
     const { moved } = drag;
-    const { clientX } = event;
+    queuedX = event.clientX;
+    cancelFrame(applyPointer);
     drag = undefined;
     delete image.dataset.inspectionPress;
     if (!moved && !motionReduced()) {
       image.dataset.inspectionJump = '';
-      // Commit the transition before setting the target percentage on the next frame.
-      getComputedStyle(image).getPropertyValue('--divide');
-      jumpFrame = requestAnimationFrame(() => setPosition(clientX));
-    } else setPosition(clientX);
+      queueFrame(applyPointer);
+    } else applyPointer();
   });
   slider.addEventListener('lostpointercapture', () => {
+    if (!drag) return;
     drag = undefined;
+    cancelFrame(applyPointer);
     delete image.dataset.inspectionPress;
   });
+  new ResizeObserver(() => {
+    if (drag) geometry = image.getBoundingClientRect();
+  }).observe(image);
   apply();
 }
 
 document.documentElement.dataset.theme = storedPalette();
-installMotion({ revealThreshold: .15 });
+installMotion({ revealThreshold: .15, liveReload: false });
 installHome();
 installThemes(() => {});
 
@@ -514,28 +490,6 @@ scale.addEventListener('input', () => {
   sampleWindow.dataset.directZoom = '';
   showSample(scale.valueAsNumber);
 });
-
-const capabilities = document.querySelector('.product-capabilities');
-const counts = [...capabilities.querySelectorAll('[data-product-number]')].map(node => ({
-  node, value: Number(node.textContent), precision: node.textContent.includes('.') ? 1 : 0,
-}));
-const countObserver = new IntersectionObserver(([entry]) => {
-  if (entry.intersectionRatio < .15) return;
-  countObserver.disconnect();
-  if (motionReduced()) return;
-  const clock = new Animation(new KeyframeEffect(null, [], {
-    duration: 1200, easing: 'cubic-bezier(.22,1,.36,1)', fill: 'both',
-  }), document.timeline);
-  clock.play();
-  function count() {
-    const progress = motionReduced() ? 1 : (clock.effect.getComputedTiming().progress ?? 0);
-    for (const { node, value, precision } of counts) node.textContent = (value * progress).toFixed(precision);
-    if (progress < 1) requestAnimationFrame(count);
-    else clock.cancel();
-  }
-  requestAnimationFrame(count);
-}, { threshold: .15 });
-countObserver.observe(capabilities);
 
 function selectButton(group, selected) {
   for (const button of group.querySelectorAll('button')) button.setAttribute('aria-pressed', String(button === selected));
@@ -672,14 +626,23 @@ const pinHero = matchMedia('(min-width: 981px) and (min-height: 690px)');
 let heroProgress = -1;
 let chapterIndex = -1;
 let sceneIndex = -1;
-let frame = 0;
-function activeAt(items, offset) {
-  return items.reduce((last, node, i) => node.getBoundingClientRect().top <= offset ? i : last, -1);
+let scrollGeometry;
+function measureScroll() {
+  const y = scrollY;
+  const tops = nodes => nodes.map(node => node.getBoundingClientRect().top + y);
+  return {
+    chapters:tops(chapters), steps:tops(steps), height:innerHeight,
+    end:document.documentElement.scrollHeight,
+    runwayTop:runway.getBoundingClientRect().top + y,
+    runwayLength:Math.max(1,runway.offsetHeight - innerHeight + 98),
+  };
 }
 function trackScroll() {
-  frame = 0;
-  const atEnd = Math.ceil(scrollY + innerHeight) >= document.documentElement.scrollHeight - 1;
-  const chapter = atEnd ? chapters.length - 1 : activeAt(chapters, Math.min(innerHeight * .36, 250));
+  scrollGeometry ??= measureScroll();
+  const { height, end, runwayTop, runwayLength } = scrollGeometry;
+  const y = scrollY;
+  const atEnd = Math.ceil(y + height) >= end - 1;
+  const chapter = atEnd ? chapters.length - 1 : scrollGeometry.chapters.findLastIndex(top => top <= y + Math.min(height * .36,250));
   if (chapter !== chapterIndex) {
     chapterIndex = chapter;
     const currentLabel = chapterLinks[chapter]?.textContent;
@@ -691,19 +654,17 @@ function trackScroll() {
     });
   }
   if (pinHero.matches && !motionReduced()) {
-    const length = Math.max(1, runway.offsetHeight - innerHeight + 98);
-    const progress = Math.max(0, Math.min(1, (72 - runway.getBoundingClientRect().top) / length));
+    const progress = Math.max(0, Math.min(1, (72 + y - runwayTop) / runwayLength));
     const value = Math.round(progress * 500) / 500;
     if (value !== heroProgress) {
       heroProgress = value;
       heroPhoto.style.setProperty('--opening-travel', value);
     }
   }
-  const scene = Math.max(0, activeAt(steps, innerHeight * .51));
+  const scene = Math.max(0, scrollGeometry.steps.findLastIndex(top => top <= y + height * .51));
   if (scene !== sceneIndex) {
     sceneIndex = scene;
     steps.forEach((step, i) => step.classList.toggle('in-scene', i === scene));
-    syncProductEdge();
     const next = scenes[scene];
     // Decode the next scene while the current one remains on screen.
     next.loading = 'eager';
@@ -714,12 +675,18 @@ function trackScroll() {
     else next.decode().then(show).catch(() => {});
   }
 }
-function queueScroll() { if (!frame) frame = requestAnimationFrame(trackScroll); }
-window.addEventListener('scroll', queueScroll, { passive: true });
-window.addEventListener('resize', queueScroll);
-window.addEventListener('pageshow', queueScroll);
-trackScroll();
-
+function invalidateScroll() {
+  scrollGeometry = undefined;
+  queueFrame(trackScroll);
+}
+window.addEventListener('scroll', () => queueFrame(trackScroll), { passive:true });
+window.addEventListener('resize', invalidateScroll, { passive:true });
+window.addEventListener('pageshow', invalidateScroll);
+pinHero.addEventListener('change', invalidateScroll);
+const scrollLayout = new ResizeObserver(invalidateScroll);
+for (const section of document.querySelectorAll('.product-main > *')) scrollLayout.observe(section);
+scrollLayout.observe(document.body);
+queueFrame(trackScroll);
 
 const caseList = document.querySelector('.case-list');
 const caseRows = [...caseList.querySelectorAll('.folio-row')];
@@ -732,14 +699,20 @@ function expandCase(row = caseRows[0]) {
   expandedCase?.removeAttribute('data-expanded');
   row?.setAttribute('data-expanded', '');
   expandedCase = row;
-  syncProductEdge();
 }
-caseList.addEventListener('pointermove', event => {
-  if (folioPointer.matches && event.pointerType !== 'touch' && !caseView.open && !motionReduced()) {
-    expandCase(event.target.closest('.folio-row'));
-  }
-}, { passive: true });
+let hoveredCase;
+function updateCaseHover() {
+  if (!caseView.open) expandCase(hoveredCase);
+}
+caseList.addEventListener('pointerover', event => {
+  if (!folioPointer.matches || event.pointerType === 'touch' || caseView.open || motionReduced()) return;
+  const row = event.target.closest('.folio-row');
+  if (!row || row.contains(event.relatedTarget)) return;
+  hoveredCase = row;
+  queueFrame(updateCaseHover);
+}, { passive:true });
 caseList.addEventListener('pointerleave', () => {
+  cancelFrame(updateCaseHover);
   if (!caseView.open) expandCase(caseList.querySelector(':focus-visible')?.closest('.folio-row'));
 });
 caseList.addEventListener('focusin', event => {
@@ -759,6 +732,7 @@ for (const row of caseRows) row.querySelector('.case-cover').href = '#case-' + r
 function showCase(row) {
   if (row !== currentCase || !caseView.open) {
     currentCase = row;
+    stopLens();
     caseStory.replaceChildren(row.querySelector('template').content.cloneNode(true));
     const figure = caseStory.querySelector('figure');
     const img = figure.querySelector('img');
@@ -792,7 +766,7 @@ function showCase(row) {
     }
   }
   caseView.scrollTop = 0;
-  updateReadingProgress();
+  measureReading();
 }
 function syncCase(event) {
   const row = caseRows.find(item => location.hash === '#case-' + item.dataset.case);
@@ -863,23 +837,33 @@ caseStory.addEventListener('click', event => {
   chapter.focus({ preventScroll: true });
   chapter.scrollIntoView({ behavior: motionReduced() ? 'instant' : 'smooth' });
 });
+let readingTravel = 0;
 function updateReadingProgress() {
-  const travel = caseView.scrollHeight - caseView.clientHeight;
-  caseView.style.setProperty('--reading', travel > 0 ? caseView.scrollTop / travel : 0);
+  if (caseView.open) caseView.style.setProperty('--reading', readingTravel > 0 ? caseView.scrollTop / readingTravel : 0);
 }
-caseView.addEventListener('scroll', updateReadingProgress, { passive:true });
-window.addEventListener('resize', () => { if (caseView.open) updateReadingProgress(); });
-let lensFrame = 0;
+function measureReading() {
+  if (!caseView.open) return;
+  readingTravel = caseView.scrollHeight - caseView.clientHeight;
+  queueFrame(updateReadingProgress);
+}
+caseView.addEventListener('scroll', () => queueFrame(updateReadingProgress), { passive:true });
+const readingResize = new ResizeObserver(measureReading);
+readingResize.observe(caseStory);
+readingResize.observe(caseView);
 let lensTarget;
+let lensGeometry;
 let lensZoomTimer;
 let lensX = 50;
 let lensY = 50;
 let lensTime = 0;
+function stopLens() {
+  cancelFrame(updateLens);
+  lensTarget = lensGeometry = undefined;
+}
 caseView.addEventListener('close', () => {
-  cancelAnimationFrame(lensFrame);
+  stopLens();
+  cancelFrame(updateReadingProgress);
   clearTimeout(lensZoomTimer);
-  lensFrame = 0;
-  lensTarget = undefined;
 });
 const clampLens = value => Math.min(100, Math.max(0, value));
 function applyLensPosition(lens, x, y) {
@@ -888,37 +872,50 @@ function applyLensPosition(lens, x, y) {
   lens.style.setProperty('--lens-pan-x', (-1.1 * lensX) + '%');
   lens.style.setProperty('--lens-pan-y', (-1.1 * lensY) + '%');
 }
+function updateLens(now) {
+  if (!lensTarget?.lens.isConnected) return;
+  const { lens } = lensTarget;
+  if (lensGeometry?.lens !== lens) lensGeometry = { lens, rect:lens.getBoundingClientRect() };
+  followLens(now);
+}
 function followLens(now) {
-  lensFrame = 0;
   if (!lensTarget?.lens.isConnected || lensTarget.lens.getAttribute('aria-pressed') !== 'true') return;
-  const { lens, x, y } = lensTarget;
+  const { lens, clientX, clientY } = lensTarget;
+  const { x, y } = lensPoint(lensGeometry.rect, clientX, clientY);
   const blend = motionReduced() ? 1 : 1 - Math.exp(-Math.max(1, now - lensTime) / 60);
   lensTime = now;
   const moving = Math.hypot(x - lensX, y - lensY) > .15;
   applyLensPosition(lens, moving ? lensX + (x - lensX) * blend : x, moving ? lensY + (y - lensY) * blend : y);
-  if (moving) lensFrame = requestAnimationFrame(followLens);
+  if (moving) queueFrame(updateLens);
 }
-function lensPoint(lens, event) {
-  const rect = lens.getBoundingClientRect();
+function lensPoint(rect, clientX, clientY) {
   return {
-    x: clampLens((event.clientX - rect.left) / rect.width * 100),
-    y: clampLens((event.clientY - rect.top) / rect.height * 100),
+    x: clampLens((clientX - rect.left) / rect.width * 100),
+    y: clampLens((clientY - rect.top) / rect.height * 100),
   };
 }
+caseStory.addEventListener('pointerout', event => {
+  const lens = event.target.closest('.case-lens');
+  if (lens && !lens.contains(event.relatedTarget)) stopLens();
+}, { passive:true });
+caseView.addEventListener('scroll', stopLens, { passive:true });
+window.addEventListener('resize', stopLens, { passive:true });
 caseStory.addEventListener('click', event => {
   const lens = event.target.closest('.case-lens');
   if (!lens) return;
   const zoom = lens.getAttribute('aria-pressed') !== 'true';
-  const { x, y } = event.detail ? lensPoint(lens, event) : { x: 50, y: 50 };
-  cancelAnimationFrame(lensFrame);
+  stopLens();
   clearTimeout(lensZoomTimer);
-  lensFrame = 0;
-  lensTarget = undefined;
+  const rect = lens.getBoundingClientRect();
+  const { x, y } = event.detail ? lensPoint(rect, event.clientX, event.clientY) : { x: 50, y: 50 };
   if (!motionReduced()) {
     lens.dataset.zooming = '';
     lensZoomTimer = setTimeout(() => { delete lens.dataset.zooming; }, 320);
   }
-  if (zoom) applyLensPosition(lens, x, y);
+  if (zoom) {
+    lensGeometry = { lens, rect };
+    applyLensPosition(lens, x, y);
+  }
   lens.setAttribute('aria-pressed', String(zoom));
   lens.lastElementChild.textContent = zoom ? '还原图片' : '放大图片';
   lens.setAttribute('aria-label', zoom ? '收起放大，方向键移动观察位置' : '放大样张，放大后可用方向键移动');
@@ -926,20 +923,16 @@ caseStory.addEventListener('click', event => {
 caseStory.addEventListener('pointermove', event => {
   const lens = event.target.closest('.case-lens[aria-pressed=true]');
   if (!lens || event.pointerType !== 'mouse' || lens.hasAttribute('data-zooming')) return;
-  lensTarget = { lens, ...lensPoint(lens, event) };
-  if (!lensFrame) {
-    lensTime = performance.now();
-    lensFrame = requestAnimationFrame(followLens);
-  }
+  if (!lensTarget) lensTime = performance.now();
+  lensTarget = { lens, clientX:event.clientX, clientY:event.clientY };
+  queueFrame(updateLens);
 }, { passive: true });
 caseStory.addEventListener('keydown', event => {
   const lens = event.target.closest('.case-lens[aria-pressed=true]');
   const step = { ArrowLeft:[-10,0], ArrowRight:[10,0], ArrowUp:[0,-10], ArrowDown:[0,10] }[event.key];
   if (!lens || !step) return;
   event.preventDefault();
-  cancelAnimationFrame(lensFrame);
-  lensFrame = 0;
-  lensTarget = undefined;
+  stopLens();
   applyLensPosition(lens, lensX + step[0], lensY + step[1]);
 });
 window.addEventListener('hashchange', syncCase);

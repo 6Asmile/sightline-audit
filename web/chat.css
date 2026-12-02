@@ -555,9 +555,9 @@ a.chat-document:hover { background: var(--chat-surface); }
 .chat-icon[data-glyph=shield]::before { inset:1px; border:1.5px solid; border-radius:3px 3px 8px 8px; }
 .chat-icon[data-glyph=shield]::after { width:6px; height:3px; top:6px; left:5px; border:solid; border-width:0 0 1.5px 1.5px; transform:rotate(-45deg); }
 .chat-icon[data-glyph=bolt]::before { inset:1px 3px; background:currentColor; clip-path:polygon(60% 0,10% 58%,46% 58%,39% 100%,98% 39%,60% 39%); }
-body[data-role=employee][data-page=chat] .chat-new .chat-icon::before {
+body[data-role=employee] .chat-new .chat-icon::before {
   inset:6px auto auto 1px; width:13px; height:4px; border:1.5px solid; transform:rotate(-45deg); background:transparent; border-radius:1px;
 }
-body[data-role=employee][data-page=chat] .chat-new .chat-icon::after {
+body[data-role=employee] .chat-new .chat-icon::after {
   inset:10px auto auto 1px; width:4px; height:1.5px; transform:rotate(-45deg);
 }

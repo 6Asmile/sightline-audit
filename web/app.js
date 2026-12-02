@@ -50,7 +50,7 @@ let selectedRule;
 let favoriteRulesOnly = false;
 let employeeRuleRequest = 0;
 let replyAudio;
-const employeePages = { chat:'审单助手', audit:'商品清单', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'个人中心', settings:'设置' };
+const employeePages = { chat:'审单助手', audit:'商品清单', supplier:'供应商补拍', rules:'合规规则库', history:'审单记录', profile:'设置', settings:'设置' };
 let lastAuditRun;
 let approvalRead = 0;
 let drawerRequest = 0;
@@ -3245,20 +3245,23 @@ detailSwitch.addEventListener('change',() => {
   paintDetails();
 });
 function profilePage() {
-  const [route,search] = location.hash.slice(1).split('?');
-  const query = new URLSearchParams(search);
-  const requested = query.get('tab') ?? (route === 'profile' && detailSwitch.checked ? 'activity' : '');
+  const query = new URLSearchParams(location.hash.split('?')[1]);
+  const requested = query.get('tab');
   const allowed=['info','security','appearance',operator ? 'settings' : 'preferences',...(detailSwitch.checked ? ['activity'] : [])];
   const selected=allowed.includes(requested) ? requested : 'info';
+  const group = !operator && selected === 'security' ? 'info'
+    : !operator && selected === 'preferences' ? 'appearance' : selected;
+  const shown = !operator && group === 'info' ? ['info','security']
+    : !operator && group === 'appearance' ? ['appearance','preferences'] : [selected];
   $('view-profile').toggleAttribute('data-section',query.has('tab'));
   for (const [tab, content] of [['activity','profile-activity'],['info','profile-info'],['security','profile-security'],
     ['appearance','profile-appearance'],['preferences','profile-preferences'],['settings','service-settings']]) {
-    $(content).hidden = tab !== selected;
-    if (tab === selected) $('profile-'+tab+'-tab').setAttribute('aria-current','page');
+    $(content).hidden = !shown.includes(tab);
+    if (tab === group) $('profile-'+tab+'-tab').setAttribute('aria-current','page');
     else $('profile-'+tab+'-tab').removeAttribute('aria-current');
   }
   if (selected === 'security' && query.get('focus') === 'email') $('profile-recovery-detail').open = true;
-  if (selected === 'preferences') { renderEmployeeSettings(); renderEmployeeTemplates(); }
+  if (shown.includes('preferences')) { renderEmployeeSettings(); renderEmployeeTemplates(); }
   if (selected === 'activity') return profileWork({operator,panel,runDetail,button,time,renderStats:renderEmployeeStats});
   if (selected === 'settings') return settingsPage();
 }
@@ -3351,8 +3354,9 @@ function navigate(event) {
   const wantsSettings = requested === 'settings' || requested === 'profile' && params.get('tab') === 'settings';
   const wantsOperations = (operator && !requested) || (operationsPages.has(requested) && (requested !== 'rules' || operator)) || operator && wantsSettings || params.get('area') === 'operations';
   page = requested === 'settings' ? 'profile' : !requested ? operator ? 'overview' : 'chat' : views.has(requested) ? requested : 'not-found';
-  if (!operator && requested === 'profile' && params.get('tab') === 'settings') {
-    window.history.replaceState(window.history.state, '', '#settings');
+  if (requested === 'profile') {
+    if (!operator && params.get('tab') === 'settings') params.delete('tab');
+    window.history.replaceState(window.history.state, '', '#settings' + (params.size ? '?' + params : ''));
   }
   if (!operator && wantsOperations) {
     page = 'chat';
@@ -3361,7 +3365,7 @@ function navigate(event) {
   if (previousPage === 'chat' && page !== 'chat') chat.leave();
   document.body.dataset.page = page;
   $('workspace-role').textContent = operator ? '管理端' : '';
-  set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || '工作台');
+  set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || 'O2 Agent');
   $('chat-rail').hidden = operator && page !== 'chat';
   if (!operator && (previousPage!==page || !event)) $('employee-archive-nav').open = ['audit','supplier','rules','history'].includes(page);
   if (previousPage !== page) {
@@ -3600,10 +3604,12 @@ export async function startWorkbench(user, scope) {
   $('employee-audit-materials').append($('task-detail'));
   if (!operator) {
     $('workspace-role').hidden = true;
+    set('profile-info-tab','账号与安全');
+    set('profile-appearance-tab','外观与偏好');
     set('audit-pick-title', '商品清单');
     set('audit-result-heading', '审单进度与结论');
     set('rules-title', '合规规则库');
-    void loadEmployeeWorkspace().catch(error => notify('工作台设置暂时无法同步。' + error.message, 'error')).finally(startEmployeeNotices);
+    void loadEmployeeWorkspace().catch(error => notify('设置暂时无法同步。' + error.message, 'error')).finally(startEmployeeNotices);
     if (location.hash.slice(1).split('?')[0] !== 'audit') {
       void loadCatalog().catch(error => notify('商品清单暂时无法同步。' + error.message, 'error'));
     }
@@ -3621,7 +3627,7 @@ export async function startWorkbench(user, scope) {
   }
   const brand = document.querySelector('.topbar .brand');
   brand.href = operator ? '#overview' : '#chat';
-  brand.lastElementChild.textContent = operator ? 'O2 运营工作台' : 'O2 审单工作台';
+  brand.lastElementChild.textContent = operator ? 'O2 Agent 管理' : 'O2 审核 Agent';
   for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
   window.addEventListener('hashchange', navigate);
   navigate();

@@ -109,11 +109,12 @@ function authDocument(html:string, path:string, mail:boolean) {
   const switchLabel = register || recovery ? '返回登录' : admin ? '邀请码注册' : '注册账号';
   return html
     .replace('<html lang="zh-CN">','<html lang="zh-CN"'+(admin ? ' data-admin-portal' : '')+'>')
+    .replaceAll('O2 审核 Agent', admin ? 'O2 Agent 管理' : 'O2 审核 Agent')
     .replace(/(<section class="auth-screen" id="auth-screen")/, '$1 data-recovery="'+mail+'"')
     .replace(/(<h1 id="auth-title">)[^<]*/, '$1'+title)
     .replace(/(<form id="(login-form|register-form|reset-request)"[^>]*?)(?: hidden)?>/g, (_,tag,id)=>tag+(id===form ? '' : ' hidden')+'>')
     .replace('<p class="auth-intro" id="auth-intro" hidden></p>', recovery && !mail
-      ? '<p class="auth-intro" id="auth-intro">请联系工作台维护人员协助重置密码。</p>'
+      ? '<p class="auth-intro" id="auth-intro">请联系维护人员协助重置密码。</p>'
       : '<p class="auth-intro" id="auth-intro" hidden></p>')
     .replace(/(<p class="auth-switch" id="auth-switch"><span>)[^<]*(<\/span> <a href=")[^"]*(">)[^<]*/,
       (_,a,b,c)=>a+(recovery?'':register?'已有账号？':'没有账号？')+b+prefix+(register || recovery ? '/login' : '/register')+c+switchLabel)
@@ -908,7 +909,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       const catalogRoute = /^\/api\/catalog\/([a-f0-9-]+)(\/upload)?$/.exec(path);
       if (path === '/api/catalog' || catalogRoute) {
-        if (operator) return json(response,403,{code:'employee_required',message:'请从员工工作台管理商品清单。'});
+        if (operator) return json(response,403,{code:'employee_required',message:'请从员工端管理商品清单。'});
         const catalogView = async () => {
           const products = await store.products(dataKey);
           const states = await productProgress(dataKey,products.flatMap(row=>row.task ? [row.task.audit_unit_id] : []));
@@ -952,7 +953,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const batchRoute = /^\/api\/audit-batches\/([a-f0-9-]+)(?:\/(cancel|retry|export))?$/.exec(path);
       const batchId = batchRoute?.[1];
       if (path === '/api/audit-batches' || batchRoute) {
-        if (operator) return json(response,403,{code:'employee_required',message:'批量审核在员工工作台运行。'});
+        if (operator) return json(response,403,{code:'employee_required',message:'批量审核在员工端运行。'});
         if (batchId && !uuid.test(batchId)) throw new AuditError('bad_request','批次编号无效。');
         if (request.method === 'GET' && batchId && batchRoute?.[2] === 'export') return await exportBatch(response,batchId,dataKey);
         if (request.method === 'POST' && batchId && (batchRoute?.[2] === 'cancel' || batchRoute?.[2] === 'retry')) {
@@ -974,7 +975,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return json(response,405,{code:'method_not_allowed',message:'无法执行这个批次操作。'});
       }
       if (path === '/api/preferences' || path === '/api/inbox/read') {
-        if (operator) return json(response, 403, { code: 'employee_required', message: '请从员工工作台操作。' });
+        if (operator) return json(response, 403, { code: 'employee_required', message: '请从员工端操作。' });
         if (path === '/api/preferences' && request.method === 'GET') return json(response, 200, await store.workspace(dataKey));
         if (path === '/api/preferences' && request.method === 'PATCH') {
           const { migrate, ...input } = await requestBody(request);
@@ -984,7 +985,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             if (!value || !['vision','rule'].includes(String(value.model)) ||
                 !['full','llm','manual','dialogue'].includes(String(value.mode)) ||
                 typeof value.dot !== 'boolean' || typeof value.sound !== 'boolean')
-              throw new AuditError('bad_request', '请选择有效的工作台偏好。');
+              throw new AuditError('bad_request', '请选择有效的偏好设置。');
             changes.preferences = { model:value.model, mode:value.mode, dot:value.dot, sound:value.sound };
           }
           if (Object.hasOwn(input, 'favorite-rules')) {

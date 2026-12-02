@@ -1329,7 +1329,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   searchToggle.addEventListener('click', () => showSessionSearch(searchToggle.getAttribute('aria-expanded') !== 'true'));
   $('chat-archive-toggle').addEventListener('click', () => { archiveView = !archiveView; renderRail(); });
   search.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || document.body.dataset.page !== 'chat' || isOperator()) return;
+    if (event.key !== 'Escape' || isOperator()) return;
     event.preventDefault();
     showSessionSearch(false);
   });

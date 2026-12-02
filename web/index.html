@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>O2 审单工作台</title>
+  <title>O2 审核 Agent</title>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/workbench.css">
@@ -16,7 +16,7 @@
     <button class="focus-theme auth-focus-theme" type="button" data-focus-theme hidden></button>
     <div class="auth-stage">
       <aside class="auth-story" aria-labelledby="story-title">
-        <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span><span id="auth-brand-name">O2 审单工作台</span></div>
+        <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span><span id="auth-brand-name">O2 审核 Agent</span></div>
         <div class="auth-story-copy"><h2 id="story-title">从商品原件，<br>看到审单结论。</h2></div>
         <a class="auth-product-link" href="/product" data-product-link>了解产品 <span aria-hidden="true">↗</span></a>
         <a class="photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">服装包装实拍 · Ron Lach / Pexels</a>
@@ -89,17 +89,16 @@
   </section>
   <header class="topbar">
     <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><span></span><span></span></button>
-    <a href="#chat" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审单工作台</span></a><span class="workspace-role" id="workspace-role"></span><span id="employee-page-title" class="employee-crumb" data-employee hidden></span>
+    <a href="#chat" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a><span class="workspace-role" id="workspace-role"></span><span id="employee-page-title" class="employee-crumb" data-employee hidden></span>
     <div class="top-right">
       <button id="employee-new-audit" class="button primary employee-create" type="button" data-employee hidden><span aria-hidden="true">＋</span> 新建审单</button>
       <button id="employee-inbox-toggle" class="icon-button employee-inbox-toggle" type="button" popovertarget="employee-inbox" aria-label="待办通知" data-employee hidden><i class="chat-icon" data-glyph="bell" aria-hidden="true"></i><span id="employee-inbox-dot" hidden></span></button>
-      <a class="workbench-product-link" href="/product" data-product-link>产品介绍</a><a id="overall-status" class="signal" data-tone="quiet" href="#profile?tab=settings">服务状态</a><button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单"><span id="avatar-initial" aria-hidden="true"></span><span id="profile-short-name"></span></button></div>
+      <a class="workbench-product-link" href="/product" data-product-link>产品介绍</a><a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a><button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单"><span id="avatar-initial" aria-hidden="true"></span><span id="profile-short-name"></span></button></div>
   </header>
   <section id="employee-account" popover aria-label="账号菜单">
     <header><strong id="employee-menu-name"></strong><span id="employee-menu-username"></span></header>
-    <a href="#profile">个人中心</a>
     <a href="#settings">设置</a>
-    <a href="#profile?tab=settings" data-operator hidden>服务配置</a>
+    <a href="#settings?tab=settings" data-operator hidden>服务配置</a>
     <a href="/product" data-product-link>产品介绍 <span aria-hidden="true">↗</span></a>
     <button id="employee-sign-out" type="button">退出登录</button>
   </section>
@@ -158,9 +157,9 @@
         </div>
       <div id="chat-thread-menu" class="chat-thread-menu" popover role="dialog" aria-label="会话操作"></div>
     </section>
-    <nav class="employee-archive" aria-label="工作台档案" data-employee hidden>
+    <nav class="employee-archive" aria-label="业务档案" data-employee hidden>
       <details id="employee-archive-nav">
-        <summary title="工作台档案"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>工作台档案</span><b aria-hidden="true"></b></summary>
+        <summary title="业务档案"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>业务档案</span><b aria-hidden="true"></b></summary>
         <div class="employee-nav-items">
         <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品清单</span></a>
         <a href="#supplier"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>供应商补拍</span></a>
@@ -169,7 +168,7 @@
         </div>
       </details>
     </nav>
-    <nav class="employee-footer-nav" aria-label="工作台设置" data-employee hidden>
+    <nav class="employee-footer-nav" aria-label="系统设置" data-employee hidden>
       <a href="#settings"><i aria-hidden="true">⚙</i><span>设置</span></a>
       <a class="employee-product" href="/product" data-product-link><i class="chat-icon" data-glyph="external" aria-hidden="true"></i><span>产品介绍</span></a>
     </nav>
@@ -218,7 +217,7 @@
               <textarea id="chat-prompt" rows="1" maxlength="12000" placeholder="描述商品和审核要求，或拖入材料包…"></textarea>
               <div class="chat-compose-bar">
                 <button type="button" id="chat-attach" popovertarget="chat-add-menu" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
-                <select id="chat-model" aria-label="会话模型" data-select-search><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
+                <select id="chat-model" aria-label="会话模型"><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
                 <select id="chat-mode" aria-label="工具授权"><option value="llm">关键操作先确认</option><option value="manual">每一步都确认</option><option value="full">全自动审单</option><option value="dialogue">只讨论，不审单</option></select>
                 <button type="button" id="chat-cancel" class="chat-action chat-stop" aria-label="停止" title="停止" hidden><span>停止</span></button>
                 <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
@@ -270,7 +269,7 @@
           <div class="chart-frame"><canvas id="trend" role="img" aria-label="审核运行趋势"></canvas><div id="chart-empty" hidden></div></div>
         </section>
         <section class="surface status-surface">
-          <div class="surface-heading"><h2>服务状态</h2><a id="configure-model" class="button small" href="#profile?tab=settings" hidden>配置模型</a></div>
+          <div class="surface-heading"><h2>服务状态</h2><a id="configure-model" class="button small" href="#settings?tab=settings" hidden>配置模型</a></div>
           <dl class="status-list"><div><dt>数据存储</dt><dd id="database-status" class="signal">检查中</dd></div><div><dt>审核模型</dt><dd id="model-status" class="signal">检查中</dd></div><div><dt>待审商品</dt><dd id="task-count">—</dd></div><div><dt>规则版本</dt><dd id="rule-count">—</dd></div><div><dt>正在处理</dt><dd id="active-count">—</dd></div></dl>
         </section>
       </div>
@@ -316,7 +315,7 @@
         </section>
         <section class="surface"><div class="surface-heading release-toolbar"><h2>待发布版本</h2><div class="actions">
           <input id="candidate-filter" type="search" aria-label="查找版本" placeholder="查找版本"><select id="candidate-state" aria-label="发布状态"><option value="">全部状态</option><option value="ready">待发布</option><option value="unchecked">未验证</option><option value="failed">验证未通过</option></select>
-        </div></div><div class="section-body release-test-scope"><label for="regression-scope">发布前验证范围</label><select id="regression-scope"><option value="focused">改动涉及的商品及对照商品</option><option value="full">全部商品</option></select><button id="choose-validation-labels" class="button small" type="button">导入验证标注</button><input id="validation-labels" type="file" accept=".jsonl,.ndjson" hidden><button id="toggle-validation-set" class="button small" type="button" aria-expanded="false">验证商品与材料</button></div><form id="validation-set-form" class="section-body actions" hidden><label>任务清单 <input name="inputs" type="file" accept=".jsonl,.ndjson" required></label><label>材料目录 <input name="assets" type="file" webkitdirectory multiple></label><label>ZIP 材料包 <input name="archive" type="file" accept=".zip,application/zip"></label><label>验证标注 <input name="labels" type="file" accept=".jsonl,.ndjson"></label><button class="button primary small" type="submit">保存验证集</button></form><div class="section-body inspection-toolbar"><label for="validation-source">数据集</label><select id="validation-source"><option value="configured">工作台已载入</option><option value="uploaded">已上传验证集</option></select><span id="validation-description" class="muted"></span></div><div id="release-job" class="release-job" role="status"></div><div id="candidate-data"></div></section>
+        </div></div><div class="section-body release-test-scope"><label for="regression-scope">发布前验证范围</label><select id="regression-scope"><option value="focused">改动涉及的商品及对照商品</option><option value="full">全部商品</option></select><button id="choose-validation-labels" class="button small" type="button">导入验证标注</button><input id="validation-labels" type="file" accept=".jsonl,.ndjson" hidden><button id="toggle-validation-set" class="button small" type="button" aria-expanded="false">验证商品与材料</button></div><form id="validation-set-form" class="section-body actions" hidden><label>任务清单 <input name="inputs" type="file" accept=".jsonl,.ndjson" required></label><label>材料目录 <input name="assets" type="file" webkitdirectory multiple></label><label>ZIP 材料包 <input name="archive" type="file" accept=".zip,application/zip"></label><label>验证标注 <input name="labels" type="file" accept=".jsonl,.ndjson"></label><button class="button primary small" type="submit">保存验证集</button></form><div class="section-body inspection-toolbar"><label for="validation-source">数据集</label><select id="validation-source"><option value="configured">已载入</option><option value="uploaded">已上传验证集</option></select><span id="validation-description" class="muted"></span></div><div id="release-job" class="release-job" role="status"></div><div id="candidate-data"></div></section>
       </div>
       <div id="release-compare" class="stacked-surfaces" hidden>
         <section class="surface"><div class="surface-heading"><h2>审单结果对比</h2></div><form id="compare-form" class="section-body compare-form">
@@ -513,7 +512,7 @@
             <span id="profile-avatar" class="profile-avatar" aria-hidden="true"></span>
             <div><strong id="profile-display"></strong><span id="profile-role" class="profile-role"></span></div>
           </div>
-          <nav id="profile-tabs" class="profile-tabs" aria-label="个人中心分类">
+          <nav id="profile-tabs" class="profile-tabs" aria-label="设置分类">
             <div class="profile-nav-group">
               <a href="#settings?tab=info" id="profile-info-tab">账号资料</a>
               <a href="#settings?tab=security" id="profile-security-tab">账号安全</a>
@@ -580,7 +579,7 @@
             </form></div>
             <div class="profile-preference">
               <div><h3>恢复邮箱</h3><p id="profile-recovery-state">未绑定</p></div>
-              <a href="#profile?tab=security" class="button">管理账号安全</a>
+              <a href="#settings?tab=security" class="button">管理账号安全</a>
             </div>
           </section>
           <section class="surface profile-surface" id="profile-security" hidden>

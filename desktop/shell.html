@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:">
-  <title>SHEIN O2 审单工作台</title>
+  <title>SHEIN O2 审核 Agent</title>
   <link rel="stylesheet" href="./shell.css">
   <script type="module" src="./shell.js"></script>
 </head>
@@ -23,10 +23,10 @@
       <button id="settings" class="top-action" title="连接设置" aria-label="连接设置"><span aria-hidden="true">⚙</span></button>
     </div>
   </header>
-  <main id="workspace" aria-label="审单工作台">
+  <main id="workspace" aria-label="审核 Agent">
     <section class="landing" id="landing">
       <span class="workspace-mark" aria-hidden="true">O<span>2</span></span>
-      <h1 id="landing-title">正在连接工作台</h1>
+      <h1 id="landing-title">正在连接 Agent</h1>
       <p id="landing-message" role="status"></p>
       <button id="landing-settings" class="button" hidden>连接设置</button>
     </section>
@@ -59,7 +59,7 @@
       <label for="server-url">服务器地址</label>
       <input id="server-url" type="url" inputmode="url" maxlength="2048" autocomplete="url" placeholder="https://audit.example.com" required>
       <label for="server-name">名称 <span>选填</span></label>
-      <input id="server-name" maxlength="60" autocomplete="off" placeholder="例如：团队工作台">
+      <input id="server-name" maxlength="60" autocomplete="off" placeholder="例如：团队审核 Agent">
       <p id="form-feedback" role="status"></p>
       <div class="form-actions">
         <button id="probe" class="button" type="button">测试连接</button>

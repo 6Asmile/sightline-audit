@@ -214,7 +214,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
   function renderState(state) {
     const current = state.currentRelease;
     const facts = element('dl', '', 'release-live-facts');
-    for (const [label, value] of [['生效时间', current.since ? dateTime.format(new Date(current.since)) : '工作台初始化时'],
+    for (const [label, value] of [['生效时间', current.since ? dateTime.format(new Date(current.since)) : '系统初始化时'],
       ['生效规则', `${current.ruleCount} 条`]]) {
       const fact = element('div');
       fact.append(element('dt', label), element('dd', value));
@@ -371,7 +371,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       meta.append(element('span', scopeLabel(report.scope)),
         element('span', `改动规则样本 ${report.samples.repair} 件`),
         element('span', `防改坏抽检 ${report.samples.protected} 件`),
-        element('strong', compare.gate?.promotion_eligible ? (compare.formal_eligible === false ? '工作台验证通过' : '发布验证通过') : '发布前验证未通过'));
+        element('strong', compare.gate?.promotion_eligible ? (compare.formal_eligible === false ? '审核验证通过' : '发布验证通过') : '发布前验证未通过'));
     } else meta.append(element('span', `本次比较 ${compare.baseline.all} 件已标注商品`));
     const counts = element('div', '', 'comparison-metrics');
     table(counts, ['指标', '当前版本', '待发布版本'], [

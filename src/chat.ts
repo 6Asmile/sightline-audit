@@ -446,7 +446,7 @@ export class EmployeeChat {
         name:'get_my_workbench_summary',label:'查看我的待办与今日审单',description:'读取本人的待发出、待回件、待复核补拍、运营人工终审通知和今日审单统计。',
         parameters:{type:'object',properties:{},additionalProperties:false},
         execute:async(id,_args,signal) => {
-          if (!await approve(id,'get_my_workbench_summary','我的工作台',false,signal)) return denied();
+          if (!await approve(id,'get_my_workbench_summary','我的待办',false,signal)) return denied();
           return recordCard('workbench_summary','get_my_workbench_summary',await sources.summary(run.owner));
         },
       }),

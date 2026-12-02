@@ -53,8 +53,8 @@ export function installAccount(loadWorkbench, onPortalChange) {
   function syncPortal() {
     entry = isAdminPath() ? '/admin' : '';
     const selected = admin();
-    document.title = selected ? 'O2 审核 Agent' : 'O2 审单工作台';
-    $('auth-brand-name').textContent = selected ? '商品审核 Agent' : 'O2 审单工作台';
+    document.title = selected ? 'O2 Agent 管理' : 'O2 审核 Agent';
+    $('auth-brand-name').textContent = document.title;
     document.documentElement.toggleAttribute('data-admin-portal',selected);
     for (const link of document.querySelectorAll('[data-product-link]')) link.href = entry + '/product';
     loginForm.action = apiPath('/api/auth/login');
@@ -201,7 +201,7 @@ export function installAccount(loadWorkbench, onPortalChange) {
     switchLink.href = entry + '/login';
     switcher.hidden = false;
     if (!recoveryConfigured) {
-      intro.textContent = '请联系工作台维护人员协助重置密码。';
+      intro.textContent = '请联系维护人员协助重置密码。';
     }
   }
 
@@ -307,7 +307,7 @@ export function installAccount(loadWorkbench, onPortalChange) {
       let startWorkbench;
       try { startWorkbench = await loadWorkbench(); }
       catch {
-        if (current()) authError(new Error('工作台暂时无法打开。'), () => location.reload());
+        if (current()) authError(new Error('暂时无法打开 O2 Agent。'), () => location.reload());
         return;
       }
       if (!current()) return;
@@ -321,7 +321,7 @@ export function installAccount(loadWorkbench, onPortalChange) {
       catch {
         screen.hidden = false;
         document.body.classList.add('locked');
-        authError(new Error('工作台暂时无法打开。'), () => location.reload());
+        authError(new Error('暂时无法打开 O2 Agent。'), () => location.reload());
       }
     } catch (error) {
       if (current() && !submitting && !feedback.childElementCount) authError(error, check);

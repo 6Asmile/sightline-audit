@@ -111,8 +111,8 @@ function watchLocalFrontend() {
   });
 }
 
-export function installMotion({ revealThreshold } = {}) {
-  watchLocalFrontend();
+export function installMotion({ revealThreshold, liveReload = true } = {}) {
+  if (liveReload) watchLocalFrontend();
   const root = document.documentElement;
   const hideBeforeReveal = revealThreshold !== undefined;
   for (const [name, duration] of Object.entries(motionTiming)) root.style.setProperty(`--motion-${name}`, `${duration}ms`);
@@ -200,20 +200,22 @@ export function installMotion({ revealThreshold } = {}) {
 
 
   const progress = document.querySelector('.topbar');
-  let scrollFrame = 0;
-  const draw = () => {
-    if (scrollFrame || motionReduced()) return;
-    scrollFrame = requestAnimationFrame(() => {
-      scrollFrame = 0;
-      if (motionReduced()) return;
-      const travel = document.documentElement.scrollHeight - innerHeight;
-      progress?.style.setProperty('--scroll-progress', travel > 0 ? String(Math.min(1, Math.max(0, scrollY / travel))) : '0');
-    });
-  };
-  window.addEventListener('scroll', draw, { passive: true });
-  window.addEventListener('resize', draw, { passive: true });
-  window.addEventListener('hashchange', draw);
-  draw();
+  if (progress) {
+    let scrollFrame = 0;
+    const draw = () => {
+      if (scrollFrame || motionReduced()) return;
+      scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0;
+        if (motionReduced()) return;
+        const travel = document.documentElement.scrollHeight - innerHeight;
+        progress.style.setProperty('--scroll-progress', travel > 0 ? String(Math.min(1, Math.max(0, scrollY / travel))) : '0');
+      });
+    };
+    window.addEventListener('scroll', draw, { passive: true });
+    window.addEventListener('resize', draw, { passive: true });
+    window.addEventListener('hashchange', draw);
+    draw();
+  }
 
   if (typeof IntersectionObserver === 'function') {
     if (hideBeforeReveal) root.dataset.revealReady = '';
