@@ -222,7 +222,7 @@ export class Releases {
     return current.state.plugins;
   }
 
-  async generate(runtime: Config, feedback: unknown, forOperations = false, current?: Stored) {
+  async generate(runtime: Config, feedback: unknown, forOperations = false, current?: Stored, customTasks?: Task[]) {
     if (!feedback || typeof feedback !== 'object' || Array.isArray(feedback)) throw new AuditError('bad_request', '请选择审单纠偏文件。');
     current ??= await this.state();
     const parentId = forOperations ? current.state.active : 'baseline';
@@ -233,7 +233,19 @@ export class Releases {
     try {
       const file = join(pending, 'feedback.json');
       await atomicWrite(file, JSON.stringify(feedback));
-      const feedbackInput = forOperations ? this.input : (await this.dataset()).input;
+      let feedbackInput = forOperations ? this.input : (await this.dataset()).input;
+      if (customTasks?.length) {
+        feedbackInput = join(pending, 'inputs.jsonl');
+        const normalized = customTasks.map((task) => ({
+          ...task,
+          materials: task.materials.map((m) => ({
+            ...m,
+            relative_path: m.relative_path.replace(/^[A-Za-z]+:/, 'uploaded/'),
+            media_type: ['image/png', 'image/jpeg', 'application/pdf'].includes(m.media_type) ? m.media_type : 'image/png',
+          })),
+        }));
+        await atomicWrite(feedbackInput, jsonl(normalized));
+      }
       await iterate(runtime, parent.root, file, feedbackInput, this.candidate(id), this.stop.signal);
       const report = this.iteration(id);
       const version: Version = { id, digest: this.digest(this.candidate(id)), created_at: new Date().toISOString(),
@@ -248,8 +260,8 @@ export class Releases {
     } finally { await rm(pending, { recursive: true, force: true }); }
   }
 
-  async correct(runtime: Config, unitId: unknown, author: unknown, proposal: unknown) {
-    const task = this.units.find(([item]) => item.audit_unit_id === unitId)?.[0];
+  async correct(runtime: Config, unitId: unknown, author: unknown, proposal: unknown, customTask?: Task) {
+    const task = customTask ?? this.units.find(([item]) => item.audit_unit_id === unitId)?.[0];
     if (!task || typeof author !== 'string' || !author.trim() || author.trim().length > 200 ||
       typeof proposal !== 'string' || !proposal.trim() || proposal.trim().length > 2000) {
       throw new AuditError('bad_request', '请选择商品并填写提出人和纠偏说明。');
@@ -259,7 +271,7 @@ export class Releases {
     const { policy } = parent.snapshot.resolve(task.rule_id, task.rule_version);
     return this.generate(runtime, { schema_version: '1.3.1', feedback_id: policy.rule.title.slice(0, 128),
       base_artifact_sha256: parent.digest, items: [{ packet_id: randomUUID(), audit_unit_id: task.audit_unit_id,
-        teacher_proposal: proposal.trim(), teacher_source: author.trim() }] }, true, current);
+        teacher_proposal: proposal.trim(), teacher_source: author.trim() }] }, true, current, customTask ? [customTask] : undefined);
   }
 
   private releaseParent(state: ReleaseState, id: string) {

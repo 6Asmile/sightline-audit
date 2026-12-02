@@ -9,15 +9,21 @@ const operations: Record<string, RegExp> = {
   register_supplier_receipt: /登记|上传|录入|替换|回件/,
   recheck_supplier_receipt: /复核|重审|重新审核|重新审单/,
   review_supplier_receipt: /结单|接纳|确认收件|通过回件|退回|重拍|重补/,
+  operator_recheck_supplier_case: /复核|重审|重新审核|重新审单/,
+  operator_review_supplier_case: /结单|接纳|确认收件|通过回件|复核通过|退回|重拍|重补|驳回回件/,
+  operator_remind_supplier_case: /督办|催办|提醒|催促|跟进/,
+  operator_submit_manual_review: /终审|人工复核|覆写|人工通过|人工驳回|退回补正|改判|人工判定/,
+  operator_handle_rule_feedback: /采纳|接受反馈|转草稿|处理反馈|忽略反馈|关闭反馈|标记已处理/,
+  operator_propose_rule_correction: /纠偏|生成候选|规则纠偏|修订规则|修复规则|发起纠偏/,
 };
 
 const inquiry = /(?:只想|先)?(?:看看|查看|查询|了解|解释|说明|告诉我|给我看)|还缺|缺什么|需要(?:哪些|什么|补|注意|审核吗|结单吗)|有哪些|是什么|是什么时候|如何|怎么|能否|要不要|是否|为什么|第一步|咨询|只(?:问|想了解|查看)|仅(?:查询|查看|了解)/;
 const veto = /(?:不要|别|无需|不必|暂不|先不|禁止|不用)(?:先|再|继续|替我|直接|去|给我|把|执行)*/g;
-const imperative = /(?:^|[，,。；;]\s*)(?:请|帮我|直接|现在|开|开始|执行|继续|重新|用|对|把|登记|录入|接纳|结单|退回|创建|新建|建立|复核|审单|审核|核验)/;
+const imperative = /(?:^|[，,。；;]\s*)(?:请|帮我|直接|现在|开|开始|执行|继续|重新|用|对|把|登记|录入|接纳|结单|退回|创建|新建|建立|复核|审单|审核|核验|督办|催办|终审|采纳|忽略|纠偏|发起|触发|提交|改判)/;
 
 export function toolIntent(prompt: string, tool: string, accepts?: boolean): 'read' | 'denied' | 'requested' | 'confirm' {
-  const match = tool === 'review_supplier_receipt' && accepts !== undefined
-    ? accepts ? /接纳|结单|确认收件|通过回件/ : /退回|重拍|重补/
+  const match = (tool === 'review_supplier_receipt' || tool === 'operator_review_supplier_case') && accepts !== undefined
+    ? accepts ? /接纳|结单|确认收件|通过回件|复核通过/ : /退回|重拍|重补|驳回回件/
     : tool === 'manage_audit_batch' && accepts !== undefined
       ? accepts ? /重试|再跑|重新审/ : /取消|停止|中止/
       : operations[tool];

@@ -16,9 +16,17 @@ body[data-page=chat] {
   --chat-size-heading: 18px;
   min-width: 0; overflow: hidden;
 }
-body[data-role=employee][data-page=chat] > main {
+body[data-page=chat] > main {
   padding: 0; border: 0; border-radius: 0; box-shadow: none;
 }
+body[data-role=operator][data-page=chat] {
+  --chat-ink: var(--desk-slot); --chat-quiet: var(--desk-canvas); --chat-surface: var(--desk-panel);
+  --chat-text: var(--ink); --chat-muted: var(--muted); --chat-line: var(--desk-edge);
+  --chat-warm: var(--desk-warning); --chat-cool: var(--blue); --chat-accent: var(--blue); --chat-on-action: var(--desk-on-blue);
+}
+body[data-role=operator] .chat-layout { max-width: none; }
+.chat-proof-pager { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.chat-proof-pager span { font-size: 13px; color: var(--chat-muted); font-variant-numeric: tabular-nums; }
 .chat-layout {
   display: grid;
   grid-template-rows: minmax(0,1fr);

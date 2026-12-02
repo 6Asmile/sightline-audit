@@ -78,7 +78,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
   slider.addEventListener('change', () => { if (Number(slider.value) === 100) confirm.close('confirmed'); });
   slider.addEventListener('pointercancel', () => { slider.value = '0'; sliderFill(); });
   confirm.addEventListener('click', (event) => { if (event.target === confirm) confirm.close('cancel'); });
-  function confirmRelease(title, version) {
+  function confirmRelease(title, version, formalEligible = false, showFormal = false) {
     if (confirm.open) return Promise.resolve(false);
     $('confirm-title').textContent = title;
     $('confirm-versions').replaceChildren(element('span', cachedState?.currentRelease.title || '初始上线版本'),
@@ -86,6 +86,8 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     confirm.returnValue = 'cancel';
     slider.value = '0';
     $('confirm-notify').checked = false;
+    $('confirm-formal-label').hidden = !showFormal;
+    $('confirm-formal').checked = Boolean(showFormal && formalEligible);
     sliderFill();
     return new Promise((resolve) => {
       confirm.addEventListener('close', () => resolve(confirm.returnValue === 'confirmed'), { once: true });
@@ -93,10 +95,11 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     });
   }
 
-  async function publish(control, id, name, label, message) {
-    if (!(await confirmRelease(label, name))) return;
+  async function publish(control, id, name, label, message, formalEligible = false) {
+    const showFormal = id !== 'baseline';
+    if (!(await confirmRelease(label, name, formalEligible, showFormal))) return;
     await act(control, async () => {
-      await api('/api/releases/active', { id, notify: $('confirm-notify').checked }, 'PATCH');
+      await api('/api/releases/active', { id, notify: $('confirm-notify').checked, ...(showFormal && { formal: $('confirm-formal').checked }) }, 'PATCH');
       notify(message);
       await load();
     });
@@ -283,7 +286,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       if (canPublish && !active) {
         const label = version.historical ? '回滚到此版本' : '确认上线';
         const activate = button(label, event => publish(event.currentTarget, version.id, title, label,
-          version.historical ? '已回滚' : '版本已上线'), 'button small primary');
+          version.historical ? '已回滚' : '版本已上线', version.check?.formal_eligible === true), 'button small primary');
         activate.disabled = checking;
         actions.append(activate);
       }

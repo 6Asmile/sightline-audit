@@ -7,6 +7,7 @@ import { b001OtherFieldsMatch, certificateCoversDeclaredModel, checkCarrierReadi
 import { observePackaging, reviewB001, reviewLabel } from '../src/visual-review.ts';
 import type { B001Sop } from '../src/b001-sop.ts';
 import type { Verdict } from '../src/protocol.ts';
+import { toolIntent } from '../src/chat-intent.ts';
 
 const task: Task = { audit_unit_id: 'fixture', sample_id: 'fixture', rule_id: 'R041', rule_version: '3.0',
   review_date: '2029-07-11', metadata: {}, materials: [{ material_id: 'page', relative_path: 'image.png', media_type: 'image/png', role: 'package_photos', page_index: 1 }] };
@@ -160,4 +161,18 @@ test('literal OCR preserves case and cannot substitute compatibility or batch te
   const readings = { readings: [reading('outer_model', 'P53'), { ...reading('tag_model', ''), state: 'missing' }] };
   const verified = checkCarrierReadings(readings, [line('批次：P53')]);
   assert.equal(verifyReadings({ kind: 'threshold_carrier' }, verified, task, 'carrier rule')?.label, 'ambiguous');
+});
+
+test('operator chat toolIntent enforces read, requested, confirm, and veto boundaries', () => {
+  assert.equal(toolIntent('帮我看看待核验的补拍单', 'list_all_supplier_cases'), 'read');
+  assert.equal(toolIntent('帮我查一下最近 24 小时驳回的审单记录', 'search_audit_runs'), 'read');
+  assert.equal(toolIntent('请督办这个补证单，提醒员工尽快催供应商回传', 'operator_remind_supplier_case'), 'requested');
+  assert.equal(toolIntent('请帮我对这条记录提交人工终审通过', 'operator_submit_manual_review'), 'requested');
+  assert.equal(toolIntent('请基于这条记录发起规则纠偏', 'operator_propose_rule_correction'), 'requested');
+  assert.equal(toolIntent('请采纳这条反馈转草稿', 'operator_handle_rule_feedback'), 'requested');
+  assert.equal(toolIntent('请复核通过这份回件并结单', 'operator_review_supplier_case', true), 'requested');
+  assert.equal(toolIntent('请复核通过这份回件并结单', 'operator_review_supplier_case', false), 'confirm');
+  assert.equal(toolIntent('帮我看看这条审单记录，不要替我终审', 'operator_submit_manual_review'), 'denied');
+  assert.equal(toolIntent('只查看补拍单，别督办也别结单', 'operator_remind_supplier_case'), 'denied');
+  assert.equal(toolIntent('要不要对这条记录发起规则纠偏？', 'operator_propose_rule_correction'), 'denied');
 });

@@ -27,7 +27,9 @@ export type ChatSubmission = { prompt: string } & (
 
 export type SupplierCase = { id: string; brief: SupplierBrief; state: 'to_send' | 'waiting' | 'review' | 'closed' | 'cancelled';
   revision: number; receipt: ChatFile | null; review_note: string; review_note_en: string | null; recheck_run_id: string | null; recheck_error: string | null; recheck_pending: boolean; recheck_page: number | null; updated_at: Date };
+export type OperatorSupplierCase = SupplierCase & { owner: string; employee: string };
 const caseFields = 'id,brief,state,revision,receipt,review_note,review_note_en,recheck_run_id,recheck_error,recheck_page,updated_at,(recheck_until > now()) IS TRUE AS recheck_pending';
+const stripRolePrefix = (owner: string) => owner.replace(/^~(?:employee|operator)~/, '');
 
 type SupplierChange = { name: string; type: string; bytes: Buffer; pages?: number } |
   { accept: boolean; note: string; noteEn?: string; verifiedRun?: string } | { action: 'sent' | 'cancel' };
@@ -177,6 +179,64 @@ export class ChatStore {
     const result = await this.pool.query<SupplierCase>(`SELECT ${caseFields} FROM o2_supplier_cases WHERE owner=$1 AND id=$2`,[owner,id]);
     if (!result.rows[0]) throw missing();
     return result.rows[0];
+  }
+
+  async supplierCaseById(id: string): Promise<OperatorSupplierCase> {
+    await this.open();
+    const result = await this.pool.query<SupplierCase & { owner: string }>(
+      `SELECT owner,${caseFields} FROM o2_supplier_cases WHERE id=$1`, [id]);
+    const row = result.rows[0];
+    if (!row) throw missing();
+    return { ...row, employee: stripRolePrefix(row.owner) };
+  }
+
+  async allSupplierCases(options: { state?: string; employee?: string; query?: string } = {}) {
+    await this.open();
+    const state = options.state || null;
+    const employee = options.employee?.trim().toLowerCase() || '';
+    const query = options.query?.trim().toLowerCase() || '';
+    const [{ rows: items }, { rows: summary }] = await Promise.all([
+      this.pool.query<SupplierCase & { owner: string }>(`SELECT owner,id,state,revision,brief-'letter' AS brief,receipt,review_note,review_note_en,
+        recheck_run_id,recheck_error,recheck_page,updated_at,(recheck_until > now()) IS TRUE AS recheck_pending
+        FROM o2_supplier_cases
+        WHERE ($1::text IS NULL OR state=$1)
+          AND ($2='' OR lower(regexp_replace(owner,'^~(?:employee|operator)~',''))=$2)
+          AND ($3='' OR strpos(lower(concat_ws(' ',regexp_replace(owner,'^~(?:employee|operator)~',''),brief->>'rule',brief->>'version',brief->>'unit',brief->>'note',review_note)),$3)>0)
+        ORDER BY CASE state WHEN 'review' THEN 0 WHEN 'waiting' THEN 1 WHEN 'to_send' THEN 2 WHEN 'closed' THEN 3 ELSE 4 END,
+          updated_at DESC, id LIMIT 200`, [state, employee, query]),
+      this.pool.query<{ state: string; count: number }>('SELECT state,count(*)::int AS count FROM o2_supplier_cases GROUP BY state'),
+    ]);
+    const counts = { to_send: 0, waiting: 0, review: 0, closed: 0, cancelled: 0, total: 0 };
+    for (const row of summary) {
+      if (row.state in counts) counts[row.state as keyof typeof counts] = row.count;
+      counts.total += row.count;
+    }
+    return { items: items.map((row) => ({ ...row, employee: stripRolePrefix(row.owner) })), counts };
+  }
+
+  async supplierCaseSummary() {
+    await this.open();
+    const { rows } = await this.pool.query<{ state: string; count: number }>(
+      "SELECT state,count(*)::int AS count FROM o2_supplier_cases WHERE state IN ('to_send','waiting','review') GROUP BY state");
+    const counts = { to_send: 0, waiting: 0, review: 0 };
+    for (const row of rows) if (row.state in counts) counts[row.state as keyof typeof counts] = row.count;
+    return { ...counts, pending: counts.to_send + counts.waiting + counts.review };
+  }
+
+  async remindSupplierCase(id: string, revision: number, operatorName: string, note: string): Promise<OperatorSupplierCase> {
+    return this.transaction(async client => {
+      const current = (await client.query<SupplierCase & { owner: string }>(`SELECT owner,${caseFields} FROM o2_supplier_cases WHERE id=$1 FOR UPDATE`, [id])).rows[0];
+      if (!current) throw missing();
+      if (current.revision !== revision) throw new AuditError('revision_conflict', '补证单已更新，请刷新后查看。');
+      if (current.state === 'closed' || current.state === 'cancelled')
+        throw new AuditError('revision_conflict', '已结束的补证单无需督办。');
+      const tagged = `【运营督办 · ${operatorName}】${note}`;
+      const { rows: [updated] } = await client.query<SupplierCase & { owner: string }>(`UPDATE o2_supplier_cases
+        SET review_note=$2, revision=revision+1, updated_at=now()
+        WHERE id=$1 RETURNING owner,${caseFields}`, [id, tagged]);
+      await logCaseTurn(client, id, '运营督办提醒', tagged, 'operator_remind');
+      return { ...updated, employee: stripRolePrefix(updated.owner) };
+    });
   }
 
   async openSupplierCase(owner: string, key: string, brief: SupplierBrief) {

@@ -1,4 +1,4 @@
-import { api, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
+import { api, apiPath, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
 import { annotateImage, conversationCard, proofSource } from './chat-cards.js';
 import { dissolveElement } from './dissolve.js';
 import { auditActivity, dismissDialog, motionReduced, updateMetricValue } from './motion.js';
@@ -13,13 +13,21 @@ const toolNames = {
   list_supplier_cases: '查看我的补证单', create_audit_batch: '发起批量审单', read_audit_batch: '查看批次进度',
   manage_audit_batch: '取消或重试批次', cancel_audit_run: '取消正在运行的审单', save_catalog_product: '保存到商品清单',
   find_audit_units: '查找待审商品', read_audit_rule: '读取指定规则', run_product_audit: '执行商品审核', read_chat_attachment: '读取会话附件',
+  analyze_rule_text: '深度分析规则条款', list_all_supplier_cases: '查询全员补拍记录',
+  operator_recheck_supplier_case: '发起回件重审', operator_review_supplier_case: '运营复核补拍回件',
+  operator_remind_supplier_case: '发送补证督办提醒', search_audit_runs: '检索全员审单台账',
+  read_audit_run: '查看审单记录详情', operator_submit_manual_review: '提交运营人工终审',
+  list_rule_feedback: '查询员工规则反馈', operator_handle_rule_feedback: '处理员工规则反馈',
+  list_releases: '查看规则版本与发布状态', operator_propose_rule_correction: '发起规则纠偏候选',
 };
 const toolName = tool => toolNames[tool] || (tool === 'supplier_progress' ? '更新补拍进度' : '处理材料');
 const eventNames = { model_start: '开始分析', model_end: '分析完成', tool_start: '开始处理', tool_end: '处理完成',
-  approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断', audit_result: '审核结论', supplier_case:'关联补拍记录', audit_batch:'批量审单', catalog_product:'保存商品' };
+  approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断',
+  audit_result: '审核结论', supplier_case: '关联补拍记录', audit_batch: '批量审单', catalog_product: '保存商品',
+  manual_review: '人工终审', rule_correction: '规则纠偏' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '待确认' };
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/bmp']);
-const fileUrl = (id) => '/api/chat/files/' + encodeURIComponent(id);
+const fileUrl = (id) => apiPath('/api/chat/files/' + encodeURIComponent(id));
 const fileKind = (name) => (name.includes('.') ? name.split('.').at(-1).toUpperCase().slice(0, 8) : '文件');
 const fileSize = (bytes) => bytes < 1024 ? bytes + ' B' : bytes < 1048576
   ? Math.round(bytes / 1024) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB';
@@ -47,7 +55,7 @@ function replyText(answer) {
   return paragraph;
 }
 
-export function installChat({ preferences, getTemplate, onSessions, onReply }) {
+export function installChat({ preferences, getTemplate, onSessions, onReply, isOperator = () => false }) {
   const layout = $('view-chat');
   const prompt = $('chat-prompt');
   const composer = $('chat-compose');
@@ -95,7 +103,8 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   const runningTurn = () => turns.find(turn => turn.state === 'running');
   const running = () => Boolean(runningTurn());
   const mobile = matchMedia('(max-width: 820px)');
-  const sessionKey = 'o2-active-chat';
+  const sessionKey = () => isOperator() ? 'o2-admin-active-chat' : 'o2-active-chat';
+  let operatorConfigured = false;
   let visit = 0;
 
   function message(text = '', tone = 'plain') {
@@ -136,13 +145,14 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   }
 
   function downloadFile(link, file) {
-    link.href = fileUrl(file.id);
+    link.href = file.previewUrl ?? fileUrl(file.id);
     link.download = file.name;
     link.title = file.name;
   }
 
-  function imageSource(image, file, onError) {
-    const source = file.localUrl ?? fileUrl(file.id) + '?preview=1';
+  function imageSource(image, file, onError, page) {
+    const base = file.previewUrl ?? fileUrl(file.id);
+    const source = file.localUrl ?? (base + '?preview=1' + (page ? '&page=' + page : ''));
     let retry = !file.localUrl;
     image.addEventListener('error', async () => {
       if (retry) {
@@ -161,6 +171,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   function attachmentCard(file, remove) {
     const card = element('div', '', 'chat-attachment');
     const picture = Boolean(file.localUrl || imageTypes.has(file.media_type));
+    const isPdf = file.media_type === 'application/pdf' && Boolean(file.id);
     card.dataset.kind = picture ? 'image' : 'file';
     if (file.state) card.dataset.state = file.state;
     const info = element('span', '', 'chat-attachment-info');
@@ -176,6 +187,11 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       preview.append(thumbnail);
       imageSource(thumbnail, file, () => { preview.replaceChildren(element('span', '图片')); });
       card.append(preview, info);
+    } else if (isPdf) {
+      const preview = button('', () => showImage(file), 'chat-document');
+      preview.setAttribute('aria-label', '预览 PDF ' + file.name);
+      preview.append(element('span', 'PDF', 'chat-document-kind'), info);
+      card.append(preview);
     } else {
       const content = element(file.id ? 'a' : 'span', '', 'chat-document');
       content.append(element('span', fileKind(file.name), 'chat-document-kind'), info);
@@ -462,9 +478,9 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   }
 
   function stageFor(tool = '') {
-    if (/find_audit_rules|read_audit_rule|find_audit_units|查找.*(?:商品|规则)|读取.*规则/.test(tool)) return 0;
-    if (/read_chat_attachment|read_supplier_case|OCR|读取.*(?:原件|附件|档案)/.test(tool)) return 1;
-    if (/audit_uploaded|run_product_audit|recheck_supplier|执行.*审核|重审/.test(tool)) return 2;
+    if (/find_audit_rules|read_audit_rule|find_audit_units|list_releases|list_rule_feedback|search_audit_runs|list_all_supplier_cases|查找.*(?:商品|规则)|读取.*规则/.test(tool)) return 0;
+    if (/read_chat_attachment|read_supplier_case|read_audit_run|analyze_rule_text|OCR|读取.*(?:原件|附件|档案)/.test(tool)) return 1;
+    if (/audit_uploaded|run_product_audit|recheck_supplier|operator_(?:recheck|review|remind|submit_manual|handle_rule|propose_rule)|执行.*审核|重审/.test(tool)) return 2;
     return undefined;
   }
 
@@ -524,9 +540,40 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const display = $('chat-proof-body');
     const download = $('chat-proof-download');
     $('chat-proof-title').textContent = file.name;
-    download.hidden = !file.id;
-    if (file.id) downloadFile(download, file);
+    download.hidden = !file.id && !file.previewUrl;
+    if (file.id || file.previewUrl) downloadFile(download, file);
     const frame = element('div', '', 'chat-proof-image');
+    const isPdf = file.media_type === 'application/pdf' && (file.id || file.previewUrl);
+    if (isPdf) {
+      const total = Number.isInteger(file.pages) && file.pages > 0 ? file.pages : 0;
+      let currentPage = Math.max(1, Number(file.initialPage) || 1);
+      const pager = element('div', '', 'chat-proof-pager');
+      const prev = button('上一页', () => { if (currentPage > 1) loadPage(currentPage - 1); });
+      const label = element('span', '');
+      const next = button('下一页', () => { if (!total || currentPage < total) loadPage(currentPage + 1); });
+      pager.append(prev, label, next);
+      const loadPage = (pageNum) => {
+        currentPage = pageNum;
+        label.textContent = total ? `第 ${currentPage} / ${total} 页` : `第 ${currentPage} 页`;
+        prev.disabled = currentPage <= 1;
+        next.disabled = Boolean(total && currentPage >= total);
+        const image = element('img');
+        image.alt = `${file.name} 第 ${currentPage} 页`;
+        frame.replaceChildren(image);
+        imageSource(image, file, () => {
+          if (!total && currentPage > 1) {
+            next.disabled = true;
+            frame.replaceChildren(element('p', `没有第 ${currentPage} 页，请点击上一页返回。`, 'chat-problem'));
+          } else {
+            frame.replaceChildren(element('p', 'PDF 页面暂时无法渲染，可直接点击上方「下载」查看原文件。', 'chat-problem'));
+          }
+        }, currentPage);
+      };
+      display.replaceChildren(pager, frame);
+      loadPage(currentPage);
+      dialog.showModal();
+      return;
+    }
     const image = element('img');
     image.alt = file.name;
     frame.append(image);
@@ -600,8 +647,12 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   function approvalImpact(tool) {
     if (tool === 'open_supplier_case') return '生成中英补拍话术，保存补拍记录。';
     if (tool === 'register_supplier_receipt') return '将指定附件关联到补拍记录，转为待核验。';
-    if (tool === 'review_supplier_receipt') return '记录核验决定，更新补拍状态。';
-    if (['audit_uploaded_product', 'run_product_audit', 'recheck_supplier_receipt'].includes(tool)) return '运行核验并保存本次结论和证据。';
+    if (tool === 'review_supplier_receipt' || tool === 'operator_review_supplier_case') return '记录核验决定，更新补拍状态。';
+    if (['audit_uploaded_product', 'run_product_audit', 'recheck_supplier_receipt', 'operator_recheck_supplier_case'].includes(tool)) return '运行核验并保存本次结论和证据。';
+    if (tool === 'operator_remind_supplier_case') return '向员工发送一条运营补证督办提醒。';
+    if (tool === 'operator_submit_manual_review') return '写入人工终审结论（退回补正时自动建立供应商补拍单）。';
+    if (tool === 'operator_handle_rule_feedback') return '更新员工规则反馈状态或转为规则草稿。';
+    if (tool === 'operator_propose_rule_correction') return '基于案例生成新的候选规则版本供验证发布。';
     if (tool === 'create_audit_batch') return '按当前规则逐项执行审单。';
     if (tool === 'manage_audit_batch') return '取消未完成项，或为选定批次重试未完成项。';
     if (tool === 'cancel_audit_run') return '停止正在运行的审核。';
@@ -778,7 +829,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     const assistant = element('div', '', 'chat-message chat-agent');
     const assistantMeta = element('div', '', 'chat-msg-meta');
     const finishTime = element('time');
-    assistantMeta.append(element('span', '审单助手', 'chat-voice'), finishTime);
+    assistantMeta.append(element('span', isOperator() ? '运营助手' : '审单助手', 'chat-voice'), finishTime);
     const answer = element('div', '', 'chat-bubble');
     const responseMeta = element('div', '', 'chat-msg-meta chat-response-meta');
     responseMeta.append(responseTrace);
@@ -812,6 +863,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       const controller=new AbortController();
       const card=conversationCard(step,{
         signal:controller.signal,session:selected?.id,turn:nodes.turn.id,proofPage,showProof,showFile:showImage,
+        isOperator:isOperator(),
         addCase:id=>add({kind:'supplier_case',detail:id}),
         prefill:text=>{
           prompt.value=[prompt.value.trim(),text].filter(Boolean).join('\n');
@@ -822,7 +874,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       if (card) { nodes.cards.set(key,controller); nodes.cardSlot.append(card); }
     };
     for (const step of nodes.turn.steps) {
-      if (step.detail && ['audit_result','supplier_case','audit_batch'].includes(step.kind)) add(step);
+      if (step.detail && ['audit_result','supplier_case','audit_batch','manual_review','rule_correction'].includes(step.kind)) add(step);
     }
   }
 
@@ -960,7 +1012,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     clearTimeout(refresh);
     closeEditor();
     selected = next;
-    sessionStorage.setItem(sessionKey, id);
+    sessionStorage.setItem(sessionKey(), id);
     if (location.hash.startsWith('#chat?session=') && new URLSearchParams(location.hash.split('?')[1]).get('session') !== id)
       history.replaceState(history.state,'','#chat?session='+id);
     turns = [];
@@ -1004,7 +1056,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
       drafts.delete('');
       if (!selected && expected === ticket) {
         selected = next;
-        sessionStorage.setItem(sessionKey, next.id);
+        sessionStorage.setItem(sessionKey(), next.id);
       }
       renderRail();
       controls();
@@ -1057,7 +1109,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
   }
 
   async function uploadFile(id, file, capacity, retry = true) {
-    const path = endpoint(id) + '/upload?' + new URLSearchParams({ name: file.webkitRelativePath || file.name, capacity });
+    const path = apiPath(endpoint(id) + '/upload?' + new URLSearchParams({ name: file.webkitRelativePath || file.name, capacity }));
     const response = await fetch(path, { method: 'POST', body: file, signal: AbortSignal.timeout(45000) });
     if (response.status === 401 && retry && await refreshSession()) return uploadFile(id, file, capacity, false);
     const data = await response.json().catch(() => ({}));
@@ -1328,9 +1380,41 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
     backgroundTimer = setTimeout(() => void followBackground(id,turnId,expected),3000);
   }
 
+  function configureOperatorEmpty() {
+    if (!isOperator() || operatorConfigured) return;
+    operatorConfigured = true;
+    $('chat-empty-title').textContent = '运营审核与规则助手';
+    prompt.placeholder = '巡检异常审单、核验全员补拍、分析规则条款或发起规则纠偏…';
+    const starters = [
+      { icon: 'audit', label: '巡检异常审单与待核验补拍', prompt: '请汇总当前待核验的供应商补拍单，以及最近 24 小时驳回和待确认的审单记录。' },
+      { icon: 'rule', label: '排查员工规则反馈', prompt: '请查看当前待处理的员工规则反馈，并逐条给出采纳转草稿或回复建议。' },
+      { icon: 'analysis', label: '规则条款深度分析', prompt: '请帮我列出当前已发布的规则，并分析最容易出现审单争议的边界条件与证据清单。' },
+    ];
+    $('chat-starters').replaceChildren(...starters.map(item => {
+      const btn = element('button');
+      btn.type = 'button';
+      const glyph = element('i', '', 'chat-icon');
+      glyph.dataset.glyph = item.icon;
+      glyph.setAttribute('aria-hidden', 'true');
+      const copy = element('span');
+      copy.append(element('strong', item.label));
+      const arrow = element('b', '↗');
+      arrow.setAttribute('aria-hidden', 'true');
+      btn.append(glyph, copy, arrow);
+      btn.addEventListener('click', () => {
+        prompt.value = item.prompt;
+        draft().text = prompt.value;
+        controls();
+        prompt.focus();
+      });
+      return btn;
+    }));
+  }
+
   return { newChat,
     async enter() {
       shown = true;
+      configureOperatorEmpty();
       clearTimeout(backgroundTimer);
       background.hidden = true;
       const expected = ++visit;
@@ -1347,7 +1431,7 @@ export function installChat({ preferences, getTemplate, onSessions, onReply }) {
         await loadList();
         if (!shown || expected !== visit) return;
         const currentSessions = sessions.filter((session) => !session.archived_at);
-        const last = currentSessions.find(({ id }) => id === sessionStorage.getItem(sessionKey)) ?? currentSessions[0];
+        const last = currentSessions.find(({ id }) => id === sessionStorage.getItem(sessionKey())) ?? currentSessions[0];
         const params = new URLSearchParams(location.hash.split('?')[1]);
         const requested = params.get('session');
         const unit = params.get('unit');

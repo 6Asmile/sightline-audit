@@ -13,6 +13,11 @@ export type ReceiptReview = { id: string; revision: number; product: string; bas
 export type SavedAuditTask = { task: Task; artifact: string; receipt?: ReceiptReview; product?: string;
   visual?: boolean; material_revision?: string|null; retry_of?: string };
 export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review' };
+export type ManualReviewDecision = 'pass' | 'reject' | 'ambiguous' | 'return_for_supplement';
+export type AuditRunReview = {
+  id: string; run_id: string; reviewer: string; reviewer_name: string;
+  decision: ManualReviewDecision; note: string; supplier_case_id: string | null; created_at: Date;
+};
 const competitionRows = `FROM competition_rules r
   LEFT JOIN LATERAL (SELECT id, state, attempt, result, error_code, error_message, retry_of, resumed FROM competition_builds
     WHERE workspace=r.workspace AND rule_id=r.rule_id AND archived_at IS NULL AND input->'rule'=r.source
@@ -104,6 +109,13 @@ export class PgRuns {
       materials jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS audit_approvals_unit_idx ON audit_approvals (actor, unit, created_at DESC);
+    CREATE TABLE IF NOT EXISTS audit_run_reviews (
+      id uuid PRIMARY KEY, run_id uuid NOT NULL REFERENCES audit_runs(run_id) ON DELETE CASCADE,
+      reviewer text NOT NULL, reviewer_name text NOT NULL,
+      decision text NOT NULL CHECK (decision IN ('pass', 'reject', 'ambiguous', 'return_for_supplement')),
+      note text NOT NULL, supplier_case_id uuid, created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS audit_run_reviews_run_idx ON audit_run_reviews (run_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS employee_audit_products (
       id uuid PRIMARY KEY, actor text NOT NULL, import_key text NOT NULL, source jsonb NOT NULL, task jsonb,
       UNIQUE(actor,import_key)
@@ -288,17 +300,52 @@ export class PgRuns {
 
   async history(state?: string, query = '', actor?: string, label?: string, matchingUnits: string[] = [], request?: PageRequest, rule?: string, exportAll = false, recent = false) {
     await this.reconcileRuns();
-    const sql = `SELECT run_id, audit_unit_id, rule_id, rule_version, state, created_at, finished_at, actor, test_run,
-      chat_task#>>'{task,metadata,product_name}' AS product_name, chat_task#>>'{task,metadata,sku}' AS sku,
-      prediction->>'label' AS label, prediction->>'latency_ms' AS latency_ms FROM audit_runs
-      WHERE archived_at IS NULL AND ($1::text IS NULL OR state=$1)
-        AND ($2='' OR audit_unit_id=ANY($5::text[]) OR strpos(lower(concat_ws(' ',run_id,audit_unit_id,rule_id,rule_version,
-          chat_task#>>'{task,metadata,sku}',chat_task#>>'{task,metadata,product_name}')),lower($2))>0)
-        AND ($3::text IS NULL OR actor=$3) AND ($4::text IS NULL OR prediction->>'label'=$4)
-      AND ($6::text IS NULL OR rule_id=$6) AND (NOT $7::boolean OR created_at >= now() - interval '24 hours')`;
+    const sql = `SELECT r.run_id, r.audit_unit_id, r.rule_id, r.rule_version, r.state, r.created_at, r.finished_at, r.actor, r.test_run,
+      r.chat_task#>>'{task,metadata,product_name}' AS product_name, r.chat_task#>>'{task,metadata,sku}' AS sku,
+      r.prediction->>'label' AS label, r.prediction->>'latency_ms' AS latency_ms,
+      mr.decision AS manual_decision, mr.reviewer_name AS manual_reviewer, mr.supplier_case_id AS manual_supplier_case_id
+      FROM audit_runs r
+      LEFT JOIN LATERAL (
+        SELECT decision, reviewer_name, supplier_case_id FROM audit_run_reviews
+        WHERE run_id=r.run_id ORDER BY created_at DESC, id DESC LIMIT 1
+      ) mr ON true
+      WHERE r.archived_at IS NULL AND ($1::text IS NULL OR r.state=$1)
+        AND ($2='' OR r.audit_unit_id=ANY($5::text[]) OR strpos(lower(concat_ws(' ',r.run_id,r.audit_unit_id,r.rule_id,r.rule_version,
+          r.chat_task#>>'{task,metadata,sku}',r.chat_task#>>'{task,metadata,product_name}')),lower($2))>0)
+        AND ($3::text IS NULL OR r.actor=$3) AND ($4::text IS NULL OR coalesce(mr.decision,r.prediction->>'label')=$4 OR r.prediction->>'label'=$4)
+      AND ($6::text IS NULL OR r.rule_id=$6) AND (NOT $7::boolean OR r.created_at >= now() - interval '24 hours')`;
     const values = [state ?? null, query, actor ?? null, label ?? null, matchingUnits, rule ?? null, recent];
-    if (exportAll) return { items: (await this.pool.query(`${sql} ORDER BY created_at DESC, run_id`, values)).rows };
+    if (exportAll) return { items: (await this.pool.query(`${sql} ORDER BY r.created_at DESC, r.run_id`, values)).rows };
     return this.listPage(sql, 'created_at DESC, run_id', values, request);
+  }
+
+  async recordRunReview(input: {
+    id: string; runId: string; reviewer: string; reviewerName: string;
+    decision: ManualReviewDecision; note: string; supplierCaseId?: string | null;
+  }): Promise<AuditRunReview> {
+    await this.ensureTable();
+    const { rows: [row] } = await this.pool.query<AuditRunReview>(
+      `INSERT INTO audit_run_reviews(id, run_id, reviewer, reviewer_name, decision, note, supplier_case_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [input.id, input.runId, input.reviewer, input.reviewerName, input.decision, input.note, input.supplierCaseId ?? null]);
+    return row;
+  }
+
+  async runReviews(runId: string): Promise<AuditRunReview[]> {
+    await this.ensureTable();
+    return (await this.pool.query<AuditRunReview>(
+      'SELECT id,run_id,reviewer,reviewer_name,decision,note,supplier_case_id,created_at FROM audit_run_reviews WHERE run_id=$1 ORDER BY created_at DESC,id DESC LIMIT 20',
+      [runId])).rows;
+  }
+
+  async recentReviewsForActor(actor: string) {
+    await this.ensureTable();
+    return (await this.pool.query<AuditRunReview & { rule_id: string; rule_version: string }>(
+      `SELECT rev.id,rev.run_id,rev.reviewer,rev.reviewer_name,rev.decision,rev.note,rev.supplier_case_id,rev.created_at,r.rule_id,r.rule_version
+       FROM audit_run_reviews rev JOIN audit_runs r ON r.run_id=rev.run_id
+       WHERE r.actor=$1 AND r.archived_at IS NULL AND rev.created_at >= now() - interval '14 days'
+       ORDER BY rev.created_at DESC, rev.id DESC LIMIT 24`,
+      [actor])).rows;
   }
 
   async archiveTestRun(id: string) {

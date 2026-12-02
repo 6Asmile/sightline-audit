@@ -223,7 +223,8 @@ function supplierCard(id,ctx) {
   const feedback=status();
   const run=actionState(root,feedback,ctx.signal);
   root.append(heading('供应商补证'),feedback);
-  const path=caseRoot+'/'+id;
+  const rootPath=ctx.isOperator ? '/api/supplier-cases' : caseRoot;
+  const path=rootPath+'/'+id;
   let rechecked, timer, rendered;
   ctx.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
   function poll(rechecking) {
@@ -257,8 +258,9 @@ function supplierCard(id,ctx) {
     const noteDraft=root.querySelector('.chat-card-form textarea')?.value;
     const pageDraft=root.querySelector('.chat-card-form input[type=number]')?.value;
     const brief=row.brief;
+    const metaText=[row.employee && '员工：'+row.employee, ruleVersionLabel(brief.rule,brief.version), '原页第 '+brief.page+' 页'].filter(Boolean).join(' · ');
     const body=[heading('供应商补证',supplierStates[row.state]),
-      element('p',ruleVersionLabel(brief.rule,brief.version)+' · 原页第 '+brief.page+' 页','chat-card-meta'),
+      element('p',metaText,'chat-card-meta'),
       element('p',brief.note),
       feedback];
     const actions=element('div','','actions');
@@ -266,9 +268,9 @@ function supplierCard(id,ctx) {
       await navigator.clipboard.writeText([brief.letter,row.review_note && '请补充：'+row.review_note,
         row.review_note_en && 'Please also provide: '+row.review_note_en].filter(Boolean).join('\n\n'));
       if (!ctx.signal.aborted) actions.querySelector('button').textContent='已复制';
-    })),link('在补证中心打开','#supplier?id='+encodeURIComponent(id)));
+    })),link(ctx.isOperator ? '在补正管理打开' : '在补证中心打开','#supplier?id='+encodeURIComponent(id)));
     const change=(operation,params={})=>urlWith(path+'/'+operation,{revision:row.revision,...params});
-    if (row.state==='to_send') actions.append(button('标记已发出',()=>void run('正在更新…',async()=>{
+    if (!ctx.isOperator && row.state==='to_send') actions.append(button('标记已发出',()=>void run('正在更新…',async()=>{
       render(await api(change('sent'),{}));
     }),'chat-action chat-save'));
     if (['to_send','waiting','review'].includes(row.state) && !row.rechecking) {
@@ -278,7 +280,7 @@ function supplierCard(id,ctx) {
       }));
     }
     body.push(actions);
-    if (row.state==='waiting' || row.state==='to_send') {
+    if (!ctx.isOperator && (row.state==='waiting' || row.state==='to_send')) {
       const intake=element('div','','chat-card-drop');
       const input=element('input');
       input.type='file';
@@ -309,8 +311,11 @@ function supplierCard(id,ctx) {
     }
     if (row.receipt) {
       const receipt=row.receipt;
+      const previewUrl=ctx.isOperator ? apiPath('/api/supplier-cases/'+encodeURIComponent(id)+'/receipt') : undefined;
       const previewable=/^image\/(?:png|jpeg|webp|bmp)$/.test(receipt.media_type) || receipt.media_type==='application/pdf';
-      const file=previewable ? button('预览回件',()=>ctx.showFile(receipt)) : link('下载回件',mediaLink(receipt.id));
+      const file=previewable
+        ? button('预览回件',()=>ctx.showFile(previewUrl ? {...receipt,previewUrl} : receipt))
+        : link('下载回件',previewUrl ?? mediaLink(receipt.id));
       body.push(element('p',receipt.name,'chat-card-meta'),file);
     }
     if (row.state==='review' && row.receipt) {
@@ -357,7 +362,7 @@ function supplierCard(id,ctx) {
           const accepted=event.submitter===accept;
           const args={accept:accepted,note:text,...(accepted && visual && row.recheck_run_id ? {run_id:row.recheck_run_id} : {})};
           if (!accepted && brief.language==='bilingual') {
-            const translated=await api(caseRoot+'/translate',{note:text});
+            const translated=await api(rootPath+'/translate',{note:text});
             args.note_en=translated.note_en;
             args.note_source=text;
           }
@@ -472,9 +477,43 @@ function batchCard(id,ctx) {
   return root;
 }
 
+function manualReviewCard(item) {
+  const names={pass:'人工终审通过',reject:'人工终审驳回',ambiguous:'人工标记待确认',return_for_supplement:'退回补正'};
+  const tones={pass:'pass',reject:'reject',ambiguous:'ambiguous',return_for_supplement:'ambiguous'};
+  const root=element('section','','chat-tool-card');
+  root.dataset.card='manual_review';
+  root.append(heading('运营人工终审',names[item.decision] || item.decision,tones[item.decision]));
+  if (item.note) root.append(element('p',item.note));
+  const actions=element('div','','actions');
+  if (item.run_id) actions.append(link('在审单台账查看','#history?run='+encodeURIComponent(item.run_id)));
+  if (item.supplier_case_id) actions.append(link('查看关联补证单','#supplier?id='+encodeURIComponent(item.supplier_case_id)));
+  root.append(actions);
+  return root;
+}
+
+function ruleCorrectionCard(item) {
+  const root=element('section','','chat-tool-card');
+  root.dataset.card='rule_correction';
+  root.append(heading('规则纠偏候选',item.candidate || '已生成','pass'));
+  if (item.description) root.append(element('p',item.description));
+  const actions=element('div','','actions');
+  actions.append(link('前往版本发布验证',item.candidate ? '#releases?candidate='+encodeURIComponent(item.candidate) : '#releases'));
+  if (item.run_id) actions.append(link('查看来源审单','#history?run='+encodeURIComponent(item.run_id)));
+  root.append(actions);
+  return root;
+}
+
 export function conversationCard(step,ctx) {
   if (step.kind==='audit_result') {
     try { return auditCard(JSON.parse(step.detail),ctx); }
+    catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  }
+  if (step.kind==='manual_review') {
+    try { return manualReviewCard(JSON.parse(step.detail)); }
+    catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  }
+  if (step.kind==='rule_correction') {
+    try { return ruleCorrectionCard(JSON.parse(step.detail)); }
     catch (error) { if (!(error instanceof SyntaxError)) throw error; }
   }
   if (!uuid.test(step.detail)) return;

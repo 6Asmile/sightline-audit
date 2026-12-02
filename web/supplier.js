@@ -1,9 +1,10 @@
 import { materialPageInput } from './material-input.js';
 import { updateMetricValue } from './motion.js';
-import { api, element, errorView, readableRuleReferences, refreshSession, ruleVersionLabel, stateView } from './states.js';
+import { api, apiPath, element, errorView, readableRuleReferences, refreshSession, ruleVersionLabel, stateView } from './states.js';
 
 const $ = (id) => document.getElementById(id);
-const root = '/api/chat/supplier';
+const employeeRoot = '/api/chat/supplier';
+const operatorRoot = '/api/supplier-cases';
 const states = { to_send: '待发送', cancelled: '已取消', waiting: '等供应商回件', review: '待核验', closed: '已完成' };
 const issues = {
   blurred: '文字模糊看不清', cropped: '画面被裁切不完整', mismatch: '无法对应到具体商品',
@@ -59,13 +60,98 @@ async function uploadReceipt(path, file, retry = true) {
   if (!res.ok) throw Object.assign(new Error(body.message || '新图上传失败。'), { status: res.status });
   return body;
 }
-export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify }) {
+export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify, isOperator = () => false }) {
   let visit = 0;
   let retryKey;
   let previousInput;
   let recheckTimer;
   const content = $('supplier-content');
   const alert = $('supplier-alert');
+  const baseRoot = () => isOperator() ? operatorRoot : employeeRoot;
+
+  function directFigure(url, caption, downloadUrl) {
+    const figure = element('figure', '', 'figure');
+    const previewUrl = url;
+    const image = element('img', '', 'receipt-preview-image');
+    image.src = previewUrl;
+    image.alt = caption;
+    image.loading = 'lazy';
+    const expand = button('', () => {
+      const full = element('figure');
+      const original = link('查看原图', previewUrl, 'text-link');
+      original.target = '_blank';
+      original.rel = 'noopener';
+      const cap = element('figcaption', caption + ' · ');
+      cap.append(original);
+      const frame = element('div', '', 'image-frame');
+      frame.dataset.image = 'ready';
+      const enlarged = element('img', '', 'evidence-img');
+      enlarged.src = previewUrl;
+      enlarged.alt = caption;
+      frame.append(enlarged);
+      full.append(cap, frame);
+      openEvidenceViewer(full, caption);
+    }, 'receipt-image-open');
+    expand.setAttribute('aria-label', '放大查看 ' + caption);
+    expand.append(image);
+    image.addEventListener('error', () => {
+      expand.replaceWith(element('p', '图片暂时无法预览，可下载查看。', 'muted'));
+    }, { once: true });
+    const cap = element('figcaption', caption);
+    if (downloadUrl) cap.append(' ', link('下载文件', downloadUrl, 'button small'));
+    figure.append(expand, cap);
+    return figure;
+  }
+
+  function pdfPreviewFigure(baseHref, receipt) {
+    const wrapper = element('div', '', 'receipt-pdf-preview');
+    let currentPage = 1;
+    const total = receipt.pages || 1;
+    const previewUrl = () => baseHref + '?preview=1&page=' + currentPage;
+    const figure = element('figure', '', 'figure');
+    const image = element('img', '', 'receipt-preview-image');
+    image.alt = `${receipt.name} · 第 1 页`;
+    image.loading = 'lazy';
+    image.src = previewUrl();
+    const expand = button('', () => {
+      const full = element('figure');
+      const frame = element('div', '', 'image-frame');
+      frame.dataset.image = 'ready';
+      const enlarged = element('img', '', 'evidence-img');
+      enlarged.src = previewUrl();
+      enlarged.alt = image.alt;
+      frame.append(enlarged);
+      full.append(element('figcaption', `${receipt.name} · 第 ${currentPage} 页`), frame);
+      openEvidenceViewer(full, '供应商 PDF 回件');
+    }, 'receipt-image-open');
+    expand.append(image);
+    const caption = element('figcaption', `${receipt.name} · 第 ${currentPage} / ${total} 页`);
+    const nav = element('div', '', 'actions');
+    const prev = button('上一页', () => {
+      if (currentPage <= 1) return;
+      currentPage--;
+      sync();
+    }, 'button small');
+    const next = button('下一页', () => {
+      if (currentPage >= total) return;
+      currentPage++;
+      sync();
+    }, 'button small');
+    const sync = () => {
+      image.src = previewUrl();
+      image.alt = `${receipt.name} · 第 ${currentPage} 页`;
+      caption.textContent = `${receipt.name} · 第 ${currentPage} / ${total} 页`;
+      prev.disabled = currentPage <= 1;
+      next.disabled = currentPage >= total;
+    };
+    prev.disabled = true;
+    next.disabled = total <= 1;
+    if (total > 1) nav.append(prev, next);
+    nav.append(link('下载 PDF', baseHref, 'button small'));
+    figure.append(expand, caption);
+    wrapper.append(figure, nav);
+    return wrapper;
+  }
 
   async function act(form, work, expected) {
     const controls = [...form.querySelectorAll('button,input,textarea,select')].filter((el) => !el.disabled);
@@ -101,7 +187,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     async function ensure(source) {
       if (english.value.trim() && translatedSource===source) return english.value.trim();
       const requested = ++generation;
-      const result = await api(root+'/translate',{note:source});
+      const result = await api(baseRoot()+'/translate',{note:source});
       if (expected!==visit || requested!==generation || result.note_source!==note.value.trim() || !active())
         throw new Error('中文说明已更新，请重新生成英文。');
       english.value = result.note_en;
@@ -256,7 +342,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
             retryKey=crypto.randomUUID();
             previousInput=key;
           }
-          const row = await api(root, { ...args, request_id: retryKey });
+          const row = await api(baseRoot(), { ...args, request_id: retryKey });
           previousInput = undefined;
           return row;
         },
@@ -268,6 +354,8 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
   }
 
   async function display(row, expected) {
+    const op = isOperator();
+    const root = baseRoot();
     const b = row.brief;
     const problem = issues[b.issue] || b.issue;
     const instructions = readableRuleReferences(b.letter) + (row.review_note && ['to_send','waiting'].includes(row.state) ?
@@ -276,7 +364,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     summary.append(
       statusBadge(row.state),
       element('h2', b.note),
-      element('p', ruleVersionLabel(b.rule, b.version) + ' · ' + (roles[b.role] || '商品材料') + ' · 第 ' + b.page + ' 页'),
+      element('p', [op && row.employee ? '负责员工 · ' + row.employee : '', ruleVersionLabel(b.rule, b.version), (roles[b.role] || '商品材料') + ' · 第 ' + b.page + ' 页', problem].filter(Boolean).join(' · ')),
     );
     const letter = element('details', '', 'supplier-rule');
     letter.open = row.state === 'to_send' || row.state === 'waiting';
@@ -286,11 +374,11 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
       element('summary', '查看原页与适用规则'),
       element('p', b.ruleTitle + ' · ' + b.ruleText),
     );
+    const originalFigureNode = () => op
+      ? directFigure(apiPath(operatorRoot + '/' + encodeURIComponent(row.id) + '/original'), (roles[b.role] || '商品材料') + ' · 第 ' + b.page + ' 页')
+      : sourceImage(b.unit, b.material, (roles[b.role] || '商品材料') + ' · 第 ' + b.page + ' 页', undefined, true, b.page);
     original.ontoggle = () => {
-      if (original.open && !original.querySelector('figure'))
-        original.append(
-          sourceImage(b.unit, b.material, (roles[b.role] || '商品材料') + ' · 第 ' + b.page + ' 页', undefined, true, b.page),
-        );
+      if (original.open && !original.querySelector('figure')) original.append(originalFigureNode());
     };
     const download = button(
       '下载补拍话术',
@@ -318,7 +406,8 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     }, 'button small');
     const letterGroup = element('div', '', 'supplier-letter-group');
     const actions = element('div', '', 'actions');
-    actions.append(link('打开关联会话', '#chat?session=' + row.id, 'button primary'));
+    if (!op) actions.append(link('打开关联会话', '#chat?session=' + row.id, 'button primary'));
+    else if (row.employee) actions.append(link('查看该员工审单', '#history?employee=' + encodeURIComponent(row.employee), 'button small'));
     const letterActions = element('div', '', 'actions supplier-letter-actions');
     letterActions.append(copy, download);
     letterGroup.append(letter, letterActions);
@@ -333,49 +422,23 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
       download.click();
       setTimeout(()=>URL.revokeObjectURL(href),1000);
     },'button small'));
-    if (row.review_note) content.append(element('p', '核验意见 · ' + row.review_note, 'case-note'));
+    if (row.review_note) content.append(element('p', '核验/督办记录 · ' + row.review_note, 'case-note'));
     if (row.receipt) {
-      const href = '/api/chat/files/' + encodeURIComponent(row.receipt.id);
-      if (['review','closed'].includes(row.state) && imageTypes.has(row.receipt.media_type)) {
+      const href = op ? apiPath(operatorRoot + '/' + encodeURIComponent(row.id) + '/receipt') : '/api/chat/files/' + encodeURIComponent(row.receipt.id);
+      if (['review','closed'].includes(row.state) && (imageTypes.has(row.receipt.media_type) || row.receipt.media_type === 'application/pdf')) {
         const comparison = element('section', '', 'receipt-comparison');
         comparison.setAttribute('aria-label', '原图与供应商新图对照');
         const source = element('div', '', 'receipt-compare-item');
-        const originalFigure=sourceImage(b.unit,b.material,(roles[b.role] || '商品材料')+' · 第 '+b.page+' 页',undefined,true,b.page);
+        const originalFigure=originalFigureNode();
         const originalCaption=originalFigure.querySelector('figcaption');
         if(originalCaption) originalFigure.append(originalCaption);
         source.append(element('h3','原图'),originalFigure);
         const receipt = element('div', '', 'receipt-compare-item');
-        const figure = element('figure', '', 'figure');
-        const previewUrl = href + '?preview=1';
-        const image = element('img', '', 'receipt-preview-image');
-        image.src = previewUrl;
-        image.alt = row.receipt.name;
-        image.loading = 'lazy';
-        const expand = button('', () => {
-          const full = element('figure');
-          const original = link('查看原图', previewUrl, 'text-link');
-          original.target = '_blank';
-          original.rel = 'noopener';
-          const caption = element('figcaption', row.receipt.name + ' · ');
-          caption.append(original);
-          const frame = element('div', '', 'image-frame');
-          frame.dataset.image = 'ready';
-          const enlarged = element('img', '', 'evidence-img');
-          enlarged.src = previewUrl;
-          enlarged.alt = row.receipt.name;
-          frame.append(enlarged);
-          full.append(caption, frame);
-          openEvidenceViewer(full, '供应商新图');
-        }, 'receipt-image-open');
-        expand.setAttribute('aria-label', '放大供应商新图 ' + row.receipt.name);
-        expand.append(image);
-        image.addEventListener('error', () => {
-          expand.replaceWith(element('p', '新图暂时无法预览，可下载查看。', 'muted'));
-        }, { once: true });
-        const receiptCaption=element('figcaption',row.receipt.name);
-        receiptCaption.append(link('下载新图',href,'button small'));
-        figure.append(expand,receiptCaption);
-        receipt.append(element('h3', '供应商新图'), figure);
+        if (row.receipt.media_type === 'application/pdf') {
+          receipt.append(element('h3', '供应商回件（PDF）'), pdfPreviewFigure(href, row.receipt));
+        } else {
+          receipt.append(element('h3', '供应商新图'), directFigure(href + '?preview=1', row.receipt.name, href));
+        }
         comparison.append(source, receipt);
         content.append(comparison);
       } else content.append(link('查看新图 · ' + row.receipt.name, href, 'case-file'));
@@ -396,12 +459,35 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     }
     if (row.recheck_error) alert.textContent=row.recheck_error;
     const progress = (action) => act(actions, () => api(root + '/' + row.id + '/' + action + '?revision=' + row.revision, {}), expected);
-    if (row.state === 'to_send') actions.prepend(button('我已发给供应商', () => void progress('sent'), 'button primary'));
+    if (!op && row.state === 'to_send') actions.prepend(button('我已发给供应商', () => void progress('sent'), 'button primary'));
     actions.append(button('取消补拍', () => {
       if (window.confirm('取消这次补拍？已收到的材料会保留。')) void progress('cancel');
     }, 'text-link'));
+    if (op) {
+      const remindForm = element('form', '', 'supplier-form');
+      const remindInput = remark();
+      remindInput.maxLength = 400;
+      remindInput.placeholder = '输入给负责员工的督办意见或补充指示…';
+      const remindSubmit = element('button', '发送运营督办', 'button');
+      remindSubmit.type = 'submit';
+      remindForm.append(field('运营督办 / 处理指示', remindInput), remindSubmit);
+      remindForm.onsubmit = (e) => {
+        e.preventDefault();
+        if (!remindInput.value.trim()) { remindInput.focus(); return; }
+        void act(remindForm, async () => {
+          const updated = await api(operatorRoot + '/' + row.id + '/remind?revision=' + row.revision, { note: remindInput.value.trim() });
+          notify('督办提醒已写入补证记录');
+          return updated;
+        }, expected);
+      };
+      content.append(remindForm);
+    }
     const form = element('form', '', 'supplier-form receipt-form');
     if (row.state === 'waiting' || row.state === 'to_send') {
+      if (op) {
+        content.append(element('p', row.state === 'to_send' ? '等待员工将补拍函发送给供应商并上传回件。' : '已发给供应商，等待员工登记回件后进入核验。', 'muted'));
+        return;
+      }
       const input = element('input');
       input.type = 'file';
       input.required = true;
@@ -443,7 +529,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
           alert.replaceChildren(element('p','正在按原规则核验新图。','muted'));
           try {
             const page = selected?.pages()[0];
-            await api(path+'/recheck'+revision+'&background=1',page===undefined ? {} : {page});
+            await api(path+'/recheck'+revision+(op ? '' : '&background=1'),page===undefined ? {} : {page});
             if (expected !== visit) return;
             await enter();
           } catch (error) { errorView(alert,error,{compact:true}); }
@@ -453,11 +539,11 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
       }
       if (record?.eligible) form.dataset.run = row.recheck_run_id;
       const note = remark();
-      note.placeholder = '写明你核对的原页和字段，或记录需要补拍的位置';
-      const accept = element('button', '确认已收到所需材料，结束补拍', 'button primary'),
+      note.placeholder = op ? '写明运营复核意见、结单结论或要求重拍的具体问题' : '写明你核对的原页和字段，或记录需要补拍的位置';
+      const accept = element('button', op ? '运营复核结单' : '确认已收到所需材料，结束补拍', 'button primary'),
         retry = element('button', '仍不清楚，退回重拍', 'button');
       accept.disabled = recheckable && !form.dataset.run;
-      form.append(field('核验意见', note));
+      form.append(field(op ? '运营复核意见' : '核验意见', note));
       const translation = b.language==='bilingual' ? translationField(note,expected) : undefined;
       if (translation) {
         const english = element('details','','supplier-rule');
@@ -503,40 +589,66 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
   async function enter() {
     clearTimeout(recheckTimer);
     const expected = ++visit;
+    const op = isOperator();
+    const root = baseRoot();
     const params = new URLSearchParams(location.hash.split('?')[1]);
+    if (op) {
+      $('supplier-title').textContent = '补正与补拍管理';
+      if (params.has('state')) $('supplier-state-filter').value = params.get('state') || '';
+    } else {
+      $('supplier-title').textContent = '供应商补拍';
+    }
     alert.replaceChildren();
     stateView(content, 'loading', { compact: true });
     await panel(
       'supplier-list',
       async () => {
         try {
+          if (op) {
+            const query = new URLSearchParams();
+            const state = $('supplier-state-filter').value;
+            const search = $('supplier-search').value.trim();
+            if (state) query.set('state', state);
+            if (search) query.set('q', search);
+            return await api(root + (query.size ? '?' + query : ''));
+          }
           return await api(root);
         } catch (error) {
           if (expected === visit) errorView(content, error, { retry: enter });
           throw error;
         }
       },
-      (rows) => {
+      (payload) => {
         if (expected !== visit || !location.hash.startsWith('#supplier')) return;
+        const rows = op ? payload.items : payload;
+        if (op && payload.counts) {
+          const c = payload.counts;
+          $('supplier-counts').textContent = `全部 ${c.total} · 待核验 ${c.review} · 等回件 ${c.waiting} · 待发送 ${c.to_send}`;
+        }
         const list = $('supplier-list');
         list.replaceChildren();
-        const selected = params.has('new') ? null : params.get('id') || rows[0]?.id;
-        $('supplier-new').hidden = !selected;
+        const selected = !op && params.has('new') ? null : params.get('id') || rows[0]?.id;
+        $('supplier-new').hidden = op || !selected;
         for (const row of rows) {
           const a = link('', '#supplier?id=' + row.id, 'case-row');
           a.append(
             statusBadge(row.state),
             element('strong', row.brief.note),
-            element('small', ruleVersionLabel(row.brief.rule, row.brief.version) + ' · ' + row.brief.issue),
+            element('small', [op && row.employee ? row.employee : '', ruleVersionLabel(row.brief.rule, row.brief.version), row.brief.issue].filter(Boolean).join(' · ')),
           );
           if (row.id === selected) a.setAttribute('aria-current', 'page');
           list.append(a);
         }
-        if (!rows.length)
+        if (!rows.length) {
           stateView(list, 'empty', {
-            title: '还没有补拍记录',
+            title: op ? '暂无符合条件的补证单' : '还没有补拍记录',
             compact: true,
           });
+          if (op) {
+            stateView(content, 'empty', { title: '暂无可处理的补证记录', compact: true });
+            return;
+          }
+        }
         if (selected) {
           const row = rows.find((item) => item.id === selected);
           if (row) {
@@ -574,6 +686,18 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
       },
     );
   }
+  let filterTimer;
+  $('supplier-state-filter')?.addEventListener('change', () => {
+    if (!isOperator()) return;
+    const state = $('supplier-state-filter').value;
+    history.replaceState(history.state, '', '#supplier' + (state ? '?state=' + encodeURIComponent(state) : ''));
+    void enter();
+  });
+  $('supplier-search')?.addEventListener('input', () => {
+    if (!isOperator()) return;
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => void enter(), 180);
+  });
   return enter;
 }
 
@@ -585,7 +709,7 @@ export async function profileWork({ operator, panel, runDetail, button, time, re
   await panel(
     'profile-work-data',
     async () =>
-      Promise.all([api('/api/runs?mine=1'), operator ? [] : api(root), operator ? [] : api('/api/chat'),
+      Promise.all([api('/api/runs?mine=1'), operator ? [] : api(employeeRoot), operator ? [] : api('/api/chat'),
         operator ? null : api('/api/runs/summary').catch(() => null)]),
     ([runs, cases, chats, stats]) => {
       const review = cases.filter(item => item.state === 'review');

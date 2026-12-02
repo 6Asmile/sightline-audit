@@ -14,8 +14,8 @@ import { matchAuditItem, parseAuditList } from './audit-list.js';
 
 const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'profile', 'not-found']);
-const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onSessions: renderRecentSessions, onReply: playReplySound });
-const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify });
+const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onSessions: renderRecentSessions, onReply: playReplySound, isOperator: () => operator });
+const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify, isOperator: () => operator });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '待确认', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
 const materialNames = { label_photos:'标签照片', package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
@@ -413,9 +413,10 @@ new ResizeObserver(drawTrend).observe($('trend'));
 
 async function overview() {
   await Promise.all([
-    panel('ops-queue', () => api('/api/overview/queue'), ({ feedback, ready, failed }) => {
+    panel('ops-queue', () => api('/api/overview/queue'), ({ feedback, ready, failed, supplierReview = 0 }) => {
       $('ops-queue').replaceChildren(...[
         ['待处理员工反馈', feedback, '#rules?tab=feedback&state=pending'],
+        ['待核验补拍', supplierReview, '#supplier?state=review'],
         ['待确认上线', ready, '#releases?state=ready'],
         ['近 24 小时异常审单', failed, '#history?state=error&range=24h'],
       ].map(([label, count, href]) => {
@@ -718,6 +719,7 @@ async function selectedTask() {
     $('task-detail').hidden = false;
     $('employee-audit-source').hidden = false;
     if (!operator) {
+      void refreshAuditApprovals(unit);
       const runId = product?.last_run_id;
       if (runId) void restoreProductRun(runId,request);
       else if (!auditBusy) auditReady(selectedAudit);
@@ -745,6 +747,127 @@ $('operator-audit-rule').addEventListener('click', () => {
   if (!selectedAudit) return;
   void ruleDetail({ ...selectedAudit.task, artifact_version: selectedAudit.version });
 });
+const manualDecisionLabels = { pass: '人工终审 · 通过', reject: '人工终审 · 驳回', ambiguous: '人工终审 · 待确认', return_for_supplement: '运营退回 · 要求补正' };
+function renderManualReviewSection(target, row, materials) {
+  const section = element('section', '', 'employee-rule-checks');
+  const reviews = row.manual_reviews ?? [];
+  if (reviews.length) {
+    section.append(element('h3', '运营人工终审记录'));
+    const list = element('ul');
+    for (const rev of reviews) {
+      const item = element('li');
+      const tone = rev.decision === 'return_for_supplement' ? 'review' : rev.decision;
+      item.append(pill(tone, manualDecisionLabels[rev.decision] || rev.decision), ' ',
+        element('strong', rev.reviewer_name), ' · ', element('time', time(rev.created_at)),
+        element('p', rev.note));
+      if (rev.supplier_case_id) {
+        const caseLink = element('a', '打开关联补证单', 'text-link');
+        caseLink.href = '#supplier?id=' + encodeURIComponent(rev.supplier_case_id);
+        item.append(caseLink);
+      }
+      list.append(item);
+    }
+    section.append(list);
+  }
+  if (operator && row.run_id && row.state !== 'running') {
+    const opsBox = element('div', '', 'actions');
+    const reviewPanel = element('details', '', 'inspection-disclosure');
+    reviewPanel.append(element('summary', '运营人工终审 / 退回补正'));
+    const form = element('form', '', 'form-stack');
+    const decision = element('select');
+    for (const [val, txt] of [
+      ['pass', '人工终审：通过'],
+      ['reject', '人工终审：驳回'],
+      ['ambiguous', '人工终审：维持待确认'],
+      ...(materials.length ? [['return_for_supplement', '退回要求补正（自动建补拍单）']] : []),
+    ]) decision.append(new Option(txt, val));
+    const supplementFields = element('div', '', 'form-stack');
+    supplementFields.hidden = true;
+    const matSelect = element('select');
+    materials.forEach((m, idx) => matSelect.append(new Option((materialNames[m.role] || '商品材料') + ' · 第 ' + m.page_index + ' 页' + (m.name ? ' · ' + m.name : ''), String(idx))));
+    const issueSelect = element('select');
+    for (const [v, t] of [['conflict', '两份材料的信息不一致'], ['missing', '缺少材料或字段'], ['blurred', '文字模糊看不清'], ['cropped', '画面被裁切不完整'], ['mismatch', '无法对应到具体商品']])
+      issueSelect.append(new Option(t, v));
+    const langSelect = element('select');
+    langSelect.append(new Option('中英双语', 'bilingual'), new Option('仅中文', 'zh'));
+    const wrapField = (text, el) => { const l = element('label', text, 'form-field'); l.append(el); return l; };
+    supplementFields.append(wrapField('补拍原页', matSelect), wrapField('补拍原因', issueSelect), wrapField('供应商语言', langSelect));
+    decision.addEventListener('change', () => { supplementFields.hidden = decision.value !== 'return_for_supplement'; });
+    const note = element('textarea');
+    note.rows = 3;
+    note.required = true;
+    note.maxLength = 1000;
+    note.placeholder = '写明人工复核结论依据，或需要员工/供应商补正的具体位置与要求…';
+    const save = element('button', '提交运营终审', 'button primary');
+    save.type = 'submit';
+    const msg = element('p', '', 'response');
+    msg.setAttribute('role', 'status');
+    form.append(wrapField('终审决定', decision), supplementFields, wrapField('终审说明 / 补正要求', note), save, msg);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (save.disabled || !note.value.trim()) return;
+      busy(save, true);
+      msg.textContent = decision.value === 'return_for_supplement' ? '正在提交并生成补证单…' : '正在提交人工终审…';
+      try {
+        const chosen = materials[Number(matSelect.value)];
+        const payload = {
+          decision: decision.value, note: note.value.trim(),
+          ...(decision.value === 'return_for_supplement' && chosen ? {
+            material: chosen.material_id, page: chosen.page_index, issue: issueSelect.value, language: langSelect.value,
+          } : {}),
+        };
+        const result = await api('/api/runs/' + encodeURIComponent(row.run_id) + '/review', payload);
+        notify(result.supplier_case_id ? '已退回补正并创建补拍单' : '运营人工终审已保存');
+        const refreshed = await api('/api/runs/' + encodeURIComponent(row.run_id));
+        renderRun(target, refreshed);
+        if (page === 'history') void history();
+      } catch (error) { msg.textContent = error.message; }
+      finally { busy(save, false); }
+    });
+    reviewPanel.append(form);
+    section.append(reviewPanel);
+
+    if (row.can_correct) {
+      const correctPanel = element('details', '', 'inspection-disclosure');
+      correctPanel.append(element('summary', '基于本条记录发起规则纠偏'));
+      const cForm = element('form', '', 'form-stack');
+      const author = element('input');
+      author.maxLength = 200;
+      author.required = true;
+      author.value = $('employee-menu-name')?.textContent || '';
+      const proposal = element('textarea');
+      proposal.rows = 3;
+      proposal.maxLength = 2000;
+      proposal.required = true;
+      proposal.placeholder = '说明本次 AI 误判原因及规则正确判法，系统将基于当前规则生成待发布修订版本…';
+      const cSave = element('button', '生成规则修订版本', 'button primary');
+      cSave.type = 'submit';
+      const cMsg = element('p', '', 'response');
+      cMsg.setAttribute('role', 'status');
+      cForm.append(wrapField('提出人', author), wrapField('纠偏说明', proposal), cSave, cMsg);
+      cForm.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (cSave.disabled) return;
+        busy(cSave, true);
+        cMsg.textContent = '正在核对规则并生成修订候选…';
+        try {
+          const version = await api('/api/releases/corrections', {
+            run_id: row.run_id, unit: row.audit_unit_id, author: author.value.trim(), description: proposal.value.trim(),
+          });
+          notify(version.action === 'changed' ? '已生成规则修订版本，可在版本发布页验证上线' : '已核对纠偏说明，当前规则未改动');
+          if (drawerPanel.open) closeDrawer();
+          location.hash = '#releases?candidate=' + encodeURIComponent(version.id);
+        } catch (error) { cMsg.textContent = error.message; }
+        finally { busy(cSave, false); }
+      });
+      correctPanel.append(cForm);
+      section.append(correctPanel);
+    }
+    if (opsBox.childElementCount) section.append(opsBox);
+  }
+  if (section.childElementCount) target.append(section);
+}
+
 function renderRun(target, row) {
   const prediction = row?.prediction;
   if (!prediction) {
@@ -811,6 +934,7 @@ function renderRun(target, row) {
     heading.append(more);
   }
   target.replaceChildren(heading, element('p', reason, 'response'), links);
+  renderManualReviewSection(target, row, materials);
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
   const applicabilityNames={applicable:'适用',not_applicable:'不适用',unknown:'待确认'};
   const meta=element('details','','inspection-disclosure audit-execution-details');
@@ -1868,7 +1992,16 @@ async function history() {
         return [
           time(row.created_at), ruleVersionLabel(row.rule_id, row.rule_version), name,
           pill(row.state, { running: '进行中', completed: '已完成', error: '执行失败' }[row.state] || '—'),
-          row.label ? operator ? labels[row.label] : pill(row.label) : '—',
+          (() => {
+            const box = element('span');
+            if (row.label) box.append(operator ? labels[row.label] : pill(row.label));
+            else box.textContent = '—';
+            if (row.manual_decision) {
+              const tone = row.manual_decision === 'return_for_supplement' ? 'review' : row.manual_decision;
+              box.append(' ', pill(tone, manualDecisionLabels[row.manual_decision] || row.manual_decision));
+            }
+            return box;
+          })(),
           ...(inspect ? [row.submitted_by ?? '—', duration(row.latency_ms)] : []), (() => {
             const actions = element('div', '', 'actions');
             actions.append(button('查看', () => runDetail(row.run_id)));
@@ -2679,6 +2812,28 @@ async function rulesPage() {
     if (page === 'rules') { selectedRule = ruleKey(first); void ruleDetail(first,true); }
   });
 }
+$('employee-my-feedback').addEventListener('click', () => {
+  const show = drawer('我的规则反馈');
+  void api('/api/rule-feedback').then(rows => show(target => {
+    if (!rows.length) {
+      stateView(target, 'empty', { title: '还没有提交过规则反馈', detail: '在规则详情或审单结果中点击「反馈问题」即可提交。', compact: true });
+      return;
+    }
+    const list = element('ul', '', 'operator-feedback-list');
+    for (const item of rows) {
+      const li = element('li');
+      li.append(
+        element('strong', item.title + ' · ' + ruleVersionLabel(item.rule_id, item.rule_version)), ' ',
+        pill(item.status === 'pending' ? 'info' : 'completed', feedbackStates[item.status] || item.status),
+        element('p', item.note),
+        ...(item.resolution ? [element('p', '运营回复：' + item.resolution, 'muted')] : []),
+        element('small', time(item.created_at), 'muted'),
+      );
+      list.append(li);
+    }
+    target.replaceChildren(list);
+  })).catch(error => show(target => errorView(target, error, { compact: true })));
+});
 $('new-draft').addEventListener('click', () => changeRuleTab('draft', ':new'));
 for (const [id, only] of [['all-rules-tab', false], ['favorite-rules-tab', true]]) {
   $(id).addEventListener('click', () => { favoriteRulesOnly = only; void rulesPage(); });
@@ -3200,10 +3355,10 @@ async function refresh() {
 function navigate(event) {
   if (document.body.classList.contains('locked')) return;
   const [route, query] = location.hash.slice(1).split('?');
-  const requested = route === 'analysis' ? (operator ? 'rules' : 'chat') : route === 'memory' ? 'rules' : route;
+  const requested = route === 'analysis' ? 'chat' : route === 'memory' ? 'rules' : route;
   const params = new URLSearchParams(query);
   if (route === 'analysis') {
-    if (!operator) params.set('mode', 'rule');
+    params.set('mode', 'rule');
     window.history.replaceState(window.history.state, '', '#' + requested + (params.size ? '?' + params : ''));
   }
   const previousPage = page;
@@ -3219,12 +3374,11 @@ function navigate(event) {
     page = 'chat';
     window.history.replaceState(window.history.state, '', '#chat');
   }
-  if (operator && ['chat','supplier'].includes(page)) page = 'audit';
   if (previousPage === 'chat' && page !== 'chat') chat.leave();
   document.body.dataset.page = page;
   $('workspace-role').textContent = operator ? '管理端' : '';
   set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || '工作台');
-  $('chat-rail').hidden = operator || page !== 'chat';
+  $('chat-rail').hidden = page !== 'chat';
   $('employee-recent').hidden = operator || page === 'chat';
   if (previousPage !== page) {
     for (const id of ['employee-inbox', 'employee-account']) {
@@ -3439,10 +3593,22 @@ async function loadEmployeeNotices() {
   if (document.hidden || inboxBusy) return;
   inboxBusy = true;
   try {
-    const [cases, runs, updates] = await Promise.allSettled([api('/api/chat/supplier'), api('/api/runs?mine=1&state=completed'), api('/api/rule-updates')]);
+    const [cases, runs, updates, reviews] = await Promise.allSettled([
+      api('/api/chat/supplier'),
+      api('/api/runs?mine=1&state=completed'),
+      api('/api/rule-updates'),
+      api('/api/runs/reviews'),
+    ]);
     const since = Date.now() - 7 * 86400000;
     inboxItems = [
       ...(updates.value || []).map(row => ({ key: 'rule:' + row.id, title: '规则已更新', detail: '', at: row.at, href: '#rules' })),
+      ...(reviews.value || []).map(row => ({
+        key: 'review:' + row.id,
+        title: manualDecisionLabels[row.decision] || '运营终审更新',
+        detail: [row.reviewer_name, row.note].filter(Boolean).join(' · ').slice(0, 80),
+        at: row.created_at,
+        href: row.supplier_case_id ? '#supplier?id=' + encodeURIComponent(row.supplier_case_id) : '#history?' + qs({ run: row.run_id }),
+      })),
       ...(cases.value || []).filter(row => row.state === 'review').map(row => ({
         key: 'receipt:' + row.id + ':' + row.updated_at, title: '待核验新照片',
         detail: row.brief?.note || '供应商补拍', at: row.updated_at, href: '#supplier?id=' + encodeURIComponent(row.id),
@@ -3452,8 +3618,8 @@ async function loadEmployeeNotices() {
         at: row.created_at, href: '#history?' + qs({ run: row.run_id }),
       })),
     ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 24);
-    const failed = [cases, runs, updates].filter(result => result.status === 'rejected').length;
-    inboxStatus = failed === 3 ? 'error' : failed ? 'partial' : 'ready';
+    const failed = [cases, runs, updates, reviews].filter(result => result.status === 'rejected').length;
+    inboxStatus = failed === 4 ? 'error' : failed ? 'partial' : 'ready';
     paintInbox();
   } finally { inboxBusy = false; }
 }

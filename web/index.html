@@ -123,7 +123,10 @@
       </section>
     </nav>
     <nav id="operator-navigation" aria-label="运营导航" hidden>
-      <div class="nav-items operator-home"><a href="#overview" title="运营总览"><b aria-hidden="true" data-icon="overview"></b><span>运营总览</span></a></div>
+      <div class="nav-items operator-home">
+        <a href="#overview" title="运营总览"><b aria-hidden="true" data-icon="overview"></b><span>运营总览</span></a>
+        <a href="#chat" title="运营助手"><b aria-hidden="true" data-icon="analysis"></b><span>运营助手</span></a>
+      </div>
       <details data-nav-group="rules" open><summary title="规则与发布"><b aria-hidden="true" data-icon="rules-group"></b><span>规则与发布</span><i aria-hidden="true"></i></summary><div class="nav-items">
         <a href="#rules" title="规则管理"><b aria-hidden="true" data-icon="rules"></b><span>规则管理</span></a>
         <a href="#workflow" title="规则导入与解析"><b aria-hidden="true" data-icon="workflow"></b><span>规则导入与解析</span></a>
@@ -131,6 +134,7 @@
       </div></details>
       <details data-nav-group="review" open><summary title="审单与人员"><b aria-hidden="true" data-icon="review-group"></b><span>审单与人员</span><i aria-hidden="true"></i></summary><div class="nav-items">
         <a href="#audit" title="商品审核"><b aria-hidden="true" data-icon="audit"></b><span>商品审核</span></a>
+        <a href="#supplier" title="补正管理"><b aria-hidden="true" data-icon="upload"></b><span>补正管理</span></a>
         <a href="#history" title="审单台账"><b aria-hidden="true" data-icon="history"></b><span>审单台账</span></a>
         <a href="#employees" title="员工管理"><b aria-hidden="true" data-icon="employees"></b><span>员工管理</span></a>
       </div></details>
@@ -174,9 +178,9 @@
         <div class="chat-scroll" id="chat-scroll">
           <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
           <div class="chat-empty" id="chat-empty" hidden>
-            <h2>开始一件商品的审单</h2>
+            <h2 id="chat-empty-title">开始一件商品的审单</h2>
 
-            <div class="chat-starters" aria-label="审核入口">
+            <div class="chat-starters" id="chat-starters" aria-label="审核入口">
               <button type="button" data-intake data-chat-start="请核对这件商品的材料，告诉我还缺什么。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>审一件新商品</strong></span><b aria-hidden="true">↗</b></button>
               <button type="button" data-chat-start="核对附签、外包装和证明文件需要哪些证据？"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查需要准备哪些材料</strong></span><b aria-hidden="true">↗</b></button>
               <button type="button" id="chat-start-upload"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span><strong>上传商品资料包</strong></span><b aria-hidden="true">↗</b></button>
@@ -372,6 +376,9 @@
     <section id="view-rules" class="view" hidden>
       <div class="page-heading memory-heading">
         <div><h1 id="rules-title">合规规则库</h1></div>
+        <div class="actions" data-employee hidden>
+          <button id="employee-my-feedback" class="button small" type="button">我的规则反馈</button>
+        </div>
         <div class="actions" data-operator hidden>
 
           <a class="button" href="#releases">版本发布</a>
@@ -403,8 +410,20 @@
 
     <section id="view-supplier" class="view" hidden>
       <header class="agent-banner photo-heading" data-reactive><img class="work-photo" src="/inventory-log.jpg" alt="">
-        <h1>供应商补拍</h1>
-        <a id="supplier-new" class="button primary" href="#supplier?new=1" hidden>发起补拍</a></header>
+        <h1 id="supplier-title">供应商补拍</h1>
+        <a id="supplier-new" class="button primary" href="#supplier?new=1" data-employee hidden>发起补拍</a></header>
+      <div id="operator-supplier-filters" class="surface-heading filters" data-operator hidden>
+        <input id="supplier-search" type="search" placeholder="搜索员工、商品、规则或补拍说明" aria-label="搜索补证记录">
+        <select id="supplier-state-filter" aria-label="补证状态">
+          <option value="">全部状态</option>
+          <option value="review">待核验</option>
+          <option value="waiting">等供应商回件</option>
+          <option value="to_send">待发送</option>
+          <option value="closed">已完成</option>
+          <option value="cancelled">已取消</option>
+        </select>
+        <output id="supplier-counts" class="muted" aria-live="polite"></output>
+      </div>
       <div class="supplier-grid">
         <section class="surface"><div class="surface-heading"><h2>补拍记录</h2></div><div id="supplier-list"></div></section>
         <section class="surface supplier-detail" aria-label="补拍详情"><div id="supplier-content"></div><div id="supplier-alert" role="status"></div></section>
@@ -419,7 +438,7 @@
         <div class="history-toolbar"><div id="history-verdicts" class="history-verdicts" role="group" aria-label="按审单结论筛选">
           <button type="button" data-verdict="" aria-pressed="true">全部</button><button type="button" data-verdict="pass" aria-pressed="false">通过</button><button type="button" data-verdict="reject" aria-pressed="false">驳回</button><button type="button" data-verdict="ambiguous" aria-pressed="false">待确认</button>
         </div>
-        <div class="surface-heading filters"><input id="history-filter" type="search" placeholder="搜索商品、规则或记录编号" aria-label="搜索审单记录"><select id="history-state" aria-label="审单状态"><option value="">全部状态</option><option value="running">进行中</option><option value="completed">已完成</option><option value="error">执行失败</option></select><div id="operator-history-filters" class="actions" data-operator hidden><input id="history-employee" type="search" placeholder="提交员工账号" aria-label="提交员工账号"><input id="history-rule" type="search" placeholder="规则编号" aria-label="规则编号"><a id="export-history-csv" class="button small">导出 CSV</a><a id="export-history-jsonl" class="button small">导出 JSONL</a></div></div></div><div id="history-data"></div></section>
+        <div class="surface-heading filters"><input id="history-filter" type="search" placeholder="搜索商品、规则或记录编号" aria-label="搜索审单记录"><select id="history-state" aria-label="审单状态"><option value="">全部状态</option><option value="running">进行中</option><option value="completed">已完成</option><option value="error">执行失败</option></select><div id="operator-history-filters" class="actions" data-operator hidden><input id="history-employee" type="search" placeholder="提交员工账号" aria-label="提交员工账号"><input id="history-rule" type="search" placeholder="规则编号" aria-label="规则编号"><a id="export-history-csv" class="button small">导出 CSV</a><a id="export-history-jsonl" class="button small">导出 JSONL</a><a id="export-predictions" class="button small" href="/api/admin/predictions/export">导出当前预测</a></div></div></div><div id="history-data"></div></section>
     </section>
 
     <section id="view-traces" class="view" hidden>
@@ -653,6 +672,7 @@
       <h2 id="confirm-title">确认切换版本</h2>
       <div id="confirm-versions" class="confirm-versions"></div>
       <label class="confirm-slider"><span>滑动确认</span><input id="confirm-range" type="range" min="0" max="100" value="0" aria-label="滑动确认版本切换"></label>
+      <label id="confirm-formal-label" class="ops-switch"><input id="confirm-formal" type="checkbox">严格正式发布校验（要求人工标注与保护样本）</label>
       <label id="confirm-notify-label" class="ops-switch"><input id="confirm-notify" type="checkbox">向员工发送更新提醒</label><div class="actions"><button class="button" value="cancel" autofocus>取消</button><button class="button primary" id="confirm-publish" value="confirmed">确认</button></div>
     </form>
   </dialog>
