@@ -21,7 +21,7 @@ export interface ReactToolState {
   verdict?: Verdict;
   ocrFailures: Map<number, string>;
   grounding: { source_id: string; supported: boolean }[];
-  checks: { name: string; source_ids: string[]; quote_id?: string; result: ToolResult }[];
+  checks: { id: string; active: boolean; name: string; source_ids: string[]; quote_id?: string; result: ToolResult }[];
 }
 export interface ReactToolDependencies {
   cfg: Config; task: Task; policy: RulePolicy; visualRequired: boolean;
@@ -41,6 +41,7 @@ const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
 const selectors = { type: 'array', maxItems: 200, items: obj({ source_id: str, pattern: { type: 'string', maxLength: 160 }, group: { type: 'integer', minimum: 0, maximum: 20 } }, ['source_id']) };
 const calculation = {
   source_ids: strings, selectors, metadata_field: str, quote_id: str,
+  replaces_check_id: { type: 'string', description: 'Re-run a previous C* check with corrected sources or parameters. Same tool and Q* clause required; old result stays in trace and is marked superseded.' },
   expected: {}, threshold: { type: ['string', 'number'] }, minimum: { type: ['string', 'number'] }, maximum: { type: ['string', 'number'] },
 };
 function field(root: unknown, path: string): unknown {
@@ -108,9 +109,16 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     execute: (args: ToolArgs, signal: AbortSignal) => Promise<ToolResult>, timeoutMs = 2000, idempotent = true) {
     registry.register({ name, description, parameters: obj(properties, required), timeoutMs, idempotent,
       execute: async (args, ctx) => {
+        const previous = typeof args.replaces_check_id === 'string' ? state.checks.find(check => check.id === args.replaces_check_id) : undefined;
+        if (args.replaces_check_id !== undefined && (!previous || previous.name !== name || previous.quote_id !== args.quote_id))
+          throw new AuditError('check_replacement_invalid', 'Select a previous check from the same tool and Q* clause.');
         const result = await execute(args, ctx.signal);
-        if (name.startsWith('check_') || name === 'analyze_image_geometry') state.checks.push({ name,
-          source_ids: args.source_ids as string[] ?? [], quote_id: args.quote_id as string | undefined, result });
+        if (name.startsWith('check_') || name === 'analyze_image_geometry') {
+          const id = 'C' + (state.checks.length + 1);
+          if (previous && result.ok) previous.active = false;
+          state.checks.push({ id, active: true, name, source_ids: args.source_ids as string[] ?? [], quote_id: args.quote_id as string | undefined, result });
+          return { ...result, check_id: id };
+        }
         return result;
       } });
   }
@@ -276,11 +284,11 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       if (args.applicability === 'not_applicable' && (args.label !== 'pass' || args.reason_code !== 'rule_not_applicable') ||
         args.applicability === 'unknown' && (args.label !== 'ambiguous' || args.reason_code !== 'applicability_unknown'))
         throw new AuditError('applicability_mismatch', 'not_applicable requires pass/rule_not_applicable; unknown requires ambiguous/applicability_unknown.');
-      const applicability = [...state.checks].reverse().find(check => check.name === 'check_applicability');
+      const applicability = [...state.checks].reverse().find(check => check.active && check.name === 'check_applicability');
       if (!applicability || applicability.result.applicability !== args.applicability) throw new AuditError('applicability_unchecked', 'Run check_applicability and use its actual result.');
       const refs = args.evidence_refs as EvidenceRef[];
-      if (args.label === 'pass' && args.applicability === 'applicable' && state.checks.some(check => check.result.passed === false))
-        throw new AuditError('check_conflict', 'A recorded deterministic check failed. Inspect or correct its source/parameters before claiming pass.');
+      if (args.label === 'pass' && args.applicability === 'applicable' && state.checks.some(check => check.active && check.result.passed === false))
+        throw new AuditError('check_conflict', 'Active failed checks: ' + state.checks.filter(check => check.active && check.result.passed === false).map(check => check.id).join(',') + '. Re-run with corrected sources and replaces_check_id, or submit the supported failure.');
       const resolved = refs.map(ref => state.evidence.resolve(ref));
       const pages = new Map<string, typeof resolved>();
       for (const row of resolved) {

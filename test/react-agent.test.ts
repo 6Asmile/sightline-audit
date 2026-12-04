@@ -104,6 +104,21 @@ test('OCR transport failures remain execution failures and do not become ambigui
   const result = await registry.dispatch('submit_verdict', { label: 'ambiguous', applicability: 'applicable', reason: 'unknown', reason_code: 'unknown', evidence_refs: [] });
   assert.equal(result.error_code, 'ocr_execution_failed'); assert.equal(state.verdict, undefined);
 });
+test('corrected source checks supersede stale failures without deleting their trace', officialTest, async () => {
+  const { registry, state, task } = fixture();
+  const add = (text: string) => state.evidence.addOcr([{ text, material_id: task.materials[0].material_id, page_index: 1, bbox: [.1, .1, .8, .3] }], task.materials[0].role)[0].id;
+  await registry.dispatch('check_applicability', { quote_id: 'Q1', conditions: [] });
+  const wrong = add('ZZ-99'), corrected = add('AB-12');
+  const bad = await registry.dispatch('check_text_and_id', { operation: 'model_norm_equals', quote_id: 'Q1', source_ids: [wrong], metadata_field: 'declared_model' });
+  assert.equal(bad.passed, false);
+  const args = { label: 'pass', applicability: 'applicable', reason_code: 'model_match', reason: '型号一致。', evidence_refs: [{ source_id: corrected, quote_id: 'Q1' }] };
+  assert.equal((await registry.dispatch('submit_verdict', args)).error_code, 'check_conflict');
+  const repaired = await registry.dispatch('check_text_and_id', { operation: 'model_norm_equals', quote_id: 'Q1', source_ids: [corrected], metadata_field: 'declared_model', replaces_check_id: bad.check_id });
+  assert.equal(repaired.passed, true);
+  assert.equal(state.checks.find(check => check.id === bad.check_id)?.active, false);
+  assert.equal(state.checks.filter(check => check.name === 'check_text_and_id').length, 2);
+  assert.equal((await registry.dispatch('submit_verdict', args)).accepted, true);
+});
 test('atomic text, calendar, rational and polygon operators cover boundary values', () => {
   assert.equal(textOperator('model_norm_equals', ['AO-1'], 'A0-1', {}).passed, false);
   assert.equal(textOperator('model_norm_equals', ['Ａ B-12'], 'ab12', {}).passed, true);

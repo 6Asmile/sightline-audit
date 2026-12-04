@@ -6,6 +6,7 @@ export interface PinnedState {
   quotes: Readonly<Record<string, string>>;
   evidence: readonly unknown[];
   plan: readonly unknown[];
+  checks?: readonly unknown[];
 }
 export interface CompactionContext {
   messages: AgentMessage[];

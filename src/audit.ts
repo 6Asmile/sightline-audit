@@ -65,6 +65,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
     fallback_used, fallback_reason, react_error_code: fallback_reason, react_turns_used: Math.min(50, turns), model_id: modelId, session_id: sessionId,
     events, ...(fallbackTrace ? { fallback_trace: fallbackTrace } : {}),
     audit_plan: state?.plan ?? [], evidence_index: state?.evidence.index() ?? [], checks: state?.checks ?? [], grounding: state?.grounding ?? [],
-    verified_checks: state?.checks.filter(check => check.result.ok).map(check => check.name) ?? [],
-    check_results: state?.checks.map(check => ({ tool: check.name, check_id: check.quote_id, label: check.result.passed === null ? 'ambiguous' : check.result.passed ? 'pass' : 'reject' })) ?? [] } };
+    verified_checks: state?.checks.filter(check => check.active && check.result.ok).map(check => check.name) ?? [],
+    check_results: state?.checks.map(check => ({ tool: check.name, check_id: check.id, quote_id: check.quote_id, active: check.active,
+      label: check.result.passed === null ? 'ambiguous' : check.result.passed ? 'pass' : 'reject' })) ?? [] } };
 }

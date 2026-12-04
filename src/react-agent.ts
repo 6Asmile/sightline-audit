@@ -23,7 +23,7 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
     toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
     contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
     pinned: () => ({ system: REACT_AUDITOR_SYSTEM, documents: [deps.policy.rule.rule_text, deps.policy.general, deps.policy.supplement],
-      quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan }),
+      quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks }),
     memoryProvider: memory, memoryScope: scope,
     memoryEpisode: () => ({ audit_unit_id: deps.task.audit_unit_id, summary: state.verdict?.reason ?? '', outcome: state.verdict?.label ?? 'error', tools_used: registry.calls.map(call => call.name) }),
     sessionManager: deps.sessionManager, onTurnBeforeModel: budgetReminder, signal: deps.signal, onEvent: deps.onEvent,
