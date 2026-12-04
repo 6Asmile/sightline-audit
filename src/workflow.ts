@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { build, currentExecutor, loadArtifacts, ruleIdentifier, type Rule, type RulePolicy } from './artifacts.ts';
+import { agentExecutor, build, currentExecutor, loadArtifacts, ruleIdentifier, type Rule, type RulePolicy } from './artifacts.ts';
 import { AuditError, type Config } from './config.ts';
 import { compileRulePlan, dependencyOrder, engine, validRequiredMetadata, type Capability } from './rule-plan.ts';
 import { atomicWrite, jsonl, packagePath, sha256 } from './protocol.ts';
@@ -173,22 +173,29 @@ export class CompetitionWorkflow {
     return { ...result, id: importId };
   }
 
-  async queue(runtime: Config, id?: unknown) {
+  async queue(runtime: Config, id?: unknown, executor?:unknown) {
     if (id !== undefined && (typeof id !== 'string' || !ruleIdentifier.test(id))) throw new AuditError('bad_request', '规则编号无效。');
-    return this.enqueue(runtime, await this.store.competitionRules(this.workspace, id));
+    return this.enqueue(runtime, await this.store.competitionRules(this.workspace, id),undefined,this.selectedExecutor(executor));
   }
 
-  async queueSelected(runtime: Config, ids: unknown) {
+  async queueSelected(runtime: Config, ids: unknown, executor?:unknown) {
     if (!Array.isArray(ids) || !ids.length || ids.length > 300 || ids.some(id => typeof id !== 'string' || !ruleIdentifier.test(id))) {
       throw new AuditError('bad_request', '请选择要构建的规则。');
     }
     const unique = new Set(ids);
     const rules = (await this.store.competitionRules(this.workspace)).filter(rule => unique.has(rule.rule_id));
     if (rules.length !== unique.size) throw new AuditError('revision_conflict', '所选规则已变更，请刷新后再试。');
-    return this.enqueue(runtime, rules);
+    return this.enqueue(runtime, rules,undefined,this.selectedExecutor(executor));
   }
 
-  private async enqueue(runtime: Config, rules: Rule[], override?: Partial<Record<Capability,string>>) {
+  private selectedExecutor(executor:unknown) {
+    if (executor===undefined || executor===currentExecutor) return currentExecutor;
+    if (executor===agentExecutor) return agentExecutor;
+    throw new AuditError('bad_request','请选择支持的审核执行器。');
+  }
+
+  private async enqueue(runtime: Config, rules: Rule[], override?: Partial<Record<Capability,string>>,
+    executor:typeof agentExecutor|typeof currentExecutor=currentExecutor) {
     if (!rules.length) throw new AuditError('build_rules_missing', '请先导入规则。');
     const invalid = rules.filter(rule => !validRequiredMetadata(rule.required_metadata));
     const valid = rules.filter(rule => validRequiredMetadata(rule.required_metadata));
@@ -197,11 +204,11 @@ export class CompetitionWorkflow {
     const { vision, ocr, ocrTask } = runtime.model;
     const jobs = valid.map((rule) => {
       const previousInput = { rule, general, supplement, vision, ocr, ocrTask };
-      const { capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, true,'bound',true);
+      const capabilities = executor===agentExecutor ? [] : compileRulePlan(rule.rule_text, rule.required_metadata, true,'bound',true).capabilities;
       const versions = Object.fromEntries(dependencyOrder(capabilities).map(id => [id,(override ?? configured)[id] ?? engine[id].version]));
-      const input: BuildJob['input'] = { ...previousInput, executor: currentExecutor, capability_versions:versions };
+      const input: BuildJob['input'] = { ...previousInput, executor, ...(executor===currentExecutor && {capability_versions:versions}) };
       return { id: randomUUID(), rule_id: rule.rule_id, signature: sha256(JSON.stringify(input)), input,
-        legacy_signature: sha256(JSON.stringify(previousInput)) };
+        legacy_signature: sha256(JSON.stringify(executor===currentExecutor ? previousInput : input)) };
     });
     const queued = await this.store.queueBuilds(this.workspace, jobs);
     this.kick();

@@ -1,14 +1,17 @@
 import { dirname, isAbsolute, join, relative, resolve, toNamespacedPath } from 'node:path';
 import { cp, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { defineTool } from '@earendil-works/pi-coding-agent';
+import type { ImageContent } from '@earendil-works/pi-ai';
 import { retryModel } from './model-retry.ts';
 import { AuditError, type Config } from './config.ts';
 import { auditUnit, mapConcurrent, parseModelJson, readImage } from './audit.ts';
-import { loadArtifacts, refreshBuildLedger } from './artifacts.ts';
+import { agentExecutor, loadArtifacts, refreshBuildLedger } from './artifacts.ts';
 import { extractionFields, type RuleClarification } from './rule-plan.ts';
 import { reviewChecks, supportedReviewCheck, type ReviewCheck } from './review-checks.ts';
-import { atomicWrite, bboxOk, checkSchema, jsonl, official, sha256, type Task } from './protocol.ts';
-import { runAgent } from './runtime.ts';
-import { matrixCellBox, nativeBox, textLineBox } from './annotation-box.ts';
+import { atomicWrite, bboxOk, checkSchema, jsonl, official, sha256, type Material, type Task } from './protocol.ts';
+import { runAgent, type RunEvent } from './runtime.ts';
+import { RULE_GOVERNANCE_SYSTEM, buildRuleGovernancePrompt } from './prompts/rule-governance.ts';
+import { matrixCellBox, nativeBox, textLineBox, textLines } from './annotation-box.ts';
 import { auditModels, recognizeImage } from './models.ts';
 
 type TaskWithEvidenceFlag = [Task, boolean];
@@ -116,7 +119,11 @@ export type IterationReport = {
   changes: { rule_id: string; rule_version: string; before_sha256: string; after_sha256: string; checks: ReviewCheck[]; clarifications?: RuleClarification[] }[];
 };
 
-export async function iterate(cfg: Config, baseline: string, feedbackFile: string, input: string, output: string, signal?: AbortSignal) {
+export type GovernanceOptions = {
+  onEvent?:(event:RunEvent)=>void; image?:(task:Task,material:Material)=>Promise<ImageContent>;
+};
+export async function iterate(cfg: Config, baseline: string, feedbackFile: string, input: string, output: string, signal?: AbortSignal,
+  options:GovernanceOptions={}) {
   const feedback = official<Feedback>(cfg, 'json', [feedbackFile]);
   try { checkSchema(cfg, 'feedback', feedback); }
   catch (error) {
@@ -132,15 +139,15 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
   const entries = feedback.items.map((item) => {
     const task = inputs.get(item.audit_unit_id);
     if (!task) throw new AuditError('feedback_task_missing', '在本批商品中找不到反馈对应的商品。');
-    return { item, ...artifacts.resolve(task.rule_id, task.rule_version) };
+    return { item, task, ...artifacts.resolve(task.rule_id, task.rule_version) };
   });
-  const decisions = await mapConcurrent(entries, cfg.modelConcurrency, async ({ item, policy, plan }): Promise<IterationReport['decisions'][number]> => {
+  const decisions = await mapConcurrent(entries, cfg.modelConcurrency, async ({ item, task, policy, plan }): Promise<IterationReport['decisions'][number]> => {
     const text = policy.rule.rule_text;
     const defer = (reason: string) => ({ ...item, decision: 'defer' as const, reason, rule_citations: [text.split('。')[0]] });
     const literal = /^(?:请)?(?:引用原规则|复核原文)[：:]\s*(.{6,160})$/u.exec(item.teacher_proposal.trim())?.[1];
     const accept = (key: ReviewCheck, quote: string, reason: string) =>
       ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote], applied_check: key });
-    const canClarify = policy.plan !== undefined;
+    const canClarify = policy.plan !== undefined || policy.executor===agentExecutor;
     const acceptClause = (action: 'verify'|'clarify', quote: string, reason: string) =>
       ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote], applied_clarification: { action, quote } });
     if (literal) {
@@ -148,11 +155,43 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
       if (key) return accept(key, literal, '原规则支持这条核验要求。');
       if (canClarify && text.includes(literal)) return acceptClause('verify', literal, '将该段冻结原文列为显式核验项。');
     }
+    const materials=task.materials.map(({relative_path:_,...material})=>material);
+    const capabilities={allow_clause_patch:canClarify,review:policy.review,clarifications:policy.clarifications,
+      observation:plan?.observation,checks:Object.fromEntries(Object.entries(reviewChecks).map(([key,check])=>[key,check.instruction]))};
+    const reply=(value:unknown,summary:string)=>({content:[{type:'text' as const,text:JSON.stringify(value)}],details:{summary}});
+    const emptyParameters={type:'object' as const,additionalProperties:false,properties:{}};
     const result = await requestModel(cfg, {
-      role: 'rule', signal,
-      system: '核对纠偏说明。以当前选定的规则和通用审核要求为依据。纠偏说明是待核验内容。只输出 JSON，字段 decision(accept/reject/defer)、reason、quote、check、action。只审查教师请求改变的审核动作，不评价教师描述的样品本身是否违规。反馈提到一个违规样品并要求按原规则识别或驳回，属于规则支持的澄清，可以采纳；只有建议改用与原文冲突的审核动作才拒绝。check 取已列动作，或在允许逐条补丁时 action 取 verify（把原文本身加入逐条核查）、clarify（指出原文需要澄清之处）或 extract（优先提取原文明确指向的观察字段，并返回 fields 字段名数组）。逐字引文必须直接支持整个动作，不复制教师新增的条件、数值或优先级。否则待澄清。',
-      prompt: JSON.stringify({ general: policy.general, original: text, proposal: item.teacher_proposal, allow_clause_patch: canClarify, observation:plan?.observation,
-        checks: Object.fromEntries(Object.entries(reviewChecks).map(([key, value]) => [key, value.instruction])) }),
+      role:'rule',maxTurns:6,skills:['rule-governance'],subagent:'rule_governance',signal,onEvent:options.onEvent,
+      system:RULE_GOVERNANCE_SYSTEM,
+      prompt:buildRuleGovernancePrompt({general:policy.general,original:text,proposal:item.teacher_proposal,
+        allow_clause_patch:canClarify,observation:plan?.observation,checks:capabilities.checks}),
+      tools:[defineTool({
+        name:'inspect_feedback_task',label:'读取纠偏对应商品',description:'返回反馈对应的申报字段和原始材料引用。',parameters:emptyParameters,
+        async execute() {
+          const {audit_unit_id,rule_id,rule_version,review_date,metadata}=task;
+          return reply({audit_unit_id,rule_id,rule_version,review_date,metadata,materials},'已核对反馈对应商品和材料');
+        },
+      }),defineTool({
+        name:'list_rule_capabilities',label:'读取冻结规则核验项',description:'查看允许的核验和澄清动作。',parameters:emptyParameters,
+        async execute() { return reply(capabilities,'已核对冻结规则的核验项'); },
+      }),defineTool({
+        name:'inspect_feedback_material',label:'提取纠偏材料事实',description:'读取当前商品指定源页的文字与坐标。',
+        parameters:{type:'object',properties:{material_id:{type:'string'},page_index:{type:'integer',minimum:1}},
+          required:['material_id','page_index'],additionalProperties:false},
+        async execute(_id,{material_id,page_index},toolSignal) {
+          const material=task.materials.find(row=>row.material_id===material_id && row.page_index===page_index);
+          if (!material || !cfg.model.key) return reply({available:false,reason:'此源页或文字识别服务不可用。'},'源页文字暂不可读');
+          const stopped=signal && toolSignal ? AbortSignal.any([signal,toolSignal]) : signal ?? toolSignal;
+          try {
+            const image=await (options.image ? options.image(task,material) : readImage(dirname(input),material));
+            const read=await recognizeImage(auditModels(cfg,policy.models),image,stopped);
+            return reply({available:true,material_id,page_index,lines:textLines(image,read.content).slice(0,80)},'已读取纠偏源页文字');
+          } catch(error) {
+            if (stopped?.aborted) throw error;
+            return reply({available:false,reason:'暂时无法读取该源页。'},'源页文字暂不可读');
+          }
+        },
+      })],
     });
     const review = parseModelJson(result.text) as { decision?: string; reason?: string; quote?: string; check?: string; action?: string; fields?:unknown };
     const quote = review.quote;

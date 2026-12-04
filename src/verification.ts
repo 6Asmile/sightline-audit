@@ -145,20 +145,32 @@ export function dateParts(year: number, month: number, day: number) {
   return day <= [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
 }
 
-function isoDate(value: unknown) {
+export function isoDate(value: unknown) {
   if (typeof value !== 'string') return undefined;
   const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
   return date && dateParts(Number(date[1]), Number(date[2]), Number(date[3])) ? date[0] : undefined;
 }
 
-function decimal(text: string) {
+export function decimal(text: string) {
   const value = /^([+-]?)(\d{1,18})(?:\.(\d{1,12}))?$/.exec(text);
   if (!value) return undefined;
   const fraction = value[3] ?? '';
   return { n: BigInt(`${value[1]}${value[2]}${fraction}`), d: 10n ** BigInt(fraction.length) };
 }
 
-function grams(raw: string) {
+export function parseQuantity(text: string, units: Record<string,bigint>) {
+  const value = /^([+-]?\d{1,18}(?:\.\d{1,12})?)\s*([^\s\d]+)$/u.exec(text.normalize('NFKC').trim());
+  const quantity = value && decimal(value[1]);
+  const unit = value?.[2].toLowerCase();
+  if (!quantity || !unit || !Object.hasOwn(units,unit)) return undefined;
+  return {n:quantity.n*units[unit],d:quantity.d};
+}
+
+export function compareRational(a: {n:bigint;d:bigint}, b: {n:bigint;d:bigint}) {
+  return a.n*b.d - b.n*a.d;
+}
+
+export function grams(raw: string) {
   const value = /^([+-]?\d{1,18}(?:\.\d{1,12})?)\s*(mg|kg|g|毫克|千克|克)$/i.exec(raw.normalize('NFKC').trim());
   const quantity = value && decimal(value[1]);
   if (!quantity) return undefined;
@@ -258,14 +270,9 @@ function checkExact(spec: Extract<Verification,{kind:'exact'}>, task: Task, rule
   const [a,b,c] = values as string[];
   const catalog = task.metadata;
   const label = (condition: unknown) => condition ? 'pass' as const : 'reject' as const;
-  const quantity = (text: string, units: Record<string, bigint>) => {
-    const match = /^([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+|毫升|升|克|千克|毫米|厘米)$/.exec(text);
-    const value = match && decimal(match[1]);
-    const factor = match && units[match[2].toLowerCase()];
-    return value && factor ? { n:value.n * factor, d:value.d } : undefined;
-  };
+  const quantity = parseQuantity;
   const declared = (key: string) => typeof catalog[key] === 'number' && Number.isFinite(catalog[key]) ? decimal(String(catalog[key])) : undefined;
-  const compare = (one: NonNullable<ReturnType<typeof decimal>>, two: NonNullable<ReturnType<typeof decimal>>) => one.n * two.d - two.n * one.d;
+  const compare = compareRational;
   switch (program) {
     case 'qlab': {
       const prefix=parameters?.prefix ?? 'QLAB-';

@@ -192,6 +192,7 @@ function auditCard(result, ctx) {
   ].filter(Boolean).join(' · ');
   if (reference) root.append(element('p',reference,'chat-card-meta'));
   if (result.reason) root.append(element('p',result.reason));
+  if (result.verified_items?.length) root.append(element('p',result.verified_items.join(' · '),'chat-card-meta'));
   if (result.id) root.append(ruleExcerpt(result,ctx));
   if (result.run_id) {
     const record=element('details','','chat-card-details');

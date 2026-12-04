@@ -27,7 +27,7 @@ const toolNames = {
 const toolName = tool => toolNames[tool] || (tool === 'supplier_progress' ? '更新补拍进度' : '处理材料');
 const eventNames = { model_start: '开始分析', model_end: '分析完成', tool_start: '开始处理', tool_end: '处理完成',
   approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断',
-  audit_result: '审核结论', supplier_case: '关联补拍记录', audit_batch: '批量审单', catalog_product: '保存商品',
+  audit_progress: '审核进度', audit_result: '审核结论', supplier_case: '关联补拍记录', audit_batch: '批量审单', catalog_product: '保存商品',
   manual_review: '人工终审', rule_correction: '规则纠偏', workbench_summary: '员工待办', rule_feedback: '规则反馈', catalog_import: '商品导入' };
 const labels = { pass: '通过', reject: '驳回', ambiguous: '待确认' };
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/bmp']);
@@ -544,6 +544,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
           if (step.kind === 'tool_end' && step.ok && step.tool === 'OCR' && step.detail) readFiles.add(step.detail);
         }
       }
+      if (step.kind === 'audit_progress') { visited.add(2); phase = Math.max(phase, 2); }
       if (step.kind === 'audit_result') { verdict = true; visited.add(3); phase = 3; }
       if (step.kind !== 'finish') current = step;
     }
@@ -554,7 +555,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (activity.region.hidden) return;
     const pending = running ? approvals[0] : undefined;
     if (compact) {
-      const action = pending ? '等待你确认' : current?.kind === 'tool_start'
+      const action = pending ? '等待你确认' : current?.kind === 'audit_progress' ? current.detail : current?.kind === 'tool_start'
         ? '正在' + (toolName(current.tool) || '核对材料')
         : audited && current?.kind === 'model_start' ? '正在整理结果' : '正在核对规则';
       const seconds = Math.max(0, (+new Date(turn.finished_at || Date.now()) - +new Date(turn.started_at)) / 1000);
