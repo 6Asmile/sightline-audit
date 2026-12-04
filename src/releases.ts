@@ -3,7 +3,7 @@ import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, posix } from 'node:path';
 import { AuditError, type Config } from './config.ts';
-import { agentExecutor, build, copyRuleDependencies, currentExecutor, loadArtifacts, refreshBuildLedger, type Rule } from './artifacts.ts';
+import { agentExecutor, build, candidateExecutor, copyRuleDependencies, currentExecutor, loadArtifacts, usesAuditAgent, refreshBuildLedger, type Rule } from './artifacts.ts';
 import { auditUnit, mapConcurrent, readImage } from './audit.ts';
 import { validationZip } from './chat-intake.ts';
 import { iterate, type GovernanceOptions, type IterationReport } from './operations.ts';
@@ -282,7 +282,7 @@ export class Releases {
   }
 
   async stageDraft(runtime: Config, draft: { id: string; revision: number; rule_code: string; title: string; body: string;
-    source?: { version: string; artifact: string } | null; executor?:'pi-agent-1'|'pi-visual-18'|null }) {
+    source?: { version: string; artifact: string } | null; executor?:'pi-agent-1'|'pi-agent-2'|'pi-visual-18'|null }) {
     const stored = await this.state();
     const parent = this.releaseParent(stored.state, stored.state.active);
     const choices = parent.snapshot.entries.filter(entry => entry.rule_id === draft.rule_code);
@@ -293,6 +293,7 @@ export class Releases {
     if (draft.source && original?.entry.artifact_version !== draft.source.artifact)
       throw new AuditError('revision_conflict', '生效规则已经更新，请基于当前版本另开草稿。');
     const rule: Rule = { ...original?.policy.rule, rule_id: draft.rule_code, version: version ?? '1.0', title: draft.title, rule_text: draft.body };
+    if (original && original.policy.rule.rule_text!==rule.rule_text) delete rule.audit_contract;
     if (original?.policy.rule.rule_text === rule.rule_text && original.policy.rule.title === rule.title &&
         (!draft.executor || draft.executor===original.policy.executor))
       throw new AuditError('candidate_unchanged', '草稿正文和标题与生效版本相同。');
@@ -302,7 +303,7 @@ export class Releases {
       const inherited = original ?? (template && parent.snapshot.resolve(template.rule_id, template.rule_version));
       const defaults = inherited ? inherited.policy : JSON.parse(await readFile(packagePath(runtime,'04_最小对接样例','config.json'),'utf8'));
       const settings = { general: defaults.general, supplement: defaults.supplement,
-        executor:draft.executor ?? (original ? (original.policy.executor===agentExecutor ? agentExecutor : currentExecutor) : agentExecutor),
+        executor:draft.executor ?? (original ? (original.policy.executor===candidateExecutor ? candidateExecutor : usesAuditAgent(original.policy.executor) ? agentExecutor : currentExecutor) : agentExecutor),
         ...(original && { model: original.policy.models.vision }) };
       const model = original ? { ...runtime.model, ...original.policy.models } : runtime.model;
       const source = join(pending, 'rule.jsonl');

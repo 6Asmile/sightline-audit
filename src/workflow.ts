@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { agentExecutor, build, currentExecutor, loadArtifacts, ruleIdentifier, type Rule, type RulePolicy } from './artifacts.ts';
+import { agentExecutor, build, candidateExecutor, currentExecutor, loadArtifacts, usesAuditAgent, ruleIdentifier, type Rule, type RulePolicy } from './artifacts.ts';
 import { AuditError, type Config } from './config.ts';
 import { compileRulePlan, dependencyOrder, engine, validRequiredMetadata, type Capability } from './rule-plan.ts';
 import { atomicWrite, jsonl, packagePath, sha256 } from './protocol.ts';
@@ -138,6 +138,7 @@ export class CompetitionWorkflow {
     const original = await this.source(id);
     if (!original || expected !== sha256(JSON.stringify(original))) throw new AuditError('revision_conflict', '这条规则已更新，请重新打开。');
     const next = { ...original, version, title: title.trim(), rule_text: body.trim() };
+    if (next.rule_text!==original.rule_text) delete next.audit_contract;
     if (next.observation && !validDeclaredObservation(next.observation,next.rule_text))
       throw new AuditError('invalid_observation_plan','新正文需要保留该结构化观察引用的条款。');
     if (!await this.store.editCompetitionRule(this.workspace, original, next)) throw new AuditError('revision_conflict', '这条规则已更新，请重新打开。');
@@ -196,12 +197,12 @@ export class CompetitionWorkflow {
 
   private selectedExecutor(executor:unknown) {
     if (executor===undefined || executor===currentExecutor) return currentExecutor;
-    if (executor===agentExecutor) return agentExecutor;
+    if (executor===agentExecutor || executor===candidateExecutor) return executor;
     throw new AuditError('bad_request','请选择支持的审核执行器。');
   }
 
   private async enqueue(runtime: Config, rules: Rule[], override?: Partial<Record<Capability,string>>,
-    executor:typeof agentExecutor|typeof currentExecutor=currentExecutor) {
+    executor:typeof agentExecutor|typeof candidateExecutor|typeof currentExecutor=currentExecutor) {
     if (!rules.length) throw new AuditError('build_rules_missing', '请先导入规则。');
     const invalid = rules.filter(rule => !validRequiredMetadata(rule.required_metadata));
     const valid = rules.filter(rule => validRequiredMetadata(rule.required_metadata));
@@ -210,7 +211,7 @@ export class CompetitionWorkflow {
     const { vision, ocr, ocrTask } = runtime.model;
     const jobs = valid.map((rule) => {
       const previousInput = { rule, general, supplement, vision, ocr, ocrTask };
-      const capabilities = executor===agentExecutor ? [] : compileRulePlan(rule.rule_text, rule.required_metadata, true,'bound',true).capabilities;
+      const capabilities = usesAuditAgent(executor) ? [] : compileRulePlan(rule.rule_text, rule.required_metadata, true,'bound',true).capabilities;
       const versions = Object.fromEntries(dependencyOrder(capabilities).map(id => [id,(override ?? configured)[id] ?? engine[id].version]));
       const input: BuildJob['input'] = { ...previousInput, executor, ...(executor===currentExecutor && {capability_versions:versions}) };
       return { id: randomUUID(), rule_id: rule.rule_id, signature: sha256(JSON.stringify(input)), input,
@@ -252,7 +253,7 @@ export class CompetitionWorkflow {
     let failure;
     try {
       await Promise.all([atomicWrite(source, jsonl([rule])), atomicWrite(config, JSON.stringify({ general, supplement, model: vision, executor, capability_versions }))]);
-      const built = await build({ ...this.cfg, model: { ...this.cfg.model, ocr, ocrTask } }, source, config, target);
+      const built = await build({ ...this.cfg, model: { ...this.cfg.model, ocr, ocrTask } }, source, config, target,{signal});
       const { entry, policy, dependencies } = loadArtifacts(target).resolve(rule.rule_id, rule.version);
       result = { artifact_version: entry.artifact_version, sha256: entry.sha256, digest: built.digest,
         summary: { ...parsedSummary(policy), capabilities: dependencies.map(item=>item.capability),

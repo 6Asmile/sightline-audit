@@ -27,6 +27,7 @@ type RunOptions = {
   prompt: string;
   images?: ImageContent[];
   tools?: ToolDefinition[];
+  terminalTool?: { name: string; accepted: () => boolean; onAttempt?: () => void };
   skill?: 'rule-analysis';
   skills?: string[];
   subagent?: string;
@@ -94,6 +95,16 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   let modelStarted=0;
   const toolStarted=new Map<string,number>();
   let turnLimit = false;
+  let mixedTerminalCall = false;
+  const terminalTool = options.terminalTool;
+  if (terminalTool) {
+    const before = session.agent.beforeToolCall;
+    session.agent.beforeToolCall = context => {
+      if (mixedTerminalCall && context.toolCall.name === terminalTool.name)
+        return Promise.resolve({block:true,reason:'提交结论须单独调用，先完成本批核验。'});
+      return before?.(context) ?? Promise.resolve(undefined);
+    };
+  }
   let lastStop: string | undefined;
   let providerError: AuditError | undefined;
   const observe = (event: AgentEvent) => {
@@ -117,13 +128,21 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       const started=toolStarted.get(event.toolCallId);
       toolStarted.delete(event.toolCallId);
       const summary=event.result.details?.summary;
+      const code=event.result.details?.code;
       emit({type:'tool_end',tool:event.toolName,ok:!event.isError && event.result.details?.ok!==false,
+        ...(typeof code==='string' && {code}),
         ...(typeof summary==='string' && summary.trim() && {summary:summary.replace(/\s+/g,' ').trim().slice(0,120)}),
         duration_ms:started===undefined?undefined:performance.now()-started,
         ...(event.toolName==='ocr_material' && !event.isError ? {usage:event.result.details?.usage,model_id:event.result.details?.model} : {})});
     }
     if (event.type === 'message_end' && event.message.role === 'assistant') {
       lastStop = event.message.stopReason;
+      if (terminalTool) {
+        const calls = event.message.content.filter(part => part.type === 'toolCall');
+        const attempted = calls.some(call => call.name === terminalTool.name);
+        mixedTerminalCall = calls.length > 1 && attempted;
+        if (attempted) terminalTool.onAttempt?.();
+      }
       providerError = lastStop === 'error' ? modelFailure(event.message.errorMessage ?? '') : undefined;
       if (lastStop !== 'aborted') cfg.model.onHealth?.(cfg.model, model.id, providerError?.code, providerError?.message);
       const usage = event.message.usage;
@@ -146,6 +165,10 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     if (providerError) throw providerError;
     if (signal.aborted || turnLimit || lastStop === 'aborted' || lastStop === 'length') {
       throw new AuditError('agent_incomplete', '模型运行未完成');
+    }
+    if (terminalTool?.accepted()) {
+      emit({ type:'finish' });
+      return {sessionId:manager.getSessionId(),modelId:model.id,text:''};
     }
     const text = session.getLastAssistantText()?.trim();
     if (!text) throw new AuditError('agent_no_text', '模型未返回文本结果');

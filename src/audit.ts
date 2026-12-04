@@ -4,7 +4,7 @@ import { fieldNames } from './chat-materials.ts';
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { AuditError, type Config } from './config.ts';
-import { agentExecutor, currentExecutor, loadArtifacts } from './artifacts.ts';
+import { currentExecutor, loadArtifacts, usesAuditAgent } from './artifacts.ts';
 import { checkAuditFindings, createAuditSubagentTools, type AuditToolFinding } from './audit-tools.ts';
 import { canRepairAuditVerdict, runAuditSubagent, type AuditSubagentTrace } from './audit-agent.ts';
 import { checkCompletedPrediction, parseJson, parseModelJson, restoreEvidenceBoxes } from './audit-output.ts';
@@ -102,7 +102,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
     const { entry, policy, plan } = artifacts.resolve(task.rule_id, task.rule_version);
     artifactVersion = entry.artifact_version;
     artifactSha = entry.sha256;
-    const adaptive = policy.executor===agentExecutor;
+    const adaptive = usesAuditAgent(policy.executor);
     let verdict = adaptive ? undefined : checkApplicability(task, policy.sop?.applicability) ?? (plan && evaluateApplicability(task, plan));
     if (adaptive) {
       const modelCfg = auditModels(cfg,policy.models);
@@ -715,6 +715,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
   const trace = { trace_id: traceId, audit_unit_id: task.audit_unit_id, rule_id: task.rule_id,
     rule_version: task.rule_version, artifact_version: artifactVersion, artifact_sha256: artifactSha,
     model_id: modelId, session_id: sessionId, policy_checks: policyChecks, verification, events,
+    ...(subagent.grounding && {grounding:subagent.grounding}),
     ...(subagent.plan===undefined ? {} : {audit_plan:subagent.plan}),
     ...(subagent.findings?.length && {check_results:subagent.findings}),
     ...(subagent.checks.size && {verified_checks:[...subagent.checks.keys()],verified_items:[...new Set(subagent.checks.values())]}) };

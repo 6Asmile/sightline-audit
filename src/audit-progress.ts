@@ -3,7 +3,7 @@ import type { RunEvent } from './runtime.ts';
 const labels:Record<string,string> = {
   write_audit_plan:'制定核查计划',ocr_material:'精读原页文字',inspect_page_region:'复核原页局部',
   verify_deterministic_rule:'核验日期、数量或标识',check_cross_page_consistency:'比对跨页材料',
-  evaluate_observation_facts:'核验观察结果',validate_verdict_contract:'校验结论与证据',
+  evaluate_observation_facts:'核验观察结果',validate_verdict_contract:'校验结论与证据',submit_verdict:'提交核验结论',
   inspect_feedback_task:'核对反馈对应商品',list_rule_capabilities:'核对冻结规则',inspect_feedback_material:'读取纠偏源页',
 };
 

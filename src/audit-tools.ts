@@ -161,11 +161,13 @@ export function runCrossPageConsistencyCheck({items}:CrossPageConsistencyParams)
 }
 
 export type AuditPlan = {applicability_notes:string; steps:{id:string;goal:string;target_pages?:number[];tools?:string[]}[];priority_notes?:string};
-export type AuditToolFinding = { tool:string; label:Label; detail:string; evidence?:Verdict['evidence'] };
+export type AuditToolFinding = { tool:string; label:Label; detail:string; evidence?:Verdict['evidence'];
+  check_id?:string; passed?:boolean|null; source_ids?:string[] };
 type AuditToolContext = {
   task:Task; observation?:ObservationPlan; declaredObservation?:boolean; runOcr:(index:number,signal?:AbortSignal)=>Promise<{model:string;usage?:ModelUsage;content:unknown}>;
   getImage:(index:number)=>Promise<ImageContent>;
-  inspect:(image:ImageContent,focus:string,question:string,signal?:AbortSignal)=>Promise<unknown>;
+  inspect:(image:ImageContent,focus:string,question:string,signal?:AbortSignal,index?:number,checkId?:string)=>Promise<unknown>;
+  checkAware?:boolean;
   validate:(candidate:unknown)=>Promise<Verdict>; onPlan?:(plan:AuditPlan)=>void; recordCheck:(name:string,summary:string)=>void;
   recordFinding?:(finding:AuditToolFinding)=>void;
 };
@@ -270,13 +272,13 @@ export function createAuditSubagentTools(ctx:AuditToolContext):ToolDefinition[] 
     },
   }),defineTool({
     name:'inspect_page_region',label:'复核原页局部',description:'聚焦原页上的指定区域，描述客观可见事实。每次审单最多用四次。',
-    parameters:{type:'object',additionalProperties:false,required:['image_index','focus','question'],properties:{image_index:page,focus:string,question:string}},
-    async execute(_id,{image_index,focus,question},signal) {
+    parameters:{type:'object',additionalProperties:false,required:['image_index','focus','question'],properties:{image_index:page,focus:string,question:string,...(ctx.checkAware && {check_id:string})}},
+    async execute(_id,{image_index,focus,question,check_id},signal) {
       const index=checkedPage(image_index);
       if (inspections>=4) return result({ok:false,error:'inspect_budget_exhausted',message:'局部复核已达上限，请整理已有证据。'},'局部复核已达上限',{ok:false});
       if (typeof focus!=='string' || typeof question!=='string') throw new AuditError('bad_request','请明确需要复核的局部。');
       inspections++;
-      const observation=await ctx.inspect(await ctx.getImage(index),focus,question,signal);
+      const observation=await ctx.inspect(await ctx.getImage(index),focus,question,signal,index,typeof check_id==='string'?check_id:undefined);
       ctx.recordCheck('inspect_page_region','局部图像复核');
       return result({image_index,observation},'已复核第 '+image_index+' 页局部');
     },

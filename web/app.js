@@ -2258,7 +2258,7 @@ function draftForm(target, entry = {}) {
   const executor = element('select');
   executor.id = 'draft-executor';
   executor.disabled = submitted;
-  for (const [value,label] of [['','按规则版本默认选择'],['pi-agent-1','通用 Agent（pi-agent-1）'],['pi-visual-18','历史执行器（pi-visual-18）']]) {
+  for (const [value,label] of [['','按规则版本默认选择'],['pi-agent-1','通用 Agent（pi-agent-1）'],['pi-agent-2','通用 Agent 候选（pi-agent-2）'],['pi-visual-18','历史执行器（pi-visual-18）']]) {
     const option = element('option',label);
     option.value = value;
     executor.append(option);
