@@ -1,3 +1,4 @@
+// Historical executor regressions run against the isolated fallback; current ReAct coverage is in react-agent.test.ts.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -5,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { build, loadArtifacts } from '../src/artifacts.ts';
+import { build, loadArtifacts } from '../src/audit-fallback-artifacts.ts';
 import { config, projectDir } from '../src/config.ts';
 import { availablePlugins, runPlugin } from '../src/plugins.ts';
 import { atomicWrite, jsonl, official, packagePath, sha256, type Prediction, type Task } from '../src/protocol.ts';

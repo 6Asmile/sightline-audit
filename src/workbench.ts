@@ -275,6 +275,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         if (snapshotVisionIds.size > 512) snapshotVisionIds.delete(snapshotVisionIds.values().next().value!);
       }
       const result = await auditUnit(runtime, task, visual, inputRoot ?? '', snapshot, stop, {
+        react: { memoryScope: { mode: 'workbench', rule_id: task.rule_id, rule_version: task.rule_version, tenant: actor, session_id: id } },
         traceId: id, ...(artifact && { image: (material: Material) => sourceImage(actor, material) }),
         onEvent: event=>{
           telemetry.runtime('audit.agent',event,id,task.audit_unit_id);

@@ -1,0 +1,34 @@
+import { AuditError } from './config.ts';
+import { createCompactor, type ContextCompactor } from './context/compactor.ts';
+import { createMemoryProvider, isolatedMemory, type MemoryProvider, type MemoryScope } from './memory/provider.ts';
+import type { SessionManager } from '@earendil-works/pi-coding-agent';
+import { REACT_AUDITOR_SYSTEM, budgetReminder } from './prompts/react-auditor.ts';
+import { createReactTools, type ReactToolDependencies, type ReactToolState } from './react-tools.ts';
+import type { ToolRegistry } from './react-tool-registry.ts';
+import { runAgent } from './runtime.ts';
+export interface ReactDependencies {
+  toolRegistry?: ToolRegistry; contextCompactor?: ContextCompactor; memoryProvider?: MemoryProvider;
+  memoryScope?: MemoryScope; sessionManager?: SessionManager; runner?: typeof runAgent;
+}
+export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDependencies & { signal?: AbortSignal; onState?: (state: ReactToolState) => void }) {
+  const { registry, state } = createReactTools(deps, deps.toolRegistry);
+  deps.onState?.(state);
+  const scope = deps.memoryScope ?? { mode: 'benchmark' as const, rule_id: deps.task.rule_id, rule_version: deps.task.rule_version, tenant: 'evaluation' };
+  const memory = isolatedMemory(scope, deps.memoryProvider ?? (scope.mode === 'benchmark' || scope.mode === 'blind' ? undefined : createMemoryProvider(deps.cfg.memoryProvider)));
+  try {
+  const result = await (deps.runner ?? runAgent)(deps.cfg, {
+    role: 'vision', subagent: 'audit_react', maxTurns: 50, perRequestTimeoutMs: 90000, sessionTimeoutMs: 360000, system: REACT_AUDITOR_SYSTEM,
+    prompt: JSON.stringify({ task: deps.task, rule_text: deps.policy.rule.rule_text, general: deps.policy.general, supplement: deps.policy.supplement,
+      focus_quotes: deps.policy.clarifications?.map(item => item.quote) ?? [] }),
+    toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
+    contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
+    pinned: () => ({ system: REACT_AUDITOR_SYSTEM, documents: [deps.policy.rule.rule_text, deps.policy.general, deps.policy.supplement],
+      quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks }),
+    memoryProvider: memory, memoryScope: scope,
+    memoryEpisode: () => ({ audit_unit_id: deps.task.audit_unit_id, summary: state.verdict?.reason ?? '', outcome: state.verdict?.label ?? 'error', tools_used: registry.calls.map(call => call.name) }),
+    sessionManager: deps.sessionManager, onTurnBeforeModel: budgetReminder, signal: deps.signal, onEvent: deps.onEvent,
+  });
+  if (!state.verdict) throw new AuditError('agent_submission_missing', 'Agent 未通过提交校验');
+  return { ...result, verdict: state.verdict, state, registry };
+  } finally { if (!deps.memoryProvider) await memory.close(); }
+}

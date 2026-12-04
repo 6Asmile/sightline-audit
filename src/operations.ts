@@ -146,7 +146,8 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
     const defer = (reason: string) => ({ ...item, decision: 'defer' as const, reason, rule_citations: [text.split('。')[0]] });
     const literal = /^(?:请)?(?:引用原规则|复核原文)[：:]\s*(.{6,160})$/u.exec(item.teacher_proposal.trim())?.[1];
     const accept = (key: ReviewCheck, quote: string, reason: string) =>
-      ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote], applied_check: key });
+      ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote],
+        ...(policy.react_revision === 1 ? { applied_clarification: { action: 'verify' as const, quote } } : { applied_check: key }) });
     const canClarify = policy.plan !== undefined || usesAuditAgent(policy.executor);
     const acceptClause = (action: 'verify'|'clarify', quote: string, reason: string) =>
       ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote], applied_clarification: { action, quote } });

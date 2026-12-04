@@ -28,6 +28,8 @@ export class AuditEvidenceRegistry {
     return {quotes:Object.fromEntries(this.quotes),metadata:Object.fromEntries(this.metadata)};
   }
 
+  index() { return [...this.images.values()].map(source => structuredClone(source)); }
+
   private add(source:Omit<ImageSource,'id'>) {
     const key=JSON.stringify(source);
     const existing=this.seen.get(key);

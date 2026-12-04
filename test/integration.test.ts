@@ -1,3 +1,4 @@
+// Historical executor regressions run against the isolated fallback; current ReAct coverage is in react-agent.test.ts.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readDeclaration } from '../src/chat-intake.ts';
@@ -9,8 +10,9 @@ import { parseEnv } from 'node:util';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { config } from '../src/config.ts';
-import { build, loadArtifacts } from '../src/artifacts.ts';
-import { auditUnit } from '../src/audit.ts';
+import { PgRuns } from '../src/store.ts';
+import { build, loadArtifacts } from '../src/audit-fallback-artifacts.ts';
+import { legacyAuditUnit as auditUnit } from '../src/audit-fallback.ts';
 import { analyze } from '../src/sessions.ts';
 import { annotate, auditInputs, infer, iterate, evaluatePlugin } from '../src/operations.ts';
 import { packagePath, official, type Task } from '../src/protocol.ts';
@@ -181,6 +183,13 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
   let evidenceCalls = 0;
   const mock = await fakeDashScope(t, (chat) => {
     const transcript = JSON.stringify(chat.messages);
+    if (transcript.includes('你是商品材料审核 Agent。')) {
+      const tools = chat.messages.filter(message => message.role === 'tool');
+      const name = tools.length === 0 ? 'check_applicability' : tools.length === 1 ? 'ocr_material' : 'submit_verdict';
+      const args = name === 'check_applicability' ? { quote_id: 'Q1', conditions: [] } : name === 'ocr_material' ? { material_id: 'photo-1', page_index: 1 } :
+        { label: 'pass', applicability: 'applicable', reason_code: 'fixture', reason: '接口夹具', evidence_refs: [{ source_id: 'O1', quote_id: 'Q1' }] };
+      return { tool_calls: [{ index: 0, id: 'react_' + name, type: 'function', function: { name, arguments: JSON.stringify(args) } }] };
+    }
     if (transcript.includes('目标：测试标注')) return { content: JSON.stringify({ value: 'EDU-9', status: 'value', bbox: [0.1, 0.2, 0.4, 0.7] }) };
     if (transcript.includes('核验图像证据是否支持')) {
       if (++evidenceCalls === 1) return { content: 'fixture malformed output' };
@@ -453,6 +462,7 @@ test('workbench settings keep secrets out of responses and save validated change
 
 
 test('login uses credentials, registration verifies its code and password policy, and roles stay isolated', async (t) => {
+  t.mock.method(PgRuns.prototype, 'staffActivity', async () => new Map<string, { runs: number; last_run: string }>());
   const { cfg } = await workspace(t);
   const app = await startWorkbench(cfg, { port: 0, captchaCode: testCaptcha });
   t.after(async () => { app.close(); await app.closed; });
@@ -516,7 +526,12 @@ test('login uses credentials, registration verifies its code and password policy
   const secondLogin = await post('/api/auth/login', staffIdentity);
   assert.equal(secondLogin.status, 200);
   const secondStaff = { cookie: secondLogin.headers.get('set-cookie')!.split(';')[0] };
-  const employees = async (query = '') => (await client.fetch('/api/employees?q=' + encodeURIComponent(query))).json();
+  const employees = async (query = '') => {
+    const response = await client.fetch('/api/employees?q=' + encodeURIComponent(query));
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    return Array.isArray(result) ? result : result.items;
+  };
   const [listed] = await employees('运营员工');
   assert.deepEqual({ username: listed.username, display_name: listed.display_name, enabled: listed.enabled },
     { username: staffIdentity.username, display_name: staffIdentity.display_name, enabled: true });
