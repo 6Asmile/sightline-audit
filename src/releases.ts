@@ -3,10 +3,10 @@ import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, posix } from 'node:path';
 import { AuditError, type Config } from './config.ts';
-import { build, copyRuleDependencies, loadArtifacts, refreshBuildLedger, type Rule } from './artifacts.ts';
+import { agentExecutor, build, copyRuleDependencies, currentExecutor, loadArtifacts, refreshBuildLedger, type Rule } from './artifacts.ts';
 import { auditUnit, mapConcurrent, readImage } from './audit.ts';
 import { validationZip } from './chat-intake.ts';
-import { iterate, type IterationReport } from './operations.ts';
+import { iterate, type GovernanceOptions, type IterationReport } from './operations.ts';
 import { atomicWrite, jsonl, official, officialAsync, packagePath, readContained, sha256, type Prediction, type Task } from './protocol.ts';
 import { availablePlugins, pluginIds, pluginManifestErrors, pluginSettings, runPlugin, type PluginId, type PluginReport } from './plugins.ts';
 import type { PgRuns } from './store.ts';
@@ -222,7 +222,7 @@ export class Releases {
     return current.state.plugins;
   }
 
-  async generate(runtime: Config, feedback: unknown, forOperations = false, current?: Stored, customTasks?: Task[]) {
+  async generate(runtime: Config, feedback: unknown, forOperations = false, current?: Stored, customTasks?: Task[], governance?:GovernanceOptions, signal?:AbortSignal) {
     if (!feedback || typeof feedback !== 'object' || Array.isArray(feedback)) throw new AuditError('bad_request', '请选择审单纠偏文件。');
     current ??= await this.state();
     const parentId = forOperations ? current.state.active : 'baseline';
@@ -246,7 +246,7 @@ export class Releases {
         }));
         await atomicWrite(feedbackInput, jsonl(normalized));
       }
-      await iterate(runtime, parent.root, file, feedbackInput, this.candidate(id), this.stop.signal);
+      await iterate(runtime, parent.root, file, feedbackInput, this.candidate(id), signal ? AbortSignal.any([signal,this.stop.signal]) : this.stop.signal, governance);
       const report = this.iteration(id);
       const version: Version = { id, digest: this.digest(this.candidate(id)), created_at: new Date().toISOString(),
         parent: parent.digest, action: report.action, changes: report.changes, feedback_id: report.feedback_id,
@@ -260,7 +260,7 @@ export class Releases {
     } finally { await rm(pending, { recursive: true, force: true }); }
   }
 
-  async correct(runtime: Config, unitId: unknown, author: unknown, proposal: unknown, customTask?: Task) {
+  async correct(runtime: Config, unitId: unknown, author: unknown, proposal: unknown, customTask?: Task, governance?:GovernanceOptions, signal?:AbortSignal) {
     const task = customTask ?? this.units.find(([item]) => item.audit_unit_id === unitId)?.[0];
     if (!task || typeof author !== 'string' || !author.trim() || author.trim().length > 200 ||
       typeof proposal !== 'string' || !proposal.trim() || proposal.trim().length > 2000) {
@@ -271,7 +271,7 @@ export class Releases {
     const { policy } = parent.snapshot.resolve(task.rule_id, task.rule_version);
     return this.generate(runtime, { schema_version: '1.3.1', feedback_id: policy.rule.title.slice(0, 128),
       base_artifact_sha256: parent.digest, items: [{ packet_id: randomUUID(), audit_unit_id: task.audit_unit_id,
-        teacher_proposal: proposal.trim(), teacher_source: author.trim() }] }, true, current, customTask ? [customTask] : undefined);
+        teacher_proposal: proposal.trim(), teacher_source: author.trim() }] }, true, current, customTask ? [customTask] : undefined, governance, signal);
   }
 
   private releaseParent(state: ReleaseState, id: string) {
@@ -301,6 +301,7 @@ export class Releases {
       const inherited = original ?? (template && parent.snapshot.resolve(template.rule_id, template.rule_version));
       const defaults = inherited ? inherited.policy : JSON.parse(await readFile(packagePath(runtime,'04_最小对接样例','config.json'),'utf8'));
       const settings = { general: defaults.general, supplement: defaults.supplement,
+        executor:original ? (original.policy.executor===agentExecutor ? agentExecutor : currentExecutor) : agentExecutor,
         ...(original && { model: original.policy.models.vision }) };
       const model = original ? { ...runtime.model, ...original.policy.models } : runtime.model;
       const source = join(pending, 'rule.jsonl');

@@ -627,7 +627,7 @@ export class ChatStore {
 
   async checkpoint(id: string, steps: ChatStep[]) {
     await this.open();
-    await this.pool.query("UPDATE o2_chat_turns SET steps=$2 WHERE id=$1 AND state='running'",[id,JSON.stringify(steps)]);
+    await this.pool.query("UPDATE o2_chat_turns SET steps=$2 WHERE id=$1 AND jsonb_array_length(steps)<=jsonb_array_length($2::jsonb) AND state='running'",[id,JSON.stringify(steps)]);
   }
 
   async finish(id: string, state: ChatTurn['state'], answer: string, steps: ChatStep[], error: string | null) {

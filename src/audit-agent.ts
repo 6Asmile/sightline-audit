@@ -1,0 +1,125 @@
+import type { ImageContent } from '@earendil-works/pi-ai';
+import type { RulePolicy } from './artifacts.ts';
+import { AuditError, type Config } from './config.ts';
+import { parseModelJson, restoreEvidenceBoxes } from './audit-output.ts';
+import { createAuditSubagentTools } from './audit-tools.ts';
+import { nativeBox } from './annotation-box.ts';
+import { recognizeImage } from './models.ts';
+import { anchorTranscriptions, sourceText } from './ocr-verification.ts';
+import type { ObservationPlan } from './observations.ts';
+import { checkEvidence, checkPredictionText, checkSchema, type Material, type Prediction, type Task, type Verdict } from './protocol.ts';
+import { AUDIT_SUBAGENT_SYSTEM, buildAuditSelfRepairPrompt, buildAuditSubagentPrompt } from './prompts/audit-subagent.ts';
+import { JSON_ONLY, UNTRUSTED_INPUT } from './prompts/shared.ts';
+import { runAgent, type RunEvent } from './runtime.ts';
+
+export type AuditSubagentTrace = {checks:Map<string,string>;plan?:unknown};
+type AuditOptions = {
+  cfg:Config;task:Task;policy:RulePolicy;visualRequired:boolean;
+  base:()=>Pick<Prediction,'audit_unit_id'|'rule_id'|'rule_version'|'trace_id'|'artifact_version'|'latency_ms'|'cost_units'>;
+  getImage:(material:Material)=>Promise<ImageContent>;signal?:AbortSignal;onEvent?:(event:RunEvent)=>void;
+  trace:AuditSubagentTrace; observation?:ObservationPlan; ocr?:Map<number,ReturnType<typeof recognizeImage>>;
+};
+const repairable=new Set(['model_json_invalid','invalid_schema','evidence_invalid','required_visual_evidence_missing','prediction_text_invalid']);
+const identity='audit_investigator';
+
+export async function runAuditSubagent(options:AuditOptions) {
+  const {cfg,task,policy,signal,onEvent,trace}=options;
+  const images=new Map<number,Promise<ImageContent>>();
+  const cache=options.ocr ?? new Map<number,ReturnType<typeof recognizeImage>>();
+  const knownText=new Map<number,ReturnType<typeof sourceText>>();
+  let readFailure:AuditError|undefined;
+  const getImage=(index:number)=>{
+    if (signal?.aborted) throw new AuditError('cancelled','审核已取消。');
+    const existing=images.get(index);
+    if (existing) return existing;
+    if (images.size>=8) images.delete(images.keys().next().value!);
+    const current=options.getImage(task.materials[index]);
+    images.set(index,current);
+    return current;
+  };
+  const combine=(toolSignal?:AbortSignal)=>signal && toolSignal ? AbortSignal.any([signal,toolSignal]) : signal ?? toolSignal;
+  const runOcr=async(index:number,toolSignal?:AbortSignal)=>{
+    try {
+      const existing=cache.get(index);
+      const pending=existing ?? getImage(index).then(image=>recognizeImage(cfg,image,combine(toolSignal)));
+      if (!existing) cache.set(index,pending);
+      const read=await pending;
+      if (!knownText.has(index)) knownText.set(index,sourceText(await getImage(index),read.content,task,index));
+      return existing ? {...read,usage:undefined} : read;
+    } catch(error) {
+      cache.delete(index);
+      readFailure=error instanceof AuditError ? error : new AuditError('ocr_failed','无法读取该源页文字。');
+      throw readFailure;
+    }
+  };
+  const validate=async(candidate:unknown)=>{
+    if (!candidate || typeof candidate!=='object' || Array.isArray(candidate))
+      throw new AuditError('invalid_schema','请提交一个结论对象。');
+    const raw=candidate as Verdict;
+    if (Array.isArray(raw.evidence) && raw.evidence.some(item=>item && typeof item==='object' && 'bbox_2d' in item && !nativeBox(item.bbox_2d)))
+      throw new AuditError('evidence_invalid','证据坐标须是整图 0..1000 的有效左上右下坐标。');
+    let verdict=restoreEvidenceBoxes(raw);
+    const prediction:Prediction={...verdict,...options.base(),execution_status:'completed'};
+    checkSchema(cfg,'output',prediction);
+    try {
+      checkPredictionText(prediction);
+      if (prediction.applicability==='not_applicable' && (prediction.label!=='pass' || prediction.reason_code!=='rule_not_applicable') ||
+          prediction.applicability==='unknown' && prediction.label!=='ambiguous')
+        throw new AuditError('prediction_text_invalid','适用性与三态结论不一致。');
+    } catch(error) {
+      if (!(error instanceof AuditError)) throw error;
+      throw new AuditError('prediction_text_invalid',error.message);
+    }
+    const lines=[...knownText.values()].flat();
+    if (lines.length) verdict={...verdict,evidence:anchorTranscriptions(verdict.evidence,lines,false,true)};
+    try {
+      checkEvidence(task,verdict.evidence);
+      if (verdict.evidence.some(item=>item.rule_quote!==undefined &&
+        ![policy.rule.rule_text,policy.general,policy.supplement].some(text=>text.includes(item.rule_quote!))))
+        throw new AuditError('wrong_rule_quote','证据所用引文不在冻结规则中。');
+    } catch(error) {
+      if (!(error instanceof AuditError)) throw error;
+      throw new AuditError('evidence_invalid',error.message);
+    }
+    if (options.visualRequired && verdict.applicability==='applicable' && !verdict.evidence.length)
+      throw new AuditError('required_visual_evidence_missing','适用的审核结论需要当前材料的图像证据。');
+    return verdict;
+  };
+  const inspect=async(image:ImageContent,focus:string,question:string,toolSignal?:AbortSignal)=>{
+    const response=await runAgent(cfg,{role:'vision',maxTurns:1,images:[image],signal:combine(toolSignal),subagent:identity,onEvent,
+      system:AUDIT_SUBAGENT_SYSTEM,prompt:[UNTRUSTED_INPUT,'只描述这一页的局部事实。看不清时标记不可读，不判断整单。',
+        JSON.stringify({focus,question}),JSON_ONLY,'字段为 facts 数组，每项可给 fact 和 bbox_2d。'].join('\n')});
+    return parseModelJson(response.text);
+  };
+  const tools=createAuditSubagentTools({task,observation:options.observation,getImage,runOcr,inspect,validate,
+    onPlan:plan=>{trace.plan=plan;},recordCheck:(name,summary)=>trace.checks.set(name,summary)});
+  const references=task.materials.map(({material_id,page_index,role},index)=>({material_id,page_index,role,image_index:index+1}));
+  const observations:string[]=[];
+  let direct:ImageContent[]=[];
+  if (references.length<=8) direct=await Promise.all(references.map((_,index)=>getImage(index)));
+  else {
+    for (let start=0;start<references.length;start+=6) {
+      const group=references.slice(start,start+6);
+      const result=await runAgent(cfg,{role:'vision',maxTurns:1,subagent:identity,onEvent,signal,system:AUDIT_SUBAGENT_SYSTEM,
+        images:await Promise.all(group.map(page=>getImage(page.image_index-1))),
+        prompt:[UNTRUSTED_INPUT,'根据冻结原文记录这一批源页的可见事实与不确定项。保留原始材料编号、页码和位置。只做观察。',
+          JSON.stringify({rule:policy.rule.rule_text,materials:group})].join('\n')});
+      observations.push(result.text.slice(0,4500));
+    }
+  }
+  const prompt=buildAuditSubagentPrompt(policy,task,observations);
+  const resolveVerdict=async(extra='')=>{
+    const response=await runAgent(cfg,{role:'vision',maxTurns:10,skills:['audit-investigator','evidence-grounding'],system:AUDIT_SUBAGENT_SYSTEM,
+      prompt:[prompt,extra].filter(Boolean).join('\n\n'),images:direct,tools,signal,subagent:identity,onEvent});
+    if (readFailure) throw readFailure;
+    return response;
+  };
+  let response=await resolveVerdict();
+  try { return {...response,verdict:await validate(parseModelJson(response.text))}; }
+  catch(error) {
+    if (!(error instanceof AuditError) || !repairable.has(error.code) || signal?.aborted) throw error;
+    onEvent?.({type:'start',time:new Date().toISOString(),subagent:identity,summary:'正在修正结论和证据格式',code:error.code});
+    response=await resolveVerdict(buildAuditSelfRepairPrompt(response.text,error.code,error.message));
+    return {...response,verdict:await validate(parseModelJson(response.text))};
+  }
+}

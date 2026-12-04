@@ -11,9 +11,10 @@ import { compileVerification, reviewGuidance, type Verification } from './verifi
 export const ruleIdentifier = /^[A-Z][A-Z0-9-]{0,31}$/;
 export type Rule = { rule_id: string; version: string; title: string; rule_text: string; required_metadata?: string[]; material_role_candidates?: unknown };
 export const currentExecutor = 'pi-visual-18' as const;
+export const agentExecutor = 'pi-agent-1' as const;
 const dependencyMode = (executor:unknown):DependencyMode => executor===currentExecutor || executor==='pi-visual-17'?'bound':executor==='pi-visual-16'?'v16':'legacy';
 const hasObservationPlan = (executor: unknown) => executor === 'pi-visual-15' || executor === 'pi-visual-16' || executor === 'pi-visual-17' || executor === currentExecutor;
-const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', 'pi-visual-13', 'pi-visual-14', 'pi-visual-15', 'pi-visual-16', 'pi-visual-17', currentExecutor] as const;
+const buildExecutors = ['pi-visual-4', 'pi-visual-5', 'pi-visual-6', 'pi-visual-7', 'pi-visual-8', 'pi-visual-9', 'pi-visual-10', 'pi-visual-11', 'pi-visual-12', 'pi-visual-13', 'pi-visual-14', 'pi-visual-15', 'pi-visual-16', 'pi-visual-17', currentExecutor, agentExecutor] as const;
 const hasPolicyPlan = (executor: unknown) => executor === 'pi-visual-14' || hasObservationPlan(executor);
 export type BuildExecutor = typeof buildExecutors[number];
 export type RulePolicy = {
@@ -96,9 +97,11 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
         supplement: typeof settings.supplement === 'string' ? settings.supplement : '',
         models: { vision: settings.model || cfg.model.vision, ocr: cfg.model.ocr, ocrTask: cfg.model.ocrTask },
         executor,
-        verification: compileVerification(rule.rule_text, true, hasPolicyPlan(executor),executor===currentExecutor),
-        guidance: reviewGuidance(rule.rule_text, structured),
-        sop: structured && (hasObservationPlan(executor) || rule.rule_id==='B001') ? compileB001(rule.version,rule.rule_text) : undefined,
+        ...(executor!==agentExecutor && {
+          verification: compileVerification(rule.rule_text, true, hasPolicyPlan(executor),executor===currentExecutor),
+          guidance: reviewGuidance(rule.rule_text, structured),
+          sop: structured && (hasObservationPlan(executor) || rule.rule_id==='B001') ? compileB001(rule.version,rule.rule_text) : undefined,
+        }),
       };
       if (hasPolicyPlan(executor)) {
         const { plan, capabilities } = compileRulePlan(rule.rule_text, rule.required_metadata, hasObservationPlan(executor), dependencyMode(executor),executor===currentExecutor,Boolean(policy.sop));
@@ -130,15 +133,15 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
       const artifactVersion = 'pi-' + digest.slice(0, 20);
       const entry = { rule_id: rule.rule_id, rule_version: rule.version, path, sha256: digest, artifact_version: artifactVersion };
       entries.push(entry);
-      if (policy.plan) {
+      if (policy.plan || executor===agentExecutor) {
         const tracePath = await writeBuildTrace(staging, entry, policy);
         ledger.push([rule.rule_id, rule.version, 'completed', artifactVersion, digest, tracePath,
-          policy.atomic_capabilities!.join('|'), '', '0', '', '']);
+          policy.atomic_capabilities?.join('|') ?? '', '', '0', '', '']);
       }
       measurements.push({rule_id:rule.rule_id,rule_version:rule.version,build_seconds:(performance.now()-started)/1000});
     }
     entries.sort((a, b) => a.path.localeCompare(b.path, 'en'));
-    if (hasPolicyPlan(executor)) await writeLedger(staging, ledger);
+    if (ledger.length) await writeLedger(staging, ledger);
     const removed = previous?.entries.filter(entry => !seen.has(entry.rule_id + '@' + entry.rule_version))
       .map(entry => entry.rule_id + '@' + entry.rule_version) ?? [];
     const engineDigest = hasPolicyPlan(executor) ? official<string>(cfg,'hash',[join(staging,'engine')]) : undefined;
@@ -178,10 +181,10 @@ export async function refreshBuildLedger(root: string) {
   const rows: string[][] = [];
   for (const entry of artifacts.entries) {
     const { policy } = artifacts.resolve(entry.rule_id, entry.rule_version);
-    if (!policy.plan) continue;
+    if (!policy.plan && policy.executor!==agentExecutor) continue;
     const tracePath = await writeBuildTrace(root, entry, policy);
     rows.push([entry.rule_id, entry.rule_version, 'completed', entry.artifact_version, entry.sha256, tracePath,
-      policy.atomic_capabilities!.join('|'), '', String(policy.clarifications?.length ?? 0), '', '']);
+      policy.atomic_capabilities?.join('|') ?? '', '', String(policy.clarifications?.length ?? 0), '', '']);
   }
   if (rows.length) await writeLedger(root, rows);
 }
@@ -220,6 +223,16 @@ export function loadArtifacts(root: string, allowEmpty = false) {
       const structured = buildExecutors.some((executor) => executor === policy.executor && executor !== 'pi-visual-4');
       if (!['pi-visual-1', 'pi-visual-2', 'pi-visual-3', ...buildExecutors].includes(policy.executor) || policy.rule.rule_id !== ruleId || policy.rule.version !== version
         || sha256(policy.rule.rule_text) !== policy.ruleSourceSha) throw new AuditError('artifact_policy_mismatch', '规则内容与所选版本不一致，请重新构建。');
+      if (policy.executor===agentExecutor) {
+        if (!validRequiredMetadata(policy.rule.required_metadata) ||
+            typeof policy.general!=='string' || !policy.general.trim() || typeof policy.supplement!=='string' ||
+            !policy.models || Object.values({vision:policy.models.vision,ocr:policy.models.ocr,ocrTask:policy.models.ocrTask}).some(value=>typeof value!=='string') ||
+            policy.review!==undefined && (!Array.isArray(policy.review) || policy.review.some(check=>!Object.hasOwn(reviewChecks,check))) ||
+            policy.clarifications!==undefined && (!Array.isArray(policy.clarifications) || policy.clarifications.some(item=>!item ||
+              !['verify','clarify'].includes(item.action) || typeof item.quote!=='string' || item.quote.length<6 || !policy.rule.rule_text.includes(item.quote))))
+          throw new AuditError('artifact_policy_mismatch','自适应执行器的规则或修订引用无效。');
+        return {entry,policy,plan:undefined,dependencies:[]};
+      }
       if (policy.executor !== 'pi-visual-1' && (JSON.stringify(policy.verification) !== JSON.stringify(compileVerification(policy.rule.rule_text, policy.executor !== 'pi-visual-2', hasPolicyPlan(policy.executor),policy.executor===currentExecutor))
         || JSON.stringify(policy.guidance) !== JSON.stringify(reviewGuidance(policy.rule.rule_text, structured)))) {
         throw new AuditError('artifact_policy_mismatch', '核验要点与规则正文不一致，请重新解析规则。');

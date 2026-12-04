@@ -15,6 +15,8 @@ export type RunEvent = {
   code?: string;
   model_id?: string;
   duration_ms?: number;
+  subagent?: string;
+  summary?: string;
 };
 
 type RunOptions = {
@@ -26,6 +28,8 @@ type RunOptions = {
   images?: ImageContent[];
   tools?: ToolDefinition[];
   skill?: 'rule-analysis';
+  skills?: string[];
+  subagent?: string;
   manager?: SessionManager;
   signal?: AbortSignal;
   onEvent?: (event: RunEvent) => void;
@@ -53,12 +57,16 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const { runtime, model } = await openChatModel(cfg, options.role, options.modelId);
   const settings = SettingsManager.inMemory();
   const tools = options.tools ?? [];
-  const skillPath = options.skill ? join(projectDir, 'skills', options.skill, 'SKILL.md') : undefined;
-  const system = skillPath ? `${options.system}\n\n${(await readFile(skillPath, 'utf8')).replace(/^---[\s\S]*?---\s*/, '')}` : options.system;
+  const skills = [...new Set([...(options.skill ? [options.skill] : []), ...options.skills ?? []])];
+  if (skills.some(name => !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)))
+    throw new AuditError('invalid_skill','审核能力名称无效');
+  const skillPaths = skills.map(name => join(projectDir, 'skills', name, 'SKILL.md'));
+  const instructions = await Promise.all(skillPaths.map(async path => (await readFile(path,'utf8')).replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, '')));
+  const system = [options.system,...instructions].join('\n\n');
   const resourceLoader = new DefaultResourceLoader({
     cwd: projectDir, agentDir, settingsManager: settings,
     noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, noThemes: true,
-    additionalSkillPaths: skillPath ? [skillPath] : [], systemPromptOverride: () => system,
+    additionalSkillPaths: skillPaths, systemPromptOverride: () => system,
   });
   await resourceLoader.reload();
   const manager = options.manager ?? SessionManager.inMemory(projectDir);
@@ -77,7 +85,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     customTools: tools, tools: tools.map((tool) => tool.name),
   });
 
-  const emit = (event: Omit<RunEvent, 'time'>) => options.onEvent?.({ ...event, time: new Date().toISOString() });
+  const emit = (event: Omit<RunEvent, 'time'>) => options.onEvent?.({ ...event, time: new Date().toISOString(),
+    ...(options.subagent && {subagent:options.subagent}) });
   const deadline = AbortSignal.timeout(cfg.modelTimeout);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const abort = () => { void session.abort().catch(() => undefined); };
@@ -107,7 +116,10 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     if (event.type==='tool_execution_end') {
       const started=toolStarted.get(event.toolCallId);
       toolStarted.delete(event.toolCallId);
-      emit({type:'tool_end',tool:event.toolName,ok:!event.isError,duration_ms:started===undefined?undefined:performance.now()-started,
+      const summary=event.result.details?.summary;
+      emit({type:'tool_end',tool:event.toolName,ok:!event.isError && event.result.details?.ok!==false,
+        ...(typeof summary==='string' && summary.trim() && {summary:summary.replace(/\s+/g,' ').trim().slice(0,120)}),
+        duration_ms:started===undefined?undefined:performance.now()-started,
         ...(event.toolName==='ocr_material' && !event.isError ? {usage:event.result.details?.usage,model_id:event.result.details?.model} : {})});
     }
     if (event.type === 'message_end' && event.message.role === 'assistant') {

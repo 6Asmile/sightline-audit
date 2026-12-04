@@ -6,8 +6,13 @@ import { dateParts, normalizeModel, requiredFields, type Field, type Verificatio
 type Line = { text: string; bbox: number[]; material_id: string; page_index: number };
 
 // Re-anchor only literal transcriptions whose contents are present on the same page.
-export function anchorTranscriptions(evidence: Evidence[], lines: Line[], separateComparisons = false) {
+export function anchorTranscriptions(evidence: Evidence[], lines: Line[], separateComparisons = false, literalOnly = false) {
   const compact = (value:string) => value.normalize('NFKC').replace(/\s+/g,'');
+  if (literalOnly) return evidence.map(item => {
+    const hits = lines.filter(line=>line.material_id===item.material_id && line.page_index===item.page_index &&
+      compact(line.text)===compact(item.fact));
+    return hits.length===1 ? {...item,bbox:hits[0].bbox} : item;
+  });
   const fields = /(?:主型号|兼容型号|覆盖型号|型号|材料编号|签发日|有效起始日|有效截止日)\s*[:：]\s*[A-Za-z0-9][A-Za-z0-9 -]{0,63}/gu;
   const result = evidence.flatMap(item => {
     const page = lines.filter(line=>line.material_id===item.material_id && line.page_index===item.page_index);
