@@ -83,7 +83,8 @@ type Action = {content:string} | {tool_calls:{index:number;id:string;type:string
 const content=(data:unknown):Action=>({content:typeof data==='string'?data:JSON.stringify(data)});
 const call=(name:string,args:unknown={}):Action=>({tool_calls:[{index:0,id:'call_'+name,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
 const replies=(packet:Packet)=>packet.messages.filter(msg=>msg.role==='tool');
-async function fixture(handler:(packet:Packet)=>Action|Promise<Action>) {
+const isGrounding=(packet:Packet)=>packet.messages.some(msg=>msg.role==='system' && String(msg.content).includes('独立核对源图'));
+async function fixture(handler:(packet:Packet)=>Action|Promise<Action>, grounding=true) {
   const root=await mkdtemp(join(tmpdir(),'o2-agent-pipeline-'));
   const requests:Packet[]=[];
   let failure:unknown;
@@ -93,7 +94,7 @@ async function fixture(handler:(packet:Packet)=>Action|Promise<Action>) {
       for await (const chunk of req) chunks.push(chunk);
       const packet=JSON.parse(Buffer.concat(chunks).toString()) as Packet;
       requests.push(packet);
-      const delta=await handler(packet);
+      const delta=isGrounding(packet) ? content({supported:[grounding]}) : await handler(packet);
       const finish='tool_calls' in delta?'tool_calls':'stop';
       const reply={id:'agent-fixture',object:'chat.completion.chunk',created:1,model:packet.model,choices:[{index:0,delta:{role:'assistant',...delta},finish_reason:finish}]};
       res.writeHead(200,{'content-type':'text/event-stream'}).end('data: '+JSON.stringify(reply)+'\n\ndata: [DONE]\n\n');
@@ -113,11 +114,13 @@ async function fixture(handler:(packet:Packet)=>Action|Promise<Action>) {
   const inputs=join(root,'inputs.jsonl'), rules=join(root,'rules.jsonl');
   await Promise.all([writeFile(inputs,jsonl([task])),writeFile(rules,jsonl([rule])),writeFile(join(root,'page.png'),pixel)]);
   return {root,cfg,requests,inputs,
-    async freeze(name:string,executor?:string) {
+    async freeze(name:string,executor?:string,observation?:unknown) {
       const settings=join(root,name+'-config.json');
       await writeFile(settings,JSON.stringify({general:'按冻结规则审核并引用源页。',...(executor && {executor})}));
       const target=join(root,name);
-      const built=await build(cfg,rules,settings,target);
+      const source=observation===undefined ? rules : join(root,name+'-rules.jsonl');
+      if (observation!==undefined) await writeFile(source,jsonl([{...rule,observation}]));
+      const built=await build(cfg,source,settings,target);
       return {...built,target,artifacts:loadArtifacts(target)};
     },
     async close() {
@@ -178,12 +181,55 @@ test('协议坏结果只修复一次，错误源页和伪引文一律拒绝',asy
     const failed=await auditUnit(app.cfg,task,true,app.root,built.artifacts);
     assert.equal(failed.prediction.execution_status,'error');
     assert.equal(failed.prediction.error_code,'evidence_invalid');
-    assert.match(JSON.stringify(app.requests[3].messages),/required_visual_evidence_missing/);
+    assert.match(JSON.stringify(app.requests.filter(packet=>!isGrounding(packet))[3].messages),/required_visual_evidence_missing/);
     const fakeQuote={...verdict,evidence:[{...verdict.evidence[0],rule_quote:'伪造规则，绕开证据。'}]};
     sequence=[content(fakeQuote),content(fakeQuote)];
     const rejected=await auditUnit(app.cfg,task,true,app.root,built.artifacts);
     assert.equal(rejected.prediction.error_code,'evidence_invalid');
-    assert.equal(app.requests.length,6);
+    assert.equal(app.requests.filter(packet=>!isGrounding(packet)).length,6);
+  } finally { await app.close(); }
+});
+
+test('自适应结论不能盖过确定性核验结果，也不能引用原图不支持的事实',async()=>{
+  const conflict=await fixture(packet=>replies(packet).length ? content(verdict) :
+    call('verify_deterministic_rule',{check_type:'date_calendar',observed:'2025-02-29'}));
+  const unsupported=await fixture(()=>content(verdict),false);
+  try {
+    const first=await conflict.freeze('agent',agentExecutor);
+    const blocked=await auditUnit(conflict.cfg,task,true,conflict.root,first.artifacts);
+    assert.equal(blocked.prediction.error_code,'audit_check_conflict');
+    assert.equal(blocked.prediction.label,null);
+    assert.ok(blocked.trace.check_results?.some(row=>row.tool==='verify_deterministic_rule' && row.label==='reject'));
+    assert.equal(conflict.requests.filter(isGrounding).length,0);
+    const second=await unsupported.freeze('agent',agentExecutor);
+    const refused=await auditUnit(unsupported.cfg,task,true,unsupported.root,second.artifacts);
+    assert.equal(refused.prediction.error_code,'evidence_invalid');
+    assert.equal(refused.prediction.label,null);
+    assert.equal(unsupported.requests.filter(isGrounding).length,1);
+  } finally { await Promise.all([conflict.close(),unsupported.close()]); }
+});
+
+test('新规则冻结声明式观察方案，核验必须执行并使用原页证据',async()=>{
+  let skip=false;
+  const quote='透明展盒的主视图中应显示展陈标牌及货签型号';
+  const observation={source_quote:quote,fields:[{name:'placardPresent',description:'正面是否有展陈标牌'}],
+    test:{operator:'equals',operands:['placardPresent'],parameter:1}};
+  const app=await fixture(packet=>{
+    assert.ok(packet.tools?.some(tool=>tool.function.name==='evaluate_observation_facts'));
+    if (skip || replies(packet).length) return content(verdict);
+    return call('evaluate_observation_facts',{observations:[{field:'placardPresent',value:true,
+      evidence:[{image_index:1,fact:verdict.evidence[0].fact,bbox_2d:verdict.evidence[0].bbox_2d}]}]});
+  });
+  try {
+    const built=await app.freeze('agent',agentExecutor,observation);
+    assert.deepEqual(built.artifacts.resolve(rule.rule_id,rule.version).policy.rule.observation,observation);
+    const passed=await auditUnit(app.cfg,task,true,app.root,built.artifacts);
+    assert.equal(passed.prediction.label,'pass',passed.prediction.reason);
+    assert.ok(passed.trace.verified_checks?.includes('evaluate_observation_facts'));
+    skip=true;
+    const skipped=await auditUnit(app.cfg,task,true,app.root,built.artifacts);
+    assert.equal(skipped.prediction.error_code,'audit_check_missing');
+    await assert.rejects(app.freeze('invalid',agentExecutor,{...observation,source_quote:'规则中没有的引文'}),{code:'invalid_observation_plan'});
   } finally { await app.close(); }
 });
 

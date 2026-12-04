@@ -5,10 +5,10 @@ import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { AuditError, type Config } from './config.ts';
 import { agentExecutor, currentExecutor, loadArtifacts } from './artifacts.ts';
-import { createAuditSubagentTools } from './audit-tools.ts';
-import { runAuditSubagent, type AuditSubagentTrace } from './audit-agent.ts';
+import { checkAuditFindings, createAuditSubagentTools, type AuditToolFinding } from './audit-tools.ts';
+import { canRepairAuditVerdict, runAuditSubagent, type AuditSubagentTrace } from './audit-agent.ts';
 import { checkCompletedPrediction, parseJson, parseModelJson, restoreEvidenceBoxes } from './audit-output.ts';
-import { AUDIT_SUBAGENT_SYSTEM } from './prompts/audit-subagent.ts';
+import { AUDIT_SUBAGENT_SYSTEM, buildAuditSelfRepairPrompt } from './prompts/audit-subagent.ts';
 export { parseModelJson } from './audit-output.ts';
 import { aggregateConflicts, conflictObservation, hasPagedCertificates } from './b001-conflicts.ts';
 import { b001Applicability, b001Instructions } from './b001-sop.ts';
@@ -110,7 +110,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       policyChecks = policy.review;
       const result = await runAuditSubagent({cfg:modelCfg,task,policy,visualRequired,base,signal,onEvent:report,trace:subagent,
         getImage:material=>tracking?.image ? tracking.image(material) : readImage(inputRoot,material),ocr:tracking?.ocr,
-        observation:plan?.observation});
+        observation:policy.rule.observation});
       verdict = result.verdict;
       modelId = result.modelId;
       sessionId = result.sessionId;
@@ -604,26 +604,42 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       }
       if (!verdict) {
         const system = precise && packaging?.model === 'occluded' ? auditSystem + '\n' + occludedModelInstructions : auditSystem;
+        const findings:AuditToolFinding[]=subagent.findings ??= [];
+        const validateFallback=async(candidate:unknown)=>{
+          const {occluded_image_index:_,confirmed_other_violation:_other,...proposed}=candidate as Verdict & {occluded_image_index?:unknown;confirmed_other_violation?:unknown};
+          const current=modern ? restoreEvidenceBoxes(proposed) : proposed;
+          checkAuditFindings(current,findings,subagent.plan);
+          try { checkCompletedPrediction(cfg,task,{...current,...base(),execution_status:'completed'},visualRequired); }
+          catch(error) {
+            if (!(error instanceof AuditError) || ['invalid_schema','required_visual_evidence_missing'].includes(error.code)) throw error;
+            throw new AuditError('evidence_invalid',error.message);
+          }
+          return current;
+        };
         // Compiled SOPs retain their frozen tool contract. Generic legacy reviews can use the shared toolbox.
         const supplementalTools=policy.sop ? [] : createAuditSubagentTools({task,observation:plan?.observation,getImage,runOcr,
           inspect:async (image,focus,question)=>{
             const detail=await run(auditSystem,'只描述这页指定区域可见的客观事实，返回 JSON。\n'+JSON.stringify({focus,question}),[image]);
             return parseModelJson(detail.text);
           },
-          validate:async candidate=>{
-            const {occluded_image_index:_,confirmed_other_violation:_other,...proposed}=candidate as Verdict & {occluded_image_index?:unknown;confirmed_other_violation?:unknown};
-            const current=restoreEvidenceBoxes(proposed);
-            checkCompletedPrediction(cfg,task,{...current,...base(),execution_status:'completed'},visualRequired);
-            return current;
-          },
+          validate:validateFallback,recordFinding:finding=>findings.push(finding),
           onPlan:current=>{subagent.plan=current;},recordCheck:(name,summary)=>subagent.checks.set(name,summary),
         }).filter(tool=>tool.name!=='ocr_material');
+        const parseFallback=async(raw:string)=>{
+          const current=parseModelJson(raw) as Verdict;
+          // Some frozen paths add their own evidence after the model returns.
+          if (supplementalTools.length && !supplemental) await validateFallback(current);
+          else checkAuditFindings(current,findings,subagent.plan);
+          return current;
+        };
         let result = await run(system, prompt, undefined, supplementalTools);
-        try { verdict = parseModelJson(result.text) as Verdict; }
+        try { verdict = await parseFallback(result.text); }
         catch (error) {
-          if (!refined || !(error instanceof AuditError) || error.code !== 'model_json_invalid') throw error;
-          result = await run(system, prompt + '\n\n格式恢复：直接输出一个紧凑 JSON 对象。reason 和每条 fact 各用一句话。没有可靠框坐标就省略 bbox。', undefined, supplementalTools);
-          verdict = parseModelJson(result.text) as Verdict;
+          if (!canRepairAuditVerdict(error,signal) || !supplementalTools.length && (!refined || error.code!=='model_json_invalid')) throw error;
+          const repair=supplementalTools.length ? buildAuditSelfRepairPrompt(result.text,error.code,error.message) :
+            '格式恢复：直接输出一个紧凑 JSON 对象。reason 和每条 fact 各用一句话。没有可靠框坐标就省略 bbox。';
+          result = await run(system, prompt + '\n\n' + repair, undefined, supplementalTools);
+          verdict = await parseFallback(result.text);
         }
         modelId = result.modelId;
         sessionId = result.sessionId;
@@ -700,6 +716,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
     rule_version: task.rule_version, artifact_version: artifactVersion, artifact_sha256: artifactSha,
     model_id: modelId, session_id: sessionId, policy_checks: policyChecks, verification, events,
     ...(subagent.plan===undefined ? {} : {audit_plan:subagent.plan}),
+    ...(subagent.findings?.length && {check_results:subagent.findings}),
     ...(subagent.checks.size && {verified_checks:[...subagent.checks.keys()],verified_items:[...new Set(subagent.checks.values())]}) };
   return { prediction, trace };
 }

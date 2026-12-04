@@ -6,6 +6,31 @@ type Field = { name: string; description: string; metadata?: string };
 type Test =
   | { operator: 'equals' | 'models' | 'modelSet' | 'pages' | 'unique' | 'leftOf' | 'heightRatio' | 'upperHalf' | 'alternatives' | 'conflict' | 'numberCarrier' | 'textPair' | 'samePair' | 'threeNumbers' | 'cutLine' | 'ordered' | 'containsAll' | 'covered' | 'conditionalShape'; operands: string[]; parameter?: number | string | string[] };
 export type ObservationPlan = { source_quote: string; fields: Field[]; test: Test };
+const declaredOperators = {equals:[1,2],models:[2],modelSet:[2],pages:[2],unique:[1],leftOf:[2],heightRatio:[2],
+  upperHalf:[2],alternatives:[2],ordered:[1],covered:[1,2],containsAll:[1,2,3,4]} as const;
+
+export function validDeclaredObservation(value:unknown, source:string): value is ObservationPlan {
+  if (!value || typeof value!=='object' || Array.isArray(value)) return false;
+  const {source_quote,fields,test}=value as ObservationPlan;
+  if (typeof source_quote!=='string' || source_quote.trim().length<6 || !source.includes(source_quote) ||
+      !Array.isArray(fields) || !fields.length || fields.length>4 || !test || typeof test!=='object' ||
+      !Object.hasOwn(declaredOperators,test.operator) || !Array.isArray(test.operands) ||
+      !(declaredOperators[test.operator as keyof typeof declaredOperators] as readonly number[]).includes(fields.length)) return false;
+  if (!fields.every(field=>field && typeof field.name==='string' && /^[A-Za-z][\w]{0,63}$/.test(field.name) &&
+      typeof field.description==='string' && field.description.trim() && field.description.length<=500 &&
+      (field.metadata===undefined || typeof field.metadata==='string' && /^[A-Za-z][\w]*(\.[A-Za-z][\w]*)*$/u.test(field.metadata))) ||
+      !fields.some(field=>!field.metadata) || new Set(fields.map(field=>field.name)).size!==fields.length ||
+      test.operands.length!==fields.length || !fields.every((field,i)=>test.operands[i]===field.name)) return false;
+  const p=test.parameter;
+  if (test.operator==='equals') return fields.length===1 ? Number.isSafeInteger(p) : p===undefined;
+  if (test.operator==='heightRatio') return typeof p==='number' && Number.isFinite(p) && p>0;
+  if (test.operator==='modelSet') return p===undefined || p==='includes';
+  if (test.operator==='ordered' || test.operator==='containsAll' || test.operator==='covered' && fields.length===1) {
+    return Array.isArray(p) && p.length<=100 && p.every(item=>typeof item==='string' && item.length<=500) &&
+      (test.operator!=='containsAll' || p.length===fields.length);
+  }
+  return p===undefined;
+}
 type Spec = [string, Test['operator'], string[], (number | string | string[])?];
 const meta: Record<string, string> = {
   requestedFaces:'required_faces', expectedPages:'expected_page_count', model:'declared_model', declaredModels:'declared_component_models',
@@ -224,7 +249,7 @@ function crosses(bounds:number[], from:number[], to:number[]) {
   return start<end;
 }
 
-export function evaluateObservation(plan: ObservationPlan, raw: object, task: Task): Verdict | undefined {
+export function evaluateObservation(plan: ObservationPlan, raw: object, task: Task, declared = false): Verdict | undefined {
   const rows = (raw as {observations?:unknown[]}).observations;
   if (!Array.isArray(rows)) return;
   const sources = new Map<string,Evidence[]>();
@@ -238,10 +263,12 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
     const {field,evidence} = row as Record<string,unknown>;
     let value=(row as Record<string,unknown>).value;
     if (typeof field!=='string' || observed.has(field) || !plan.fields.some(item=>item.name===field && !item.metadata) || !Array.isArray(evidence)) return;
-    if (booleanFields.has(field) && typeof value==='string' && /^(?:true|false)$/i.test(value.trim())) value=value.trim().toLowerCase()==='true';
-    if (numericFields.has(field) && typeof value==='string' && /^\d+(?:\.\d+)?$/.test(value.trim())) value=Number(value.trim());
-    if (positionFields.has(field) && typeof value==='number' && value>1 && value<=1000) value/=1000;
-    if (boxFields.has(field) && Array.isArray(value) && !bboxOk(value)) value=nativeBox(value)??null;
+    if (!declared) {
+      if (booleanFields.has(field) && typeof value==='string' && /^(?:true|false)$/i.test(value.trim())) value=value.trim().toLowerCase()==='true';
+      if (numericFields.has(field) && typeof value==='string' && /^\d+(?:\.\d+)?$/.test(value.trim())) value=Number(value.trim());
+      if (positionFields.has(field) && typeof value==='number' && value>1 && value<=1000) value/=1000;
+      if (boxFields.has(field) && Array.isArray(value) && !bboxOk(value)) value=nativeBox(value)??null;
+    }
     if (!(value===null || typeof value==='string' || typeof value==='boolean' || typeof value==='number' && Number.isFinite(value) || texts(value) || numbers(value))) return;
     const proof: Evidence[] = [];
     for (const item of evidence.slice(0,Math.max(12,task.materials.length))) {
@@ -250,7 +277,7 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
         source.material_id===item?.material_id && source.page_index===Number(item?.page_index));
       if (!material || typeof item.fact!=='string' || !item.fact.trim()) continue;
       const bounds = nativeBox(item.bbox_2d) ?? (bboxOk(item.bbox) ? item.bbox : undefined)
-        ?? (boxFields.has(field) && Array.isArray(value) && bboxOk(value) && evidence.length===1 ? value : undefined);
+        ?? (!declared && boxFields.has(field) && Array.isArray(value) && bboxOk(value) && evidence.length===1 ? value : undefined);
       proof.push({ material_id:material.material_id,page_index:material.page_index, fact:item.fact.trim().slice(0,280),
         ...(bounds && {bbox:bounds}),rule_quote:plan.source_quote });
     }
@@ -259,7 +286,7 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
   }
   const fields = plan.fields.filter(item=>!item.metadata);
   if (fields.some(item=>!observed.has(item.name))) return;
-  if (plan.test.operands.includes('faces') && observed.has('faces')) {
+  if (!declared && plan.test.operands.includes('faces') && observed.has('faces')) {
     const context=task.metadata.material_context as Record<string,{source_type?:string;face_id?:string}>|undefined;
     const photos=task.materials.filter(item=>item.role==='package_photos').map(item=>context?.[item.material_id]);
     if (photos.length && photos.every(item=>item?.source_type && item.source_type!=='unknown')) {
@@ -276,7 +303,7 @@ export function evaluateObservation(plan: ObservationPlan, raw: object, task: Ta
   const result = tests(plan.test,plan.fields.map(field=>field.metadata ? pathValue(task.metadata,field.metadata) : observed.get(field.name)),task,sources);
   const dotIndex = plan.test.operands.indexOf('internalDots');
   const inside = observed.get('internalDots');
-  if (result===false && plan.test.operator==='containsAll' && dotIndex!==-1 && texts(plan.test.parameter) &&
+  if (!declared && result===false && plan.test.operator==='containsAll' && dotIndex!==-1 && texts(plan.test.parameter) &&
       typeof inside==='number' && Number.isSafeInteger(inside) && inside>=0 && String(inside)!==plan.test.parameter[dotIndex]) {
     evidence = sources.get('internalDots')!.map(item=>({...item,fact:inside===0 ? '三角形区域内未见实心点。' : `三角形区域内可见 ${inside} 个实心点。`}));
   }

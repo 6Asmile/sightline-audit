@@ -18,6 +18,7 @@ import { Telemetry } from './telemetry.ts';
 import { isDatabaseConnectionError } from './postgres.ts';
 import { ModelSlots } from './model-slots.ts';
 import type { RunEvent } from './runtime.ts';
+import { auditProgressText } from './audit-progress.ts';
 import { WorkbenchSettings } from './settings.ts';
 import { WorkbenchAuth, registrationPassword } from './auth.ts';
 import { emailAddress, RecoveryCodes, smtpMailer, type AuthMailer } from './auth-mail.ts';
@@ -114,7 +115,10 @@ function draftInput(payload: Record<string, unknown>): RuleDraft {
       (payload.status !== 'draft' && payload.status !== 'review')) {
     throw new AuditError('bad_request', '请填写有效的规则编号、标题、正文和状态');
   }
-  return { title, rule_code: ruleCode, body, status: payload.status };
+  const {executor}=payload;
+  if (executor!==undefined && executor!==null && executor!=='pi-agent-1' && executor!=='pi-visual-18')
+    throw new AuditError('bad_request','请选择支持的审核执行器。');
+  return { title, rule_code: ruleCode, body, status: payload.status, executor };
 }
 
 function revision(value: unknown) {
@@ -745,7 +749,18 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             continue;
           }
           if (signal.aborted) break;
-          const {prediction} = await runTracked(runtime,id,task,item.visual,actor,snapshot,signal,artifact,'batch',attempt_id);
+          const progress:{text:string;at:string}[]=[];
+          let pending=Promise.resolve();
+          const record=(event:RunEvent)=>{
+            const text=auditProgressText(event);
+            if (!text || progress.at(-1)?.text===text) return;
+            progress.push({text,at:event.time});
+            if (progress.length>24) progress.shift();
+            const batch=progress.slice();
+            pending=pending.then(()=>store.batchItemProgress(id,attempt_id,batch)).catch(()=>{});
+          };
+          const {prediction} = await runTracked(runtime,id,task,item.visual,actor,snapshot,signal,artifact,'batch',attempt_id,record);
+          await pending;
           if (signal.aborted) break;
           await store.finishBatchItem(id,attempt_id,prediction.execution_status,prediction);
         } catch (error) {
@@ -1391,7 +1406,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const body = await requestBody(request);
           if (typeof body.id !== 'string' || !uuid.test(body.id)) throw new AuditError('bad_request', '来源编号无效。');
           if (action === '/build-candidate') return json(response, 201, await releases.stageBuild(await workflow.built(body.id)));
-          const draft = await store.draft(body.id);
+          const draft = await store.draft(body.id,undefined,true);
           if (!draft || draft.revision !== revision(body.revision))
             throw new AuditError('revision_conflict', '草稿已更新，请刷新后重新提交。');
           if (draft.status !== 'review') throw new AuditError('bad_request', '请先把修订保存为待审。');
@@ -1602,7 +1617,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
             execution: { plan, sop:policy.sop, verification:policy.verification, guidance:policy.guidance, models:policy.models,
               capabilities:policy.atomic_capabilities, dependencies, measured } });
         }
-        if (path === '/api/drafts') return json(response, 200, listed(await store.listDrafts(query, address.searchParams.get('deleted') === '1', draftOwner, page())));
+        if (path === '/api/drafts') return json(response, 200, listed(await store.listDrafts(query, address.searchParams.get('deleted') === '1', draftOwner, page(),operator)));
         if (path === '/api/tasks') {
           const states = operator ? new Map() : await productProgress(dataKey,[...tasks.keys()]);
           return json(response, 200, [...tasks.values()].map(([task]) => ({
@@ -1809,7 +1824,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       }
       if (path.startsWith('/api/drafts/') && uuid.test(draftId)) {
         if (request.method === 'GET') {
-          const draft = await store.draft(draftId, draftOwner);
+          const draft = await store.draft(draftId, draftOwner,operator);
           return json(response, draft ? 200 : 404, draft ?? { code: 'draft_missing', message: '找不到这份规则草稿。' });
         }
         if (request.method === 'PATCH' || request.method === 'DELETE') {

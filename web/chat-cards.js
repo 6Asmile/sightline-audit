@@ -442,6 +442,8 @@ function batchCard(id,ctx) {
   const run=actionState(root,feedback,ctx.signal);
   root.append(heading('批量审单'),feedback);
   let timer, token=0, rendered='';
+  const expandedSteps=new Set();
+  let expandedItems;
   let current=id;
   ctx.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
   async function refresh() {
@@ -460,12 +462,22 @@ function batchCard(id,ctx) {
         progress.setAttribute('aria-label','批量审单进度');
         const meta=element('p',counts.total+' 件 · 完成 '+counts.completed+' · 失败 '+counts.failed+' · 已取消 '+counts.cancelled,'chat-card-meta');
         const items=element('details','','chat-card-details');
-        items.open=counts.total<=4;
+        items.open=expandedItems ?? counts.total<=4;
+        items.addEventListener('toggle',()=>{expandedItems=items.open;});
         const list=element('ul','','chat-card-items chat-card-batch-items');
         for (const row of batch.items) {
           const entry=element('li');
           entry.append(element('span',row.product_name || row.sku || row.audit_unit_id),
             element('span',verdicts[row.prediction?.label] ?? batchStates[row.state]));
+          if (row.progress?.length) {
+            const steps=element('details','','chat-card-details');
+            steps.open=expandedSteps.has(row.run_id);
+            steps.addEventListener('toggle',()=>{if (steps.open) expandedSteps.add(row.run_id); else expandedSteps.delete(row.run_id);});
+            const history=element('ol');
+            for (const step of row.progress) history.append(element('li',step.text));
+            steps.append(element('summary',row.state==='running' ? row.progress.at(-1).text : '核验步骤'),history);
+            entry.append(steps);
+          }
           list.append(entry);
         }
         items.append(element('summary','查看 '+counts.total+' 件商品'),list);

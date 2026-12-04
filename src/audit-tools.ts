@@ -160,17 +160,29 @@ export function runCrossPageConsistencyCheck({items}:CrossPageConsistencyParams)
   return outcome(packIds.size && certIds.size || comparedModels ? true : null,'cross_page_consistent','','cross_page_evidence_missing');
 }
 
-type Plan = {applicability_notes:string; steps:{id:string;goal:string;target_pages?:number[];tools?:string[]}[];priority_notes?:string};
+export type AuditPlan = {applicability_notes:string; steps:{id:string;goal:string;target_pages?:number[];tools?:string[]}[];priority_notes?:string};
+export type AuditToolFinding = { tool:string; label:Label; detail:string; evidence?:Verdict['evidence'] };
 type AuditToolContext = {
-  task:Task; observation?:ObservationPlan; runOcr:(index:number,signal?:AbortSignal)=>Promise<{model:string;usage?:ModelUsage;content:unknown}>;
+  task:Task; observation?:ObservationPlan; declaredObservation?:boolean; runOcr:(index:number,signal?:AbortSignal)=>Promise<{model:string;usage?:ModelUsage;content:unknown}>;
   getImage:(index:number)=>Promise<ImageContent>;
   inspect:(image:ImageContent,focus:string,question:string,signal?:AbortSignal)=>Promise<unknown>;
-  validate:(candidate:unknown)=>Promise<Verdict>; onPlan?:(plan:Plan)=>void; recordCheck:(name:string,summary:string)=>void;
+  validate:(candidate:unknown)=>Promise<Verdict>; onPlan?:(plan:AuditPlan)=>void; recordCheck:(name:string,summary:string)=>void;
+  recordFinding?:(finding:AuditToolFinding)=>void;
 };
+
+export function checkAuditFindings(verdict:Verdict, findings:AuditToolFinding[], plan?:AuditPlan) {
+  if (verdict.label!=='pass') return;
+  const blocking=findings.filter(row=>row.label!=='pass');
+  if (blocking.length) throw new AuditError('audit_check_conflict','当前结论与核验结果冲突：'+blocking.slice(0,5).map(row=>row.detail).join('；'));
+  const required=new Set(plan?.steps.flatMap(step=>step.tools ?? []).filter(tool=>verdictTools.has(tool)));
+  for (const finding of findings) required.delete(finding.tool);
+  if (required.size) throw new AuditError('audit_check_missing','计划中仍有尚未执行的核验：'+[...required].join('、'));
+}
 
 const string={type:'string' as const,minLength:1,maxLength:500};
 const nullableValue={type:['string','number','null']};
 const knownTools=['write_audit_plan','ocr_material','inspect_page_region','verify_deterministic_rule','check_cross_page_consistency','evaluate_observation_facts','validate_verdict_contract'];
+const verdictTools=new Set(['verify_deterministic_rule','check_cross_page_consistency','evaluate_observation_facts']);
 const result=(body:unknown,summary:string, details: Record<string,unknown> = {})=>({
   content:[{type:'text' as const,text:JSON.stringify(body)}],details:{summary,...details},
 });
@@ -193,7 +205,7 @@ export function createAuditSubagentTools(ctx:AuditToolContext):ToolDefinition[] 
       }}
     }},
     async execute(_id,raw) {
-      const plan=raw as Plan;
+      const plan=raw as AuditPlan;
       if (new Set(plan.steps.map(step=>step.id)).size!==plan.steps.length ||
           plan.steps.some(step=>step.target_pages?.some(index=>!validPage(index))))
         throw new AuditError('bad_request','核查计划的步骤编号或材料页无效。');
@@ -211,6 +223,7 @@ export function createAuditSubagentTools(ctx:AuditToolContext):ToolDefinition[] 
       const checked=runDeterministicCheck(raw as unknown as DeterministicCheckParams,ctx.task);
       const summary=checkNames[checked.check_type];
       if (checked.passed!==null) ctx.recordCheck(checked.check_type,summary);
+      ctx.recordFinding?.({tool:'verify_deterministic_rule',label:checked.label_hint,detail:summary+' · '+checked.detail});
       return result(checked,summary+(checked.passed===null?' · 缺少数据':'完成'));
     },
   }),defineTool({
@@ -227,6 +240,7 @@ export function createAuditSubagentTools(ctx:AuditToolContext):ToolDefinition[] 
       if (input.items.some(item=>!ctx.task.materials.some(m=>m.material_id===item.material_id && m.page_index===item.page_index && m.role===item.role)))
         throw new AuditError('wrong_evidence_page','跨页核验的材料、页码或用途与任务不符。');
       const checked=runCrossPageConsistencyCheck(input);
+      ctx.recordFinding?.({tool:'check_cross_page_consistency',label:checked.label_hint,detail:'跨页材料 · '+checked.detail});
       if (checked.reason_code!=='cross_page_evidence_missing') ctx.recordCheck('check_cross_page_consistency','跨页材料一致性核验');
       return result(checked,checked.reason_code==='material_conflict'?'发现同级材料冲突':'已核对跨页材料');
     },
@@ -277,8 +291,9 @@ export function createAuditSubagentTools(ctx:AuditToolContext):ToolDefinition[] 
       }}}
     }},
     async execute(_id,input) {
-      const evaluated=evaluateObservation(ctx.observation!,input,ctx.task);
+      const evaluated=evaluateObservation(ctx.observation!,input,ctx.task,ctx.declaredObservation);
       if (evaluated) ctx.recordCheck('evaluate_observation_facts','规则观察核验');
+      ctx.recordFinding?.({tool:'evaluate_observation_facts',label:evaluated?.label ?? 'ambiguous',detail:evaluated?.reason ?? '观察材料还需补全。',evidence:evaluated?.evidence});
       return result({ok:Boolean(evaluated),verdict:evaluated},evaluated?'已核验结构化观察':'观察材料还需补全',{ok:Boolean(evaluated)});
     },
   }));

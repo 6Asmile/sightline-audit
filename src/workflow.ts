@@ -8,6 +8,7 @@ import { atomicWrite, jsonl, packagePath, sha256 } from './protocol.ts';
 import type { BuildJob, PgRuns } from './store.ts';
 import type { Telemetry } from './telemetry.ts';
 import type { PageRequest } from './pagination.ts';
+import { validDeclaredObservation } from './observations.ts';
 
 function parseRule(line: string): Rule {
   const rule = JSON.parse(line);
@@ -18,6 +19,9 @@ function parseRule(line: string): Rule {
   }
   if (!validRequiredMetadata(rule.required_metadata)) {
     throw new AuditError('invalid_required_metadata', '所需申报字段须为非空字段名组成的数组');
+  }
+  if (rule.observation!==undefined && !validDeclaredObservation(rule.observation,rule.rule_text)) {
+    throw new AuditError('invalid_observation_plan','结构化观察的字段、算子或规则引文无效。');
   }
   return rule;
 }
@@ -134,6 +138,8 @@ export class CompetitionWorkflow {
     const original = await this.source(id);
     if (!original || expected !== sha256(JSON.stringify(original))) throw new AuditError('revision_conflict', '这条规则已更新，请重新打开。');
     const next = { ...original, version, title: title.trim(), rule_text: body.trim() };
+    if (next.observation && !validDeclaredObservation(next.observation,next.rule_text))
+      throw new AuditError('invalid_observation_plan','新正文需要保留该结构化观察引用的条款。');
     if (!await this.store.editCompetitionRule(this.workspace, original, next)) throw new AuditError('revision_conflict', '这条规则已更新，请重新打开。');
     return next;
   }
