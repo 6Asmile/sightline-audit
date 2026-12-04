@@ -146,6 +146,7 @@ export class EmployeeChat {
   private readonly telemetry?:Telemetry;
   constructor(telemetry?:Telemetry){this.telemetry=telemetry;}
   recoverLocal() { return this.store.recoverLocal(); }
+  pruneUploads() { return this.store.pruneUploads(); }
   get busy() {return this.active.size>0 || this.preparing>0 || this.receiptJobs.size>0;}
   prepareDatabase(settings:PoolConfig) {return this.store.prepareDatabase(settings);}
   reconfigure(next:ChatStore) {this.store.reconfigure(next);}

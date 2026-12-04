@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { AuditError } from './config.ts';
 
@@ -26,6 +27,8 @@ export class AuthSessions {
   private readonly prefix: string;
   private readonly now: () => number;
   private readonly storageFile?: string;
+  private dirty = false;
+  private writing?: Promise<void>;
 
   constructor(prefix: string, now = Date.now, storageFile?: string) {
     this.prefix = prefix;
@@ -61,20 +64,34 @@ export class AuthSessions {
 
   private persist() {
     if (!this.storageFile) return;
-    try {
+    this.dirty = true;
+    this.writing ??= Promise.resolve().then(()=>this.writeSnapshots(this.storageFile!)).finally(()=>{
+      this.writing = undefined;
+      if (this.dirty) this.persist();
+    });
+  }
+
+  private async writeSnapshots(path: string) {
+    while (this.dirty) {
+      this.dirty = false;
       const now = this.now();
-      const rows = [...this.sessions]
-        .filter((s) => s.expires > now)
-        .map((s) => ({
-          username: s.username, role: s.role, revision: s.revision,
-          expires: s.expires, accessExpires: s.accessExpires,
-          access: s.access, refresh: s.refresh, refreshKeys: [...s.refreshKeys],
-        }));
-      mkdirSync(dirname(this.storageFile), { recursive: true, mode: 0o700 });
-      const tmp = `${this.storageFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-      writeFileSync(tmp, JSON.stringify(rows), { mode: 0o600 });
-      renameSync(tmp, this.storageFile);
-    } catch { /* best-effort persistence */ }
+      const rows = [...this.sessions].filter(session=>session.expires > now)
+        .map(session=>({...session,refreshKeys:[...session.refreshKeys]}));
+      const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+        await writeFile(tmp, JSON.stringify(rows), { mode: 0o600, flag: 'wx' });
+        await rename(tmp, path);
+      } catch {
+        console.error('[auth] 无法保存登录会话。');
+      } finally {
+        await rm(tmp,{force:true}).catch(()=>{});
+      }
+    }
+  }
+
+  async flush() {
+    while (this.writing) await this.writing;
   }
 
   private name(role: Role, type: 'access' | 'refresh') {

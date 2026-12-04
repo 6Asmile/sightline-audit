@@ -4,6 +4,14 @@ import { AuditError, config } from './config.ts';
 import { atomicWrite } from './protocol.ts';
 
 const command = process.argv[2];
+process.on('unhandledRejection', () => {
+  console.error(JSON.stringify({code:'unhandled_rejection',message:'后台任务发生未处理的拒绝。'}));
+  process.exitCode = 1;
+});
+process.on('uncaughtException', () => {
+  console.error(JSON.stringify({code:'uncaught_exception',message:'进程发生未处理异常，已退出。'}));
+  process.exit(1);
+});
 const definitions = {
   build: ['rules', 'config', 'out'], infer: ['input', 'artifacts', 'out'],
   annotate: ['input', 'targets', 'artifacts', 'out'], iterate: ['base', 'feedback', 'input', 'out'],

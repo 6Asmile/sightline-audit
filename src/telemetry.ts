@@ -1,4 +1,5 @@
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
+import { appendFile, readFile, rename, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { PgRuns } from './store.ts';
@@ -24,13 +25,26 @@ type EventFields = {
   entrypoint?: string;
 };
 type LogEvent = EventFields & { id: string; time: string };
+type Buffered = { event: LogEvent; writeFile: boolean };
+type Usage = { input:number|null; output:number|null; costs:Record<string,number>; currencies:Record<string,string>;
+  model_calls:number; ocr_calls:number };
+const emptyUsage = ():Usage => ({ input:null, output:null, costs:Object.create(null), currencies:Object.create(null), model_calls:0, ocr_calls:0 });
+const finishes = ['audit.finish','build.finish','release.finish','chat.finish','annotation.finish'];
+const modelActions = ['model.end','ocr.end'];
+const byTime = (a:LogEvent,b:LogEvent) => a.time.localeCompare(b.time);
+const percentile = (values:number[]) => values.sort((a,b)=>a-b)[Math.ceil(values.length*.95)-1] ?? null;
 
 export class Telemetry {
   private readonly file: string;
   private readonly previous: string;
   private readonly workspace:string;
   private database?:PgRuns;
-  private pending=Promise.resolve();
+  private buffer: Buffered[] = [];
+  private writing?: Promise<void>;
+  private inFlight: Buffered[] = [];
+  private timer?: ReturnType<typeof setTimeout>;
+  private loading?: Promise<void>;
+  private readonly flushers = new Set<() => void>();
   private readonly rates:()=>string|undefined;
   constructor(directory: string, rates=()=>process.env.AUDIT_COST_RATES) {
     this.rates=rates;
@@ -43,14 +57,76 @@ export class Telemetry {
 
   attach(database:PgRuns) {
     this.database=database;
-    this.persist(this.readLocal());
+    // Recent fallback logs can be imported again after a restart. PostgreSQL deduplicates their IDs.
+    this.loading = this.readLocal().then(events=>this.enqueue(events.slice(-2000).map(event=>({event,writeFile:false}))))
+      .catch(()=>{}).finally(()=>{
+        this.loading=undefined;
+        if (this.flushers.size) this.drain();
+        this.finishFlush();
+      });
   }
-  private persist(events:LogEvent[]) {
-    if (!this.database || !events.length) return;
-    const db=this.database;
-    this.pending=this.pending.then(()=>db.writeTelemetry(this.workspace,events)).catch(()=>{});
+
+  prune() { return this.database?.pruneTelemetry(this.workspace); }
+
+  private enqueue(entries:Buffered[]) {
+    if (!entries.length) return;
+    this.buffer.push(...entries);
+    while (this.buffer.length > 2000) {
+      const lowPriority = this.buffer.findIndex(({event})=>event.level==='info');
+      this.buffer.splice(Math.max(0,lowPriority),1);
+    }
+    if (this.writing) return;
+    if (this.buffer.length >= 50) this.drain();
+    else this.timer ??= setTimeout(()=>this.drain(),500).unref();
   }
-  async flush() {await this.pending;}
+
+  private drain() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.writing || !this.buffer.length) return;
+    this.writing = this.writeBatches().finally(()=>{
+      this.writing=undefined;
+      if (this.buffer.length) this.drain();
+      this.finishFlush();
+    });
+  }
+
+  private async writeBatches() {
+    while (this.buffer.length) {
+      const batch = this.inFlight = this.buffer.splice(0,50);
+      const local = batch.filter(row=>row.writeFile).map(row=>row.event);
+      const [disk,database] = await Promise.allSettled([this.appendLocal(local),this.database?.writeTelemetry(this.workspace,batch.map(row=>row.event))]);
+      if (disk.status==='rejected' && (!this.database || database.status==='rejected')) console.error('[telemetry] 无法保存运行记录。');
+      this.inFlight = [];
+    }
+  }
+
+  private finishFlush() {
+    if (!this.writing && !this.loading) for (const done of this.flushers) done();
+  }
+
+  async flush() {
+    this.drain();
+    if (this.writing || this.loading) await new Promise<void>(resolve=>{
+      const done = () => {
+        clearTimeout(timer);
+        this.flushers.delete(done);
+        resolve();
+      };
+      const timer=setTimeout(done,2000).unref();
+      this.flushers.add(done);
+    });
+  }
+
+  private async appendLocal(events:LogEvent[]) {
+    if (!events.length) return;
+    const size = await stat(this.file).then(info=>info.size,error=>{
+      if (error.code==='ENOENT') return 0;
+      throw error;
+    });
+    if (size >= 4 * 1024 * 1024) await rename(this.file,this.previous);
+    await appendFile(this.file,events.map(event=>JSON.stringify(event)+'\n').join(''),{mode:0o600});
+  }
   runtime(scope:string,event:RunEvent,trace_id:string,unit_id?:string) {
     const isOCR=event.tool==='ocr_material' || event.tool==='OCR';
     const action=event.type==='model_start'?'model.start':event.type==='model_end'?'model.end'
@@ -63,38 +139,37 @@ export class Telemetry {
 
   record(event: EventFields) {
     const line: LogEvent = { ...event, id: randomUUID(), time: new Date().toISOString() };
-    this.persist([line]);
-    try {
-      const size = statSync(this.file, { throwIfNoEntry: false })?.size ?? 0;
-      if (size >= 4 * 1024 * 1024) renameSync(this.file, this.previous);
-      appendFileSync(this.file, `${JSON.stringify(line)}\n`, { mode: 0o600 });
-    } catch {
-      // The request still completes if the local diagnostics disk is unavailable.
-      console.error(`[telemetry] ${line.level} ${line.action} ${line.code ?? ''}`.trimEnd());
-    }
+    this.enqueue([{event:line,writeFile:true}]);
   }
 
-  private readLocal() {
-    return [this.previous, this.file].flatMap((file) => {
+  private async readLocal() {
+    return (await Promise.all([this.previous, this.file].map(async file => {
       let raw: string;
-      try { raw = readFileSync(file, 'utf8'); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+      try { raw = await readFile(file, 'utf8'); }
+      catch { return []; }
       return raw.split('\n').filter(Boolean).flatMap((line) => {
         try { return [JSON.parse(line) as LogEvent]; }
         catch { return []; }
       });
-    });
+    }))).flat();
   }
 
-  private async read(since?:number,trace?:string) {
+  private async localAndPending() {
+    const pending = [...this.inFlight,...this.buffer].map(row=>row.event);
+    const local = await this.readLocal();
+    return [...new Map([...local,...pending].map(row=>[row.id,row])).values()];
+  }
+
+  private async read(trace?:string) {
     await this.flush();
-    const local=this.readLocal().filter(row=>(since===undefined || Date.parse(row.time)>=since) && (!trace || row.trace_id===trace));
-    const durable:LogEvent[]=await this.database?.readTelemetry(this.workspace,since,trace).catch(()=>[]) ?? [];
-    return [...new Map([...local,...durable].map(row=>[row.id,row])).values()].sort((a,b)=>a.time.localeCompare(b.time));
+    const [local,durable] = await Promise.all([this.localAndPending(),
+      this.database?.readTelemetry(this.workspace,undefined,trace).catch(()=>[]) ?? []]);
+    const entries = [...new Map([...local.filter(row=>!trace || row.trace_id===trace),...durable].map(row=>[row.id,row as LogEvent])).values()].sort(byTime);
+    return trace ? entries : entries.slice(-5000);
   }
   async logs(level?: string, query = '', limit = 100, trace?: string) {
     const needle = query.toLowerCase();
-    return (await this.read(undefined,trace)).filter((entry) => (!level || level === entry.level) && (!trace || trace === entry.trace_id) &&
+    return (await this.read(trace)).filter((entry) => (!level || level === entry.level) &&
       (!needle || [entry.action, entry.message, entry.code, entry.trace_id, entry.unit_id].some((field) => field?.toLowerCase().includes(needle))))
       .reverse().slice(0, limit);
   }
@@ -111,19 +186,34 @@ export class Telemetry {
     });
   }
 
-  trace(id: string) { return this.read(undefined,id); }
+  trace(id: string) { return this.read(id); }
+
+  private accumulateUsage(target:Usage, source:Usage) {
+    if (source.input !== null) target.input = (target.input ?? 0) + source.input;
+    if (source.output !== null) target.output = (target.output ?? 0) + source.output;
+    target.model_calls += source.model_calls;
+    target.ocr_calls += source.ocr_calls;
+    for (const [version,cost] of Object.entries(source.costs)) {
+      target.costs[version] = (target.costs[version] ?? 0) + cost;
+    }
+    Object.assign(target.currencies,source.currencies);
+  }
+
+  private addCall(usage:Usage, row:LogEvent) {
+    if (row.action === 'model.end') usage.model_calls++;
+    else if (row.action === 'ocr.end') usage.ocr_calls++;
+    else return;
+    if (typeof row.input_tokens === 'number') usage.input = (usage.input ?? 0) + row.input_tokens;
+    if (typeof row.output_tokens === 'number') usage.output = (usage.output ?? 0) + row.output_tokens;
+    const version = row.cost_rate_version;
+    if (version && row.cost_units !== undefined) usage.costs[version] = (usage.costs[version] ?? 0) + row.cost_units;
+    if (version && row.cost_currency) usage.currencies[version] = row.cost_currency;
+  }
 
   private usage(rows:LogEvent[]) {
-    const calls=rows.filter(row=>row.action==='model.end' || row.action==='ocr.end');
-    const sum=(key:'input_tokens'|'output_tokens')=>{
-      const known=calls.flatMap(row=>typeof row[key]==='number'?[row[key]]:[]);
-      return known.length?known.reduce((a,b)=>a+b,0):null;
-    };
-    const costs=Object.fromEntries([...Map.groupBy(calls.filter(row=>row.cost_rate_version && row.cost_units!==undefined),row=>row.cost_rate_version!).entries()]
-      .map(([version,events])=>[version,events.reduce((total,row)=>total+row.cost_units!,0)]));
-    const currencies=Object.fromEntries(calls.flatMap(row=>row.cost_rate_version && row.cost_currency ? [[row.cost_rate_version,row.cost_currency]]:[]));
-    return { input:sum('input_tokens'), output:sum('output_tokens'), costs,currencies,
-      model_calls:calls.filter(row=>row.action==='model.end').length, ocr_calls:calls.filter(row=>row.action==='ocr.end').length };
+    const usage = emptyUsage();
+    for (const row of rows) this.addCall(usage,row);
+    return usage;
   }
 
   async metrics(hours: number) {
@@ -132,29 +222,61 @@ export class Telemetry {
     const last = Math.floor(now / step) * step;
     const start = now - hours * 3600000;
     const first = Math.floor(start / step) * step;
-    const rows = await this.read(start);
-    const executions = rows.filter(row=>['audit.finish','build.finish','release.finish','chat.finish','annotation.finish'].includes(row.action));
     const buckets = Array.from({ length: (last - first) / step + 1 }, (_, index) => ({
       time: new Date(first + index * step).toISOString(), completed: 0, errors: 0,
     }));
-    const byTime = new Map(buckets.map((bucket) => [Date.parse(bucket.time), bucket]));
+    const byTime = new Map(buckets.map(bucket=>[Date.parse(bucket.time),bucket]));
     const latency: number[] = [];
-    for (const row of executions) {
+    const usage = emptyUsage();
+    const sources = new Map<string,{total:number;failed:number;latency:number[];ids:Set<string>}>();
+    const callsByTrace = new Map<string,Usage>();
+    let total = 0, failed = 0, completed = 0;
+    const collect = (row:LogEvent) => {
+      if (modelActions.includes(row.action)) {
+        this.addCall(usage,row);
+        if (row.trace_id) {
+          const calls = callsByTrace.get(row.trace_id) ?? emptyUsage();
+          this.addCall(calls,row);
+          callsByTrace.set(row.trace_id,calls);
+        }
+        return;
+      }
+      if (!finishes.includes(row.action)) return;
+      total++;
+      if (row.state === 'error') failed++;
+      if (row.state === 'completed') completed++;
       const bucket = byTime.get(Math.floor(Date.parse(row.time) / step) * step);
-      if (bucket && (row.state==='completed' || row.state==='error')) bucket[row.state === 'error' ? 'errors' : 'completed'] += 1;
-      if (row.duration_ms !== undefined) latency.push(row.duration_ms);
-    }
-    latency.sort((a, b) => a - b);
-    const p95 = latency.length ? latency[Math.ceil(latency.length * .95) - 1] : null;
-    const usage=this.usage(rows);
-    const sources=[...Map.groupBy(executions,row=>row.entrypoint ?? row.action.split('.')[0]).entries()].map(([entrypoint,events])=>{
-      const ids=new Set(events.map(row=>row.trace_id));
-      const times=events.flatMap(row=>row.duration_ms===undefined?[]:[row.duration_ms]).sort((a,b)=>a-b);
-      return {entrypoint,total:events.length,failed:events.filter(row=>row.state==='error').length,
-        p95_ms:times.length?times[Math.ceil(times.length*.95)-1]:null,...this.usage(rows.filter(row=>row.trace_id && ids.has(row.trace_id)))};
+      if (bucket && (row.state === 'completed' || row.state === 'error')) bucket[row.state === 'error' ? 'errors' : 'completed']++;
+      const entrypoint = row.entrypoint ?? row.action.split('.')[0];
+      const source = sources.get(entrypoint) ?? {total:0,failed:0,latency:[],ids:new Set<string>()};
+      source.total++;
+      if (row.state === 'error') source.failed++;
+      if (row.trace_id) source.ids.add(row.trace_id);
+      if (row.duration_ms !== undefined) {
+        latency.push(row.duration_ms);
+        source.latency.push(row.duration_ms);
+      }
+      sources.set(entrypoint,source);
+    };
+    await this.flush();
+    const fallback = new Map((await this.localAndPending()).filter(row=>Date.parse(row.time)>=start).map(row=>[row.id,row]));
+    try {
+      if (this.database) for await (const event of this.database.metricEvents(this.workspace,start,[...finishes,...modelActions])) {
+        const row = event as LogEvent;
+        fallback.delete(row.id);
+        collect(row);
+      }
+    } catch { /* Supplement the records already fetched from the rolling local log. */ }
+    for (const row of fallback.values()) collect(row);
+    const bySource = [...sources.entries()].map(([entrypoint,source])=>{
+      const calls = emptyUsage();
+      for (const id of source.ids) {
+        const recorded = callsByTrace.get(id);
+        if (recorded) this.accumulateUsage(calls,recorded);
+      }
+      return {entrypoint,total:source.total,failed:source.failed,p95_ms:percentile(source.latency),...calls};
     });
-    return { total: executions.length, failed: executions.filter((row) => row.state === 'error').length, p95_ms: p95,
-      completed:executions.filter(row=>row.state==='completed').length, model_calls:usage.model_calls, ocr_calls:usage.ocr_calls,
-      usage, sources, buckets };
+    return {total,failed,p95_ms:percentile(latency),completed,model_calls:usage.model_calls,ocr_calls:usage.ocr_calls,
+      usage,sources:bySource,buckets};
   }
 }

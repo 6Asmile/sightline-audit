@@ -94,7 +94,7 @@ export async function runPlugin(cfg: Config, plugin: string, inputs: string, out
       AUDIT_DATA_DIR:work, AUDIT_MODEL_CONCURRENCY:String(cfg.modelConcurrency),
       AUDIT_PLUGIN_TIMEOUT_SECONDS:String(Math.ceil(cfg.pluginTimeout/1000)), AUDIT_MODEL_TIMEOUT_SECONDS:String(Math.ceil(cfg.modelTimeout/1000)) };
     if (manifest.needs_model) {
-      const {onHealth: _observe, ...model} = cfg.model;
+      const {onHealth: _observe, slots: _slots, ...model} = cfg.model;
       env.AUDIT_PLUGIN_MODEL_CONNECTION = JSON.stringify(model);
     }
     const child = spawn(process.execPath,[join(projectDir,'src','plugin-worker.ts'),plugin,copies[0],copies[1],copies[2] ?? '',

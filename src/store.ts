@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { workerHost, exitedWorkers } from './worker-owner.ts';
-import { Pool, type PoolConfig } from 'pg';
+import { Pool, type PoolConfig, type QueryConfig, type QueryResult } from 'pg';
 import { AuditError } from './config.ts';
 import type { Prediction, Task } from './protocol.ts';
 import type { auditUnit } from './audit.ts';
 import type { BuildExecutor, Rule } from './artifacts.ts';
 import type { Capability } from './rule-plan.ts';
 import { pageWindow, type PageRequest } from './pagination.ts';
+import { pgTransaction, poolOptions } from './postgres.ts';
 
 type RuleSource = { version: string; artifact: string };
 export type ReceiptReview = { id: string; revision: number; product: string; base: string | null };
@@ -30,7 +31,8 @@ export type BuildJob = { id: string; rule_id: string; input: { rule: Rule; gener
 export async function databaseStatus(pool?: Pool, settings?: PoolConfig) {
   const connection = pool ?? new Pool({ ...settings, connectionTimeoutMillis: 1800, max: 1 });
   try {
-    const { rows } = await connection.query("SELECT current_setting('server_version') AS version");
+    const query = {text: "SELECT current_setting('server_version') AS version", query_timeout: 1800} satisfies QueryConfig & {query_timeout: number};
+    const { rows } = await connection.query<{version:string}>(query);
     return { reachable: true, version: rows[0].version as string };
   } catch {
     return { reachable: false };
@@ -44,14 +46,15 @@ export class PgRuns {
   private ready?: Promise<unknown>;
   private readonly onIdleError?: () => void;
   private retiring = new Set<Promise<void>>();
+  private health?: { expires: number; result: ReturnType<typeof databaseStatus> };
 
   constructor(onIdleError?: () => void, settings?: PoolConfig) {
     this.onIdleError=onIdleError;
-    this.pool=new Pool({ ...settings, connectionTimeoutMillis: 1800, max: 5 });
+    this.pool=new Pool(poolOptions('AUDIT_PG_RUNS_POOL_SIZE', 12, settings));
     this.observe(this.pool);
   }
   private observe(pool:Pool) {
-    pool.on('error',()=>{ if(this.pool===pool) { this.ready=undefined;this.onIdleError?.(); } });
+    pool.on('error',()=>{ if(this.pool===pool) { this.ready=undefined;this.invalidateStatus();this.onIdleError?.(); } });
   }
   async prepareDatabase(settings:PoolConfig) {
     const next=new PgRuns(undefined,settings);
@@ -62,16 +65,26 @@ export class PgRuns {
     const old=this.pool;
     this.pool=next.pool;
     this.ready=next.ready;
+    this.invalidateStatus();
     this.observe(this.pool);
     const closing=old.end().catch(()=>{}).finally(()=>this.retiring.delete(closing));
     this.retiring.add(closing);
   }
 
-  status() { return databaseStatus(this.pool); }
+  invalidateStatus() { this.health = undefined; }
+
+  status(fresh = false) {
+    if (!fresh && this.health && this.health.expires > Date.now()) return this.health.result;
+    const check = { expires: Infinity, result: databaseStatus(this.pool) };
+    this.health = check;
+    void check.result.then(() => { check.expires = Date.now() + 1500; });
+    return check.result;
+  }
   async close() { await Promise.all([this.pool.end(),...this.retiring]); }
 
   private async ensureTable() {
-    this.ready ??= this.pool.query(`CREATE TABLE IF NOT EXISTS audit_runs (
+    const pool = this.pool;
+    this.ready ??= pool.query(`CREATE TABLE IF NOT EXISTS audit_runs (
       run_id uuid PRIMARY KEY,
       audit_unit_id text NOT NULL,
       rule_id text NOT NULL,
@@ -190,7 +203,7 @@ export class PgRuns {
     CREATE TABLE IF NOT EXISTS competition_releases (
       workspace text PRIMARY KEY, revision integer NOT NULL DEFAULT 1, state jsonb NOT NULL
     )`).catch(() => {
-      this.ready = undefined;
+      if (this.pool === pool) this.ready = undefined;
       throw new AuditError('postgres_unavailable', '审单记录暂时无法读取，请检查数据库连接。');
     });
     await this.ready;
@@ -212,12 +225,36 @@ export class PgRuns {
       FROM jsonb_array_elements($1::jsonb) AS item ON CONFLICT(id) DO NOTHING`,[JSON.stringify(events),workspace]);
   }
 
-  async readTelemetry(workspace:string,since?:number,trace?:string) {
+  async readTelemetry(workspace:string,since?:number,trace?:string,limit=5000) {
     await this.ensureTable();
     const {rows}=await this.pool.query(`SELECT event FROM telemetry_events
       WHERE workspace=$3 AND ($1::timestamptz IS NULL OR event_time >= $1) AND ($2::text IS NULL OR trace_id=$2)
-      ORDER BY event_time,id`,[since===undefined?null:new Date(since),trace??null,workspace]);
-    return rows.map(row=>row.event);
+      ORDER BY event_time DESC,id DESC LIMIT $4`,[since===undefined?null:new Date(since),trace??null,workspace,
+      trace ? null : Math.max(0,Math.min(5000,limit))]);
+    return rows.reverse().map(row=>row.event);
+  }
+
+  async *metricEvents(workspace: string, since: number, actions: string[]) {
+    await this.ensureTable();
+    const pool = this.pool;
+    const until = new Date();
+    let time: string | null = null, id: string | null = null;
+    do {
+      const result: QueryResult<{event:unknown;time:string;id:string}> = await pool.query(`SELECT event,event_time::text AS time,id
+        FROM telemetry_events WHERE workspace=$1 AND event_time BETWEEN $2 AND $6 AND event->>'action'=ANY($3::text[])
+          AND ($4::timestamptz IS NULL OR (event_time,id)>($4::timestamptz,$5::uuid))
+        ORDER BY event_time,id LIMIT 1000`,[workspace,new Date(since),actions,time,id,until]);
+      for (const row of result.rows) yield row.event;
+      if (result.rows.length < 1000) return;
+      ({time,id} = result.rows[result.rows.length - 1]);
+    } while (true);
+  }
+
+  async pruneTelemetry(workspace: string) {
+    await this.ensureTable();
+    await this.pool.query(`DELETE FROM telemetry_events WHERE id IN (
+      SELECT id FROM telemetry_events WHERE workspace=$1 AND event_time<now()-interval '30 days'
+      ORDER BY event_time LIMIT 5000 FOR UPDATE SKIP LOCKED)`,[workspace]);
   }
 
   async productMaterials(owner: string, product: string) {
@@ -550,31 +587,45 @@ export class PgRuns {
     return rows.length;
   }
 
-  async withBatchLease(workspace: string, work: () => Promise<void>) {
-    await this.withWorkspaceLease('audit-batches:' + workspace, async () => {
+  async withBatchLease(workspace: string, work: (signal:AbortSignal) => Promise<void>) {
+    await this.withWorkspaceLease('audit-batches:' + workspace, async signal => {
       await this.resetBatchItems(workspace);
-      await work();
+      if (!signal.aborted) await work(signal);
     });
   }
 
-  async withBuildLease(workspace: string, work: () => Promise<void>) {
-    await this.withWorkspaceLease(workspace, async () => {
+  async withBuildLease(workspace: string, work: (signal:AbortSignal) => Promise<void>) {
+    await this.withWorkspaceLease(workspace, async signal => {
       await this.pool.query("UPDATE competition_builds SET state='queued',resumed=true,updated_at=now() WHERE workspace=$1 AND state='running'", [workspace]);
-      await work();
+      if (!signal.aborted) await work(signal);
     });
   }
 
-  private async withWorkspaceLease(workspace: string, work: () => Promise<void>) {
+  private async withWorkspaceLease(workspace: string, work: (signal:AbortSignal) => Promise<void>) {
     await this.ensureTable();
     const client = await this.pool.connect();
-    let broken: unknown;
+    const lock = 'hashtextextended($1,0)';
+    let acquired = false, disconnected = false, failed = false;
+    const lease = new AbortController();
+    const onError = () => { disconnected = true; lease.abort(); };
+    client.on('error', onError);
     try {
-      const lock = 'hashtextextended($1,0)';
-      if (!(await client.query(`SELECT pg_try_advisory_lock(${lock}) AS acquired`, [workspace])).rows[0].acquired) return;
-      try { await work(); }
-      finally { await client.query(`SELECT pg_advisory_unlock(${lock})`, [workspace]); }
-    } catch (error) { broken = error; throw error; }
-    finally { client.release(broken instanceof Error ? broken : undefined); }
+      acquired = (await client.query(`SELECT pg_try_advisory_lock(${lock}) AS acquired`, [workspace])).rows[0].acquired;
+      if (acquired && !lease.signal.aborted) await work(lease.signal);
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      try {
+        if (acquired && !disconnected) await client.query(`SELECT pg_advisory_unlock(${lock})`, [workspace]);
+      } catch (error) {
+        disconnected = true;
+        if (!failed) throw error;
+      } finally {
+        client.removeListener('error', onError);
+        client.release(disconnected || failed);
+      }
+    }
   }
 
   async claimBuild(workspace: string) {
@@ -642,41 +693,39 @@ export class PgRuns {
   async saveProduct(actor: string, id: string, task: Task, revision: string | null,
     catalog?: { key:string; source:Record<string,string>; create:boolean }) {
     await this.ensureTable();
-    const client = await this.pool.connect();
     try {
-      await client.query('BEGIN');
-      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[JSON.stringify([actor,task.audit_unit_id])]);
-      if (catalog?.create) {
-        const inserted = await client.query(
-          'INSERT INTO employee_audit_products(id,actor,import_key,source) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
-          [id,actor,catalog.key,JSON.stringify(catalog.source)]);
-        if (!inserted.rowCount) {
-          const existing = await client.query('SELECT 1 FROM employee_audit_products WHERE id=$1 AND actor=$2',[id,actor]);
-          if (existing.rowCount) { await client.query('COMMIT'); return true; }
-          throw new AuditError('revision_conflict','商品清单已有这个 SKU 和规则，请选择对应商品更新。');
+      return await pgTransaction(this.pool, async client => {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[JSON.stringify([actor,task.audit_unit_id])]);
+        if (catalog?.create) {
+          const inserted = await client.query(
+            'INSERT INTO employee_audit_products(id,actor,import_key,source) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+            [id,actor,catalog.key,JSON.stringify(catalog.source)]);
+          if (!inserted.rowCount) {
+            const existing = await client.query('SELECT 1 FROM employee_audit_products WHERE id=$1 AND actor=$2',[id,actor]);
+            if (existing.rowCount) return true;
+            throw new AuditError('revision_conflict','商品清单已有这个 SKU 和规则，请选择对应商品更新。');
+          }
         }
-      }
-      const { rows } = await client.query<{ revision: string | null }>(
-        'SELECT coalesce(revision,run_id) AS revision FROM o2_product_material_heads WHERE owner=$1 AND product_unit=$2',
-        [actor,task.audit_unit_id]);
-      if ((rows[0]?.revision ?? null) !== revision) {
-        throw new AuditError('revision_conflict','商品材料已更新，请重新打开商品后再保存。');
-      }
-      const updated = await client.query(`WITH product AS (
-        UPDATE employee_audit_products SET task=$3,source=COALESCE($6::jsonb,source),import_key=COALESCE($7::text,import_key)
-        WHERE actor=$1 AND id=$2 RETURNING id
-      ) INSERT INTO o2_product_material_heads(owner,product_unit,task,revision)
-        SELECT $1,$4,$3,$5 FROM product ON CONFLICT(owner,product_unit)
-        DO UPDATE SET task=excluded.task,revision=excluded.revision,run_id=NULL,accepted_at=clock_timestamp()`,
-        [actor,id,JSON.stringify(task),task.audit_unit_id,randomUUID(),catalog ? JSON.stringify(catalog.source) : null,catalog?.key ?? null]);
-      await client.query('COMMIT');
-      return updated.rowCount === 1;
+        const { rows } = await client.query<{ revision: string | null }>(
+          'SELECT coalesce(revision,run_id) AS revision FROM o2_product_material_heads WHERE owner=$1 AND product_unit=$2',
+          [actor,task.audit_unit_id]);
+        if ((rows[0]?.revision ?? null) !== revision) {
+          throw new AuditError('revision_conflict','商品材料已更新，请重新打开商品后再保存。');
+        }
+        const updated = await client.query(`WITH product AS (
+          UPDATE employee_audit_products SET task=$3,source=COALESCE($6::jsonb,source),import_key=COALESCE($7::text,import_key)
+          WHERE actor=$1 AND id=$2 RETURNING id
+        ) INSERT INTO o2_product_material_heads(owner,product_unit,task,revision)
+          SELECT $1,$4,$3,$5 FROM product ON CONFLICT(owner,product_unit)
+          DO UPDATE SET task=excluded.task,revision=excluded.revision,run_id=NULL,accepted_at=clock_timestamp()`,
+          [actor,id,JSON.stringify(task),task.audit_unit_id,randomUUID(),catalog ? JSON.stringify(catalog.source) : null,catalog?.key ?? null]);
+        return updated.rowCount === 1;
+      });
     } catch (error) {
-      await client.query('ROLLBACK');
-      if (catalog && (error as {code?:string}).code==='23505')
+      if (catalog && (error as {code?:string} | null)?.code==='23505')
         throw new AuditError('revision_conflict','商品清单已有这个 SKU 和规则，请选择对应商品更新。');
       throw error;
-    } finally { client.release(); }
+    }
   }
 
   async createBatch(workspace: string, actor: string, id: string, items: {task:Task;visual:boolean;artifact:string;run_id:string}[]) {

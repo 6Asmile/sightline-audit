@@ -25,6 +25,7 @@ const readRows = <T>(root: string, file: string) => readContained(root, file, si
 
 export class Benchmarks {
   private readonly annotations = new Map<string, Promise<unknown>>();
+  private readonly stop = new AbortController();
   private readonly families = new Map<string, { stamp: string; rows: { group: string; candidate: Metric }[] }>();
 
   private readonly config: () => Config;
@@ -156,6 +157,7 @@ export class Benchmarks {
   }
 
   async startAnnotation(id: string, custom?: {input:string;targets:unknown}) {
+    if (this.stop.signal.aborted) throw new AuditError('cancelled','标注服务正在关闭。');
     const root = this.root(id);
     readContained(root,'quality.json',sizeLimit);
     if (this.annotations.has(id)) throw new AuditError('busy','标注提取正在运行。');
@@ -186,7 +188,7 @@ export class Benchmarks {
     const trace_id = randomUUID();
     const started = performance.now();
     this.telemetry.record({level:'info',action:'annotation.start',message:'提取标注',trace_id});
-    const worker = annotate(cfg,input,targets,join(root,'artifacts'),output)
+    const worker = annotate(cfg,input,targets,join(root,'artifacts'),output,this.stop.signal)
       .then(async result => {
         if (custom) await atomicWrite(join(root,'annotation-custom.json'),JSON.stringify({input,count,file,at:new Date().toISOString()}));
         else {
@@ -202,5 +204,10 @@ export class Benchmarks {
       .finally(() => this.annotations.delete(id));
     this.annotations.set(id,worker);
     return { trace_id };
+  }
+
+  async close() {
+    this.stop.abort();
+    await Promise.allSettled(this.annotations.values());
   }
 }
