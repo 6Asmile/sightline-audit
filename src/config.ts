@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Profiles, ProviderKind, RequestOptions } from './model-profiles.ts';
+import type { ModelSlots } from './model-slots.ts';
 
 export const projectDir = fileURLToPath(new URL('../', import.meta.url));
 
@@ -35,6 +36,7 @@ export type ModelConnection = RequestOptions & {
   key?: string; compatibleUrl: string; nativeUrl: string; vision: string; rule: string; ocr: string; ocrTask: string;
   provider?: ProviderKind; providerId?: string; fixed?: boolean;
   ocrConnection?: OcrConnection;
+  slots?: ModelSlots;
   onHealth?: (connection: ModelConnection, id: string, code?: string, message?: string) => void;
 };
 

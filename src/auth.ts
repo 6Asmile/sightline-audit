@@ -89,7 +89,7 @@ export class WorkbenchAuth {
   private readonly code: () => string;
   private readonly recovery: RecoveryCodes;
   private readonly dummySalt = opaque();
-  private readonly limits = new Map<string,ReturnType<typeof limitsUntil>>();
+  private readonly limits = { employee: new Map<string,ReturnType<typeof limitsUntil>>(), operator: new Map<string,ReturnType<typeof limitsUntil>>() };
 
   constructor(data: string, cookieName: string, code = randomCode, recovery = new RecoveryCodes()) {
     this.ownerFile = join(data, 'workbench-account.json');
@@ -105,18 +105,21 @@ export class WorkbenchAuth {
   }
 
   get mailConfigured() { return this.recovery.configured; }
+  flush() { return this.sessions.flush(); }
 
   private throttle(role: Role, kind: LimitKind, max: number, subject: string) {
     const now = Date.now();
-    const key = role + ':' + subject.slice(0,128);
-    for (const [id, entry] of this.limits) {
+    const key = subject.slice(0,128);
+    const limits = this.limits[role];
+    for (const [id, entry] of limits) {
       if (entry.expires > now) break;
-      this.limits.delete(id);
+      limits.delete(id);
     }
-    let limit = this.limits.get(key);
+    let limit = limits.get(key);
     if (!limit) {
+      if (limits.size >= 2048) throw new AuditError('auth_rate_limited', '操作频繁，请稍后重试。');
       limit = limitsUntil(now + minute);
-      this.limits.set(key,limit);
+      limits.set(key,limit);
     }
     if (limit[kind] >= max) throw new AuditError('auth_rate_limited', '操作频繁，请稍后重试。');
     limit[kind]++;
@@ -194,10 +197,11 @@ export class WorkbenchAuth {
         revision(found) === identity.revision) return found;
   }
 
-  private signIn(found: StoredAccount, previous?: string) {
+  private async signIn(found: StoredAccount, previous?: string) {
     const cookies = this.sessions.start({
       username: found.account.username, role: found.role, revision: revision(found),
     }, previous);
+    await this.sessions.flush();
     return { user: publicProfile(found), cookies };
   }
 
@@ -302,8 +306,10 @@ export class WorkbenchAuth {
   }
 
   async refresh(cookie: string | undefined, role: Role) {
-    const result = await this.sessions.renew(cookie, role, (identity) => this.resolve(identity));
-    return { user: publicProfile(result.user), cookies: result.cookies };
+    try {
+      const result = await this.sessions.renew(cookie, role, (identity) => this.resolve(identity));
+      return { user: publicProfile(result.user), cookies: result.cookies };
+    } finally { await this.sessions.flush(); }
   }
 
   async issueOperatorInvite(value: unknown) {
@@ -443,7 +449,9 @@ export class WorkbenchAuth {
     });
   }
 
-  logout(cookie: string | undefined, role: Role) {
-    return this.sessions.logout(cookie, role);
+  async logout(cookie: string | undefined, role: Role) {
+    const cookies = this.sessions.logout(cookie, role);
+    await this.sessions.flush();
+    return cookies;
   }
 }

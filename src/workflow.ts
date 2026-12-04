@@ -212,11 +212,11 @@ export class CompetitionWorkflow {
   kick() {
     if (this.stopping) return;
     if (this.worker) { this.wake = true; return; }
-    this.worker = this.store.withBuildLease(this.workspace, async () => {
-      while (!this.stopping) {
+    this.worker = this.store.withBuildLease(this.workspace, async signal => {
+      while (!this.stopping && !signal.aborted) {
         const job = await this.store.claimBuild(this.workspace);
-        if (!job) break;
-        await this.execute(job);
+        if (!job || signal.aborted) break;
+        await this.execute(job,signal);
       }
     }).catch(() => { /* Jobs remain persisted for the next worker. */ }).finally(() => {
       this.worker = undefined;
@@ -226,7 +226,7 @@ export class CompetitionWorkflow {
 
   async close() { this.stopping = true; await this.worker; }
 
-  private async execute(job: BuildJob) {
+  private async execute(job: BuildJob, signal: AbortSignal) {
     const { rule, general, supplement, vision, ocr, ocrTask, capability_versions, executor = 'pi-visual-4' } = job.input;
     const directory = join(this.cfg.data, 'competition-builds', job.id);
     const source = join(directory, 'source.jsonl');
@@ -247,6 +247,7 @@ export class CompetitionWorkflow {
     } catch (error) {
       failure = error instanceof AuditError ? error : new AuditError('build_failed', '规则解析失败，请检查规则内容后重试。');
     }
+    if (signal.aborted) return;
     await this.store.finishBuild(job.id, result, failure);
     this.telemetry.record({ level: failure ? 'error' : 'info', action: 'build.finish', message: failure?.message ?? '规则解析完成',
       state: failure ? 'error' : 'completed', code: failure?.code, duration_ms:performance.now()-started, ...detail });

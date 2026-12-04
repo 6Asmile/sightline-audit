@@ -188,6 +188,7 @@ test('AuthSessions persists hashed sessions across restarts and clears on logout
     let clock = 1_700_000_000_000;
     const first = new AuthSessions('o2_test', () => clock, file);
     const cookies = first.start({ username: 'alice', role: 'operator', revision: 'rev1' });
+    await first.flush();
     const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ');
     const rawToken = cookies[0].split(';')[0].split('=')[1];
     assert.equal(readFileSync(file, 'utf8').includes(rawToken), false);
@@ -197,6 +198,7 @@ test('AuthSessions persists hashed sessions across restarts and clears on logout
     assert.deepEqual(found, { username: 'alice', role: 'operator', revision: 'rev1' });
 
     restored.logout(cookieHeader, 'operator');
+    await restored.flush();
     const afterLogout = new AuthSessions('o2_test', () => clock, file);
     const gone = await afterLogout.user(cookieHeader, 'operator', async (id) => id);
     assert.equal(gone, undefined);

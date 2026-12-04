@@ -5,6 +5,7 @@ import type { SupplierBrief } from './supplier.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import { AuditError } from './config.ts';
+import { pgTransaction, poolOptions } from './postgres.ts';
 
 export type ChatMode = 'full' | 'llm' | 'manual' | 'dialogue';
 export type ChatFile = { id: string; name: string; media_type: string; size: number; pages?: number };
@@ -59,7 +60,7 @@ export class ChatStore {
   private retiring = new Set<Promise<void>>();
 
   constructor(settings?:PoolConfig) {
-    this.pool=new Pool({...settings,max:4,connectionTimeoutMillis:3000});
+    this.pool=new Pool(poolOptions('AUDIT_PG_CHAT_POOL_SIZE', 8, settings));
     this.observe(this.pool);
   }
   private observe(pool:Pool) {
@@ -80,7 +81,8 @@ export class ChatStore {
   }
 
   private async open() {
-    await (this.ready ??= this.pool.query(`
+    const pool = this.pool;
+    await (this.ready ??= pool.query(`
       CREATE TABLE IF NOT EXISTS o2_chat_sessions (
         id uuid PRIMARY KEY, owner text NOT NULL, title text NOT NULL, mode text NOT NULL,
         model text NOT NULL, fork_id uuid, updated_at timestamptz NOT NULL DEFAULT now()
@@ -126,22 +128,18 @@ export class ChatStore {
         id uuid PRIMARY KEY, session_id uuid NOT NULL REFERENCES o2_chat_sessions(id),
         owner text NOT NULL, name text NOT NULL, media_type text NOT NULL, size integer NOT NULL, bytes bytea NOT NULL
       );
+      ALTER TABLE o2_chat_files ADD COLUMN IF NOT EXISTS expires_at timestamptz;
       CREATE INDEX IF NOT EXISTS o2_chat_files_owner_idx ON o2_chat_files(owner);
-    `).catch((error) => { this.ready = undefined; throw error; }));
+      CREATE INDEX IF NOT EXISTS o2_chat_files_expiring_idx ON o2_chat_files(expires_at) WHERE expires_at IS NOT NULL;
+    `).catch(error => {
+      if (this.pool === pool) this.ready = undefined;
+      throw error;
+    }));
   }
 
   private async transaction<T>(work: (client: PoolClient) => Promise<T>) {
     await this.open();
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      const result = await work(client);
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally { client.release(); }
+    return pgTransaction(this.pool, work);
   }
 
   async list(owner: string) {
@@ -454,7 +452,7 @@ export class ChatStore {
     await this.open();
     await this.pool.query(`INSERT INTO o2_chat_sessions(id,owner,title,mode,model,internal)
       VALUES($1,$2,'商品材料','llm','vision',true) ON CONFLICT(id) DO NOTHING`,[id,owner]);
-    return this.uploadBatch(owner,id,files);
+    return this.uploadBatch(owner,id,files,false);
   }
 
   async productFile(owner: string, product: string, id: string) {
@@ -465,24 +463,36 @@ export class ChatStore {
     return rows[0];
   }
 
-  async uploadBatch(owner: string, id: string, files: IntakeFile[]) {
+  async uploadBatch(owner: string, id: string, files: IntakeFile[], temporary = true) {
     return this.transaction(async (client) => {
       const lock = await client.query('SELECT id FROM o2_chat_sessions WHERE id=$1 AND owner=$2 FOR UPDATE', [id, owner]);
       if (!lock.rowCount) throw missing();
       const saved: ChatFile[] = [];
-      for (const file of files) saved.push(await this.insertFile(client, owner, id, file.name, file.type, file.bytes));
+      for (const file of files) saved.push(await this.insertFile(client, owner, id, file.name, file.type, file.bytes, temporary));
       return saved;
     });
   }
 
-  private async insertFile(client: PoolClient, owner: string, id: string, name: string, type: string, bytes: Buffer) {
+  private async insertFile(client: PoolClient, owner: string, id: string, name: string, type: string, bytes: Buffer, temporary = false) {
     const { rows: [usage] } = await client.query<{ bytes: number }>(
         'SELECT coalesce(sum(size),0)::integer AS bytes FROM o2_chat_files WHERE session_id=$1', [id]);
     if (usage.bytes + bytes.length > 96 * 1024 * 1024) throw new AuditError('chat_file_quota', '此会话的文件空间已满，请新建会话。');
     const { rows: [file] } = await client.query<ChatFile>(
-        `INSERT INTO o2_chat_files(id,session_id,owner,name,media_type,size,bytes) VALUES ($1,$2,$3,$4,$5,$6,$7)
-         RETURNING id,name,media_type,size`, [randomUUID(), id, owner, name, type, bytes.length, bytes]);
+        `INSERT INTO o2_chat_files(id,session_id,owner,name,media_type,size,bytes,expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $8 THEN now()+interval '24 hours' END)
+         RETURNING id,name,media_type,size`, [randomUUID(), id, owner, name, type, bytes.length, bytes, temporary]);
     return file;
+  }
+
+  async pruneUploads() {
+    await this.open();
+    const result = await this.pool.query(`WITH expired AS (
+      SELECT f.id FROM o2_chat_files f WHERE f.expires_at <= now()
+        AND NOT EXISTS (SELECT 1 FROM o2_chat_turns t WHERE t.files @> jsonb_build_array(jsonb_build_object('id',f.id::text)))
+        AND NOT EXISTS (SELECT 1 FROM o2_supplier_cases c WHERE c.receipt->>'id'=f.id::text)
+      ORDER BY f.expires_at LIMIT 100 FOR UPDATE OF f SKIP LOCKED
+    ) DELETE FROM o2_chat_files f USING expired WHERE f.id=expired.id`);
+    return result.rowCount ?? 0;
   }
 
   async file(owner: string, id: string) {
@@ -527,8 +537,10 @@ export class ChatStore {
         if (original.replaced_by) throw stale();
         ({ seq, files, mode, model, product_ref:product } = original);
       } else {
-        const { rows: found } = await client.query<ChatFile>(
-          'SELECT id,name,media_type,size FROM o2_chat_files WHERE owner=$1 AND id=ANY($2::uuid[])', [owner, submission.files]);
+        const { rows: found } = await client.query<ChatFile>(`WITH locked AS (
+          SELECT id FROM o2_chat_files WHERE owner=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE
+        ) UPDATE o2_chat_files f SET expires_at=NULL FROM locked WHERE f.id=locked.id
+          RETURNING f.id,f.name,f.media_type,f.size`, [owner, submission.files]);
         if (found.length !== submission.files.length) throw new AuditError('chat_file_missing', '有文件已失效，请重新添加。');
         files = submission.files.map(fileId => found.find(file => file.id === fileId)!);
         ({ mode, model } = submission);
