@@ -13,7 +13,7 @@ type RuleSource = { version: string; artifact: string };
 export type ReceiptReview = { id: string; revision: number; product: string; base: string | null };
 export type SavedAuditTask = { task: Task; artifact: string; receipt?: ReceiptReview; product?: string;
   visual?: boolean; material_revision?: string|null; retry_of?: string };
-export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review' };
+export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review'; executor?:'pi-agent-1'|'pi-visual-18'|null };
 export type ManualReviewDecision = 'pass' | 'reject' | 'ambiguous' | 'return_for_supplement';
 export type AuditRunReview = {
   id: string; run_id: string; reviewer: string; reviewer_name: string;
@@ -143,6 +143,7 @@ export class PgRuns {
       state text NOT NULL DEFAULT 'queued', prediction jsonb, PRIMARY KEY(batch_id,ordinal)
     );
     ALTER TABLE audit_batch_items ADD COLUMN IF NOT EXISTS attempt_id uuid;
+    ALTER TABLE audit_batch_items ADD COLUMN IF NOT EXISTS progress jsonb NOT NULL DEFAULT '[]';
     CREATE INDEX IF NOT EXISTS audit_batch_queue_idx ON audit_batch_items(state,batch_id,ordinal);
     CREATE TABLE IF NOT EXISTS employee_workspace (
       actor text PRIMARY KEY, state jsonb NOT NULL DEFAULT '{}'
@@ -171,6 +172,7 @@ export class PgRuns {
     CREATE INDEX IF NOT EXISTS rule_drafts_active_idx ON rule_drafts (updated_at DESC) WHERE archived_at IS NULL;
     ALTER TABLE rule_drafts ADD COLUMN IF NOT EXISTS source jsonb;
     ALTER TABLE rule_drafts ADD COLUMN IF NOT EXISTS employee_owner text;
+    ALTER TABLE rule_drafts ADD COLUMN IF NOT EXISTS executor text;
     CREATE INDEX IF NOT EXISTS rule_drafts_owner_updated_idx ON rule_drafts (employee_owner, updated_at DESC);
     CREATE TABLE IF NOT EXISTS rule_draft_revisions (
       draft_id uuid NOT NULL REFERENCES rule_drafts(id),
@@ -744,7 +746,7 @@ export class PgRuns {
       ORDER BY created_at DESC,id LIMIT 1`,[workspace,actor,id ?? null]);
     const batch = rows[0];
     if (!batch) return null;
-    const items = (await this.pool.query(`SELECT run_id,state,prediction,task->>'audit_unit_id' AS audit_unit_id,
+    const items = (await this.pool.query(`SELECT run_id,state,prediction,progress,task->>'audit_unit_id' AS audit_unit_id,
       task->'metadata'->>'product_name' AS product_name,task->'metadata'->>'sku' AS sku
       FROM audit_batch_items WHERE batch_id=$1 ORDER BY ordinal`,[batch.id])).rows;
     return {...batch,items};
@@ -802,7 +804,7 @@ export class PgRuns {
   }
 
   async resetBatchItems(workspace: string) {
-    await this.pool.query(`UPDATE audit_batch_items i SET state='queued',attempt_id=NULL FROM audit_batches b
+    await this.pool.query(`UPDATE audit_batch_items i SET state='queued',attempt_id=NULL,progress='[]' FROM audit_batches b
       WHERE i.batch_id=b.id AND b.workspace=$1 AND b.cancelled_at IS NULL AND i.state='running'`,[workspace]);
   }
 
@@ -820,6 +822,11 @@ export class PgRuns {
   async finishBatchItem(id: string, attempt: string, state: 'completed'|'error', prediction?: Prediction) {
     await this.pool.query(`UPDATE audit_batch_items SET state=$2,prediction=$3 WHERE run_id=$1 AND attempt_id=$4 AND state='running'`,
       [id,state,prediction ? JSON.stringify(prediction) : null,attempt]);
+  }
+
+  async batchItemProgress(id:string, attempt:string, progress:{text:string;at:string}[]) {
+    await this.pool.query(`UPDATE audit_batch_items SET progress=$3 WHERE run_id=$1 AND attempt_id=$2 AND state='running'`,
+      [id,attempt,JSON.stringify(progress)]);
   }
 
   async restartBatchRun(id: string, actor: string, leaseMs: number, attempt: string) {
@@ -914,18 +921,19 @@ export class PgRuns {
     return rows[0];
   }
 
-  async listDrafts(query: string, deleted: boolean, owner?: string, request?: PageRequest) {
-    return this.listPage(`SELECT id, rule_code, title, status, revision, updated_at, source FROM rule_drafts
+  async listDrafts(query: string, deleted: boolean, owner?: string, request?: PageRequest, submitted = false) {
+    return this.listPage(`SELECT id, rule_code, title, status, revision, updated_at, source, executor,
+        employee_owner IS NOT NULL AND $4::boolean AS employee_submission FROM rule_drafts
       WHERE (archived_at IS NOT NULL)=$2 AND ($1='' OR strpos(lower(concat_ws(' ', rule_code, title, body, source->>'version', source->>'artifact')), lower($1))>0)
-        AND employee_owner IS NOT DISTINCT FROM $3::text
-      `, 'updated_at DESC, id', [query, deleted, owner ?? null], request);
+        AND (employee_owner IS NOT DISTINCT FROM $3::text OR $4::boolean AND NOT $2 AND status='review')
+      `, 'updated_at DESC, id', [query, deleted, owner ?? null, submitted], request);
   }
 
-  async draft(id: string, owner?: string) {
+  async draft(id: string, owner?: string, submitted = false) {
     await this.ensureTable();
     const { rows } = await this.pool.query(`SELECT d.*, f.note AS feedback_note FROM rule_drafts d
       LEFT JOIN rule_feedback f ON f.id::text=d.source->>'feedback_id'
-      WHERE d.id=$1 AND d.archived_at IS NULL AND d.employee_owner IS NOT DISTINCT FROM $2::text`, [id, owner ?? null]);
+      WHERE d.id=$1 AND d.archived_at IS NULL AND (d.employee_owner IS NOT DISTINCT FROM $2::text OR $3::boolean AND d.status='review')`, [id, owner ?? null,submitted]);
     return rows[0] ?? null;
   }
 
@@ -943,14 +951,14 @@ export class PgRuns {
 
   async createDraft(id: string, draft: RuleDraft, source?: RuleSource, owner?: string) {
     await this.ensureTable();
-    const { rows } = await this.pool.query(`INSERT INTO rule_drafts(id, rule_code, title, body, status, source, employee_owner)
-      VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`, [id, draft.rule_code, draft.title, draft.body, draft.status, source ?? null, owner ?? null]);
+    const { rows } = await this.pool.query(`INSERT INTO rule_drafts(id, rule_code, title, body, status, source, employee_owner, executor)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`, [id, draft.rule_code, draft.title, draft.body, draft.status, source ?? null, owner ?? null,draft.executor ?? null]);
     return rows[0];
   }
 
   async updateDraft(id: string, revision: number, draft: RuleDraft, owner?: string) {
-    return this.reviseDraft(id, revision, owner, 'rule_code=$4, title=$5, body=$6, status=$7',
-      'archived_at IS NULL AND (source IS NULL OR rule_code=$4)', [draft.rule_code, draft.title, draft.body, draft.status]);
+    return this.reviseDraft(id, revision, owner, 'rule_code=$4, title=$5, body=$6, status=$7, executor=CASE WHEN $9::boolean THEN $8 ELSE executor END',
+      'archived_at IS NULL AND (source IS NULL OR rule_code=$4)', [draft.rule_code, draft.title, draft.body, draft.status,draft.executor ?? null,draft.executor!==undefined]);
   }
 
   async setDraftDeleted(id: string, revision: number, deleted: boolean, owner?: string) {

@@ -284,7 +284,7 @@
         <input id="rule-import-folder" type="file" webkitdirectory multiple hidden>
       </div></div>
       <div id="rule-drop" class="drop-zone"><span>拖入规则文件或文件夹</span><button id="import-folder" class="button small" type="button">选择文件夹</button></div>
-      <div class="workflow-actions actions"><button id="build-all" class="button" type="button" disabled>解析全部</button><button id="build-selected" class="button" type="button" disabled>解析所选</button><button id="clear-selected-builds" class="button" type="button" disabled>删除所选任务</button><button id="workflow-ledger" class="button" type="button">构建台账</button><button id="workflow-impact" class="button" type="button">变更影响</button></div>
+      <div class="workflow-actions actions"><select id="workflow-executor" aria-label="审核执行器"><option value="pi-visual-18">历史执行器</option><option value="pi-agent-1">通用 Agent</option></select><button id="build-all" class="button" type="button" disabled>解析全部</button><button id="build-selected" class="button" type="button" disabled>解析所选</button><button id="clear-selected-builds" class="button" type="button" disabled>删除所选任务</button><button id="workflow-ledger" class="button" type="button">构建台账</button><button id="workflow-impact" class="button" type="button">变更影响</button></div>
       <div id="workflow-feedback" role="status"></div>
       <section class="surface">
         <div class="surface-heading filters"><h2>规则解析任务</h2><input id="build-filter" type="search" placeholder="搜规则编号或标题" aria-label="搜索解析任务"><label class="sr-only" for="build-state">解析状态</label><select id="build-state"><option value="">全部状态</option><option value="not_built">待解析</option><option value="queued">等待解析</option><option value="running">解析中</option><option value="built">已就绪</option><option value="error">解析失败</option><option value="import_error">格式有误</option></select></div>
@@ -389,6 +389,7 @@
         <div><h1 id="rules-title">合规规则库</h1></div>
         <div class="actions" data-employee hidden>
           <button id="employee-my-feedback" class="button small" type="button">我的规则反馈</button>
+          <button id="employee-new-draft" class="button primary" type="button">新建规则草稿</button>
         </div>
         <div class="actions" data-operator hidden>
 
@@ -407,6 +408,7 @@
           <div class="segmented" aria-label="规则筛选" data-employee hidden>
             <button id="all-rules-tab" type="button" aria-pressed="true">全部规则</button>
             <button id="favorite-rules-tab" type="button" aria-pressed="false">我收藏的</button>
+            <button id="employee-drafts-tab" type="button" aria-pressed="false">我的草稿</button>
           </div>
           <output id="memory-count" aria-live="polite"></output>
           <select id="operator-feedback-state" aria-label="反馈状态" hidden><option value="pending">待处理</option><option value="accepted">已采纳</option><option value="resolved">已处理</option><option value="ignored">已忽略</option><option value="">全部反馈</option></select><input id="rule-filter" type="search" maxlength="128" placeholder="搜品类、规则编号或关键词" aria-label="搜索规则">

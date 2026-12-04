@@ -7,9 +7,10 @@ import { atomicWrite, official, readContained, sha256 } from './protocol.ts';
 import { capabilityDefinition, compileRulePlan, dependencyOrder, extractionFields, manifestFile, validRequiredMetadata, type Capability, type DependencyMode, type RulePlan } from './rule-plan.ts';
 import { reviewChecks, type ReviewCheck } from './review-checks.ts';
 import { compileVerification, reviewGuidance, type Verification } from './verification.ts';
+import { validDeclaredObservation, type ObservationPlan } from './observations.ts';
 
 export const ruleIdentifier = /^[A-Z][A-Z0-9-]{0,31}$/;
-export type Rule = { rule_id: string; version: string; title: string; rule_text: string; required_metadata?: string[]; material_role_candidates?: unknown };
+export type Rule = { rule_id: string; version: string; title: string; rule_text: string; required_metadata?: string[]; material_role_candidates?: unknown; observation?:ObservationPlan };
 export const currentExecutor = 'pi-visual-18' as const;
 export const agentExecutor = 'pi-agent-1' as const;
 const dependencyMode = (executor:unknown):DependencyMode => executor===currentExecutor || executor==='pi-visual-17'?'bound':executor==='pi-visual-16'?'v16':'legacy';
@@ -90,6 +91,8 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
         throw new AuditError('invalid_rule', '请检查规则编号、版本和正文。');
       }
       const key = `${rule.rule_id}@${rule.version}`;
+      if (executor===agentExecutor && rule.observation!==undefined && !validDeclaredObservation(rule.observation,rule.rule_text))
+        throw new AuditError('invalid_observation_plan','结构化观察的字段、算子或规则引文无效。');
       if (seen.has(key)) throw new AuditError('duplicate_rule', `重复规则 ${key}`);
       seen.add(key);
       const policy: RulePolicy = {
@@ -225,6 +228,7 @@ export function loadArtifacts(root: string, allowEmpty = false) {
         || sha256(policy.rule.rule_text) !== policy.ruleSourceSha) throw new AuditError('artifact_policy_mismatch', '规则内容与所选版本不一致，请重新构建。');
       if (policy.executor===agentExecutor) {
         if (!validRequiredMetadata(policy.rule.required_metadata) ||
+            policy.rule.observation!==undefined && !validDeclaredObservation(policy.rule.observation,policy.rule.rule_text) ||
             typeof policy.general!=='string' || !policy.general.trim() || typeof policy.supplement!=='string' ||
             !policy.models || Object.values({vision:policy.models.vision,ocr:policy.models.ocr,ocrTask:policy.models.ocrTask}).some(value=>typeof value!=='string') ||
             policy.review!==undefined && (!Array.isArray(policy.review) || policy.review.some(check=>!Object.hasOwn(reviewChecks,check))) ||

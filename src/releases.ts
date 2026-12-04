@@ -282,7 +282,7 @@ export class Releases {
   }
 
   async stageDraft(runtime: Config, draft: { id: string; revision: number; rule_code: string; title: string; body: string;
-    source?: { version: string; artifact: string } | null }) {
+    source?: { version: string; artifact: string } | null; executor?:'pi-agent-1'|'pi-visual-18'|null }) {
     const stored = await this.state();
     const parent = this.releaseParent(stored.state, stored.state.active);
     const choices = parent.snapshot.entries.filter(entry => entry.rule_id === draft.rule_code);
@@ -293,7 +293,8 @@ export class Releases {
     if (draft.source && original?.entry.artifact_version !== draft.source.artifact)
       throw new AuditError('revision_conflict', '生效规则已经更新，请基于当前版本另开草稿。');
     const rule: Rule = { ...original?.policy.rule, rule_id: draft.rule_code, version: version ?? '1.0', title: draft.title, rule_text: draft.body };
-    if (original?.policy.rule.rule_text === rule.rule_text && original.policy.rule.title === rule.title)
+    if (original?.policy.rule.rule_text === rule.rule_text && original.policy.rule.title === rule.title &&
+        (!draft.executor || draft.executor===original.policy.executor))
       throw new AuditError('candidate_unchanged', '草稿正文和标题与生效版本相同。');
     const pending = await mkdtemp(join(tmpdir(), 'o2-rule-draft-'));
     try {
@@ -301,7 +302,7 @@ export class Releases {
       const inherited = original ?? (template && parent.snapshot.resolve(template.rule_id, template.rule_version));
       const defaults = inherited ? inherited.policy : JSON.parse(await readFile(packagePath(runtime,'04_最小对接样例','config.json'),'utf8'));
       const settings = { general: defaults.general, supplement: defaults.supplement,
-        executor:original ? (original.policy.executor===agentExecutor ? agentExecutor : currentExecutor) : agentExecutor,
+        executor:draft.executor ?? (original ? (original.policy.executor===agentExecutor ? agentExecutor : currentExecutor) : agentExecutor),
         ...(original && { model: original.policy.models.vision }) };
       const model = original ? { ...runtime.model, ...original.policy.models } : runtime.model;
       const source = join(pending, 'rule.jsonl');

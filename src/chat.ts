@@ -13,6 +13,7 @@ import { configuredKey, recognizeImage } from './models.ts';
 import { modelOptions, resolveChatModel } from './model-profiles.ts';
 import type { Prediction } from './protocol.ts';
 import { runAgent, type RunEvent } from './runtime.ts';
+import { auditProgressText } from './audit-progress.ts';
 import { buildEmployeeAssistantSystem, buildOperatorAssistantSystem } from './prompts/index.ts';
 import type { Telemetry } from './telemetry.ts';
 
@@ -312,14 +313,7 @@ export class EmployeeChat {
     const denied = () => toolResult({ state: 'denied', message: '本次工具调用已跳过。' });
     const subagentProgress:Progress = event => {
       if (!event.subagent || run.abort.signal.aborted) return;
-      const labels:Record<string,string> = {
-        write_audit_plan:'制定核查计划',ocr_material:'精读原页文字',inspect_page_region:'复核原页局部',
-        verify_deterministic_rule:'核验日期、数量或标识',check_cross_page_consistency:'比对跨页材料',
-        evaluate_observation_facts:'核验观察结果',validate_verdict_contract:'校验结论与证据',
-        inspect_feedback_task:'核对反馈对应商品',list_rule_capabilities:'核对冻结规则',inspect_feedback_material:'读取纠偏源页',
-      };
-      const title=event.tool && labels[event.tool];
-      const message=event.summary || (event.type==='tool_start' && title ? '正在'+title : undefined);
+      const message=auditProgressText(event);
       if (!message) return;
       this.step(run,'audit_progress',undefined,event.ok,message);
       if (event.type==='tool_end') void this.store.checkpoint(turn.id,turn.steps).catch(()=>{});

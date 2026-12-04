@@ -9,7 +9,7 @@ const contract = [
   JSON_ONLY,
   '字段为 label（pass / reject / ambiguous）、applicability（applicable / not_applicable / unknown）、reason_code、reason、evidence。',
   'evidence 每项包含 material_id、page_index、fact；可选 bbox_2d（左上右下的 0..1000 整数）和逐字 rule_quote。使用任务列出的原始页码。',
-  'reason 用中文。材料看不清、适用信息缺失、证据冲突时依据原文区分三态。输出判定前，可调用协议预检。',
+  'reason 用中文。材料看不清、适用信息缺失、证据冲突时依据原文区分三态。核验工具发现不符合或尚待确认时不能输出 pass。文字证据逐字抄写图中文字并给出处；视觉证据只陈述标记区域能独立确认的事实。输出判定前，可调用协议预检。',
 ].join('\n');
 
 export function buildAuditSubagentPrompt(policy: RulePolicy, task: Task, observations: string[] = []) {
@@ -21,7 +21,8 @@ export function buildAuditSubagentPrompt(policy: RulePolicy, task: Task, observa
     '### 任务数据与材料清单\n任务数据：'+JSON.stringify({metadata:task.metadata,review_date:task.review_date,
       required_metadata:policy.rule.required_metadata,materials}),
     '### 规则补充核查项\n'+JSON.stringify(extra),
-    '### 辅助观察参考\n'+JSON.stringify(observations),
+    '### 辅助观察参考\n'+JSON.stringify({pages:observations,observation:policy.rule.observation}),
+    ...(policy.rule.observation ? ['适用时调用 evaluate_observation_facts，按冻结方案填字段并引用可核实的原页证据。'] : []),
     '### 输出协议\n'+contract,
   ].join('\n\n');
 }

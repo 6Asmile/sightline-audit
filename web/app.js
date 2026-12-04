@@ -2245,12 +2245,26 @@ function draftForm(target, entry = {}) {
     await rulesPage();
   };
   const form = element('form', '', 'form-stack');
+  const submitted = operator && Boolean(entry.employee_owner);
   const code = field(form, '规则编号', 'rule-code', 'text', entry.rule_code || '', 32);
-  code.readOnly = Boolean(entry.source);
+  code.readOnly = Boolean(entry.source) || submitted;
   code.pattern = String.raw`[A-Za-z][A-Za-z0-9\-]{0,31}`;
   const title = field(form, '标题', 'title', 'text', entry.title || '', 100);
   const body = field(form, '规则正文', 'body', 'textarea', entry.body || '', 20000);
-  body.before(formatTools(body,ruleBody));
+  if (submitted) title.readOnly = body.readOnly = true;
+  else body.before(formatTools(body,ruleBody));
+  const executorLabel = element('label', '审核执行器');
+  executorLabel.htmlFor = 'draft-executor';
+  const executor = element('select');
+  executor.id = 'draft-executor';
+  executor.disabled = submitted;
+  for (const [value,label] of [['','按规则版本默认选择'],['pi-agent-1','通用 Agent（pi-agent-1）'],['pi-visual-18','历史执行器（pi-visual-18）']]) {
+    const option = element('option',label);
+    option.value = value;
+    executor.append(option);
+  }
+  executor.value = entry.executor ?? (entry.id || entry.source ? '' : 'pi-agent-1');
+  form.append(executorLabel,executor);
   const feedback = element('p', '', 'response'); feedback.setAttribute('role', 'status');
   const actions = element('div', '', 'actions');
   const save = element('button', '暂存草稿', 'button');
@@ -2259,8 +2273,8 @@ function draftForm(target, entry = {}) {
   const review = element('button', entry.status === 'review' ? '保存修改并提交待审' : '保存并提交待审', entry.status === 'review' ? 'button' : 'button primary');
   review.type = 'submit';
   review.dataset.saveStatus = 'review';
-  actions.append(review, save);
-  const remove = entry.id ? button('删除草稿', () => {
+  if (!submitted) actions.append(review, save);
+  const remove = entry.id && !submitted ? button('删除草稿', () => {
     const confirm = button('确认删除', async () => {
       confirm.disabled = true; cancel.disabled = true;
       try {
@@ -2280,7 +2294,7 @@ function draftForm(target, entry = {}) {
     cancel.focus();
   }, 'text-link draft-remove') : null;
   if (remove) actions.append(button('草稿历史', () => draftHistory(entry)), remove);
-  if (entry.status === 'review') {
+  if (operator && entry.status === 'review') {
     const candidate = button('提交到版本发布', event => stageCandidate(event.currentTarget, 'draft', entry), 'button primary');
     actions.prepend(candidate);
     form.addEventListener('input', () => { candidate.disabled = true; });
@@ -2295,12 +2309,13 @@ function draftForm(target, entry = {}) {
   form.append(actions, feedback);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (!save.isConnected || save.disabled) return;
+    if (submitted || !save.isConnected || save.disabled) return;
     const status = event.submitter?.dataset.saveStatus ?? 'review';
     save.disabled = review.disabled = true; if (remove) remove.disabled = true;
     try {
       const saved = await api(entry.id ? `/api/drafts/${entry.id}` : '/api/drafts', {
-        rule_code: code.value, title: title.value, body: body.value, status, revision: entry.revision, ...(!entry.id && entry.source ? { source: entry.source } : {}),
+        rule_code: code.value, title: title.value, body: body.value, status, revision: entry.revision, executor:executor.value || null,
+        ...(!entry.id && entry.source ? { source: entry.source } : {}),
       }, entry.id ? 'PATCH' : 'POST');
       ruleTab = 'draft';
       notify(status === 'review' ? '已提交待审' : '草稿已保存');
@@ -2600,7 +2615,7 @@ const feedbackStates = { pending: '待处理', accepted: '已采纳', resolved: 
 function changeRuleTab(tab, selection) {
   ruleTab = tab;
   operatorRuleSelection = selection;
-  if (operator && page === 'rules') window.history.replaceState(window.history.state, '', '#rules?' + qs({ tab, ...(selection && selection !== ':new' && tab === 'draft' && { draft: selection }) }));
+  if (page === 'rules') window.history.replaceState(window.history.state, '', '#rules?' + qs({ tab, ...(selection && selection !== ':new' && tab === 'draft' && { draft: selection }) }));
   $('rule-filter').value = '';
   void rulesPage();
 }
@@ -2678,6 +2693,7 @@ function batchDraftControls(entries, list) {
   }
   for (const [index,item] of [...list.children].entries()) {
     const row = entries[index];
+    if (row.employee_submission) continue;
     const check = element('input');
     check.type = 'checkbox';
     check.setAttribute('aria-label','选择草稿 ' + row.title);
@@ -2756,7 +2772,7 @@ async function operatorRulesPage() {
       list.append(item);
     }
     set('memory-count', result.total + ' 条');
-    if (rows.length) $('rules-data').replaceChildren(...(tab === 'draft' ? [batchDraftControls(rows,list),list] : [list]));
+    if (rows.length) $('rules-data').replaceChildren(...(operator && tab === 'draft' ? [batchDraftControls(rows,list),list] : [list]));
     else stateView($('rules-data'), 'empty', { title: q ? '没有匹配的内容' : '暂无记录', compact: true });
     pageControls($('rules-data'), result, operatorRulesPage);
     if (editNew) draftForm(view);
@@ -2767,9 +2783,12 @@ async function operatorRulesPage() {
 
 async function rulesPage() {
   if (operator) return operatorRulesPage();
+  const drafts=ruleTab==='draft';
   const q = $('rule-filter').value.trim();
-  $('all-rules-tab').setAttribute('aria-pressed', String(!favoriteRulesOnly));
-  $('favorite-rules-tab').setAttribute('aria-pressed', String(favoriteRulesOnly));
+  $('all-rules-tab').setAttribute('aria-pressed', String(!drafts && !favoriteRulesOnly));
+  $('favorite-rules-tab').setAttribute('aria-pressed', String(!drafts && favoriteRulesOnly));
+  $('employee-drafts-tab').setAttribute('aria-pressed', String(drafts));
+  if (drafts) return operatorRulesPage();
   const saved = favoriteRulesOnly ? employeeStorage('favorite-rules', []).join(',') : undefined;
   const query = pageQuery('rules-data', { q, latest: 1, ...(saved !== undefined && { favorites: saved }) });
   await panel('rules-data', () => api('/api/memory?' + query), result => {
@@ -2830,8 +2849,10 @@ $('employee-my-feedback').addEventListener('click', () => {
   })).catch(error => show(target => errorView(target, error, { compact: true })));
 });
 $('new-draft').addEventListener('click', () => changeRuleTab('draft', ':new'));
+$('employee-new-draft').addEventListener('click', () => changeRuleTab('draft', ':new'));
+$('employee-drafts-tab').addEventListener('click', () => changeRuleTab('draft'));
 for (const [id, only] of [['all-rules-tab', false], ['favorite-rules-tab', true]]) {
-  $(id).addEventListener('click', () => { favoriteRulesOnly = only; void rulesPage(); });
+  $(id).addEventListener('click', () => { favoriteRulesOnly = only; changeRuleTab('published'); });
 }
 for (const [id, tab] of [['published-tab','published'],['draft-tab','draft'],['deleted-tab','deleted'],['operator-rule-feedback','feedback']])
   $(id).addEventListener('click', () => changeRuleTab(tab));
@@ -2886,7 +2907,7 @@ async function workflowAction(control, action) {
 }
 function queueRules(control, ruleId) {
   return workflowAction(control, async () => {
-    const result = await api('/api/workflow/build', ruleId ? { rule_id: ruleId } : {});
+    const result = await api('/api/workflow/build', { ...(ruleId && {rule_id:ruleId}),executor:$('workflow-executor').value });
     const skipped = result.errors?.length;
     notify(skipped ? `已安排 ${result.queued} 条规则，${skipped} 条申报字段无效` : result.queued ? `已安排 ${result.queued} 条规则解析` : '这些规则已在解析列表中');
     await workflowPage(true);
@@ -2899,7 +2920,7 @@ function paintBuildSelection() {
 }
 $('build-selected').addEventListener('click', (event) => workflowAction(event.currentTarget, async () => {
   const ids = [...buildSelection.values()].filter(row => !row.state || row.state === 'error').map(row => row.rule_id);
-  const result = await api('/api/workflow/build', { rule_ids: ids });
+  const result = await api('/api/workflow/build', { rule_ids: ids,executor:$('workflow-executor').value });
   buildSelection.clear();
   paintBuildSelection();
   const skipped = result.errors?.length;
@@ -3421,6 +3442,10 @@ function navigate(event) {
       ruleTab = 'feedback'; operatorRuleSelection = params.get('feedback') || undefined;
       if (params.has('state')) $('operator-feedback-state').value = params.get('state');
     } else if (['published','draft','deleted'].includes(params.get('tab'))) ruleTab = params.get('tab');
+  }
+  if (!operator && page === 'rules') {
+    ruleTab = params.get('tab') === 'draft' || params.has('draft') ? 'draft' : 'published';
+    operatorRuleSelection = params.get('draft') ?? undefined;
   }
   if (operator && page === 'workflow' && params.has('rule')) $('build-filter').value = params.get('rule');
   if (previousPage === 'logs' && page !== 'logs') { ++logsRead; clearTimeout(logsTimer); }
