@@ -76,8 +76,8 @@ test('catalog intake preserves sparse XLSX columns and quoted CSV data and enfor
   assert.deepEqual(await readCatalogTable('catalog.csv', Buffer.from('\uFEFF'+table)),[row]);
   await assert.rejects(readCatalogTable('catalog.csv',Buffer.from('sku\n'+'A\n'.repeat(501))),{code:'bad_request'});
   const sheet='<worksheet><sheetData><row><c r="A1" t="inlineStr"><is><t>sku</t></is></c><c r="C1" t="inlineStr"><is><t>rule_id</t></is></c><c r="E1" t="inlineStr"><is><t>product_name</t></is></c></row><row><c r="A2" t="inlineStr"><is><t>00017</t></is></c><c r="C2" t="inlineStr"><is><t>R001</t></is></c><c r="E2" t="inlineStr"><is><t>包装, 大号</t></is></c></row></sheetData></worksheet>';
-  const file=spawnSync(process.platform==='win32'?'python':'python3',['-c',
-    'import sys,zipfile; z=zipfile.ZipFile(sys.stdout.buffer,"w"); z.writestr("xl/worksheets/sheet1.xml",sys.stdin.read()); z.close()'],{input:sheet});
+  const file=spawnSync(process.platform==='win32'?'python':'python3',['-X','utf8','-c',
+    'import sys,zipfile,io; output=io.BytesIO(); z=zipfile.ZipFile(output,"w"); z.writestr("xl/worksheets/sheet1.xml",sys.stdin.read()); z.close(); sys.stdout.buffer.write(output.getvalue())'],{input:sheet});
   assert.equal(file.status,0);
   assert.deepEqual(await readCatalogTable('catalog.xlsx',file.stdout),[row]);
 });

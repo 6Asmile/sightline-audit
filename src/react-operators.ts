@@ -1,0 +1,126 @@
+import { AuditError } from './config.ts';
+import { decimal, compareRational, grams, isoDate, normalizeModel, parseQuantity } from './verification.ts';
+import type { ToolArgs, ToolResult } from './react-tool-registry.ts';
+
+const invalid = (message: string): never => { throw new AuditError('operator_arguments', message); };
+const finish = (passed: boolean | null, detail: Record<string, unknown> = {}): ToolResult => ({ ok: true, passed, ...detail });
+export function textOperator(operation: string, values: string[], expected: unknown, args: ToolArgs): ToolResult {
+  const nfkc = args.nfkc !== false;
+  const normalize = (text: string) => {
+    const normalized = (nfkc ? text.normalize('NFKC') : text).trim();
+    return args.case_sensitive === false ? normalized.toLocaleLowerCase('en-US') : normalized;
+  };
+  const actual = values.map(normalize);
+  const target = typeof expected === 'string' || typeof expected === 'number' ? normalize(String(expected)) : undefined;
+  const reference = target === undefined ? actual.slice(1) : [target];
+  switch (operation) {
+    case 'exact_equals': return finish(reference.length ? reference.every(text => actual[0] === text) : null, { values: actual, expected });
+    case 'contains': return finish(target === undefined ? null : actual.every(text => text.includes(target)), { values: actual, expected });
+    case 'model_norm_equals': return finish(reference.length ? reference.every(text => normalizeModel(text) === normalizeModel(actual[0])) : null);
+    case 'model_set_contains': {
+      const members = new Set(actual.flatMap(text => text.split(/[,;、；，|\s]+/u)).filter(Boolean).map(normalizeModel));
+      return finish(target === undefined ? null : members.has(normalizeModel(target)), { members: [...members] });
+    }
+    case 'model_prefix': return finish(target === undefined ? null : actual.every(text => normalizeModel(text).startsWith(normalizeModel(target))));
+    case 'identifier_prefix_digits': {
+      if (!target || !Number.isSafeInteger(args.digits) || Number(args.digits) < 1) invalid('Provide a rule-quoted prefix and positive digits.');
+      return finish(actual.every(text => text.startsWith(target!) && /^\d+$/u.test(text.slice(target!.length)) && text.slice(target!.length).length === args.digits));
+    }
+    case 'positive_integer_unit': return finish(actual.every(text => /^[1-9]\d*\s*\S+$/u.test(text) && (target === undefined || text.endsWith(target))));
+    case 'https_url': return finish(actual.every(text => { try { const url = new URL(text); return url.protocol === 'https:' && Boolean(url.hostname) && !/\s/u.test(text); } catch { return false; } }));
+    case 'unique_values': return finish(new Set(actual).size === actual.length, { duplicates: actual.filter((text, i) => actual.indexOf(text) !== i) });
+    case 'covered_set': {
+      const wanted = Array.isArray(expected) ? expected.map(String).map(normalize) : reference;
+      return finish(wanted.length ? wanted.every(text => actual.includes(text)) : null, { missing: wanted.filter(text => !actual.includes(text)) });
+    }
+    case 'ordered_sequence': {
+      const wanted = Array.isArray(expected) ? expected.map(String).map(normalize) : [];
+      return finish(wanted.length ? JSON.stringify(actual) === JSON.stringify(wanted) : null);
+    }
+    case 'mapping_pairs_match': {
+      if (!Array.isArray(expected)) invalid('metadata_field must point to an array of component/model objects.');
+      const rows = expected as Record<string, unknown>[];
+      const keys = typeof args.key_field === 'string' ? args.key_field : 'component_id';
+      const models = typeof args.value_field === 'string' ? args.value_field : 'model';
+      const pairs = rows.map(row => [normalize(String(row[keys])), normalizeModel(String(row[models]))]);
+      return finish(pairs.every(([key, model]) => actual.some(text => {
+        const tokens = text.split(/[\s:：,，;；|]+/u);
+        return tokens.includes(key) && tokens.some(value => normalizeModel(value) === model);
+      })), { pairs });
+    }
+  }
+  return invalid('Unknown text operation: ' + operation);
+}
+export function dateOperator(operation: string, values: string[], reviewDate: string, args: ToolArgs): ToolResult {
+  const dates = values.map(isoDate);
+  const clock = isoDate(reviewDate);
+  switch (operation) {
+    case 'valid_gregorian': return finish(dates.every(Boolean));
+    case 'batch_code_date': return finish(values.every(value => {
+      const match = /^(\d{4})(\d{2})(\d{2})(?:-\d+)?$/u.exec(value);
+      return Boolean(match && isoDate(match.slice(1, 4).join('-')));
+    }));
+    case 'date_order': return finish(dates.length < 2 ? null : dates.every(Boolean) && dates.slice(1).every((value, i) => dates[i]! <= value!));
+    case 'in_closed_interval': return finish(dates.length < 2 || !clock ? null : Boolean(dates[0] && dates[1] && dates[0] <= clock && clock <= dates[1]), { review_date: reviewDate });
+    case 'elapsed_days': {
+      if (!dates[0] || !clock) return finish(false, { reason: 'invalid_date' });
+      const days = (Date.parse(clock) - Date.parse(dates[0])) / 86400000;
+      const threshold = Number(args.threshold);
+      if (!Number.isFinite(threshold)) invalid('Provide rule-quoted threshold days.');
+      return finish(days >= 0 && days <= threshold, { days, threshold });
+    }
+    case 'cutoff_date_compare': {
+      const cutoff = isoDate(args.cutoff);
+      if (!cutoff) invalid('Provide a valid rule-quoted cutoff date.');
+      return finish(dates.every(date => Boolean(date && (args.inclusive === false ? date < cutoff! : date <= cutoff!))), { cutoff });
+    }
+  }
+  return invalid('Unknown date operation: ' + operation);
+}
+type Rational = { n: bigint; d: bigint };
+const number = (text: string) => decimal(text.trim().replace(/%$/u, ''));
+const quantity = (text: string) => grams(text) ?? parseQuantity(text, { ml: 1n, l: 1000n, '毫升': 1n, '升': 1000n, mm: 1n, cm: 10n, m: 1000n, '毫米': 1n, '厘米': 10n, '米': 1000n }) ?? number(text);
+export function unitOperator(operation: string, values: string[], args: ToolArgs): ToolResult {
+  const parser = operation === 'percent_sum_100' ? number : operation === 'capacity_equal'
+    ? (text: string) => parseQuantity(text, { ml: 1n, l: 1000n, '毫升': 1n, '升': 1000n }) ?? decimal(text)
+    : operation === 'relative_tolerance' || operation === 'net_le_gross' ? (text: string) => grams(text) ?? decimal(text) : quantity;
+  const parts = values.map(parser);
+  if (parts.some(part => !part)) return finish(false, { reason: 'invalid_quantity', values });
+  const ns = parts as Rational[];
+  const [a, b] = ns;
+  const encoded = ns.map(({ n, d }) => ({ numerator: String(n), denominator: String(d) }));
+  const done = (passed: boolean | null) => finish(passed, { rational_values: encoded });
+  switch (operation) {
+    case 'relative_tolerance': {
+      const tolerance = number(String(args.threshold));
+      if (!a || !b || !tolerance || tolerance.n < 0n) invalid('Two quantities and a rule-quoted percentage are required.');
+      const diff = compareRational(a, b);
+      const distance = { n: diff < 0n ? -diff : diff, d: a.d * b.d };
+      const reference = compareRational(a, b) >= 0n ? a : b;
+      return done(a.n > 0n && b.n > 0n && compareRational(distance, { n: reference.n * tolerance!.n, d: reference.d * tolerance!.d * 100n }) <= 0n);
+    }
+    case 'capacity_equal': return done(ns.length < 2 ? null : compareRational(a, b) === 0n);
+    case 'net_le_gross': return done(ns.length < 2 ? null : a.n > 0n && compareRational(a, b) <= 0n);
+    case 'value_in_range': {
+      const min = quantity(String(args.minimum)), max = quantity(String(args.maximum));
+      if (!min || !max) invalid('Provide rule-quoted range boundaries.');
+      return done(ns.every(value => compareRational(min!, value) <= 0n && compareRational(value, max!) <= 0n));
+    }
+    case 'percent_sum_100': {
+      const denominator = ns.reduce((d, value) => d * value.d, 1n);
+      return done(ns.length > 0 && ns.every(value => value.n >= 0n && value.n <= 100n * value.d) &&
+        ns.reduce((sum, value) => sum + value.n * (denominator / value.d), 0n) === 100n * denominator);
+    }
+  }
+  return invalid('Unknown arithmetic operation: ' + operation);
+}
+export function insidePolygon(point: number[], vertices: number[][]) {
+  let inside = false;
+  for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
+    const [x, y] = point, [a, b] = vertices[i], [c, d] = vertices[j];
+    const cross = (x - a) * (d - b) - (y - b) * (c - a);
+    if (Math.abs(cross) < 1e-9 && x >= Math.min(a, c) && x <= Math.max(a, c) && y >= Math.min(b, d) && y <= Math.max(b, d)) return 'boundary';
+    if ((b > y) !== (d > y) && x < (c - a) * (y - b) / (d - b) + a) inside = !inside;
+  }
+  return inside ? 'inside' : 'outside';
+}

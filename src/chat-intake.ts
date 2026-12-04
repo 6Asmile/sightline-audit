@@ -48,7 +48,7 @@ function check(name: string, bytes: Buffer): IntakeFile {
 async function pythonOutput(script: string, args: string[], bytes: Buffer, maxBuffer: number) {
   return new Promise<string>((resolve, reject) => {
     const worker = execFile(process.platform === 'win32' ? 'python' : 'python3',
-      ['-I', '-B', join(projectDir, 'scripts', script), ...args],
+      ['-I', '-B', '-X', 'utf8', join(projectDir, 'scripts', script), ...args],
       { timeout: 20000, maxBuffer, windowsHide: true, encoding: 'utf8' },
       (error, stdout) => error ? reject(new AuditError('chat_file_type', '暂时无法打开这份材料，可以先上传需要审核的页面照片。')) : resolve(stdout));
     worker.stdin!.on('error', () => {});

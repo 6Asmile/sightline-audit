@@ -1,3 +1,4 @@
+// Historical executor regressions run against the isolated fallback; current ReAct coverage is in react-agent.test.ts.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -8,12 +9,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Pool } from 'pg';
-import { agentExecutor, build, candidateExecutor, currentExecutor, loadArtifacts } from '../src/artifacts.ts';
+import { agentExecutor, build, candidateExecutor, currentExecutor, loadArtifacts } from '../src/audit-fallback-artifacts.ts';
 import { checkExactText, checkMapping } from '../src/audit-contract-tools.ts';
 import { compileSourceBackedContract, evaluateAuditApplicability, validAuditContract, type AuditContract } from '../src/audit-contract.ts';
 import { parseAuditSubmission } from '../src/audit-output.ts';
 import { examineSourceBackedProgram } from '../src/audit-source-program.ts';
-import { auditUnit } from '../src/audit.ts';
+import { legacyAuditUnit as auditUnit } from '../src/audit-fallback.ts';
 import { runCrossPageConsistencyCheck, runDeterministicCheck } from '../src/audit-tools.ts';
 import { config } from '../src/config.ts';
 import { iterate } from '../src/operations.ts';

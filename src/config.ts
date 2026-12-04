@@ -62,6 +62,8 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
     data: resolve(projectDir, env.AUDIT_DATA_DIR || './var'),
     modelConcurrency: positiveInt(env, 'AUDIT_MODEL_CONCURRENCY', 4, 64),
     modelTimeout: positiveInt(env, 'AUDIT_MODEL_TIMEOUT_SECONDS', 60, 1800) * 1000,
+    contextCompactor: env.AUDIT_CONTEXT_COMPACTOR || 'sliding',
+    memoryProvider: env.AUDIT_MEMORY_PROVIDER || 'noop',
     pluginTimeout: positiveInt(env, 'AUDIT_PLUGIN_TIMEOUT_SECONDS', 30, 1800) * 1000,
     webHost,
     webPort: positiveInt(env, 'AUDIT_WEB_PORT', 8792, 65535),

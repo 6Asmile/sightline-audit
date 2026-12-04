@@ -1,10 +1,11 @@
 """Locate long, parallel thin contours interrupted by the photograph boundary."""
 import json
+import io
 import sys
 from PIL import Image
 
 frame = json.loads(sys.argv[1])
-image = Image.open(sys.stdin.buffer).convert('L')
+image = Image.open(io.BytesIO(sys.stdin.buffer.read())).convert('L')
 image.thumbnail((650, 650))
 pixels = image.load()
 width, height = image.size
