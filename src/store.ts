@@ -13,7 +13,7 @@ type RuleSource = { version: string; artifact: string };
 export type ReceiptReview = { id: string; revision: number; product: string; base: string | null };
 export type SavedAuditTask = { task: Task; artifact: string; receipt?: ReceiptReview; product?: string;
   visual?: boolean; material_revision?: string|null; retry_of?: string };
-export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review'; executor?:'pi-agent-1'|'pi-visual-18'|null };
+export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review'; executor?:'pi-agent-1'|'pi-agent-2'|'pi-visual-18'|null };
 export type ManualReviewDecision = 'pass' | 'reject' | 'ambiguous' | 'return_for_supplement';
 export type AuditRunReview = {
   id: string; run_id: string; reviewer: string; reviewer_name: string;

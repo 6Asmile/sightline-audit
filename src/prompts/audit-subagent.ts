@@ -12,7 +12,7 @@ const contract = [
   'reason 用中文。材料看不清、适用信息缺失、证据冲突时依据原文区分三态。核验工具发现不符合或尚待确认时不能输出 pass。文字证据逐字抄写图中文字并给出处；视觉证据只陈述标记区域能独立确认的事实。输出判定前，可调用协议预检。',
 ].join('\n');
 
-export function buildAuditSubagentPrompt(policy: RulePolicy, task: Task, observations: string[] = []) {
+export function buildAuditSubagentPrompt(policy: RulePolicy, task: Task, observations: string[] = [], outputContract = contract) {
   const materials = task.materials.map(({relative_path: _,...page},index)=>({...page,image_index:index+1}));
   const extra = [...(policy.review ?? []).map(key=>reviewChecks[key].instruction),...policy.clarifications ?? []];
   return [
@@ -23,7 +23,7 @@ export function buildAuditSubagentPrompt(policy: RulePolicy, task: Task, observa
     '### 规则补充核查项\n'+JSON.stringify(extra),
     '### 辅助观察参考\n'+JSON.stringify({pages:observations,observation:policy.rule.observation}),
     ...(policy.rule.observation ? ['适用时调用 evaluate_observation_facts，按冻结方案填字段并引用可核实的原页证据。'] : []),
-    '### 输出协议\n'+contract,
+    '### 输出协议\n'+outputContract,
   ].join('\n\n');
 }
 

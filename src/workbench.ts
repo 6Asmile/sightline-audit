@@ -116,7 +116,7 @@ function draftInput(payload: Record<string, unknown>): RuleDraft {
     throw new AuditError('bad_request', '请填写有效的规则编号、标题、正文和状态');
   }
   const {executor}=payload;
-  if (executor!==undefined && executor!==null && executor!=='pi-agent-1' && executor!=='pi-visual-18')
+  if (executor!==undefined && executor!==null && executor!=='pi-agent-1' && executor!=='pi-agent-2' && executor!=='pi-visual-18')
     throw new AuditError('bad_request','请选择支持的审核执行器。');
   return { title, rule_code: ruleCode, body, status: payload.status, executor };
 }

@@ -8,7 +8,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Pool } from 'pg';
-import { agentExecutor, build, currentExecutor, loadArtifacts } from '../src/artifacts.ts';
+import { agentExecutor, build, candidateExecutor, currentExecutor, loadArtifacts } from '../src/artifacts.ts';
+import { checkExactText, checkMapping } from '../src/audit-contract-tools.ts';
+import { compileSourceBackedContract, evaluateAuditApplicability, validAuditContract, type AuditContract } from '../src/audit-contract.ts';
+import { parseAuditSubmission } from '../src/audit-output.ts';
+import { examineSourceBackedProgram } from '../src/audit-source-program.ts';
 import { auditUnit } from '../src/audit.ts';
 import { runCrossPageConsistencyCheck, runDeterministicCheck } from '../src/audit-tools.ts';
 import { config } from '../src/config.ts';
@@ -79,7 +83,8 @@ const verdict={label:'pass',applicability:'applicable',reason_code:'exhibit_matc
 const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=','base64');
 
 type Packet = {model:string; messages:{role:string;content:unknown}[]; tools?:{function:{name:string}}[]};
-type Action = {content:string} | {tool_calls:{index:number;id:string;type:string;function:{name:string;arguments:string}}[]};
+type Action = {content:string} | {httpError:number} |
+  {tool_calls:{index:number;id:string;type:string;function:{name:string;arguments:string}}[]};
 const content=(data:unknown):Action=>({content:typeof data==='string'?data:JSON.stringify(data)});
 const call=(name:string,args:unknown={}):Action=>({tool_calls:[{index:0,id:'call_'+name,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
 const replies=(packet:Packet)=>packet.messages.filter(msg=>msg.role==='tool');
@@ -95,6 +100,10 @@ async function fixture(handler:(packet:Packet)=>Action|Promise<Action>, groundin
       const packet=JSON.parse(Buffer.concat(chunks).toString()) as Packet;
       requests.push(packet);
       const delta=isGrounding(packet) ? content({supported:[grounding]}) : await handler(packet);
+      if ('httpError' in delta) {
+        res.writeHead(delta.httpError,{'content-type':'application/json'}).end('{"error":{"message":"fixture HTTP failure"}}');
+        return;
+      }
       const finish='tool_calls' in delta?'tool_calls':'stop';
       const reply={id:'agent-fixture',object:'chat.completion.chunk',created:1,model:packet.model,choices:[{index:0,delta:{role:'assistant',...delta},finish_reason:finish}]};
       res.writeHead(200,{'content-type':'text/event-stream'}).end('data: '+JSON.stringify(reply)+'\n\ndata: [DONE]\n\n');
@@ -114,12 +123,12 @@ async function fixture(handler:(packet:Packet)=>Action|Promise<Action>, groundin
   const inputs=join(root,'inputs.jsonl'), rules=join(root,'rules.jsonl');
   await Promise.all([writeFile(inputs,jsonl([task])),writeFile(rules,jsonl([rule])),writeFile(join(root,'page.png'),pixel)]);
   return {root,cfg,requests,inputs,
-    async freeze(name:string,executor?:string,observation?:unknown) {
+    async freeze(name:string,executor?:string,observation?:unknown,auditContract?:AuditContract) {
       const settings=join(root,name+'-config.json');
       await writeFile(settings,JSON.stringify({general:'按冻结规则审核并引用源页。',...(executor && {executor})}));
       const target=join(root,name);
-      const source=observation===undefined ? rules : join(root,name+'-rules.jsonl');
-      if (observation!==undefined) await writeFile(source,jsonl([{...rule,observation}]));
+      const source=observation===undefined && !auditContract ? rules : join(root,name+'-rules.jsonl');
+      if (source!==rules) await writeFile(source,jsonl([{...rule,observation,...(auditContract && {audit_contract:auditContract})}]));
       const built=await build(cfg,source,settings,target);
       return {...built,target,artifacts:loadArtifacts(target)};
     },
@@ -165,6 +174,195 @@ test('pi-agent-1 自主规划、核验和预检，不依赖编译规则特判',a
     assert.match(system,/多页或复合规则先用 write_audit_plan/);
     assert.match(system,/跨页对比逐页引用/);
   } finally { await app.close(); }
+});
+
+const modelContract:AuditContract={
+  applicability_spec:[],
+  required_checks:[{id:'model',operator:'model_match',quote:rule.rule_text,instruction:'货签型号须与申报值一致。',
+    expected:{metadata:'declared_model'},mandatory_for_pass:true,role:'package_photos'}],
+  evidence_policy:{visual:true,forbidden_link_fields:['档案号']},
+  conflict_policy:{same_level:'ambiguous',cross_material:'reject'},
+};
+const submitArgs={label:verdict.label,applicability:verdict.applicability,reason_code:verdict.reason_code,reason:verdict.reason,
+  evidence_refs:[{source_id:'V1',quote_id:'Q1'}]};
+
+test('候选执行器在同一会话补正来源和必做项，提交成功后停止模型调用',async()=>{
+  const app=await fixture(packet=>{
+    if (!packet.tools?.length) return content({facts:[{fact:'货签型号 OR-C12',state:'readable',bbox_2d:[100,200,400,500]}]});
+    const steps=replies(packet);
+    if (!steps.length) return call('inspect_page_region',{image_index:1,focus:'货签位置',question:'读出可见型号'});
+    if (steps.length===1) return call('submit_verdict',submitArgs);
+    if (steps.length===2) {
+      assert.match(String(steps[1].content),/audit_check_missing/);
+      return call('verify_deterministic_rule',{check_id:'model',source_ids:['V1'],observed:'OR-C12'});
+    }
+    if (steps.length===3) {
+      assert.match(String(steps[2].content),/"passed":true/);
+      return call('verify_deterministic_rule',{observed:'OR-C12',source_ids:['V1'],check_id:'model'});
+    }
+    if (steps.length===4) {
+      assert.match(String(steps[3].content),/"reused":true/);
+      return call('submit_verdict',{...submitArgs,evidence_refs:[{source_id:'M1'}]});
+    }
+    assert.equal(steps.length,5);
+    assert.match(String(steps[4].content),/evidence_invalid/);
+    return call('submit_verdict',submitArgs);
+  });
+  try {
+    const built=await app.freeze('candidate',candidateExecutor,undefined,modelContract);
+    const {prediction,trace}=await auditUnit(app.cfg,task,true,app.root,built.artifacts);
+    assert.equal(prediction.execution_status,'completed',JSON.stringify(prediction));
+    assert.equal(prediction.label,'pass');
+    assert.equal(app.requests.filter(packet=>packet.tools?.length).length,6);
+    assert.equal(trace.check_results?.filter(row=>row.check_id==='model').length,1);
+    assert.deepEqual(prediction.evidence,[{material_id:'exhibit-front',page_index:7,fact:'货签型号 OR-C12',
+      bbox:[.1,.2,.4,.5],rule_quote:rule.rule_text.split('。')[0]+'。'}]);
+    assert.ok(trace.verified_checks?.includes('submit_verdict'));
+  } finally { await app.close(); }
+});
+
+test('候选执行器从新规则编译冻结清单并正常结束编译会话',async()=>{
+  const app=await fixture(packet=>{
+    assert.equal(packet.tools?.[0].function.name,'submit_audit_contract');
+    assert.equal(replies(packet).length,0);
+    const required_checks=modelContract.required_checks.map(({quote:_,...check})=>({...check,quote_id:'Q2'}));
+    return call('submit_audit_contract',{contract:{...modelContract,required_checks}});
+  });
+  try {
+    const built=await app.freeze('compiled-candidate',candidateExecutor);
+    const {policy}=built.artifacts.resolve(rule.rule_id,rule.version);
+    assert.equal(policy.executor,candidateExecutor);
+    assert.deepEqual(policy.audit_contract,{...modelContract,required_checks:modelContract.required_checks.map(check=>({
+      ...check,quote:'货签型号须与申报型号一致。',
+    }))});
+    assert.equal(app.requests.length,1);
+  } finally { await app.close(); }
+});
+
+test('候选只读审单在网关短暂失败后重试，结论仍使用已核销来源',async()=>{
+  let failures=0;
+  const app=await fixture(packet=>{
+    if (!packet.tools?.length) return content({facts:[{fact:'货签型号 OR-C12',state:'readable',bbox_2d:[100,200,400,500]}]});
+    const steps=replies(packet);
+    if (steps.length===0 && failures++===0) return {httpError:503};
+    if (steps.length===0) return call('inspect_page_region',{image_index:1,focus:'货签',question:'读取型号'});
+    if (steps.length===1) return call('verify_deterministic_rule',{check_id:'model',source_ids:['V1'],observed:'OR-C12'});
+    return call('submit_verdict',submitArgs);
+  });
+  try {
+    const built=await app.freeze('interrupted-candidate',candidateExecutor,undefined,modelContract);
+    const {prediction,trace}=await auditUnit(app.cfg,task,true,app.root,built.artifacts);
+    assert.equal(prediction.label,'pass',prediction.reason);
+    assert.equal(prediction.evidence[0].fact,'货签型号 OR-C12');
+    assert.equal(trace.events.filter(event=>event.code==='retry_model_failed').length,1);
+  } finally { await app.close(); }
+});
+
+test('单项视觉核验读图后核销，原页复核不支持时拦下通过',async()=>{
+  const contract:AuditContract={...modelContract,required_checks:[{
+    id:'tag',operator:'visual_condition',quote:rule.rule_text.split('。')[0]+'。',
+    instruction:'检查展陈标牌是否确实可见。',role:'package_photos',mandatory_for_pass:true,
+  }]};
+  for (const supported of [true,false]) {
+    const app=await fixture(packet=>{
+      if (!packet.tools?.length) return content({assessment:'satisfied',facts:[
+        {fact:'展陈标牌清楚可见。',state:'readable',bbox_2d:[100,200,400,500]},
+      ]});
+      const steps=replies(packet);
+      if (!steps.length) return call('inspect_page_region',{image_index:1,focus:'正面',question:'查看标牌'});
+      if (steps.length===1) {
+        assert.match(String(steps[0].content),/"verified_check":{"check_id":"tag","passed":true/);
+        return call('submit_verdict',submitArgs);
+      }
+      return content('原图复核未支持该视觉事实。');
+    },supported);
+    try {
+      const built=await app.freeze('visual-candidate',candidateExecutor,undefined,contract);
+      const {prediction}=await auditUnit(app.cfg,task,true,app.root,built.artifacts);
+      assert.equal(prediction.execution_status,supported?'completed':'error',prediction.reason);
+      assert.equal(prediction.error_code,supported?undefined:'evidence_invalid');
+    } finally { await app.close(); }
+  }
+});
+
+test('来源核验契约可离线冻结且不能替换原文要求',()=>{
+  const quote='language_mode 为中文时须有“保持干燥”；为英文时须有“Keep dry”；为双语时两句都须有。英文大小写按原文精确比较。';
+  const source=compileSourceBackedContract(quote);
+  assert.equal(source?.program?.kind,'readings');
+  assert.equal(source?.required_checks[0].operator,'source_backed_program');
+  assert.equal(validAuditContract(source,quote),true);
+  assert.equal(validAuditContract(source,quote.replace('Keep dry','Keep cool')),false);
+});
+
+test('正整数适用条件分别处理多件、单件和无效申报',()=>{
+  const rule='declared_quantity 大于 1 时包装须有“内含物”清单；等于 1 时不适用。数量缺失或不是正整数时判为 ambiguous。';
+  const contract=compileSourceBackedContract(rule);
+  assert.ok(contract);
+  for (const [value,expected] of [[2,'applicable'],[1,'not_applicable'],[0,'unknown'],[1.5,'unknown'],
+    ['2','unknown'],[undefined,'unknown']] as const) {
+    const source={...task,metadata:{declared_quantity:value}};
+    assert.equal(evaluateAuditApplicability(source,contract),expected);
+  }
+});
+
+test('标志核验从原页坐标核算实心点在框内、框外或压线',async()=>{
+  const rule='“三角点标”由闭合三角形边框与框内一个实心点组成。';
+  const program=compileSourceBackedContract(rule)?.program;
+  assert.ok(program);
+  for (const [point,expected] of [
+    [[350,450],'pass'],
+    [[650,450],'reject'],
+    [[350,600],'reject'],
+  ] as const) {
+    const verdict=await examineSourceBackedProgram({
+      task,rule,program,
+      inspect:async()=>({complete:true,outline_vertices:[[350,200],[150,600],[550,600]],dot_centers:[point]}),
+      image:async()=>{throw new Error('原图已由观察工具读取');},
+      ocr:async()=>[],
+    });
+    assert.equal(verdict?.label,expected);
+    assert.equal(verdict?.evidence[0]?.material_id,task.materials[0].material_id);
+  }
+});
+
+test('矩阵证据包含行列标题和标记，普通表保留原行坐标',async()=>{
+  const rule='证明文件组件表中的 component_id 与型号配对须和申报清单逐项一致。';
+  const program=compileSourceBackedContract(rule)?.program;
+  assert.ok(program);
+  const declared_components=[{component_id:'A1',model:'M8'}];
+  const source={...task,metadata:{declared_components}};
+  for (const [layout,bounds] of [['matrix',[.12,.32,.5,.5]],['list',[.3,.4,.5,.5]]] as const) {
+    const result=await examineSourceBackedProgram({
+      task:source,rule,program,
+      inspect:async()=>({tables:[{layout,image_index:1,complete:true,bbox_2d:[100,100,900,900],
+        pairs:[{...declared_components[0],bbox_2d:[300,400,500,500],
+          row_header_bbox_2d:[120,420,200,460],column_header_bbox_2d:[350,320,425,366]}],unreadable:[]}]}),
+      image:async()=>{throw new Error('原图已由观察工具读取');},
+      ocr:async()=>[],
+    });
+    assert.equal(result?.label,'pass');
+    assert.deepEqual(result?.evidence[0]?.bbox,bounds);
+  }
+});
+
+test('核验清单拒绝原文之外的条件，文本兜底只接收单一结论',()=>{
+  assert.equal(validAuditContract({...modelContract,applicability_spec:[{field:'market',equals:'Q'}]},rule.rule_text),false);
+  assert.equal(validAuditContract({...modelContract,required_checks:[
+    {...modelContract.required_checks[0],when:{field:'market',equals:'Q'}},
+  ]},rule.rule_text),false);
+  const json=JSON.stringify(submitArgs);
+  const fenced='\`\`\`json\n'+json+'\n\`\`\`';
+  assert.deepEqual(parseAuditSubmission('结论如下\n'+fenced+'\n核验结束。'),submitArgs);
+  assert.throws(()=>parseAuditSubmission(fenced+'\n'+fenced),/JSON/);
+});
+
+test('精确文字与矩阵配对区分大小写、完整缺项和遮挡',()=>{
+  assert.equal(checkExactText('keep dry','Keep dry','equals'),false);
+  assert.equal(checkExactText('Ｋｅｅｐ dry','Keep dry','equals',true,true),true);
+  const expected=new Map([['a','X1'],['b','X2']]);
+  assert.equal(checkMapping([{key:'a',value:'X1',state:'readable'},{key:'b',value:'X2',state:'readable'}],expected,true),true);
+  assert.equal(checkMapping([{key:'a',value:'X1',state:'readable'},{key:'b',state:'occluded'}],expected,true),null);
+  assert.equal(checkMapping([{key:'a',value:'X1',state:'readable'},{key:'b',state:'absent'}],expected,true),false);
 });
 
 test('协议坏结果只修复一次，错误源页和伪引文一律拒绝',async()=>{

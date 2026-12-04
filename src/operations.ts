@@ -5,7 +5,7 @@ import type { ImageContent } from '@earendil-works/pi-ai';
 import { retryModel } from './model-retry.ts';
 import { AuditError, type Config } from './config.ts';
 import { auditUnit, mapConcurrent, parseModelJson, readImage } from './audit.ts';
-import { agentExecutor, loadArtifacts, refreshBuildLedger } from './artifacts.ts';
+import { loadArtifacts, refreshBuildLedger, usesAuditAgent } from './artifacts.ts';
 import { extractionFields, type RuleClarification } from './rule-plan.ts';
 import { reviewChecks, supportedReviewCheck, type ReviewCheck } from './review-checks.ts';
 import { atomicWrite, bboxOk, checkSchema, jsonl, official, sha256, type Material, type Task } from './protocol.ts';
@@ -147,7 +147,7 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
     const literal = /^(?:请)?(?:引用原规则|复核原文)[：:]\s*(.{6,160})$/u.exec(item.teacher_proposal.trim())?.[1];
     const accept = (key: ReviewCheck, quote: string, reason: string) =>
       ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote], applied_check: key });
-    const canClarify = policy.plan !== undefined || policy.executor===agentExecutor;
+    const canClarify = policy.plan !== undefined || usesAuditAgent(policy.executor);
     const acceptClause = (action: 'verify'|'clarify', quote: string, reason: string) =>
       ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote], applied_clarification: { action, quote } });
     if (literal) {

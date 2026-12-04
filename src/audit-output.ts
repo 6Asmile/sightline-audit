@@ -14,6 +14,11 @@ export function parseJson(text: string, arraysAllowed: boolean) {
 }
 export function parseModelJson(text: string) { return parseJson(text, false); }
 
+export function parseAuditSubmission(text: string) {
+  const fenced = [...text.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gi)];
+  return parseModelJson(fenced.length === 1 ? fenced[0][1] : text);
+}
+
 export function restoreEvidenceBoxes(verdict: Verdict) {
   if (!Array.isArray(verdict.evidence)) return verdict;
   return { ...verdict, evidence: verdict.evidence.map((item) => {
