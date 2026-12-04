@@ -73,9 +73,10 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
   };
   const requireLiteral = (args: ToolArgs, value: unknown) => {
     if (value === undefined) return;
-    const text = quote(args).normalize('NFKC');
+    quote(args);
+    const documents = [policy.rule.rule_text, policy.general, policy.supplement].map(text => text.normalize('NFKC'));
     const token = String(value).normalize('NFKC');
-    if (!token || !text.includes(token)) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the selected Q* clause: ' + token);
+    if (!token || !documents.some(text => text.includes(token))) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + token);
   };
   const sourceValues = (args: ToolArgs) => {
     const ids = (args.source_ids ?? []) as string[];
@@ -285,14 +286,15 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         args.applicability === 'unknown' && (args.label !== 'ambiguous' || args.reason_code !== 'applicability_unknown'))
         throw new AuditError('applicability_mismatch', 'not_applicable requires pass/rule_not_applicable; unknown requires ambiguous/applicability_unknown.');
       const applicability = [...state.checks].reverse().find(check => check.active && check.name === 'check_applicability');
-      if (!applicability || applicability.result.applicability !== args.applicability) throw new AuditError('applicability_unchecked', 'Run check_applicability and use its actual result.');
+      if (!applicability && args.applicability !== 'applicable' || applicability && applicability.result.applicability !== args.applicability)
+        throw new AuditError('applicability_unchecked', 'Run check_applicability for not_applicable/unknown and use the active result when present.');
       const refs = args.evidence_refs as EvidenceRef[];
       if (args.label === 'pass' && args.applicability === 'applicable' && state.checks.some(check => check.active && check.result.passed === false))
         throw new AuditError('check_conflict', 'Active failed checks: ' + state.checks.filter(check => check.active && check.result.passed === false).map(check => check.id).join(',') + '. Re-run with corrected sources and replaces_check_id, or submit the supported failure.');
       const resolved = refs.map(ref => state.evidence.resolve(ref));
       const pages = new Map<string, typeof resolved>();
       for (const row of resolved) {
-        if (!row.evidence.rule_quote || !row.evidence.bbox) throw new AuditError('evidence_invalid', 'Every cited source needs a Q* quote and original-page bbox.');
+        if (!row.evidence.rule_quote) throw new AuditError('evidence_invalid', 'Every cited source needs a Q* quote.');
         if (row.source.kind === 'vision') {
           const key = row.source.material_id + ':' + row.source.page_index;
           pages.set(key, [...pages.get(key) ?? [], row]);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
@@ -24,18 +24,37 @@ const officialAvailable = (() => { try { return readFileSync(join(kit, '01_规�
 const rules: Rule[] = officialAvailable.trim() ? officialAvailable.trim().split(/\r?\n/u).map(line => JSON.parse(line) as Rule) : [];
 const officialTest = { skip: !rules.length };
 const pixel = { type: 'image' as const, mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=' };
-function fixture() {
+function fixture(policyOverrides: Partial<ReactToolDependencies['policy']> = {}) {
   const rule = rules[6];
   const task: Task = { audit_unit_id: 'mechanism-unit', sample_id: 'mechanism-sample', rule_id: rule.rule_id, rule_version: rule.version,
     review_date: '2024-02-29', metadata: { declared_model: 'AB-12' }, materials: [{ material_id: 'page', page_index: 1, role: 'package_photos', media_type: 'image/png', relative_path: 'page.png' }] };
   const cfg = config({ AUDIT_PACKAGE_DIR: kit });
-  const deps: ReactToolDependencies = { cfg, task, policy: { rule, ruleSourceSha: '', general: '', supplement: '', models: { vision: '', ocr: '', ocrTask: '' }, executor: 'pi-agent-2' },
+  const deps: ReactToolDependencies = { cfg, task, policy: { rule, ruleSourceSha: '', general: '', supplement: '', models: { vision: '', ocr: '', ocrTask: '' }, executor: 'pi-agent-2', ...policyOverrides },
     visualRequired: true, base: () => ({ audit_unit_id: task.audit_unit_id, rule_id: task.rule_id, rule_version: task.rule_version, trace_id: 'mechanism', artifact_version: 'test-artifact', latency_ms: 1, cost_units: 0 }),
     image: async () => pixel,
     ocr: async () => ({ content: [{ lines: [{ text: '型号 AB-12', bbox: [.1, .1, .8, .3] }] }], model: 'mock-ocr', usage: { input: 1, output: 1 } }),
     vision: async () => ({ sessionId: 'mock', modelId: 'mock', turns: 1, text: JSON.stringify({ facts: [{ fact: '型号 AB-12', state: 'readable', bbox_2d: [100, 100, 800, 300], carrier: 'outer' }] }) }),
     confirm: async () => [true] };
   return { ...createReactTools(deps), deps, task };
+}
+type RuntimePacket = { model: string; tools?: { function: { name: string } }[]; messages: { content: unknown }[] };
+async function localRuntimeModel(t: TestContext, action: (packet: RuntimePacket, turn: number) => { name: string; args?: object }) {
+  const root = await mkdtemp(join(tmpdir(), 'o2-react-regression-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const packets: RuntimePacket[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(chunk);
+    const packet = JSON.parse(Buffer.concat(chunks).toString()) as RuntimePacket; packets.push(packet);
+    const call = action(packet, packets.length);
+    const reply = { id: String(packets.length), object: 'chat.completion.chunk', created: 1, model: packet.model, choices: [{ index: 0,
+      delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'regression_' + packets.length, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } }] }, finish_reason: 'tool_calls' }] };
+    response.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(reply) + '\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  const cfg = config({ AUDIT_PACKAGE_DIR: kit, OPENAI_BASE_URL: `http://127.0.0.1:${address.port}/v1`, OPENAI_API_KEY: 'mock', AUDIT_VISION_MODEL: 'mock', AUDIT_DATA_DIR: root });
+  return { cfg, root, packets };
 }
 test('registry uses canonical arguments, rejects extra properties and coalesces concurrent requests', async () => {
   const events: RunEvent[] = [], registry = new ToolRegistry(event => events.push(event));
@@ -95,6 +114,64 @@ test('submit validates applicability, Q IDs, image grounding and repairs in the 
   deps.confirm = async () => [true];
   assert.equal((await registry.dispatch('submit_verdict', args)).accepted, true);
   assert.equal((state.verdict as import('../src/protocol.ts').Verdict | undefined)?.label, 'pass');
+});
+test('literal parameters may come from another frozen sentence, general policy or supplement', officialTest, async () => {
+  const general = readFileSync(join(kit, '01_规则包/规则总则.md'), 'utf8');
+  const supplement = readFileSync(join(kit, '01_规则包/规则口径补充说明.md'), 'utf8');
+  const { registry, state, deps, task } = fixture({ general, supplement });
+  const header = (text: string) => text.split(/\r?\n/u).find(line => line.trim())!.trim();
+  const literals = ['ｒｅｊｅｃｔ', header(general), header(supplement)];
+  for (const literal of literals) {
+    assert.ok(!state.evidence.context().quotes.Q1.normalize('NFKC').includes(literal.normalize('NFKC')));
+    const source = state.evidence.addOcr([{ text: literal, bbox: [.1, .1, .8, .3], material_id: task.materials[0].material_id, page_index: 1 }], task.materials[0].role)[0];
+    const result = await registry.dispatch('check_text_and_id', { operation: 'exact_equals', source_ids: [source.id], quote_id: 'Q1', expected: literal });
+    assert.equal(result.passed, true, JSON.stringify(result));
+  }
+  const forged = 'not-in-frozen-documents-87f3';
+  assert.ok(![deps.policy.rule.rule_text, general, supplement].some(text => text.includes(forged)));
+  assert.equal((await registry.dispatch('check_text_and_id', { operation: 'exact_equals', source_ids: ['O1'], quote_id: 'Q1', expected: forged })).error_code, 'rule_parameter_unbound');
+  assert.equal((await registry.dispatch('check_text_and_id', { operation: 'exact_equals', source_ids: ['O1'], quote_id: 'Q9999', expected: literals[0] })).error_code, 'quote_not_found');
+});
+test('unconditional applicable verdicts may submit directly; other states require an active matching check', officialTest, async () => {
+  const argsFor = (applicability: 'applicable' | 'not_applicable' | 'unknown') => ({ applicability,
+    label: applicability === 'unknown' ? 'ambiguous' : 'pass',
+    reason_code: applicability === 'not_applicable' ? 'rule_not_applicable' : applicability === 'unknown' ? 'applicability_unknown' : 'model_match',
+    reason: '适用性核验。', evidence_refs: applicability === 'applicable' ? [{ source_id: 'O1', quote_id: 'Q1' }] : [] });
+  for (const status of ['applicable', 'not_applicable', 'unknown'] as const) {
+    const { registry, state, task } = fixture();
+    state.evidence.addOcr([{ text: 'AB-12', bbox: [.1, .1, .8, .3], material_id: task.materials[0].material_id, page_index: 1 }], task.materials[0].role);
+    const initial = await registry.dispatch('submit_verdict', argsFor(status));
+    if (status === 'applicable') assert.equal(initial.accepted, true);
+    else assert.equal(initial.error_code, 'applicability_unchecked');
+    const conditions = status === 'applicable' ? [] : [{ field: status === 'unknown' ? 'missing_scope' : 'declared_model', op: 'equals', value: 'declared_model' }];
+    const check = await registry.dispatch('check_applicability', { quote_id: 'Q1', conditions });
+    assert.equal(check.applicability, status);
+    for (const other of ['applicable', 'not_applicable', 'unknown'] as const) if (other !== status)
+      assert.equal((await registry.dispatch('submit_verdict', argsFor(other))).error_code, 'applicability_unchecked');
+    assert.equal((await registry.dispatch('submit_verdict', argsFor(status))).accepted, true);
+    if (status !== 'applicable') {
+      state.checks.find(item => item.id === check.check_id)!.active = false;
+      assert.equal((await registry.dispatch('submit_verdict', argsFor(status))).error_code, 'applicability_unchecked');
+    }
+  }
+});
+test('protocol permits a whole-page citation without bbox and still rejects malformed boxes or missing evidence', officialTest, async () => {
+  const { registry, state, deps, task } = fixture();
+  let confirmations = 0;
+  deps.confirm = async (_cfg, _image, claims) => {
+    confirmations++;
+    if (confirmations === 1) assert.equal(claims[0].bbox, undefined);
+    return [true];
+  };
+  const source = state.evidence.addVision({ facts: [{ fact: '该源页为商品包装正面。', state: 'readable' }] }, task.materials[0])[0];
+  const args = { applicability: 'applicable', label: 'pass', reason_code: 'page_checked', reason: '原页核对完成。', evidence_refs: [{ source_id: source.id, quote_id: 'Q1' }] };
+  assert.equal((await registry.dispatch('submit_verdict', { ...args, evidence_refs: [{ source_id: source.id, quote_id: 'Q9999' }] })).error_code, 'evidence_invalid');
+  assert.equal((await registry.dispatch('submit_verdict', args)).accepted, true);
+  assert.equal(state.verdict?.evidence[0].bbox, undefined);
+  assert.equal(state.verdict?.evidence[0].rule_quote, state.evidence.context().quotes.Q1);
+  state.evidence.image(source.id).bbox = [.8, .1, .2, .3];
+  assert.equal((await registry.dispatch('submit_verdict', args)).error_code, 'invalid_bbox');
+  assert.equal((await registry.dispatch('submit_verdict', { ...args, evidence_refs: [] })).error_code, 'required_visual_evidence_missing');
 });
 test('OCR transport failures remain execution failures and do not become ambiguity', officialTest, async () => {
   const { registry, deps, state } = fixture();
@@ -162,7 +239,8 @@ test('compaction preserves pinned clauses, evidence and plan while retaining las
   assert.equal((result.messages[0] as typeof messages[0]).content[0].type, 'text');
   assert.deepEqual(result.messages.slice(-2), messages.slice(-2));
   assert.equal(new NoopCompactor().shouldCompact(), false);
-  assert.throws(() => assertPinnedState(pinned, { ...pinned, evidence: [] }), /pinned/u);
+  for (const changed of [{ system: 'changed' }, { documents: [] }, { quotes: {} }, { evidence: [] }, { plan: [] }, { checks: [] }])
+    assert.throws(() => assertPinnedState(pinned, { ...pinned, ...changed }), /pinned/u);
 });
 test('memory isolation covers version, tenant, session and forced no-op benchmarks', async () => {
   const provider = new InMemoryProvider();
@@ -191,6 +269,48 @@ test('final failure really enters isolated fallback; an invalid submission never
   assert.ok(failed.trace.events.some(event => event.type === 'fallback_triggered'));
   const rejected = await auditUnit(cfg, task, false, root, artifacts, undefined, { fallback: true, react: { runner: async () => { throw new AuditError('evidence_invalid', 'invalid source'); } } });
   assert.equal(rejected.trace.fallback_used, false); assert.equal(rejected.prediction.error_code, 'evidence_invalid');
+});
+test('actual fifty-turn exhaustion reaches the final fallback with agent_turn_limit', officialTest, async t => {
+  const { cfg, root, packets } = await localRuntimeModel(t, packet => ({ name: packet.tools?.some(tool => tool.function.name === 'inspect_task_context') ? 'inspect_task_context' : 'submit_verdict' }));
+  const artifactsPath = join(root, 'artifacts');
+  await build(cfg, join(kit, '01_规则包/基础规则版本.jsonl'), join(kit, '04_最小对接样例/config.json'), artifactsPath);
+  const task = { ...fixture().task, rule_id: 'B001', rule_version: '3.0', metadata: { market: 'Q', category: '办公椅' }, materials: [] };
+  const result = await auditUnit(cfg, task, false, root, loadArtifacts(artifactsPath), undefined, { fallback: true });
+  assert.equal(packets.length, 50);
+  assert.equal(result.trace.react_turns_used, 50);
+  assert.equal(result.trace.fallback_used, true);
+  assert.equal(result.trace.fallback_reason, 'agent_turn_limit');
+  assert.ok(result.trace.events.some(event => event.type === 'failure' && event.code === 'agent_turn_limit'));
+  assert.ok(result.trace.events.some(event => event.type === 'fallback_triggered' && event.code === 'agent_turn_limit'));
+  assert.equal(result.prediction.execution_status, 'completed');
+  assert.equal(result.prediction.applicability, 'not_applicable');
+});
+test('runtime injects only dynamic pinned indexes and adds quotes starting with the first compaction', async t => {
+  const { cfg, packets } = await localRuntimeModel(t, () => ({ name: 'submit_verdict' }));
+  const pinned: PinnedState = { system: 'FULL_SYSTEM_SENTINEL', documents: ['FULL_RULE_SENTINEL', 'FULL_GENERAL_SENTINEL', 'FULL_SUPPLEMENT_SENTINEL'],
+    quotes: { Q1: 'frozen quote' }, evidence: [{ id: 'O1' }], plan: [{ id: 'p1', status: 'pending' }], checks: [{ id: 'C1', active: true }] };
+  let attempts = 0, compacted = 0;
+  const compactor: ContextCompactor = { name: 'once', shouldCompact: ctx => ctx.turn === 2, compact: async ctx => {
+    compacted++; assert.deepEqual(ctx.pinned, pinned);
+    return { messages: ctx.messages, pinned: ctx.pinned, compacted: true };
+  } };
+  const registry = new ToolRegistry();
+  registry.register({ name: 'submit_verdict', description: '', parameters: { type: 'object', properties: {}, additionalProperties: false }, timeoutMs: 100, idempotent: false,
+    execute: async () => ({ ok: ++attempts === 3 }) });
+  const result = await runAgent(cfg, { role: 'vision', system: pinned.system, prompt: pinned.documents.join('\n'), maxTurns: 50,
+    toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => attempts === 3 }, contextCompactor: compactor, pinned: () => pinned });
+  assert.equal(result.turns, 3); assert.equal(compacted, 1);
+  for (const [index, packet] of packets.entries()) {
+    const text = JSON.stringify(packet.messages);
+    const matches = [...text.matchAll(/<pinned_state>\\n(.*?)\\n<\/pinned_state>/gu)];
+    assert.equal(matches.length, 1, 'One transient pinned index per request.');
+    const injected = JSON.parse(JSON.parse('"' + matches[0][1] + '"')) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(injected).sort(), index === 0 ? ['checks', 'evidence', 'plan'] : ['checks', 'evidence', 'plan', 'quotes']);
+    assert.equal(injected.system, undefined); assert.equal(injected.documents, undefined);
+    assert.deepEqual(injected.evidence, pinned.evidence); assert.deepEqual(injected.plan, pinned.plan); assert.deepEqual(injected.checks, pinned.checks);
+    if (index > 0) assert.deepEqual(injected.quotes, pinned.quotes);
+    for (const original of [pinned.system, ...pinned.documents]) assert.equal(text.split(original).length - 1, 1);
+  }
 });
 test('successful runtime invokes record once and terminates immediately after accepted submission', async t => {
   const root = await mkdtemp(join(tmpdir(), 'o2-react-memory-record-')); t.after(() => rm(root, { recursive: true, force: true }));
@@ -253,7 +373,8 @@ test('runtime actually invokes compactor and scoped memory; fifty-turn guard res
   await assert.rejects(runAgent(cfg, { role: 'vision', system: REACT_AUDITOR_SYSTEM, prompt: 'Exercise runtime loop only.', maxTurns: 50, sessionTimeoutMs: 30000, perRequestTimeoutMs: 1000,
     toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => false }, contextCompactor: compactor,
     memoryScope: { mode: 'test', rule_id: 'runtime', rule_version: '1', tenant: 'test' }, memoryProvider: memory,
-    pinned: () => ({ system: 'pinned-system', documents: ['pinned-rule'], quotes: { Q1: 'pinned-rule' }, evidence: [{ id: 'O1' }], plan: [{ id: 'p1' }] }), onEvent: event => events.push(event) }), (error: unknown) => error instanceof AuditError && error.code === 'agent_turn_limit');
+    pinned: () => ({ system: 'pinned-system', documents: ['pinned-rule'], quotes: { Q1: 'pinned-rule' }, evidence: [{ id: 'O1' }], plan: [{ id: 'p1' }] }), onEvent: event => events.push(event) }),
+  (error: unknown) => error instanceof AuditError && error.code === 'agent_turn_limit' && error.message === '工具调用达到 50 轮上限');
   assert.equal(packets.length, 50); assert.equal(compacted, 50); assert.equal(recalled, 1); assert.equal(recorded, 0);
   assert.equal(packets[47].tools?.length, 2); assert.deepEqual(packets[48].tools?.map(tool => tool.function.name), ['submit_verdict']);
   assert.ok(packets.every(packet => JSON.stringify(packet.messages).includes('pinned-rule')));

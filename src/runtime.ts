@@ -118,6 +118,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const compactor = options.contextCompactor ?? new NoopCompactor();
   const memory = options.memoryScope ? isolatedMemory(options.memoryScope, options.memoryProvider) : undefined;
   const nativeTransform = session.agent.transformContext?.bind(session.agent);
+  let contextCompacted = false;
   session.agent.transformContext = async (messages, activeSignal) => {
     if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
     const pinned = options.pinned?.();
@@ -130,10 +131,15 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         const compressed = await compactor.compact(ctx);
         assertPinnedState(snapshot, compressed.pinned);
         result = compressed.messages;
-        if (compressed.compacted) emit({ type: 'context_compacted', turn: turns, summary: compactor.name });
+        if (compressed.compacted) {
+          contextCompacted = true;
+          emit({ type: 'context_compacted', turn: turns, summary: compactor.name });
+        }
       } else if (nativeTransform) result = await nativeTransform(messages, activeSignal);
-      // Reinjected after every adapter, never trusted to a lossy summary.
-      result = [...result, { role: 'user', content: [{ type: 'text', text: '<pinned_state>\n' + JSON.stringify(snapshot) + '\n</pinned_state>' }], timestamp: Date.now() }];
+      // Validate the full pinned state, but only reinject the changing indexes.
+      const indexes = { evidence: snapshot.evidence, plan: snapshot.plan, checks: snapshot.checks ?? [],
+        ...(contextCompacted && { quotes: snapshot.quotes }) };
+      result = [...result, { role: 'user', content: [{ type: 'text', text: '<pinned_state>\n' + JSON.stringify(indexes) + '\n</pinned_state>' }], timestamp: Date.now() }];
     } else if (nativeTransform) result = await nativeTransform(messages, activeSignal);
     const reminder = options.onTurnBeforeModel?.(turns);
     if (reminder) result = [...result, { role: 'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
@@ -229,8 +235,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if (items.length) memoryText = '\n<scoped_memory>' + JSON.stringify(items) + '</scoped_memory>';
     }
     await session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false });
+    if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
     if (providerError) throw providerError;
-    if (signal.aborted || turnLimit || lastStop === 'aborted' || lastStop === 'length') {
+    if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
       throw new AuditError('agent_incomplete', '模型运行未完成');
     }
     if (terminalTool?.accepted()) {
@@ -248,7 +255,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   } catch (error) {
     const failure = options.signal?.aborted ? new AuditError('cancelled', '运行已取消')
       : deadline.aborted ? new AuditError(options.sessionTimeoutMs ? 'session_timeout' : 'model_timeout', '模型运行超时')
-        : turnLimit ? new AuditError('agent_turn_limit', '工具调用达到本轮上限，请继续会话。')
+        : turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
           : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败');
     emit({ type: 'failure', code: failure.code });
     throw failure;
