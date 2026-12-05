@@ -52,6 +52,26 @@ async function localAgentDir(t: TestContext) {
   return dir;
 }
 
+test('reasoning off uses only the registered provider mapping and leaves the default caller unchanged', async t => {
+  const packets: Record<string, unknown>[] = [];
+  const root = await mockServer(t, (_request, response, body) => {
+    const packet = JSON.parse(body.toString());
+    packets.push(packet);
+    chatFixture(response, packet);
+  });
+  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash' },
+    { AUDIT_DATA_DIR: await localAgentDir(t) });
+  const prompt = { role: 'vision' as const, system: 'Fixture.', prompt: 'Reply OK.' };
+  await runAgent(cfg, { ...prompt, reasoningMode: 'default' });
+  await runAgent(cfg, { ...prompt, reasoningMode: 'off' });
+  await runAgent({ ...cfg, model: { ...cfg.model, provider: 'openai' } }, { ...prompt, reasoningMode: 'off' });
+  assert.equal('thinking' in packets[0], false);
+  assert.deepEqual(packets[1].thinking, { type: 'disabled' });
+  assert.equal('thinking' in packets[2], false);
+  assert.equal('reasoning' in packets[2], false);
+  assert.equal('reasoning_effort' in packets[2], false);
+});
+
 test('registering a dialect, protocol and OCR adapter routes real Pi traffic and image OCR dispatch', async t => {
   const path = '/v1/acme/chat';
   const requests: { path?: string; header?: string | string[]; stream: unknown }[] = [];

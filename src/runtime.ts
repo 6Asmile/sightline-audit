@@ -5,6 +5,7 @@ import type { AgentEvent } from '@earendil-works/pi-agent-core';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { AuditError, projectDir, type Config } from './config.ts';
 import { openChatModel, upstreamSummary, type ChatRole, type ModelUsage } from './models.ts';
+import type { ReasoningMode } from './models/dialect-registry.ts';
 import { NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedState } from './context/compactor.ts';
 import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpisode } from './memory/provider.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
@@ -31,6 +32,7 @@ export type RunEvent = {
 export type RunOptions = {
   maxTurns?: number;
   role: ChatRole;
+  reasoningMode?: ReasoningMode;
   modelId?: string;
   system: string;
   prompt: string;
@@ -74,7 +76,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   if (options.signal?.aborted) throw new AuditError('cancelled', '运行已取消');
   const agentDir = join(cfg.data, 'pi');
   await mkdir(agentDir, { recursive: true, mode: 0o700 });
-  const { runtime, model } = await openChatModel(cfg, options.role, options.modelId);
+  const { runtime, model } = await openChatModel(cfg, options.role, options.modelId, { reasoningMode: options.reasoningMode });
   const settings = SettingsManager.inMemory();
   const tools = options.toolRegistry?.definitions() ?? options.tools ?? [];
   const skills = [...new Set([...(options.skill ? [options.skill] : []), ...options.skills ?? []])];
@@ -219,7 +221,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
         ...(summary && { summary }),
-        code: providerError?.code, stop_reason: lastStop, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined, usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null } });
+        code: providerError?.code, stop_reason: lastStop, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined,
+        usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null,
+          ...(actualUsage && { cacheRead: actualUsage.cacheRead, cacheWrite: actualUsage.cacheWrite }) } });
     }
   };
   const unsubscribe = session.agent.subscribe(observe);

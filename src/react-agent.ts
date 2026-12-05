@@ -17,9 +17,9 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
   const memory = isolatedMemory(scope, deps.memoryProvider ?? (scope.mode === 'benchmark' || scope.mode === 'blind' ? undefined : createMemoryProvider(deps.cfg.memoryProvider)));
   try {
   const result = await (deps.runner ?? runAgent)(deps.cfg, {
-    role: 'vision', subagent: 'audit_react', maxTurns: 50, perRequestTimeoutMs: 90000, sessionTimeoutMs: 360000, system: REACT_AUDITOR_SYSTEM,
+    role: 'vision', reasoningMode: 'default', subagent: 'audit_react', maxTurns: 50, perRequestTimeoutMs: 90000, sessionTimeoutMs: 360000, system: REACT_AUDITOR_SYSTEM,
     prompt: JSON.stringify({ task: deps.task, rule_text: deps.policy.rule.rule_text, general: deps.policy.general, supplement: deps.policy.supplement,
-      focus_quotes: deps.policy.clarifications?.map(item => item.quote) ?? [] }),
+      quotes: state.evidence.context().quotes, focus_quotes: deps.policy.clarifications?.map(item => item.quote) ?? [] }),
     toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
     contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
     pinned: () => ({ system: REACT_AUDITOR_SYSTEM, documents: [deps.policy.rule.rule_text, deps.policy.general, deps.policy.supplement],

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ToolRegistry, canonicalJson } from '../src/react-tool-registry.ts';
 import { createReactTools, type ReactToolDependencies } from '../src/react-tools.ts';
+import { runReactAuditAgent } from '../src/react-agent.ts';
 import { textOperator, dateOperator, unitOperator, insidePolygon } from '../src/react-operators.ts';
 import { DefaultSlidingCompactor, NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedState } from '../src/context/compactor.ts';
 import { InMemoryProvider, NoopMemoryProvider, isolatedMemory, type MemoryScope } from '../src/memory/provider.ts';
@@ -271,6 +272,32 @@ test('compaction preserves pinned clauses, evidence and plan while retaining las
   assert.equal(new NoopCompactor().shouldCompact(), false);
   for (const changed of [{ system: 'changed' }, { documents: [] }, { quotes: {} }, { evidence: [] }, { plan: [] }, { checks: [] }])
     assert.throws(() => assertPinnedState(pinned, { ...pinned, ...changed }), /pinned/u);
+});
+test('default compaction leaves ordinary histories intact and spaces large-history folds eight turns apart', async () => {
+  const pinned: PinnedState = { system: 'system', documents: ['rule'], quotes: { Q1: 'rule' }, evidence: [], plan: [] };
+  const messages = (length: number) => [{ role: 'user' as const, content: 'A'.repeat(length), timestamp: 1 }];
+  const compactor = new DefaultSlidingCompactor();
+  assert.equal(compactor.shouldCompact({ messages: messages(210_000), pinned, turn: 20 }), false);
+  const large = { messages: messages(220_001), pinned };
+  assert.equal(compactor.shouldCompact({ ...large, turn: 7 }), false);
+  assert.equal(compactor.shouldCompact({ ...large, turn: 8 }), true);
+  assertPinnedState(pinned, (await compactor.compact({ ...large, turn: 35 })).pinned);
+  assert.equal(compactor.shouldCompact({ ...large, turn: 42 }), false);
+  assert.equal(compactor.shouldCompact({ ...large, turn: 43 }), true);
+});
+
+test('the first ReAct prompt includes the same numbered frozen quotes as the context tool', officialTest, async () => {
+  const { deps, state } = fixture({ general: '保留原始材料。', supplement: '以指定版本为准。' });
+  const stop = new Error('prompt captured');
+  await assert.rejects(runReactAuditAgent({ ...deps, runner: async (_cfg, options) => {
+    const initial = JSON.parse(options.prompt);
+    const context = await options.toolRegistry!.dispatch('inspect_task_context', {});
+    assert.equal(options.reasoningMode, 'default');
+    assert.ok(Object.keys(initial.quotes).length > 0);
+    assert.deepEqual(initial.quotes, state.evidence.context().quotes);
+    assert.deepEqual(initial.quotes, context.quotes);
+    throw stop;
+  } }), stop);
 });
 test('memory isolation covers version, tenant, session and forced no-op benchmarks', async () => {
   const provider = new InMemoryProvider();

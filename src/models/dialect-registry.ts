@@ -3,6 +3,7 @@ import type { MaxTokensField, OpenAICompletionsCompat, ProtocolKind } from './pr
 export type ProviderKind = 'dashscope' | 'openai' | 'anthropic' | 'gemini' | 'deepseek' | 'glm' | 'kimi' |
   'doubao' | 'minimax' | 'stepfun' | 'siliconflow' | 'openrouter' | 'compatible' | (string & {});
 export type OcrAdapterKind = 'dashscope_native' | 'deepseek_native' | 'vision' | (string & {});
+export type ReasoningMode = 'default' | 'off';
 
 export interface ProviderDialect {
   readonly kind: ProviderKind;
@@ -16,6 +17,7 @@ export interface ProviderDialect {
   resolveMaxTokensField?: (id: string) => MaxTokensField;
   resolveThinkingFormat?: (id: string) => OpenAICompletionsCompat['thinkingFormat'];
   resolveProbeExtraBody?: (id: string) => Record<string, unknown> | undefined;
+  resolveReasoningExtraBody?: (id: string, mode: ReasoningMode, protocol: ProtocolKind) => Record<string, unknown> | undefined;
   resolveCompat?: (id: string, field: MaxTokensField) => OpenAICompletionsCompat;
 }
 
@@ -47,6 +49,11 @@ const builtins: ProviderDialect[] = [
     defaultVisionId: 'deepseek-flash', defaultRuleId: 'deepseek-flash',
     resolveThinkingFormat: id => legacyDeepSeek(id) ? 'deepseek' : undefined,
     resolveProbeExtraBody: id => legacyDeepSeek(id) ? disableThinking() : undefined,
+    resolveReasoningExtraBody: (_id, mode, protocol) => {
+      if (mode !== 'off') return;
+      if (protocol === 'openai_responses') return { reasoning: { effort: 'none' } };
+      if (protocol === 'openai_chat' || protocol === 'anthropic_messages') return disableThinking();
+    },
     resolveCompat: () => ({ supportsReasoningEffort: true }) },
   { kind: 'dashscope', matchHost: host => /(^|\.)(?:dashscope(?:-intl)?\.aliyuncs\.com|maas\.aliyuncs\.com)$/.test(host),
     defaultOcrAdapter: 'dashscope_native', defaultOcrId: 'qwen3.5-ocr', nativeOcrBaseUrl: true,
