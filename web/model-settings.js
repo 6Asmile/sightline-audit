@@ -1,5 +1,5 @@
 import { api, element } from './states.js';
-import { dismissDialog } from './motion.js';
+import { animateDamped, dismissDialog, installBackdropDismiss } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
 const icons = {
@@ -21,12 +21,16 @@ function setIcon(button, icon) {
   svg.append(path);
   button.replaceChildren(svg);
 }
-const textFields = ['name','note','website','key','url','nativeUrl','vision','visionLabel','rule','ruleLabel','ocr','ocrTask','protocol','authHeader'];
+const textFields = ['name','note','website','key','url','nativeUrl','vision','visionLabel','rule','ruleLabel','ocr','ocrTask','protocol','authHeader','ocrAdapter','maxTokensField'];
 const mappingFields = ['vision','visionLabel','rule','ruleLabel','ocr','ocrTask'];
+const automaticFields = new Set(['ocrAdapter','maxTokensField']);
+const missingKey = '请先填写该供应商的 API Key。';
+const missingModel = '请先填写至少一个看图模型或对话模型。';
 const defaults = template => ({
   presetId:template.id,kind:template.kind,name:template.name,note:template.category==='自定义' ? '' : template.note,
   website:template.website,url:template.url,nativeUrl:template.nativeUrl,fullUrl:template.fullUrl ?? false,
   protocol:template.protocol ?? 'openai_chat',authHeader:template.authHeader ?? 'bearer',
+  ocrAdapter:template.ocrAdapter ?? 'auto',maxTokensField:template.maxTokensField ?? 'auto',
   ...Object.fromEntries(mappingFields.map(name=>[name,template[name] ?? ''])),
   models:structuredClone(template.models),
 });
@@ -42,6 +46,7 @@ export function installModelSettings({ save, updateHealth }) {
   const sort = $('model-preset-sort');
   setIcon(sort,'sort');
   const editStatus = $('model-editor-status');
+  const keyError = $('model-key-error');
   const saveButton = $('model-save-profile');
   const field = name => form.elements.namedItem(name);
   let settings;
@@ -52,6 +57,7 @@ export function installModelSettings({ save, updateHealth }) {
   let saving = false;
   let editorEpoch = 0;
   let fetched = [];
+  let keyShake;
   const checks = new Map();
   const testing = new Set();
   const requestState = new Map();
@@ -59,7 +65,7 @@ export function installModelSettings({ save, updateHealth }) {
   const templateFor = (profile) => directory().find(item=>item.id===(profile.presetId ?? profile.id));
   const rowFor = id => settings?.suppliers.profiles.find(item=>item.id===id);
   const testKey = profile => JSON.stringify([profile.url,profile.nativeUrl || '',profile.protocol ?? 'openai_chat',profile.authHeader ?? 'bearer',Boolean(profile.fullUrl),
-    profile.vision,profile.rule,profile.headers ?? {},profile.extraBody ?? {}]);
+    profile.vision,profile.rule,profile.maxTokensField ?? 'auto',profile.headers ?? {},profile.extraBody ?? {}]);
   const button = (label,click,className='button small') => {
     const control=element('button',label,className);
     control.type='button';
@@ -79,12 +85,8 @@ export function installModelSettings({ save, updateHealth }) {
     control.title=label;
     return control;
   };
-  function showProbe(out,result,compact=false) {
-    const label=result.ok ? result.latency_ms+' ms' : result.status ? (compact?'':'失败 ')+result.status : '失败';
-    status(out,label,result.ok?'ok':'error');
-    out.title=result.message || label;
-    out.setAttribute('aria-label',out.title);
-    out.tabIndex=result.ok ? -1 : 0;
+  function showProbe(out,result) {
+    status(out,result.ok ? '已连通 · '+result.latency_ms+' ms' : result.message,result.ok?'ok':'error');
   }
 
   function badge(profile) {
@@ -97,7 +99,7 @@ export function installModelSettings({ save, updateHealth }) {
     settings=payload;
     const {profiles,active,ocr,fixed:useSnapshot}=payload.suppliers;
     ocrSelect.replaceChildren(new Option('自动','auto'),...profiles
-      .filter(p=>p.configured && (p.kind==='dashscope' ? p.ocr : p.ocr || p.vision)).map(p=>new Option(p.name,p.id)));
+      .filter(p=>p.configured && (p.ocr || p.vision)).map(p=>new Option(p.name,p.id)));
     ocrSelect.value=ocr;
     fixed.checked=useSnapshot;
     $('add-model-profile').disabled=profiles.length>=50;
@@ -117,12 +119,12 @@ export function installModelSettings({ save, updateHealth }) {
     const url=element('p',profile.url,'model-address');
     url.title=profile.url;
     const result=checks.get(profile.id);
-    const resultLine=element('output','','model-pill model-test-pill');
-    if (testing.has(profile.id)) status(resultLine,'测试中');
-    else if (result?.key===testKey(profile)) showProbe(resultLine,result.value,true);
+    const resultLine=element('output','','model-status');
+    resultLine.setAttribute('role','status');
+    if (testing.has(profile.id)) status(resultLine,'正在测试连接…','loading');
+    else if (result?.key===testKey(profile)) showProbe(resultLine,result.value);
     else status(resultLine);
-    title.append(resultLine);
-    info.append(title,url);
+    info.append(title,url,resultLine);
     const actions=element('div','','model-card-actions');
     const enabled=button(active?'已启用':'启用',()=>void change(config=>{config.active=profile.id;},'已启用 '+profile.name),
       active?'button small model-enabled':'button small primary model-enable');
@@ -131,7 +133,7 @@ export function installModelSettings({ save, updateHealth }) {
       const control=event.currentTarget;
       testing.add(profile.id);
       control.disabled=true;
-      status(resultLine,'测试中');
+      status(resultLine,'正在测试连接…','loading');
       try {
         const value=await api('/api/settings/test',{service:'model',action:'probe',profile:profile.id});
         checks.set(profile.id,{value,key:testKey(profile)});
@@ -143,7 +145,7 @@ export function installModelSettings({ save, updateHealth }) {
         const current=checks.get(profile.id);
         if (control.isConnected) {
           control.disabled=!profile.configured;
-          showProbe(resultLine,current.value,true);
+          showProbe(resultLine,current.value);
         } else render(settings);
       }
     });
@@ -180,7 +182,7 @@ export function installModelSettings({ save, updateHealth }) {
     saving=true;
     const next=structuredClone(settings.suppliers);
     edit(next);
-    status(out,'正在保存…');
+    status(out,'正在保存…','loading');
     try { await save(next); status(out,message,'ok'); return true; }
     catch (error) { render(settings); status(out,error.message,'error'); return false; }
     finally { saving=false; }
@@ -190,14 +192,19 @@ export function installModelSettings({ save, updateHealth }) {
   ocrSelect.addEventListener('change',()=>void change(config=>{config.ocr=ocrSelect.value;},'已更新 OCR 策略'));
   fixed.addEventListener('change',()=>void change(config=>{config.fixed=fixed.checked;},'已更新审单模型策略'));
 
+  function cancelProbe(action) {
+    requestState.delete(action);
+    $(action==='list'?'fetch-model-list':'model-test-profile').disabled=false;
+    status($(action==='list'?'model-fetch-status':'model-test-status'));
+  }
   function clearFetched() {
     fetched=[];
     $('supplier-model-list').replaceChildren();
     $('model-fetched').hidden=true;
     $('model-fetched').open=false;
     $('model-fetched-search').value='';
-    status($('model-test-status'));
-    status($('model-fetch-status'));
+    cancelProbe('probe');
+    cancelProbe('list');
   }
   function openEditor(action,profile,focus) {
     mode=action;
@@ -212,7 +219,7 @@ export function installModelSettings({ save, updateHealth }) {
       delete draft.key;
       draft.configured=false;
     }
-    if (draft.kind==='dashscope' && !draft.ocrTask) draft.ocrTask=settings.values.AUDIT_OCR_TASK;
+    if (draft.nativeUrl && !draft.ocrTask) draft.ocrTask=settings.values.AUDIT_OCR_TASK;
     $('model-editor-title').textContent=action==='edit' ? '编辑供应商 · '+profile.name : action==='copy' ? '复制供应商' : '添加新供应商';
     saveButton.textContent=action==='edit' ? '保存配置' : '添加供应商';
     $('model-presets').open=action==='add';
@@ -244,7 +251,7 @@ export function installModelSettings({ save, updateHealth }) {
     paintDraft();
   }
   function paintDraft() {
-    for (const name of textFields) field(name).value=draft[name] ?? '';
+    for (const name of textFields) field(name).value=draft[name] ?? (automaticFields.has(name) ? 'auto' : '');
     field('fullUrl').checked=Boolean(draft.fullUrl);
     for (const name of ['headers','extraBody']) {
       field(name).value=draft[name] ? JSON.stringify(draft[name],null,2) : '';
@@ -255,7 +262,7 @@ export function installModelSettings({ save, updateHealth }) {
     $('model-reveal-key').title='显示 API Key';
     $('model-reveal-key').setAttribute('aria-label','显示 API Key');
     $('model-reveal-key').setAttribute('aria-pressed','false');
-    $('model-native-field').hidden=$('model-task-field').hidden=draft.kind!=='dashscope';
+    clearKeyError();
     paintPresets();
     paintChips();
     paintHints();
@@ -290,12 +297,33 @@ export function installModelSettings({ save, updateHealth }) {
     const template=templateFor(draft);
     if (template) writeMapping(defaults(template));
   });
+  function retainsSavedKey() {
+    return mode==='edit' && draft.configured && field('url').value.trim().replace(/\/+$/,'')===draft.url.replace(/\/+$/,'') &&
+      field('nativeUrl').value.trim().replace(/\/+$/,'')===(draft.nativeUrl ?? '').replace(/\/+$/,'') &&
+      field('fullUrl').checked===Boolean(draft.fullUrl) && field('protocol').value===(draft.protocol ?? 'openai_chat') &&
+      field('authHeader').value===(draft.authHeader ?? 'bearer');
+  }
+  function clearKeyError() {
+    keyShake?.cancel();
+    field('key').removeAttribute('aria-invalid');
+    status(keyError);
+  }
+  function showKeyError() {
+    const key = field('key');
+    keyShake?.cancel();
+    key.setAttribute('aria-invalid','true');
+    status(keyError,missingKey,'error');
+    key.focus();
+    keyShake = animateDamped(key, [
+      { translate:'0' },{ translate:'-6px' },{ translate:'6px' },{ translate:'-6px' },{ translate:'6px' },{ translate:'0' },
+    ],350,'ease-out');
+  }
   function paintHints() {
-    const addressChanged=mode==='edit' && (field('url').value.trim().replace(/\/+$/,'')!==draft.url.replace(/\/+$/,'') ||
-      field('nativeUrl').value.trim().replace(/\/+$/,'')!==(draft.nativeUrl ?? '').replace(/\/+$/,'') ||
-      field('fullUrl').checked!==Boolean(draft.fullUrl) || field('protocol').value!==(draft.protocol ?? 'openai_chat') ||
-      field('authHeader').value!==(draft.authHeader ?? 'bearer'));
-    field('key').placeholder=draft.configured && !addressChanged ? '已保存，留空不变' : 'API Key';
+    const ocr = field('ocrAdapter');
+    const hasNativeFields = ocr.selectedOptions[0]?.hasAttribute('data-native-fields') ||
+      ocr.value==='auto' && Boolean(draft.nativeUrl || templateFor(draft)?.nativeUrl);
+    $('model-native-field').hidden=$('model-task-field').hidden=!hasNativeFields;
+    field('key').placeholder=retainsSavedKey() ? '已保存，留空不变' : 'API Key';
     const value=field('website').value.trim();
     const url=URL.canParse(value)?new URL(value):null;
     const link=$('model-website-link');
@@ -345,12 +373,18 @@ export function installModelSettings({ save, updateHealth }) {
   }
   form.addEventListener('input',event=>{
     const name=event.target.name;
+    if (name==='key') clearKeyError();
+    if (name) status(editStatus);
     if (name==='headers' || name==='extraBody') {
       const valid=jsonObject(name);
       status(editStatus,valid?'':event.target.validationMessage,valid?'':'error');
     }
-    if (['url','fullUrl','key','protocol','authHeader','headers'].includes(name)) clearFetched();
-    else if (['vision','rule','extraBody'].includes(name)) status($('model-test-status'));
+    if (['url','nativeUrl','fullUrl','key','protocol','authHeader','headers'].includes(name)) clearFetched();
+    else if (['vision','rule','extraBody','maxTokensField'].includes(name)) {
+      cancelProbe('probe');
+      if (name==='extraBody' || name==='maxTokensField') cancelProbe('list');
+      if ((name==='vision' || name==='rule') && fetched.length) paintFetched();
+    }
     if (name) paintHints();
   });
   field('protocol').addEventListener('change',()=>{
@@ -358,23 +392,42 @@ export function installModelSettings({ save, updateHealth }) {
     paintHints();
   });
 
-  function paintChips() {
+  function removeChip(item, tag, focus) {
+    const entries = draft.models;
+    const index = entries.indexOf(item);
+    if (index < 0) return;
+    const returnFocus=focus && tag.contains(document.activeElement);
+    entries.splice(index,1);
+    const restore = () => {
+      if (entries!==draft?.models || !tag.isConnected) return;
+      const focusLost = document.activeElement===document.body || tag.contains(document.activeElement);
+      paintChips();
+      if (returnFocus && focusLost) ($('model-chips').children[index]?.querySelector('button') ?? $('model-chip-id')).focus();
+    };
+    tag.inert=true;
+    const animation = animateDamped(tag,[{ opacity:1,scale:1 },{ opacity:0,scale:.9 }],160,'ease-out');
+    if (animation) animation.finished.then(restore,restore);
+    else restore();
+  }
+
+  function paintChips(fetchedFocus) {
     const target=$('model-chips');
-    target.replaceChildren(...draft.models.map((item,index)=>{
+    target.replaceChildren(...draft.models.map(item=>{
       const tag=element('span','','model-chip');
       const name=element('span',item.label || item.id);
       name.title=item.id;
-      const role=button(item.role==='vision'?'看图':'文本',()=>{
+      const role=button('',()=>{
         item.role=item.role==='vision'?'rule':'vision';
-        paintChips();
-        target.children[index]?.querySelector('button').focus();
+        paintRole();
       },'model-chip-role');
-      role.setAttribute('aria-label','切换 '+item.id+' 的能力（当前'+role.textContent+'）');
-      const remove=button('×',()=>{
-        draft.models.splice(index,1);
-        paintChips();
-        (target.children[index]?.querySelector('button') ?? $('model-chip-id')).focus();
-      },'model-chip-remove');
+      const paintRole = () => {
+        role.textContent=item.role==='vision'?'看图':'文本';
+        role.dataset.role=item.role;
+        role.title='点击切换为'+(item.role==='vision'?'文本':'看图');
+        role.setAttribute('aria-label',item.id+' 当前'+role.textContent+'，'+role.title);
+      };
+      paintRole();
+      const remove=button('×',()=>removeChip(item,tag,true),'model-chip-remove');
       remove.setAttribute('aria-label','移除模型 '+item.id);
       tag.append(name,role,remove);
       return tag;
@@ -394,13 +447,17 @@ export function installModelSettings({ save, updateHealth }) {
       label.append(input);
       return label;
     }));
-    paintFetched();
+    paintFetched(fetchedFocus);
   }
-  function addChip(id) {
+  function addChip(id, fetchedFocus) {
     if (draft.models.some(item=>item.id===id)) return;
-    if (draft.models.length>=500) {status($('model-fetch-status'),'最多保存 500 个常用模型。','error');return;}
+    if (draft.models.length>=500) {
+      status($('model-fetch-status'),'最多保存 500 个常用模型。','error');
+      if (fetchedFocus) paintFetched(fetchedFocus);
+      return;
+    }
     draft.models.push({id,role:id===field('vision').value.trim()?'vision':'rule'});
-    paintChips();
+    paintChips(fetchedFocus);
   }
   function appendChip() {
     const input=$('model-chip-id');
@@ -415,45 +472,70 @@ export function installModelSettings({ save, updateHealth }) {
     event.preventDefault();
     appendChip();
   });
-  function paintFetched() {
+  function paintFetched(focus) {
     const target=$('model-fetched-list');
     const query=$('model-fetched-search').value.trim().toLowerCase();
+    let focusTarget;
     target.replaceChildren(...fetched.filter(id=>id.toLowerCase().includes(query)).map(id=>{
-      const label=element('label','','model-fetched-option');
+      const row=element('div','','model-fetched-option');
+      const label=element('label','','model-fetched-name');
       const tick=element('input');
       tick.type='checkbox';
       tick.checked=draft.models.some(item=>item.id===id);
+      row.dataset.selected=String(tick.checked);
       tick.addEventListener('change',()=>{
-        if (tick.checked) addChip(id);
+        if (tick.checked) addChip(id,{id,action:'select'});
         else {
           draft.models=draft.models.filter(item=>item.id!==id);
-          paintChips();
+          paintChips({id,action:'select'});
         }
-        [...target.querySelectorAll('label')].find(row=>row.textContent===id)?.querySelector('input').focus();
       });
       label.append(tick,element('span',id));
-      return label;
+      const shortcuts=element('div','','model-fetched-actions');
+      if (focus?.id===id && focus.action==='select') focusTarget=tick;
+      for (const [name, title] of [['vision','填为看图'],['rule','填为对话']]) {
+        const shortcut=button(title,()=>{
+          field(name).value=id;
+          status(editStatus);
+          cancelProbe('probe');
+          paintFetched({id,action:name});
+        },'model-fill');
+        shortcut.setAttribute('aria-label',title+'：'+id);
+        shortcut.setAttribute('aria-pressed',String(field(name).value.trim()===id));
+        if (focus?.id===id && focus.action===name) focusTarget=shortcut;
+        shortcuts.append(shortcut);
+      }
+      row.append(label,shortcuts);
+      return row;
     }));
     if (fetched.length && !target.childElementCount) target.append(element('p','没有匹配的模型。','muted'));
+    focusTarget?.focus({preventScroll:true});
   }
   $('model-fetched-search').addEventListener('input',paintFetched);
 
   async function probeEditor(action,control) {
+    if (!field('key').value.trim() && !retainsSavedKey()) {
+      showKeyError();
+      return;
+    }
+    clearKeyError();
     const profile=collect();
     if (!profile) return;
     const epoch=editorEpoch;
     const out=$(action==='list'?'model-fetch-status':'model-test-status');
-    const sent=JSON.stringify(profile);
+    if (action==='probe' && !profile.vision && !profile.rule) {
+      status(out,missingModel,'error');
+      field('vision').focus();
+      return;
+    }
     const request=Symbol();
     requestState.set(action,request);
     control.disabled=true;
-    status(out,action==='list'?'正在获取…':'测试中');
+    status(out,action==='list'?'正在拉取模型…':'正在测试连接…','loading');
     const current=()=>editorEpoch===epoch && dialog.open && requestState.get(action)===request;
     try {
       const result=await api('/api/settings/test',{service:'model',action,profile});
       if (!current()) return;
-      const live=collect();
-      if (JSON.stringify(live)!==sent) return;
       if (action==='list' && result.ok) {
         fetched=result.models;
         $('supplier-model-list').replaceChildren(...fetched.map(id=>new Option(id,id)));
@@ -483,11 +565,11 @@ export function installModelSettings({ save, updateHealth }) {
     if (saving) return;
     const candidate=collect();
     if (!candidate) return;
-    if (!candidate.vision && !candidate.rule) {status(editStatus,'请至少填写一个模型。','error');return;}
+    if (!candidate.vision && !candidate.rule) {status(editStatus,missingModel,'error');field('vision').focus();return;}
     const next=structuredClone(settings.suppliers);
     if (mode==='edit') {
       next.profiles=next.profiles.map(item=>item.id===candidate.id?candidate:item);
-      if (next.ocr===candidate.id && !(candidate.kind==='dashscope'?candidate.ocr:candidate.ocr || candidate.vision)) next.ocr='auto';
+      if (next.ocr===candidate.id && !(candidate.ocr || candidate.vision)) next.ocr='auto';
     } else next.profiles.push(candidate);
     const priorCheck=checks.get(candidate.id);
     const prior=rowFor(candidate.id);
@@ -496,7 +578,7 @@ export function installModelSettings({ save, updateHealth }) {
     saving=true;
     saveButton.disabled=true;
     body.inert=true;
-    status(editStatus,'正在保存…');
+    status(editStatus,'正在保存…','loading');
     try {
       await save(next);
       initial=JSON.stringify(collect(false));
@@ -524,8 +606,10 @@ export function installModelSettings({ save, updateHealth }) {
   }
   for (const control of form.querySelectorAll('[data-model-close]')) control.addEventListener('click',closeEditor);
   dialog.addEventListener('cancel',event=>{event.preventDefault();closeEditor();});
+  installBackdropDismiss(dialog,closeEditor);
   dialog.addEventListener('close',()=>{
     editorEpoch++;
+    clearKeyError();
     form.reset();
     // Leave no credential value in the closed editor's fields.
     draft=undefined;

@@ -1,6 +1,6 @@
 import { installSelects, installTextSizing, installTooltips, formatTools } from './controls.js';
 import { markOpeningLines, materialPageInput } from './material-input.js';
-import { auditActivity, dismissDialog, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
+import { auditActivity, dismissDialog, installBackdropDismiss, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
 import { api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
 import { dissolveElement } from './dissolve.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
@@ -277,7 +277,7 @@ function notify(text, tone = 'info', undo) {
   toasts.replaceChildren(toast);
   toastTimer = setTimeout(() => {
     if (motionReduced()) { toast.remove(); return; }
-    toast.animate([{ opacity: 1 }, { opacity: 0, translate: '0 4px' }], { duration: 180, easing: 'ease-out' })
+    toast.animate([{ opacity: 1 }, { opacity: 0, translate: '0 4px' }], { duration: 180, easing: 'ease-in' })
       .finished.then(() => toast.remove()).catch(() => {});
   }, undo ? 5000 : 2500);
 }
@@ -659,7 +659,7 @@ function openEvidenceViewer(content, title = '源材料') {
 const closeViewer = () => dismissDialog(viewer, 'viewer-out');
 $('viewer-close').addEventListener('click', closeViewer);
 viewer.addEventListener('cancel', (event) => { event.preventDefault(); closeViewer(); });
-viewer.addEventListener('click', (event) => { if (event.target === viewer) closeViewer(); });
+installBackdropDismiss(viewer, closeViewer);
 viewer.addEventListener('close', () => $('viewer-body').replaceChildren());
 function auditReady(detail) {
   if (operator) {
@@ -1573,11 +1573,7 @@ for (const [dialog, layer] of drawers) {
   const close = () => dismissWorkbenchDrawer(dialog, layer);
   for (const control of dialog.querySelectorAll('[data-drawer-back],[data-drawer-close]')) control.addEventListener('click', close);
   dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-  dialog.addEventListener('click', event => {
-    if (event.target !== dialog) return;
-    const rect = dialog.getBoundingClientRect();
-    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close();
-  });
+  installBackdropDismiss(dialog, close);
   dialog.addEventListener('close', () => {
     drawerClosing.delete(dialog);
     if (dialog === drawerPanel) drawerFrames.length = 0;

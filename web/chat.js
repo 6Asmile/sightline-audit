@@ -1,7 +1,7 @@
 import { api, apiPath, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
 import { annotateImage, conversationCard, proofSource } from './chat-cards.js';
 import { dissolveElement } from './dissolve.js';
-import { auditActivity, dismissDialog, motionReduced, updateMetricValue } from './motion.js';
+import { auditActivity, dismissDialog, installBackdropDismiss, motionReduced, updateMetricValue } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
@@ -1337,7 +1337,11 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   search.addEventListener('input', () => renderRail());
   $('chat-restore').addEventListener('click', () => void organize(selected, { archived: false }));
   $('chat-parent').addEventListener('click', () => { if (selected?.fork_id) void select(selected.fork_id); });
-  $('chat-proof-close').addEventListener('click', () => dismissDialog($('chat-proof-dialog'), 'chat-dialog-out'));
+  const proofDialog = $('chat-proof-dialog');
+  const closeProof = () => dismissDialog(proofDialog, 'chat-dialog-out');
+  $('chat-proof-close').addEventListener('click', closeProof);
+  proofDialog.addEventListener('cancel', event => { event.preventDefault(); closeProof(); });
+  installBackdropDismiss(proofDialog, closeProof);
   function closeNavigation() {
     if (mobile.matches && document.body.classList.contains('nav-mobile-open')) {
       layout.dispatchEvent(new Event('employee-close-navigation'));
@@ -1465,7 +1469,10 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     dialog.showModal();
     $('chat-name-input').select();
   }
-  $('chat-name-cancel').addEventListener('click', () => dismissDialog(dialog, 'chat-dialog-out'));
+  const closeRename = () => { if (!$('chat-name-save').disabled) dismissDialog(dialog, 'chat-dialog-out'); };
+  $('chat-name-cancel').addEventListener('click', closeRename);
+  dialog.addEventListener('cancel', event => { event.preventDefault(); closeRename(); });
+  installBackdropDismiss(dialog, closeRename);
   $('chat-name-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     if (!renameId || $('chat-name-save').disabled) return;

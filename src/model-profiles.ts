@@ -1,14 +1,18 @@
-import type { Config, ModelConnection, OcrConnection, OcrVision } from './config.ts';
-import { AuditError } from './config.ts';
-import { modelUrl } from './models.ts';
+import type { Config, ModelConnection, OcrConnection } from './config.ts';
+import { AuditError, defaultOcrRoute } from './config.ts';
+import { modelUrl } from './models/transport.ts';
+import { getProviderDialect, listProviderDialects, type OcrAdapterKind, type ProviderKind } from './models/dialect-registry.ts';
+import { getProtocolAdapter, listProtocolAdapters, type AuthHeaderKind, type MaxTokensField, type ProtocolKind } from './models/protocol-registry.ts';
+import { getOcrAdapter, listOcrAdapters } from './models/ocr-registry.ts';
 
-export type ProviderKind = 'dashscope' | 'openai' | 'anthropic' | 'gemini' | 'deepseek' | 'glm' |
-  'kimi' | 'doubao' | 'minimax' | 'stepfun' | 'siliconflow' | 'openrouter' | 'compatible';
+export type { ProviderKind } from './models/dialect-registry.ts';
 export type ModelRole = 'vision' | 'rule';
 export type ModelEntry = { id: string; label?: string; role: ModelRole };
 export type RequestOptions = {
-  protocol?: 'openai_chat' | 'openai_responses' | 'anthropic_messages';
-  authHeader?: 'bearer' | 'x-api-key';
+  protocol?: ProtocolKind;
+  authHeader?: AuthHeaderKind;
+  maxTokensField?: MaxTokensField;
+  ocrAdapter?: OcrAdapterKind;
   fullUrl?: boolean;
   headers?: Record<string,string>;
   extraBody?: Record<string,unknown>;
@@ -33,8 +37,8 @@ export const presets: Preset[] = [
   preset({id:'anthropic',name:'Anthropic Claude',icon:'C',kind:'anthropic',url:'https://api.anthropic.com/v1',website:'https://console.anthropic.com/',vision:'claude-sonnet-4-6',rule:'claude-haiku-4-5'},
     {protocol:'anthropic_messages',authHeader:'x-api-key'}),
   preset({id:'gemini',name:'Google Gemini',icon:'G',kind:'gemini',url:'https://generativelanguage.googleapis.com/v1beta/openai',website:'https://aistudio.google.com/',vision:'gemini-2.5-pro',rule:'gemini-2.5-flash'}),
-  preset({id:'deepseek',name:'DeepSeek',icon:'D',kind:'deepseek',url:'https://api.deepseek.com/v1',website:'https://platform.deepseek.com/',vision:'',rule:'deepseek-chat'},
-    {models:[{id:'deepseek-reasoner',role:'rule'}]}),
+  preset({id:'deepseek',name:'DeepSeek',icon:'D',kind:'deepseek',url:'https://api.deepseek.com/v1',website:'https://platform.deepseek.com/',vision:'deepseek-flash',rule:'deepseek-flash'},
+    {ocr:'deepseek-ocr',models:[{id:'deepseek-v4-pro',role:'rule'},{id:'deepseek-chat',role:'rule'},{id:'deepseek-reasoner',role:'rule'}]}),
   preset({id:'glm',name:'智谱 GLM · 国内',icon:'智',kind:'glm',url:'https://open.bigmodel.cn/api/paas/v4',website:'https://open.bigmodel.cn/',vision:'glm-4.6v',rule:'glm-4.7'}),
   preset({id:'glm-global',name:'智谱 GLM · 国际',icon:'Z',kind:'glm',url:'https://api.z.ai/api/paas/v4',website:'https://z.ai/',vision:'glm-4.6v',rule:'glm-4.7'}),
   preset({id:'kimi',name:'月之暗面 Kimi',icon:'K',kind:'kimi',url:'https://api.moonshot.cn/v1',website:'https://platform.moonshot.cn/',vision:'kimi-k2.5',rule:'moonshot-v1-auto'}),
@@ -61,12 +65,15 @@ export const presetCatalog = [
 
 export function defaultProfiles(cfg: Config): Profiles {
   const url = cfg.model.compatibleUrl.replace(/\/+$/, '');
-  const match = presets.find(p => p.url === url || p.id==='deepseek' && url==='https://api.deepseek.com');
+  const match = presets.find(p => p.url === url || p.url === url + '/v1');
+  const kind = match?.kind ?? cfg.model.provider ?? 'compatible';
+  const dialect = getProviderDialect(kind);
   const legacy: Profile = { id: match?.id ?? 'custom-legacy', presetId:match?.id, website:match?.website,
-    name:match?.name ?? '现有自定义接入', kind:match?.kind ?? cfg.model.provider ?? 'compatible', url,
-    nativeUrl:(match?.kind ?? cfg.model.provider) === 'dashscope' ? cfg.model.nativeUrl.replace(/\/+$/, '') : undefined,
+    name:match?.name ?? '现有自定义接入', kind, url,
+    nativeUrl:dialect.nativeOcrBaseUrl ? cfg.model.nativeUrl.replace(/\/+$/, '') : undefined,
     key:cfg.model.key, protocol:cfg.model.protocol ?? match?.protocol, authHeader:cfg.model.authHeader ?? match?.authHeader,
-    vision:cfg.model.vision, rule:cfg.model.rule, ocr:(match?.kind ?? cfg.model.provider) === 'dashscope' ? cfg.model.ocr : '',
+    maxTokensField:cfg.model.maxTokensField, ocrAdapter:cfg.model.ocrAdapter,
+    vision:cfg.model.vision, rule:cfg.model.rule, ocr:cfg.model.ocr !== cfg.model.vision ? cfg.model.ocr : '',
     models:(['vision','rule'] as const).flatMap(role=>cfg.chatModels[role] && cfg.chatModels[role]!==cfg.model[role] ? [{id:cfg.chatModels[role],role}] : []) };
   return {active:legacy.id, ocr:'auto', fixed:false, profiles:[legacy]};
 }
@@ -86,7 +93,6 @@ function choice<T extends string>(value:unknown, allowed:readonly T[], name:stri
   if (!allowed.includes(value as T)) throw new AuditError('bad_request',name+'无效。');
   return value as T;
 }
-const kinds = ['dashscope','openai','anthropic','gemini','deepseek','glm','kimi','doubao','minimax','stepfun','siliconflow','openrouter','compatible'] as const;
 const headerMask = '••••••••';
 const blockedHeaders = /^(?:host|content-length|connection|transfer-encoding|upgrade|trailer|cookie|content-type|authorization|x-api-key|proxy-.*)$/i;
 const bodyFields = new Set(['model','messages','input','instructions','stream','stream_options','tools','tool_choice','system','__proto__','constructor','prototype']);
@@ -98,13 +104,17 @@ function mergeProfile(raw: unknown, prior?: Profile): Profile {
   if (!oldPreset && !/^custom-[a-z0-9-]+$/.test(id)) throw new AuditError('bad_request','供应商编号无效。');
   const template = presetCatalog.find(item=>item.id===row.presetId) ?? oldPreset;
   if (row.presetId !== undefined && template?.id !== row.presetId) throw new AuditError('bad_request','供应商预设无效。');
-  const kind = choice(row.kind,kinds,'供应商类型',template?.kind ?? prior?.kind ?? 'compatible');
-  const protocol = choice(row.protocol,['openai_chat','openai_responses','anthropic_messages'] as const,'请求协议',template?.protocol ?? 'openai_chat');
-  const authHeader = choice(row.authHeader,['bearer','x-api-key'] as const,'认证格式',protocol==='anthropic_messages' ? 'x-api-key' : 'bearer');
+  const kind = choice(row.kind,listProviderDialects().map(dialect => dialect.kind),'供应商类型',template?.kind ?? prior?.kind ?? 'compatible');
+  const dialect = getProviderDialect(kind);
+  const protocol = choice(row.protocol,listProtocolAdapters().map(adapter => adapter.protocol),'请求协议',template?.protocol ?? prior?.protocol ?? dialect.defaultProtocol ?? 'openai_chat');
+  const authHeader = choice(row.authHeader,['bearer','x-api-key'] as const,'认证格式',getProtocolAdapter(protocol).defaultAuthHeader);
+  const ocrAdapter = choice(row.ocrAdapter ?? prior?.ocrAdapter, ['auto', ...listOcrAdapters().map(adapter => adapter.kind)], 'OCR 模式', 'auto');
+  const maxTokensField = choice(row.maxTokensField ?? prior?.maxTokensField, ['auto','max_tokens','max_completion_tokens'] as const, '输出 Token 参数', 'auto');
   if (row.fullUrl !== undefined && typeof row.fullUrl !== 'boolean') throw new AuditError('bad_request','请选择有效的完整 URL 模式。');
   const fullUrl = row.fullUrl===true;
   const url = modelUrl(line(row.url,2048,'请求地址'),fullUrl);
-  const nativeUrl = kind==='dashscope' ? modelUrl(line(row.nativeUrl,2048,'百炼原生接口地址')) : undefined;
+  const nativeBase = line(row.nativeUrl,2048,'原生 OCR 接口地址',true);
+  const nativeUrl = nativeBase ? modelUrl(nativeBase) : undefined;
   const sameTarget = prior?.url===url && prior.nativeUrl===nativeUrl && (prior.fullUrl===true)===fullUrl &&
     (prior.protocol ?? 'openai_chat')===protocol && (prior.authHeader ?? 'bearer')===authHeader;
   const key = line(row.key,2048,'API Key',true) || (sameTarget ? prior?.key : undefined);
@@ -141,7 +151,8 @@ function mergeProfile(raw: unknown, prior?: Profile): Profile {
   });
   const optional = (field:string,max:number,name:string) => line(row[field],max,name,true) || undefined;
   return {id,presetId:template?.id,name:line(row.name,80,'供应商名称'),note:optional('note',240,'备注'),website:website || undefined,
-    kind,url,protocol,authHeader,fullUrl,nativeUrl,key,ocrTask:kind==='dashscope' ? optional('ocrTask',40,'OCR 任务') : undefined,
+    kind,url,protocol,authHeader,fullUrl,nativeUrl,key,ocrTask:optional('ocrTask',40,'OCR 任务'),
+    ocrAdapter:ocrAdapter === 'auto' ? undefined : ocrAdapter, maxTokensField:maxTokensField === 'auto' ? undefined : maxTokensField,
     vision:line(row.vision,170,'视觉模型',true),visionLabel:optional('visionLabel',170,'视觉模型显示名称'),
     rule:line(row.rule,170,'文本模型',true),ruleLabel:optional('ruleLabel',170,'文本模型显示名称'),ocr:line(row.ocr,170,'OCR 模型',true),models,
     ...(Object.keys(headers).length && {headers}),...(extraBody && Object.keys(extraBody).length && {extraBody})};
@@ -160,22 +171,18 @@ export function mergeProfiles(raw: unknown, saved: Profiles, migrate = false): P
     const profile=mergeProfile(row,prior);
     if (ids.has(profile.id)) throw new AuditError('bad_request','供应商编号重复。');
     ids.add(profile.id);
-    if (migrate && profile.id==='deepseek' && row.vision==='deepseek-flash' && row.rule==='deepseek-flash') {
-      profile.vision='';
-      profile.rule='deepseek-chat';
-    }
     const standard=presets.find(p=>p.id===profile.id);
     // Before templates were separate, GET seeded these unused records in every configuration.
     if (migrate && row.protocol===undefined && standard && profile.id!==active && profile.id!==ocr &&
         !profile.key && !profile.note && !profile.website && !profile.models.length && (profile.name===standard.name || profile.id==='glm' && profile.name==='智谱 GLM') &&
-        (profile.url===standard.url || profile.id==='deepseek' && profile.url==='https://api.deepseek.com') &&
+        (profile.url===standard.url || profile.url + '/v1'===standard.url) &&
         profile.nativeUrl===standard.nativeUrl && profile.vision===standard.vision && profile.rule===standard.rule && profile.ocr===standard.ocr)
       return [];
     return [profile];
   });
   const selected=profiles.find(p=>p.id===active);
   if (!selected || selected.key && !selected.vision && !selected.rule) throw new AuditError('bad_request','生效供应商至少需要一个模型。');
-  if (ocr!=='auto' && !profiles.some(p=>p.id===ocr && p.key && (p.kind==='dashscope' ? p.ocr : p.ocr || p.vision)))
+  if (ocr!=='auto' && !profiles.some(p=>p.id===ocr && p.key && (p.ocr || p.vision)))
     throw new AuditError('bad_request','独立 OCR 接入需要密钥和 OCR 或视觉模型。');
   return {active,ocr,fixed:data.fixed,profiles};
 }
@@ -186,10 +193,10 @@ export function publicProfiles(settings:Profiles) {
 }
 
 export function profileConnection(cfg:Config, profile:Profile):ModelConnection {
-  const {protocol,authHeader,fullUrl,headers,extraBody}=profile;
+  const {protocol,authHeader,fullUrl,headers,extraBody,ocrAdapter,maxTokensField}=profile;
   return {...cfg.model,provider:profile.kind,providerId:profile.id,key:profile.key,compatibleUrl:profile.url,
     nativeUrl:profile.nativeUrl ?? profile.url,vision:profile.vision,rule:profile.rule,
-    ocrTask:profile.ocrTask || cfg.model.ocrTask,protocol,authHeader,fullUrl,headers,extraBody};
+    ocr:profile.ocr, ocrTask:profile.ocrTask || cfg.model.ocrTask,protocol,authHeader,fullUrl,headers,extraBody,ocrAdapter,maxTokensField};
 }
 
 export function modelCandidate(cfg:Config, raw:unknown) {
@@ -197,23 +204,27 @@ export function modelCandidate(cfg:Config, raw:unknown) {
   return profileConnection(cfg,mergeProfile(row,cfg.modelProfiles?.profiles.find(p=>p.id===row.id)));
 }
 
-function chooseOcr(profiles:Profiles, active:Profile, vision=active.vision):OcrConnection {
+function chooseOcr(cfg:Config, profiles:Profiles, active:Profile, vision=active.vision):OcrConnection {
   const explicit=profiles.profiles.find(row=>row.id===profiles.ocr);
-  const native=(active.kind==='dashscope' && active.key && active.ocr ? active : undefined)
-    ?? profiles.profiles.find(row=>row.kind==='dashscope' && row.key && row.ocr);
-  const ocr=explicit ?? native ?? active;
-  const visionRoute=({url,key,kind,protocol,authHeader,fullUrl,headers,extraBody,id:providerId}:Profile,id:string):OcrVision =>
-    ({kind:'vision',url,key,id,provider:kind,providerId,protocol,authHeader,fullUrl,headers,extraBody});
-  if (ocr.kind==='dashscope' && ocr.nativeUrl && ocr.ocr) return {
-    kind:'native',url:ocr.nativeUrl,id:ocr.ocr,key:ocr.key,provider:ocr.kind,providerId:ocr.id,task:ocr.ocrTask,
-    ...(profiles.ocr==='auto' && active.key && vision && {fallback:visionRoute(active,vision)}),
+  const nativeKind = (profile: Profile) => {
+    const dialect = getProviderDialect(profile.kind);
+    const kind = profile.ocrAdapter ?? dialect.defaultOcrAdapter;
+    return kind && kind !== 'vision' && profile.ocr && (!getOcrAdapter(kind).separateBaseUrl || profile.nativeUrl) ? kind : undefined;
   };
-  return visionRoute(ocr,ocr.ocr || (ocr.id===active.id ? vision : ocr.vision));
+  const automatic = [active, ...profiles.profiles].find(profile => profile.key && nativeKind(profile));
+  const selected = explicit ?? (active.ocrAdapter ? active : automatic) ?? active;
+  const kind = nativeKind(selected) ?? 'vision';
+  const selectedVision = selected.id === active.id ? vision : selected.vision;
+  const route = defaultOcrRoute({ ...profileConnection(cfg,selected), vision:selectedVision, ocrAdapter:kind });
+  if (getOcrAdapter(kind).separateBaseUrl && selected.nativeUrl) route.url=selected.nativeUrl;
+  if (profiles.ocr === 'auto' && kind !== 'vision' && active.key && vision)
+    route.fallback = defaultOcrRoute({ ...profileConnection(cfg,active), ocr:'', vision, ocrAdapter:'vision' });
+  return route;
 }
 
 export function applyProfiles(cfg:Config, profiles:Profiles):Config {
   const active=profiles.profiles.find(p=>p.id===profiles.active)!;
-  const ocrConnection=chooseOcr(profiles,active);
+  const ocrConnection=chooseOcr(cfg,profiles,active);
   const previous=cfg.modelProfiles?.active ?? defaultProfiles(cfg).active;
   const chatModels=active.id===previous ? cfg.chatModels : {vision:undefined,rule:undefined};
   return {...cfg,chatModels,modelProfiles:profiles,model:{...profileConnection(cfg,active),ocr:ocrConnection.id,fixed:profiles.fixed,ocrConnection}};
@@ -247,7 +258,7 @@ export function resolveChatModel(cfg:Config, selection:string) {
     if (id) {
       const active=profiles?.profiles.find(profile=>profile.id===profiles.active);
       if (selection==='vision' && profiles?.ocr==='auto' && active && id!==active.vision) {
-        const ocrConnection=chooseOcr(profiles,active,id);
+        const ocrConnection=chooseOcr(cfg,profiles,active,id);
         return {cfg:{...cfg,model:{...cfg.model,ocr:ocrConnection.id,ocrConnection}},role:selection,id} as const;
       }
       return {cfg,role:selection,id} as const;
@@ -258,7 +269,7 @@ export function resolveChatModel(cfg:Config, selection:string) {
   if (!choice || !profile?.key) throw new AuditError('model_selection_unavailable','该会话选择的模型已不可用，请重新选择模型。');
   const model=profileConnection(cfg,profile);
   if (profiles?.ocr==='auto') {
-    model.ocrConnection=chooseOcr(profiles,profile,choice.role==='vision' ? choice.modelId : profile.vision);
+    model.ocrConnection=chooseOcr(cfg,profiles,profile,choice.role==='vision' ? choice.modelId : profile.vision);
     model.ocr=model.ocrConnection.id;
   }
   return {cfg:{...cfg,model},role:choice.role,id:choice.modelId};

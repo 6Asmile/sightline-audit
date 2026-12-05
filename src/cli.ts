@@ -79,7 +79,7 @@ async function main() {
       }
       case 'doctor': {
         const { databaseStatus } = await import('./store.ts');
-        return { protocol: '1.3.1', provider: 'dashscope', api_key_configured: Boolean(cfg.model.key),
+        return { protocol: '1.3.1', provider: cfg.model.provider ?? 'compatible', api_key_configured: Boolean(cfg.model.key),
           package_configured: Boolean(cfg.pack), vision: cfg.model.vision, ocr: cfg.model.ocr, rule: cfg.model.rule,
           postgres: await databaseStatus() };
       }

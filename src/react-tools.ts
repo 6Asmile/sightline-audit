@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { AuditError, projectDir, type Config } from './config.ts';
 import type { RulePolicy } from './artifacts.ts';
-import { AuditEvidenceRegistry, type EvidenceRef } from './audit-evidence-registry.ts';
+import { AuditEvidenceRegistry, type EvidenceRef, type ImageSource } from './audit-evidence-registry.ts';
 import { parseModelJson, checkCompletedPrediction } from './audit-output.ts';
 import { confirmPageEvidence } from './audit-grounding.ts';
 import { sourceText } from './ocr-verification.ts';
@@ -59,24 +59,26 @@ async function python(script: string, input: string | Buffer, args: string[], si
 }
 export function createReactTools(deps: ReactToolDependencies, registry = new ToolRegistry(deps.onEvent)) {
   const { task, policy, cfg } = deps;
+  const frozenText = [policy.rule.rule_text, policy.general, policy.supplement].join('\n').normalize('NFKC');
   const state: ReactToolState = { evidence: new AuditEvidenceRegistry(task, [policy.rule.rule_text, policy.general, policy.supplement]),
     plan: [], ocrFailures: new Map(), grounding: [], checks: [] };
+  const visualWitnesses = new Map<number, ImageSource>();
   const getPage = (args: ToolArgs) => {
     const index = task.materials.findIndex(material => material.material_id === args.material_id && material.page_index === args.page_index);
     if (index < 0) throw new AuditError('material_missing', 'Select a page from inspect_task_context.');
     return { material: task.materials[index], index };
   };
   const quote = (args: ToolArgs) => {
-    const value = state.evidence.context().quotes[String(args.quote_id)];
-    if (!value) throw new AuditError('quote_not_found', 'Select a frozen Q* clause.');
-    return value;
+    const quotes = state.evidence.context().quotes;
+    const id = String(args.quote_id);
+    if (!Object.hasOwn(quotes, id)) throw new AuditError('quote_not_found', 'Select a frozen Q* clause.');
+    return quotes[id];
   };
   const requireLiteral = (args: ToolArgs, value: unknown) => {
     if (value === undefined) return;
     quote(args);
-    const documents = [policy.rule.rule_text, policy.general, policy.supplement].map(text => text.normalize('NFKC'));
     const token = String(value).normalize('NFKC');
-    if (!token || !documents.some(text => text.includes(token))) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + token);
+    if (!token || !frozenText.includes(token)) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + token);
   };
   const sourceValues = (args: ToolArgs) => {
     const ids = (args.source_ids ?? []) as string[];
@@ -132,17 +134,20 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     try {
       const image = await deps.image(material);
       const result = await retryModel(() => (deps.ocr ?? recognizeImage)({ ...cfg, modelTimeout: 30000 }, image, signal), { signal });
+      if (result.fallback) deps.onEvent?.({ type: 'ocr_fallback', time: new Date().toISOString(), tool: 'ocr_material',
+        code: result.fallback.code, summary: result.fallback.message, model_id: result.model });
       const lines = sourceText(image, result.content, task, index);
       if (!lines.length) throw new AuditError('ocr_no_coordinates', 'OCR did not return text with usable coordinates.');
       state.ocrFailures.delete(index);
-      return { ok: true, lines: state.evidence.addOcr(lines, material.role), model: result.model, usage: result.usage };
+      return { ok: true, lines: state.evidence.addOcr(lines, material.role), model: result.model, usage: result.usage,
+        ...(result.fallback && { fallback: result.fallback }) };
     } catch (error) { state.ocrFailures.set(index, error instanceof AuditError ? error.code : 'ocr_failed'); throw error; }
   }, 30000);
   let views = 0;
   register('inspect_image_region', 'Observe one page or crop. Ask for literal visible facts, positions, attachment/void/table state; never a verdict. Returns V* IDs.',
     { ...page, question: str, crop_bbox: box }, ['material_id', 'page_index', 'question'], async (args, signal) => {
       if (++views > 16) throw new AuditError('observation_budget', 'Sixteen distinct image observations used. Submit from registered facts.');
-      const { material } = getPage(args);
+      const { material, index } = getPage(args);
       let image = await deps.image(material);
       const crop = args.crop_bbox as number[] | undefined;
       if (crop) {
@@ -160,6 +165,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         fact.bbox_2d = fact.bbox_2d.map((coordinate, i) => Math.round(1000 * (crop[i % 2] + coordinate / 1000 * (crop[i % 2 + 2] - crop[i % 2]))));
       const facts = state.evidence.addVision(raw, material);
       if (!facts.length || facts.some(fact => !fact.bbox)) throw new AuditError('observation_invalid', 'Visible facts require valid page coordinates.');
+      visualWitnesses.set(index, facts[0]);
       return { ok: true, facts };
     }, 60000);
   register('analyze_image_geometry', 'Compute actual frame, cell, polygon or bbox relations. Coordinates are derived from referenced source boxes. Python modes use original pixels.',
@@ -281,7 +287,10 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
   register('submit_verdict', 'Only terminal tool. Submit a verdict backed by registered O*/V* and exact Q* IDs. Invalid evidence returns actionable errors for same-session repair.',
     { label: enumString(['pass', 'reject', 'ambiguous']), applicability: enumString(['applicable', 'not_applicable', 'unknown']), reason_code: str, reason: str,
       evidence_refs: { type: 'array', maxItems: 100, items: obj({ source_id: str, quote_id: str }, ['source_id', 'quote_id']) } }, ['label', 'applicability', 'reason_code', 'reason', 'evidence_refs'], async (args, signal) => {
-      if (state.ocrFailures.size) throw new AuditError('ocr_execution_failed', 'Resolve actual OCR errors before submitting: ' + JSON.stringify([...state.ocrFailures]));
+      const failures = [...state.ocrFailures];
+      const blocked = failures.filter(([index, code]) =>
+        !((code === 'ocr_response_invalid' || code === 'ocr_no_coordinates') && visualWitnesses.has(index)));
+      if (blocked.length) throw new AuditError('ocr_execution_failed', 'Resolve actual OCR errors before submitting: ' + JSON.stringify(blocked));
       if (args.applicability === 'not_applicable' && (args.label !== 'pass' || args.reason_code !== 'rule_not_applicable') ||
         args.applicability === 'unknown' && (args.label !== 'ambiguous' || args.reason_code !== 'applicability_unknown'))
         throw new AuditError('applicability_mismatch', 'not_applicable requires pass/rule_not_applicable; unknown requires ambiguous/applicability_unknown.');
@@ -299,6 +308,13 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
           const key = row.source.material_id + ':' + row.source.page_index;
           pages.set(key, [...pages.get(key) ?? [], row]);
         }
+      }
+      // A format failure can use a successful same-page visual observation.
+      // Recheck that observation even when it is not cited in the final verdict.
+      for (const [index] of failures) {
+        const witness = visualWitnesses.get(index)!;
+        const key = witness.material_id + ':' + witness.page_index;
+        if (!pages.has(key)) pages.set(key, [state.evidence.resolve({ source_id: witness.id })]);
       }
       for (const claims of pages.values()) {
         const source = claims[0].source;

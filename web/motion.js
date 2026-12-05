@@ -12,9 +12,36 @@ export function motionReduced() {
   return reduced.matches || document.documentElement.dataset.motion === 'reduced';
 }
 
-export function animateDamped(target, keyframes, duration) {
+export function installBackdropDismiss(dialog, onDismiss) {
+  let pointerId;
+  let releasedOutside = false;
+  const outside = (event) => {
+    if (event.target !== dialog) return false;
+    const bounds = dialog.getBoundingClientRect();
+    return event.clientX < bounds.left || event.clientX >= bounds.right ||
+      event.clientY < bounds.top || event.clientY >= bounds.bottom;
+  };
+  const reset = () => { pointerId = undefined; releasedOutside = false; };
+  dialog.addEventListener('pointerdown', (event) => {
+    if (!event.isPrimary) return;
+    reset();
+    if (event.button === 0 && dialog.matches(':modal') && outside(event)) pointerId = event.pointerId;
+  });
+  dialog.addEventListener('pointerup', (event) => {
+    if (pointerId === event.pointerId) releasedOutside = outside(event);
+  });
+  dialog.addEventListener('pointercancel', (event) => { if (pointerId === event.pointerId) reset(); });
+  dialog.addEventListener('close', reset);
+  dialog.addEventListener('click', (event) => {
+    const dismiss = releasedOutside && event.detail > 0 && outside(event) && dialog.matches(':modal');
+    reset();
+    if (dismiss) onDismiss();
+  });
+}
+
+export function animateDamped(target, keyframes, duration, easing = dampedEase) {
   if (motionReduced()) return;
-  const animation = target.animate(keyframes, { duration, easing: dampedEase });
+  const animation = target.animate(keyframes, { duration, easing });
   dampedAnimations.add(animation);
   const clear = () => dampedAnimations.delete(animation);
   animation.finished.then(clear, clear);

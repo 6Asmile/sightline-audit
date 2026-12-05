@@ -132,8 +132,9 @@ export class Telemetry {
     const action=event.type==='model_start'?'model.start':event.type==='model_end'?'model.end'
       : event.type==='tool_start'? (isOCR?'ocr.start':'tool.start') : event.type==='tool_end' ? (isOCR?'ocr.end':'tool.end') : scope+'.'+event.type;
     const cost=modelCost(event.model_id,event.usage,this.rates());
-    this.record({level:event.ok===false || event.type==='failure'?'error':'info',action,
-      message:event.tool ?? scope,trace_id,unit_id,model_id:event.model_id,code:event.code,duration_ms:event.duration_ms,
+    this.record({level:event.ok===false || event.type==='failure'?'error':event.type==='ocr_fallback'?'warn':'info',action,
+      message:event.type==='ocr_fallback' ? '已切换至视觉 OCR。' + (event.summary ?? '') : event.tool ?? scope,
+      trace_id,unit_id,model_id:event.model_id,code:event.code,duration_ms:event.duration_ms,
       input_tokens:event.usage?.input,output_tokens:event.usage?.output,...(cost && {cost_units:cost.units,cost_rate_version:cost.version,cost_currency:cost.currency})});
   }
 

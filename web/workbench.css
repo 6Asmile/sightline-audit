@@ -519,10 +519,10 @@ body[data-role=employee] .chat-agent .chat-msg-meta:first-child { margin-bottom:
 #employee-inbox:popover-open,#employee-account:popover-open { animation: view-in 240ms var(--desk-ease) both; }
 
 body[data-role] .view:not([hidden]) {
-  animation: workbench-view-in 180ms var(--ease-damped) backwards;
+  animation: workbench-view-in 180ms ease-out backwards;
 }
 body[data-role] .view:not([hidden]) :is(.metric-strip > div,.ops-rule-path li,.memory-list > li):nth-child(-n+4) {
-  animation: workbench-view-in 180ms var(--ease-damped) backwards;
+  animation: workbench-view-in 180ms ease-out backwards;
 }
 body[data-role] .view:not([hidden]) :is(.metric-strip > div,.ops-rule-path li,.memory-list > li):nth-child(2) { animation-delay: 40ms; }
 body[data-role] .view:not([hidden]) :is(.metric-strip > div,.ops-rule-path li,.memory-list > li):nth-child(3) { animation-delay: 80ms; }
@@ -943,6 +943,14 @@ body[data-role=employee] #view-supplier .supplier-field textarea { min-height: 7
   --desk-on-blue: #03141e;
 }
 :root[data-employee-theme] body { --header: 64px; font-variant-numeric: tabular-nums; }
+:root[data-employee-theme] body[data-role] {
+  --ring-gap:var(--desk-panel);
+  --accent-ring:color-mix(in srgb,var(--blue) 70%,transparent);
+}
+:root[data-employee-theme] body[data-role] :is(button,.button,input:not(#chat-prompt),select,textarea:not(#chat-prompt)):focus-visible {
+  outline:1px solid transparent;
+  box-shadow:0 0 0 2px var(--ring-gap),0 0 0 5px var(--accent-ring);
+}
 :root[data-employee-theme] :is(.view:not(.chat-layout),.drawer,.auth-screen) h1 { font-size: 28px; line-height:1.2; text-wrap:balance; }
 :root[data-employee-theme] .view:not(.chat-layout) h2 { font-size: 19px; }
 :root[data-employee-theme] :is(.view,.drawer,.auth-screen) :is(p,li) { text-wrap: pretty; }
@@ -950,12 +958,12 @@ body[data-role=employee] #view-supplier .supplier-field textarea { min-height: 7
 :root[data-employee-theme] body[data-role] .surface { border-radius: 16px; }
 :root[data-employee-theme] .sidebar { --control-ring: color-mix(in srgb,var(--blue) 26%,transparent); }
 body[data-role] :is(.sidebar a,.sidebar summary,.drawer .button,.metric-action,.select-trigger):not(:disabled) {
-  transition: scale 215ms cubic-bezier(.2,1.42,.42,1), background-color 120ms ease-out,
+  transition: scale 220ms var(--ease-spring), background-color 120ms ease-out,
     border-color 120ms ease-out, color 120ms ease-out, box-shadow 150ms ease-out;
 }
 @media (prefers-reduced-motion: no-preference) {
   :root:not([data-motion=reduced]) body[data-role] :is(.sidebar a,.sidebar summary,.drawer .button,.metric-action,.select-trigger):not(:disabled):active {
-    scale: .976; transition-duration: 65ms; transition-timing-function: ease-out;
+    scale: .96; transition-duration:65ms; transition-timing-function:ease-out;
   }
 }
 :root:not([data-details=on]) [data-optional-detail] { display: none !important; }
@@ -1261,13 +1269,13 @@ body[data-role=employee] .chat-thread-line[data-active=true] { box-shadow:var(--
 :root[data-employee-theme] body[data-role=employee] :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]),textarea:not(#chat-prompt)) {
   background:var(--desk-slot); color:var(--ink); box-shadow:var(--desk-inset); border-color:var(--desk-edge);
 }
-:root[data-employee-theme] body[data-role=employee] :is(input,textarea:not(#chat-prompt), .select-trigger):focus-visible {
-  outline:0; box-shadow:0 0 0 2px var(--desk-panel),0 0 0 5px var(--agent-focus);
+:root[data-employee-theme] body[data-role=employee] :is(input,textarea:not(#chat-prompt),.select-trigger):focus-visible {
+  outline:1px solid transparent; box-shadow:0 0 0 2px var(--ring-gap),0 0 0 5px var(--accent-ring);
   transition:box-shadow 150ms ease-out;
 }
 @media (prefers-reduced-motion:no-preference) {
   :root[data-employee-theme]:not([data-motion=reduced]) body[data-role=employee] :is(button,a):not(:disabled,[aria-disabled=true]) {
-    transition:scale 200ms cubic-bezier(.2,1.42,.42,1),background-color 120ms ease-out,color 120ms ease-out,box-shadow 150ms ease-out;
+    transition:scale 220ms var(--ease-spring),background-color 120ms ease-out,color 120ms ease-out,box-shadow 150ms ease-out;
   }
   :root[data-employee-theme]:not([data-motion=reduced]) body[data-role=employee] :is(button,a):not(:disabled,[aria-disabled=true]):active {
     scale:.96; transition-duration:65ms;

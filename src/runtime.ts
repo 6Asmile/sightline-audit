@@ -4,19 +4,20 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import type { AgentEvent } from '@earendil-works/pi-agent-core';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { AuditError, projectDir, type Config } from './config.ts';
-import { openChatModel, type ChatRole, type ModelUsage } from './models.ts';
+import { openChatModel, upstreamSummary, type ChatRole, type ModelUsage } from './models.ts';
 import { NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedState } from './context/compactor.ts';
 import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpisode } from './memory/provider.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { resilientStream } from './runtime-transport.ts';
 
 export type RunEvent = {
-  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry';
+  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback';
   time: string;
   tool?: string;
   ok?: boolean;
   usage?: ModelUsage;
   code?: string;
+  stop_reason?: string;
   model_id?: string;
   duration_ms?: number;
   subagent?: string;
@@ -139,7 +140,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       // Validate the full pinned state, but only reinject the changing indexes.
       const indexes = { evidence: snapshot.evidence, plan: snapshot.plan, checks: snapshot.checks ?? [],
         ...(contextCompacted && { quotes: snapshot.quotes }) };
-      result = [...result, { role: 'user', content: [{ type: 'text', text: '<pinned_state>\n' + JSON.stringify(indexes) + '\n</pinned_state>' }], timestamp: Date.now() }];
+      if (indexes.evidence.length || indexes.plan.length || indexes.checks.length || contextCompacted)
+        result = [...result, { role: 'user', content: [{ type: 'text', text: '<pinned_state>\n' + JSON.stringify(indexes) + '\n</pinned_state>' }], timestamp: Date.now() }];
     } else if (nativeTransform) result = await nativeTransform(messages, activeSignal);
     const reminder = options.onTurnBeforeModel?.(turns);
     if (reminder) result = [...result, { role: 'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
@@ -209,13 +211,15 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         mixedTerminalCall = calls.length > 1 && attempted;
         if (attempted) terminalTool.onAttempt?.();
       }
-      providerError = lastStop === 'error' ? modelFailure(event.message.errorMessage ?? '') : undefined;
+      const summary = lastStop === 'error' ? upstreamSummary(event.message.errorMessage ?? '', cfg.model, 550) : undefined;
+      providerError = lastStop === 'error' ? modelFailure(summary ?? '') : undefined;
+      if (providerError && summary) providerError.message += ' 上游：' + summary;
       if (lastStop !== 'aborted') cfg.model.onHealth?.(cfg.model, model.id, providerError?.code, providerError?.message);
       const usage = event.message.usage;
       const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
-        ...(lastStop === 'error' && { summary: (event.message.errorMessage ?? '').replaceAll(cfg.model.key ?? '\u0000', '[redacted]').slice(0, 300) }),
-        code: providerError?.code, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined, usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null } });
+        ...(summary && { summary }),
+        code: providerError?.code, stop_reason: lastStop, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined, usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null } });
     }
   };
   const unsubscribe = session.agent.subscribe(observe);
@@ -238,7 +242,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
     if (providerError) throw providerError;
     if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
-      throw new AuditError('agent_incomplete', '模型运行未完成');
+      throw new AuditError('agent_incomplete', lastStop === 'length' ? '模型输出截断（finish_reason=length）。' : '模型运行未完成');
     }
     if (terminalTool?.accepted()) {
       if (memory && options.memoryScope && options.memoryEpisode) {

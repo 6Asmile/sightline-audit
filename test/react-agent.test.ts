@@ -32,7 +32,10 @@ function fixture(policyOverrides: Partial<ReactToolDependencies['policy']> = {})
   const deps: ReactToolDependencies = { cfg, task, policy: { rule, ruleSourceSha: '', general: '', supplement: '', models: { vision: '', ocr: '', ocrTask: '' }, executor: 'pi-agent-2', ...policyOverrides },
     visualRequired: true, base: () => ({ audit_unit_id: task.audit_unit_id, rule_id: task.rule_id, rule_version: task.rule_version, trace_id: 'mechanism', artifact_version: 'test-artifact', latency_ms: 1, cost_units: 0 }),
     image: async () => pixel,
-    ocr: async () => ({ content: [{ lines: [{ text: '型号 AB-12', bbox: [.1, .1, .8, .3] }] }], model: 'mock-ocr', usage: { input: 1, output: 1 } }),
+    ocr: async () => {
+      const lines = [{ text: '型号 AB-12', bbox: [.1, .1, .8, .3] }];
+      return { content: [{ lines }], lines, model: 'mock-ocr', usage: { input: 1, output: 1 } };
+    },
     vision: async () => ({ sessionId: 'mock', modelId: 'mock', turns: 1, text: JSON.stringify({ facts: [{ fact: '型号 AB-12', state: 'readable', bbox_2d: [100, 100, 800, 300], carrier: 'outer' }] }) }),
     confirm: async () => [true] };
   return { ...createReactTools(deps), deps, task };
@@ -115,6 +118,32 @@ test('submit validates applicability, Q IDs, image grounding and repairs in the 
   assert.equal((await registry.dispatch('submit_verdict', args)).accepted, true);
   assert.equal((state.verdict as import('../src/protocol.ts').Verdict | undefined)?.label, 'pass');
 });
+
+test('same-page visual evidence repairs OCR format errors and still passes through original-image verification', officialTest, async () => {
+  for (const code of ['ocr_response_invalid', 'ocr_no_coordinates', 'ocr_http_401', 'ocr_transport_error', 'ocr_timeout']) {
+    const { deps, registry, state } = fixture();
+    const page = { material_id: 'page', page_index: 1 };
+    deps.ocr = async () => { throw new AuditError(code, 'fixture'); };
+    assert.equal((await registry.dispatch('ocr_material', page)).error_code, code);
+    const verdict = { applicability: 'applicable', label: 'pass', reason_code: 'model_match', reason: '型号一致。',
+      evidence_refs: [{ source_id: 'V1', quote_id: 'Q1' }] };
+    assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'ocr_execution_failed');
+    deps.task.materials.push({ ...deps.task.materials[0], material_id: 'other' });
+    assert.equal((await registry.dispatch('inspect_image_region', { ...page, material_id: 'other', question: 'Read model.' })).ok, true);
+    assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'ocr_execution_failed');
+    assert.equal((await registry.dispatch('inspect_image_region', { ...page, question: 'Read model.' })).ok, true);
+    verdict.evidence_refs[0].source_id = 'V2';
+    if (code === 'ocr_response_invalid' || code === 'ocr_no_coordinates') {
+      deps.confirm = async () => [false];
+      assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'evidence_not_supported');
+      deps.confirm = async () => [true];
+      assert.equal((await registry.dispatch('submit_verdict', verdict)).accepted, true);
+      assert.deepEqual(state.grounding, [{ source_id: 'V2', supported: false }, { source_id: 'V2', supported: true }]);
+    } else {
+      assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'ocr_execution_failed');
+    }
+  }
+});
 test('literal parameters may come from another frozen sentence, general policy or supplement', officialTest, async () => {
   const general = readFileSync(join(kit, '01_规则包/规则总则.md'), 'utf8');
   const supplement = readFileSync(join(kit, '01_规则包/规则口径补充说明.md'), 'utf8');
@@ -131,6 +160,7 @@ test('literal parameters may come from another frozen sentence, general policy o
   assert.ok(![deps.policy.rule.rule_text, general, supplement].some(text => text.includes(forged)));
   assert.equal((await registry.dispatch('check_text_and_id', { operation: 'exact_equals', source_ids: ['O1'], quote_id: 'Q1', expected: forged })).error_code, 'rule_parameter_unbound');
   assert.equal((await registry.dispatch('check_text_and_id', { operation: 'exact_equals', source_ids: ['O1'], quote_id: 'Q9999', expected: literals[0] })).error_code, 'quote_not_found');
+  assert.equal((await registry.dispatch('check_text_and_id', { operation: 'exact_equals', source_ids: ['O1'], quote_id: 'toString', expected: literals[0] })).error_code, 'quote_not_found');
 });
 test('unconditional applicable verdicts may submit directly; other states require an active matching check', officialTest, async () => {
   const argsFor = (applicability: 'applicable' | 'not_applicable' | 'unknown') => ({ applicability,
@@ -290,26 +320,28 @@ test('runtime injects only dynamic pinned indexes and adds quotes starting with 
   const pinned: PinnedState = { system: 'FULL_SYSTEM_SENTINEL', documents: ['FULL_RULE_SENTINEL', 'FULL_GENERAL_SENTINEL', 'FULL_SUPPLEMENT_SENTINEL'],
     quotes: { Q1: 'frozen quote' }, evidence: [{ id: 'O1' }], plan: [{ id: 'p1', status: 'pending' }], checks: [{ id: 'C1', active: true }] };
   let attempts = 0, compacted = 0;
-  const compactor: ContextCompactor = { name: 'once', shouldCompact: ctx => ctx.turn === 2, compact: async ctx => {
+  const compactor: ContextCompactor = { name: 'once', shouldCompact: ctx => ctx.turn === 3, compact: async ctx => {
     compacted++; assert.deepEqual(ctx.pinned, pinned);
     return { messages: ctx.messages, pinned: ctx.pinned, compacted: true };
   } };
   const registry = new ToolRegistry();
   registry.register({ name: 'submit_verdict', description: '', parameters: { type: 'object', properties: {}, additionalProperties: false }, timeoutMs: 100, idempotent: false,
-    execute: async () => ({ ok: ++attempts === 3 }) });
+    execute: async () => ({ ok: ++attempts === 4 }) });
   const result = await runAgent(cfg, { role: 'vision', system: pinned.system, prompt: pinned.documents.join('\n'), maxTurns: 50,
-    toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => attempts === 3 }, contextCompactor: compactor, pinned: () => pinned });
-  assert.equal(result.turns, 3); assert.equal(compacted, 1);
+    toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => attempts === 4 }, contextCompactor: compactor,
+    pinned: () => attempts === 0 ? { ...pinned, evidence: [], plan: [], checks: [] } : pinned });
+  assert.equal(result.turns, 4); assert.equal(compacted, 1);
   for (const [index, packet] of packets.entries()) {
     const text = JSON.stringify(packet.messages);
     const matches = [...text.matchAll(/<pinned_state>\\n(.*?)\\n<\/pinned_state>/gu)];
-    assert.equal(matches.length, 1, 'One transient pinned index per request.');
+    for (const original of [pinned.system, ...pinned.documents]) assert.equal(text.split(original).length - 1, 1);
+    assert.equal(matches.length, index === 0 ? 0 : 1, 'Only nonempty transient pinned state is injected.');
+    if (index === 0) continue;
     const injected = JSON.parse(JSON.parse('"' + matches[0][1] + '"')) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(injected).sort(), index === 0 ? ['checks', 'evidence', 'plan'] : ['checks', 'evidence', 'plan', 'quotes']);
+    assert.deepEqual(Object.keys(injected).sort(), index === 1 ? ['checks', 'evidence', 'plan'] : ['checks', 'evidence', 'plan', 'quotes']);
     assert.equal(injected.system, undefined); assert.equal(injected.documents, undefined);
     assert.deepEqual(injected.evidence, pinned.evidence); assert.deepEqual(injected.plan, pinned.plan); assert.deepEqual(injected.checks, pinned.checks);
-    if (index > 0) assert.deepEqual(injected.quotes, pinned.quotes);
-    for (const original of [pinned.system, ...pinned.documents]) assert.equal(text.split(original).length - 1, 1);
+    if (index > 1) assert.deepEqual(injected.quotes, pinned.quotes);
   }
 });
 test('successful runtime invokes record once and terminates immediately after accepted submission', async t => {
