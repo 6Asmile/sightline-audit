@@ -43,6 +43,8 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
     [task, (await readFile(join(dirname(input), task.materials[0].relative_path))).toString('base64')] as const));
   const expectEvidence = outcomes.get(unit.audit_unit_id)!.evidence;
   assert.ok(expectEvidence.some((item) => item.bbox));
+  const grounded = (prediction: Prediction) => prediction.evidence.filter(item => item.bbox);
+  const serialized = (value: unknown) => JSON.stringify(value);
   let pluginCalls = 0;
   const gateway = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -62,7 +64,43 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       return;
     }
     let answer;
-    if (history.includes('只记录图中所见。先找外包装轮廓')) {
+    let tool: { name: string; arguments: string } | undefined;
+    if (payload.tools?.some((entry: { function: {name: string} }) => entry.function.name === 'submit_verdict')) {
+      const texts = (payload.messages as {role: string; content: string | {text?:string}[]}[]).flatMap(message =>
+        message.role === 'user' ? typeof message.content === 'string' ? [message.content] : message.content.map(part => part.text ?? '') : []);
+      const request = texts.map(text=>{ try { return JSON.parse(text); } catch { return null; } }).find(value=>value?.task);
+      const prediction = request && outcomes.get(request.task.audit_unit_id);
+      if (!prediction) { res.writeHead(400).end(); return; }
+      const proof = grounded(prediction);
+      const pages = [...new Map(proof.map(item => [item.material_id+'@'+item.page_index,item])).values()];
+      const previous = payload.messages.filter((message: {role: string})=>message.role==='tool').length;
+      const next = pages[previous - 1];
+      if (previous === 0) tool = {name:'check_applicability',arguments:serialized({quote_id:'Q1',conditions:[]})};
+      else if (next) tool = {name:'inspect_image_region',arguments:serialized({
+        material_id:next.material_id,page_index:next.page_index,
+        question:serialized(proof.filter(item=>item.material_id===next.material_id && item.page_index===next.page_index)),
+      })};
+      else {
+        const clauses = (Object.entries(request.quotes) as [string,string][]).filter(([,text])=>request.rule_text.includes(text));
+        const quote = (clauses.find(([,text])=>text.includes('型号')) ?? clauses[0])?.[0];
+        assert.ok(quote);
+        const original = request.task.audit_unit_id === unit.audit_unit_id && !request.rule_text.includes('先确认未定义的阈值')
+          && !request.focus_quotes.some((text: string)=>text.includes('未定义'));
+        tool = {name:'submit_verdict',arguments:serialized({
+          label:original?'reject':prediction.label,applicability:prediction.applicability,
+          reason:prediction.reason,reason_code:prediction.reason_code,
+          evidence_refs:pages.flatMap(page=>proof.filter(item=>item.material_id===page.material_id && item.page_index===page.page_index))
+            .map((_, index)=>({source_id:'V'+(index+1),quote_id:quote})),
+        })};
+      }
+    } else if (history.includes('只描述当前图像的可见事实')) {
+      const observations = history.split('\n').map(line=>{ try { return JSON.parse(line); } catch { return null; } }).find(value=>Array.isArray(value));
+      answer = { facts: (observations ?? []).map((item: Prediction['evidence'][number]) =>
+        ({fact:item.fact,state:'readable',bbox_2d:item.bbox!.map(value=>Math.round(value*1000))})) };
+    } else if (history.includes('独立核对源图')) {
+      const claims = history.split('\n').map(line=>{ try { return JSON.parse(line); } catch { return null; } }).find(value=>Array.isArray(value));
+      answer = { supported:Array(claims?.length ?? 1).fill(true) };
+    } else if (history.includes('只记录图中所见。先找外包装轮廓')) {
       answer = { carrier:'unknown', model:'unknown', outer_model_label:'unknown' };
     } else if (history.includes('核对纠偏说明')) {
       answer = { decision: 'reject', reason: '原文明确未定义尺寸范围，建议自设阈值。', quote: '本规则及任务附件未定义“较小”的尺寸范围或判别方法。' };
@@ -85,7 +123,8 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
         applicability, reason, reason_code, evidence };
     }
     const result = { id: 'public-fixture', object: 'chat.completion.chunk', created: 1, model: payload.model,
-      choices: [{ index: 0, delta: { role: 'assistant', content: JSON.stringify(answer) }, finish_reason: 'stop' }] };
+      choices: [{ index: 0, delta: { role: 'assistant', ...(tool ? {tool_calls:[{index:0,id:'call_'+randomUUID(),type:'function',function:tool}]}
+        : {content:serialized(answer)}) }, finish_reason: tool ? 'tool_calls' : 'stop' }] };
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(`data: ${JSON.stringify(result)}\n\ndata: [DONE]\n\n`);
   });
@@ -232,7 +271,17 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
     });
     const original = await infer();
     await step('P-TASK-07', '证据定位到原材料、页和坐标', async () => {
-      assert.deepEqual(original.prediction.evidence, expectEvidence);
+      assert.equal(original.prediction.execution_status,'completed',JSON.stringify(original.trace));
+      assert.equal(original.trace.fallback_used,false,JSON.stringify(original.trace));
+      assert.equal(original.prediction.evidence.length,expectEvidence.length);
+      for (const [index,item] of expectEvidence.entries()) {
+        const found=original.prediction.evidence[index];
+        assert.equal(found.fact,item.fact);
+        assert.equal(found.material_id,item.material_id);
+        assert.equal(found.page_index,item.page_index);
+        assert.ok(found.rule_quote);
+        assert.ok(item.bbox?.every((value,coordinate)=>Math.abs(value-found.bbox[coordinate]) <= 0.0005));
+      }
       for (const item of expectEvidence) {
         const path = '/api/material?' + new URLSearchParams({ unit: unit.audit_unit_id, id: item.material_id });
         const image = await call(path);
@@ -260,6 +309,9 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.deepEqual(comparison.new_error_ids, [...a].filter((id) => !b.has(id)).sort());
       assert.equal(comparison.unchanged_ids.length, 64 - comparison.fixed_ids.length - comparison.new_error_ids.length);
       assert.ok(comparison.fixed_ids.length && comparison.new_error_ids.length);
+      const subset = await get('/api/releases/compare', { baseline: jsonl(old.slice(0,2)), candidate: jsonl(fresh.slice(0,2)) });
+      assert.deepEqual(subset.comparison.fixed_ids,[old[0].audit_unit_id]);
+      assert.deepEqual(subset.comparison.new_error_ids,[fresh[1].audit_unit_id]);
       return { repaired: comparison.fixed_ids.length, regressed: comparison.new_error_ids.length, unchanged: comparison.unchanged_ids.length };
     });
     const candidate = await get('/api/releases/candidate', { feedback: { schema_version: '1.3.1', feedback_id: 'public-fixture-r060', base_artifact_sha256: base.digest,
@@ -285,6 +337,12 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.ok(pluginCalls > 0);
       assert.equal(first.plugins.find((entry: {id: string}) => entry.id === 'quality').report.errors.length, 0);
       assert.ok(first.plugins.find((entry: {id: string}) => entry.id === 'evidence').report.errors.length);
+      const initialCalls = pluginCalls;
+      const retried = await get('/api/releases/report/'+first.id+'/retry-plugin',{plugin:'evidence'});
+      assert.ok(retried.errors.length);
+      assert.ok(pluginCalls > initialCalls);
+      const reloaded = await get('/api/releases/report/'+first.id+'?view=plugins');
+      assert.deepEqual(reloaded.plugins.find((entry: {id:string})=>entry.id==='evidence').report,retried);
       const before = pluginCalls;
       await get('/api/releases/plugins', { id: 'evidence', enabled: false }, 'PATCH');
       report = await check();
@@ -305,7 +363,9 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       const updated = await get('/api/memory?q=R060@3.0');
       assert.equal(updated[0].artifact_version, memory[0].artifact_version);
       promoted = await infer();
-      assert.deepEqual(promoted.trace.policy_checks, ['threshold_gap']);
+      assert.equal(promoted.trace.execution_mode,'react');
+      assert.equal(promoted.prediction.label,outcomes.get(unit.audit_unit_id)?.label);
+      assert.equal(promoted.prediction.artifact_version,updated[0].artifact_version);
       assert.equal(promoted.trace.artifact_sha256, candidate.changes[0].after_sha256);
       return { candidate: candidate.id, rule_sha: promoted.trace.artifact_sha256, report: report.id };
     });
@@ -408,6 +468,23 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       const callEmployee = (path: string, method = 'GET', body?: unknown) => fetch(app!.url + path, {
         method, headers, body:body === undefined ? undefined : JSON.stringify(body),
       });
+      const feedback = {id:randomUUID(),kind:'evidence',note:'框选位置需要复核',evidence_indexes:[0]};
+      const submit = '/api/runs/'+run+'/feedback';
+      assert.equal((await callEmployee(submit,'POST',{...feedback,evidence_indexes:[-1]})).status,400);
+      assert.equal((await callEmployee(submit,'POST',feedback)).status,201);
+      assert.equal((await callEmployee(submit,'POST',feedback)).status,201);
+      const employeeFeedback = (await get('/api/rule-feedback?status=pending')).find((entry: { id:string })=>entry.id===feedback.id);
+      assert.ok(employeeFeedback);
+      assert.equal(employeeFeedback.audit_feedback.run_id,run);
+      assert.equal(employeeFeedback.audit_feedback.evidence[0].fact,own.prediction.evidence[0].fact);
+      assert.equal((await callEmployee('/api/runs/'+promoted.run_id+'/feedback','POST',feedback)).status,404);
+      const create = await callEmployee('/api/chat','POST',{mode:'llm',model:'vision'});
+      assert.equal(create.status,201);
+      const chat = '/api/chat/'+(await create.json()).id;
+      assert.equal((await callEmployee(chat,'DELETE')).status,409);
+      assert.equal((await callEmployee(chat+'/organize','PATCH',{archived:true})).status,200);
+      assert.equal((await callEmployee(chat,'DELETE')).status,200);
+      assert.equal((await callEmployee(chat)).status,404);
       const preferences = {model:'rule',mode:'manual',dot:true,sound:false};
       const template = {id:randomUUID(),title:'包装规格复核',prompt:'核对申报规格与包装照片。'};
       const saved = await callEmployee('/api/preferences','PATCH',{preferences,templates:[template],'favorite-rules':['R060']});

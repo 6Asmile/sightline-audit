@@ -1,15 +1,17 @@
 import { installSelects, installTextSizing, installTooltips, formatTools } from './controls.js';
 import { markOpeningLines, materialPageInput } from './material-input.js';
-import { auditActivity, dismissDialog, installBackdropDismiss, installFileDrop, installMotion, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
+import { auditActivity, dismissDialog, installBackdropDismiss, installFileDrop, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
 import { api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
-import { dissolveElement } from './dissolve.js';
-import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
+import { dissolveFor } from './dissolve.js';
+import { beginPageLoad, clientPage, pageControls, pageQuery } from './pagination.js';
 import { installSupplier, profileWork } from './supplier.js';
 import { installChat } from './chat.js';
 import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
+import { auditEvidence, auditFeedback, auditMeta, auditReason, verdictRegistry } from './audit-result.js';
+import { recoveryNotice } from './error-recovery.js';
 
 const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'profile', 'not-found']);
@@ -209,7 +211,9 @@ function renderEmployeeTemplates() {
     const use = element('a', item.title, 'text-link');
     use.href = '#chat?' + qs({ new: '1', template: item.id });
     use.title = item.prompt;
-    const remove = button('移除', () => {
+    const remove = button('移除', async () => {
+      remove.disabled=true;
+      await dissolveFor('template',row);
       saveEmployeeStorage('templates', employeeStorage('templates', []).filter(value => value.id !== item.id));
       renderEmployeeTemplates();
       $('employee-template-add').focus();
@@ -543,7 +547,7 @@ function populateTasks() {
   const filtered = auditCatalog().filter(matchesState).filter(task => [productName(task), task.sku, task.rule_id, task.rule_version, task.audit_unit_id].join(' ').toLowerCase().includes(query));
   activeTaskId = filtered.some((task) => task.audit_unit_id === previous) ? previous : filtered[0]?.audit_unit_id || '';
   {
-    $('employee-task-list').replaceChildren(...filtered.map(task => {
+    clientPage($('employee-task-list'),filtered,[query,filter],visible=>$('employee-task-list').replaceChildren(...visible.map(task => {
       const row = element('div', '', 'employee-task-line');
       const choice = button('', () => {
         activeTaskId = task.audit_unit_id;
@@ -576,16 +580,22 @@ function populateTasks() {
       }
       row.append(choice);
       return row;
-    }));
+    })));
     const pendingRows = (operator ? [] : importedProducts).filter(row => !row.task && !matchAuditItem(row, tasks) && (!filter || filter === 'pending')
       && [row.audit_unit_id, row.sku, row.product_name, row.rule_id].join(' ').toLowerCase().includes(query));
     const pending = $('employee-import-pending');
     pending.hidden = !pendingRows.length;
-    pending.replaceChildren(...pendingRows.map(row => {
+    clientPage(pending,pendingRows,[query,filter],visible=>pending.replaceChildren(...visible.map(row => {
       const item = element('div', '', 'employee-import-pending-row');
-      item.append(element('strong', row.product_name || row.sku || row.audit_unit_id), button('添加原件', () => void prepareProduct(row), 'button small'));
+      item.append(element('strong', row.product_name || row.sku || row.audit_unit_id), button('添加原件', () => void prepareProduct(row), 'button small'),
+        button('移除',()=>confirmAction(item,'移除待补原件商品？',async()=>{
+          await api('/api/catalog/'+encodeURIComponent(row.id),{},'DELETE');
+          await dissolveFor('pending',item);
+          importedProducts=importedProducts.filter(product=>product.id!==row.id);
+          populateTasks(); notify('已移除');
+        }),'text-link'));
       return item;
-    }));
+    })));
   }
   setRunControls();
   if (filtered.length) { $('audit-status').replaceChildren(); $('audit-status').setAttribute('aria-busy', 'false'); }
@@ -865,6 +875,7 @@ function renderManualReviewSection(target, row, materials) {
 
 function renderRun(target, row) {
   const prediction = row?.prediction;
+  target.toggleAttribute('data-has-evidence', Boolean(prediction?.evidence?.length && prediction.execution_status==='completed'));
   if (!prediction) {
     stateView(target, row?.state === 'running' ? 'loading' : 'empty', { title: row?.state === 'running' ? '审核执行中' : '暂无审核结果', compact: true });
     return;
@@ -894,7 +905,7 @@ function renderRun(target, row) {
     }
     if (row.test_run && row.run_id && row.state !== 'running') links.append(button('清理验证记录', () => confirmAction(links, '移除这条验证记录？', async () => {
       await api('/api/runs/' + row.run_id, {}, 'DELETE');
-      await dissolveElement(heading);
+      await dissolveFor('verification',heading);
       if (drawerPanel.contains(target)) closeDrawer();
       else if (target.id==='audit-result' && lastAuditRun?.run_id===row.run_id) {
         lastAuditRun = null;
@@ -912,9 +923,10 @@ function renderRun(target, row) {
       /unreadable|blur/.test(prediction.reason_code) ? 'blurred' : '';
     const first = (conflict && evidence.find(item=>roleOf(item)==='certificate_pages')) || evidence[0];
     supplement.href = '#supplier?' + qs({ new: '1', unit, issue, note:label === 'pass' ? '' : reason.slice(0,500), ...(first ? { material: first.material_id, page: first.page_index } : {}) });
-    const needsSupplement = label === 'reject' || label === 'ambiguous' && !first;
-    const primary = needsSupplement ? supplement : follow;
-    const secondary = needsSupplement ? follow : supplement;
+    const action = verdictRegistry.get(label)?.action;
+    const actions = new Map([['supplier',supplement],['conversation',follow]]);
+    const primary = actions.get(action) ?? follow;
+    const secondary = [...actions.values()].find(link=>link!==primary);
     primary.className = 'button primary';
     secondary.className = 'text-link';
     links.append(primary, secondary);
@@ -924,44 +936,26 @@ function renderRun(target, row) {
       }));
     }
     const more = element('div', '', 'actions audit-result-more');
-    more.append(ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'button small'),
-      ruleAction('反馈问题', 'feedback', () => showRuleFeedback(prediction)));
+    more.append(ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'button small'));
     heading.append(more);
   }
-  target.replaceChildren(heading, element('p', reason, 'response'), links);
+  const hero=element('section','','result-overview');
+  hero.append(heading,auditReason(reason),auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256),links);
+  target.replaceChildren(hero);
+  if (evidence.length) target.append(auditEvidence(evidence, {
+    url:item=>apiPath('/api/material?'+qs({unit,id:item.material_id,page:item.page_index,...(row.run_id&&{run:row.run_id})})),
+    caption:item=>`${materialNames[roleOf(item)] || '商品材料'} · 第 ${item.page_index} 页`,
+    onExpand:openEvidenceViewer,
+  }));
+  if (!operator && row.run_id) target.append(auditFeedback(row.run_id,prediction));
   renderManualReviewSection(target, row, materials);
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
-  const applicabilityNames={applicable:'适用',not_applicable:'不适用',unknown:'待确认'};
   const meta=element('details','','inspection-disclosure audit-execution-details');
   meta.setAttribute('data-optional-detail','');
   meta.append(element('summary','查看审单详情'),definitionList([
-    ['规则适用性',applicabilityNames[prediction.applicability]],
-    ...(inspect ? [['规则产物',artifact_version],['SHA-256',row.artifact_sha256 ?? row.trace?.artifact_sha256]] : []),
     ['耗时',duration(prediction.latency_ms)],['估算成本',prediction.cost_units==null?null:Number(prediction.cost_units).toFixed(6)],
   ]));
   target.append(meta);
-  if (evidence.length) {
-    const gallery = element('div', '', 'evidence-gallery');
-    for (const items of Map.groupBy(evidence,item=>item.material_id+'@'+item.page_index).values()) {
-      const first=items[0];
-      const source = materials.find(item=>item.material_id===first.material_id && item.page_index===first.page_index);
-      const caption = [materialNames[roleOf(first)] || '商品材料','第 '+first.page_index+' 页'].filter(Boolean).join(' · ');
-      const pageView=sourceImage(unit,first.material_id,caption,items.map(item=>item.bbox),true,first.page_index,false,row.run_id,source?.name);
-      const claims=element('ol','','inspection-claims');
-      items.forEach((item,index)=>{
-        const entry=element('li');
-        const choice=button(item.fact,()=>{
-          for (const peer of claims.querySelectorAll('button')) peer.setAttribute('aria-pressed',String(peer===choice));
-          for (const marker of pageView.querySelectorAll('[data-evidence-index]'))
-            marker.dataset.selected=String(marker.dataset.evidenceIndex===String(index));
-        },'text-link');
-        choice.setAttribute('aria-pressed','false');
-        entry.append(choice);claims.append(entry);
-      });
-      pageView.append(claims);gallery.append(pageView);
-    }
-    target.append(gallery);
-  }
   if (inspect) {
     const raw = element('details');
     raw.setAttribute('data-optional-detail','');
@@ -1310,7 +1304,6 @@ async function watchBatch(id) {
       return option;
     }));
     batchHistory.value = batch.id;
-    const list = element('ol','','employee-batch-list');
     const done = batch.items.filter(item=>['completed','error','cancelled'].includes(item.state)).length;
     const controls = $('employee-batch-actions');
     controls.replaceChildren();
@@ -1324,7 +1317,9 @@ async function watchBatch(id) {
     if (done < batch.items.length) controls.append(button('取消批次', event => void batchAction(batch.id,'cancel',event.currentTarget),'button small'));
     if (done === batch.items.length && batch.items.some(row=>['error','cancelled'].includes(row.state)))
       controls.append(button('重试未完成', event => void batchAction(batch.id,'retry',event.currentTarget),'button small'));
-    for (const row of batch.items) {
+    clientPage($('employee-batch-results'),batch.items,batch.id,visible=>{
+    const list = element('ol','','employee-batch-list');
+    for (const row of visible) {
       const item = element('li');
       const state = row.state === 'running' ? '审单中' : row.state === 'queued' ? '排队中'
         : row.state === 'cancelled' ? '已取消' : row.state === 'error' ? '执行失败' : labels[row.prediction?.label] ?? '已完成';
@@ -1336,8 +1331,9 @@ async function watchBatch(id) {
       item.append(actions);
       list.append(item);
     }
-    set('employee-batch-progress',done+' / '+batch.items.length);
     $('employee-batch-results').replaceChildren(list);
+    });
+    set('employee-batch-progress',done+' / '+batch.items.length);
     if (done<batch.items.length) batchTimer=setTimeout(()=>void watchBatch(batch.id),1400);
   } catch (error) {
     if (ticket !== batchFetch || page !== 'audit') return;
@@ -1969,10 +1965,10 @@ async function history() {
   const filters = { q: $('history-filter').value, state: $('history-state').value, mine: inspect ? '0' : '1', label: verdict,
     ...(inspect && { employee: $('history-employee').value.trim().toLowerCase(),
       rule: $('history-rule').value.trim().toUpperCase(), range: params.get('range') || '' }) };
-  const query = inspect ? pageQuery('history-data', filters) : qs(filters);
+  const query = pageQuery('history-data', filters);
   if (inspect) for (const format of ['csv','jsonl']) $('export-history-' + format).href = apiPath('/api/runs?' + qs({ ...filters, format }));
   await panel('history-data', () => api(`/api/runs?${query}`), result => {
-    const rows = inspect ? result.items : result;
+    const rows = result.items;
     const target = $('history-data');
     table(target,
       ['审单时间', '规则版本', '商品', '状态', '审核结果', ...(inspect ? ['提交人','耗时'] : []), '详情'],
@@ -1998,7 +1994,7 @@ async function history() {
             actions.append(button('查看', () => runDetail(row.run_id)));
             if (inspect && row.test_run && row.state !== 'running') actions.append(button('清理', () => confirmAction(actions, '移除这条验证记录？', async () => {
               await api('/api/runs/' + row.run_id, {}, 'DELETE');
-              await dissolveElement(actions.closest('tr'));
+              await dissolveFor('verification',actions);
               notify('验证记录已移除'); await history();
             })));
             return actions;
@@ -2012,7 +2008,7 @@ async function history() {
           else return history();
         });
       } }] } : { title: '暂无审单记录', actions: [{ label: '去待审商品', href: '#audit' }] });
-    if (inspect) pageControls(target, result, history);
+    pageControls(target, result, history);
     if (!operator) [...target.querySelectorAll('tbody tr')].forEach((line, index) => {
       line.classList.add('history-row');
       line.addEventListener('click', event => {
@@ -2139,6 +2135,8 @@ function staffDetail(row) {
         busy(confirm, true);
         try {
           await api('/api/employees', { username: row.username }, 'DELETE');
+          const listed = [...$('employees-data').querySelectorAll('tbody tr')].find(entry => entry.cells[1]?.textContent === row.username);
+          await dissolveFor('employee', listed);
           closeDrawer();
           notify('账号已删除');
           await employees();
@@ -2275,8 +2273,8 @@ function draftForm(target, entry = {}) {
       confirm.disabled = true; cancel.disabled = true;
       try {
         await api(`/api/drafts/${entry.id}`, { revision: entry.revision }, 'DELETE');
-        if (inline) await dissolveElement([...$('rules-data').querySelectorAll('[data-draft-id]')].find(item=>item.dataset.draftId===entry.id));
-        else await dissolveElement(form);
+        if (inline) await dissolveFor('draft',[...$('rules-data').querySelectorAll('[data-draft-id]')].find(item=>item.dataset.draftId===entry.id));
+        else await dissolveFor('draft',form);
         notify('草稿已删除');
         await returnToList();
       } catch (error) {
@@ -2619,6 +2617,13 @@ function operatorFeedbackDetail(target, item) {
   const main = element('article', '', 'employee-rule-content');
   main.append(element('h2', item.title), element('p', ruleVersionLabel(item.rule_id, item.rule_version) + ' · ' + item.author + ' · ' + time(item.created_at), 'muted'),
     pill(item.status === 'pending' ? 'info' : 'completed', feedbackStates[item.status]), element('p', item.note, 'operator-feedback-note'));
+  if (item.audit_feedback) {
+    const { run_id, sku, evidence = [] } = item.audit_feedback;
+    const evidenceList = element('ul', '', 'operator-feedback-list');
+    for (const claim of evidence) evidenceList.append(element('li', claim.fact));
+    if (sku) main.append(element('p', sku));
+    main.append(button('打开该次审核', () => runDetail(run_id), 'button'), evidenceList);
+  }
   if (item.resolution) main.append(element('p', item.resolution));
   if (item.draft_id) main.append(button('打开关联草稿', () => changeRuleTab('draft', item.draft_id), 'button primary'));
   if (item.status === 'pending') {
@@ -2673,7 +2678,7 @@ function batchDraftControls(entries, list) {
     }));
     if (archive) {
       const rows = new Map([...list.children].map(item=>[item.dataset.draftId,item]));
-      await Promise.all(items.map((row,index)=>outcomes[index].status==='fulfilled' && dissolveElement(rows.get(row.id))));
+      await Promise.all(items.map((row,index)=>outcomes[index].status==='fulfilled' && dissolveFor('draft',rows.get(row.id))));
     }
     const success = outcomes.filter(outcome => outcome.status === 'fulfilled').length;
     notify('已处理 ' + success + ' 条' + (success < items.length ? '，' + (items.length-success) + ' 条需重试' : ''), success < items.length ? 'error' : 'info');
@@ -2910,6 +2915,7 @@ function queueRules(control, ruleId) {
   });
 }
 const buildSelection = new Map();
+let removingBuilds = false;
 function paintBuildSelection() {
   $('build-selected').disabled = $('build-selected').hasAttribute('aria-busy') || ![...buildSelection.values()].some(row => !row.state || row.state === 'error');
   $('clear-selected-builds').disabled = ![...buildSelection.values()].some(row => ['error','built'].includes(row.state));
@@ -2926,16 +2932,29 @@ $('build-selected').addEventListener('click', (event) => workflowAction(event.cu
 $('clear-selected-builds').addEventListener('click', () => {
   const selected = [...buildSelection.values()].filter(row => ['error','built'].includes(row.state));
   confirmAction($('workflow-feedback'), `删除 ${selected.length} 项已结束的解析任务？`, async () => {
-    const result = await Promise.allSettled(selected.map(row => api('/api/workflow/build', { id: row.id }, 'DELETE')));
-    result.forEach((item, index) => { if (item.status === 'fulfilled') buildSelection.delete(selected[index].rule_id); });
-    const done = result.filter(item => item.status === 'fulfilled').length;
-    notify(`已清理 ${done} 项` + (done < selected.length ? `，${selected.length - done} 项需重试` : ''), done < selected.length ? 'error' : 'info');
-    await workflowPage(true);
+    await removeBuilds(selected);
   });
 });
 
+async function removeBuilds(selected) {
+  if (removingBuilds) return;
+  removingBuilds = true;
+  try {
+    const result = await Promise.allSettled(selected.map(row => api('/api/workflow/build', { id: row.id }, 'DELETE')));
+    const visible = new Map([...$('workflow-data').querySelectorAll('[data-build-id]')].map(item => [item.dataset.buildId, item]));
+    await Promise.all(selected.map((row,index)=>result[index].status === 'fulfilled' && dissolveFor('build',visible.get(row.id))));
+    result.forEach((item,index)=>{if(item.status==='fulfilled') buildSelection.delete(selected[index].rule_id);});
+    const done = result.filter(item=>item.status==='fulfilled').length;
+    notify(`已清理 ${done} 项`+(done<selected.length?`，${selected.length-done} 项需重试`:''),done<selected.length?'error':'info');
+  } finally {
+    removingBuilds = false;
+    await workflowPage(true);
+  }
+}
+
 async function workflowPage(force = false) {
   clearTimeout(buildPoll);
+  if (removingBuilds) return;
   const ticket = ++workflowRequest;
   const target = $('workflow-data');
   const finish = force || !lastBuildRows ? beginPageLoad(target) : undefined;
@@ -2947,7 +2966,7 @@ async function workflowPage(force = false) {
     const query = pageQuery('workflow-data', {q: filter, state});
     const result = await api('/api/workflow?' + query);
     const rows = result.items;
-    if (ticket !== workflowRequest || page !== 'workflow') return;
+    if (ticket !== workflowRequest || page !== 'workflow' || removingBuilds) return;
     target.setAttribute('aria-busy', 'false');
     const fingerprint = JSON.stringify([state, filter, result]);
     const total = Object.values(result.counts).reduce((sum, count) => sum + count, 0);
@@ -2977,15 +2996,17 @@ async function workflowPage(force = false) {
           paintBuildSelection();
         });
         const actions = element('div', '', 'actions');
-        if (!row.state || row.state === 'error') actions.append(button(row.state === 'error' ? '重新解析' : '开始解析', (event) => queueRules(event.currentTarget, row.rule_id)));
+        if (row.id) actions.dataset.buildId = row.id;
+        if (!row.state) actions.append(button('开始解析', (event) => queueRules(event.currentTarget, row.rule_id)));
         if (row.state === 'built') actions.append(button('提交到版本发布', event => stageCandidate(event.currentTarget, 'build', row), 'button small'));
         actions.append(button('编辑规则', () => workflowSource(row), 'text-link'));
-        if (row.id && row.state !== 'running') actions.append(button(row.state === 'queued' ? '取消排队' : '删除任务', () => confirmAction(actions, '删除这条解析任务？', async () => {
-          await api('/api/workflow/build', { id: row.id }, 'DELETE');
-          notify('解析任务已删除'); await workflowPage(true);
-        }), 'text-link'));
+        if (row.id && row.state !== 'running') actions.append(button(row.state === 'queued' ? '取消排队' : '删除任务', () =>
+          confirmAction(actions, '删除这条解析任务？', () => removeBuilds([row])), 'text-link'));
         const stateCell = element('div', row.resumed && ['queued', 'running'].includes(row.state) ? '恢复中' : buildStates[row.state ?? 'not_built']);
-        if (row.error_message) stateCell.append(element('div', row.error_message, 'muted'));
+        if (row.state === 'error') stateCell.append(recoveryNotice('build', {
+          subject: row.title, errors: [{ message: row.error_message || '解析未完成', code: row.error_code }],
+          retry: control => queueRules(control, row.rule_id),
+        }));
         if (row.state === 'built' && row.result?.summary) {
           const parsed = row.result.summary;
           const steps = row.rule_id === 'B001' ? (parsed.has_steps ? '已识别 B001 专用条款' : '未识别 B001 专用条款') : parsed.has_steps && '分步核验';
@@ -3062,13 +3083,12 @@ function importRules(control, files, directory = false) {
     const report = element('div', '', 'surface');
     report.append(element('strong', `新增 ${result.imported} · 已有 ${result.reused} · 错误 ${result.errors.length}`));
     if (result.errors.length) {
-      const issues = element('ul');
-      issues.append(...result.errors.map((issue) => {
+      const issues = result.errors.map((issue) => {
         const source = ranges.find((item) => item.start <= issue.line && issue.line <= item.end);
         const position = source ? `${source.name} · 第 ${issue.line - source.start + 1} 行` : `第 ${issue.line} 行`;
-        return element('li', `${position} · ${issue.rule_id ? issue.rule_id + ' · ' : ''}${issue.message} · ${issue.code}`);
-      }));
-      report.append(issues);
+        return { ...issue, subject: [position, issue.rule_id].filter(Boolean).join(' · ') };
+      });
+      report.append(recoveryNotice('import', { errors: issues, retry: () => $('rule-import-file').click() }));
     }
     target.replaceChildren(report);
     await workflowPage(true);
@@ -3125,13 +3145,14 @@ function settingsEdited() {
 
 const modelSettings=installModelSettings({
   updateHealth: services,
-  async save(suppliers) {
+  async save(suppliers, beforeRender) {
     if (!savedSettings || savingSettings || readingSettings) throw new Error('配置正在更新，请稍后再试。');
     savingSettings=true;
     updateSettingsControls();
     try {
       const result=await api('/api/settings',{revision:savedSettings.revision,values:{},suppliers},'PATCH');
       savedSettings=result;
+      await beforeRender?.();
       modelSettings.render(result);
       localStorage.setItem('o2-model-settings',result.revision);
       void chat.reloadModels();
@@ -3384,7 +3405,6 @@ function navigate(event) {
   $('workspace-role').textContent = operator ? '管理端' : '';
   set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || 'O2 Agent');
   $('chat-rail').hidden = operator && page !== 'chat';
-  if (!operator && (previousPage!==page || !event)) $('employee-archive-nav').open = ['audit','supplier','rules','history'].includes(page);
   if (previousPage !== page) {
     for (const id of ['employee-inbox', 'employee-account']) {
       if ($(id).matches(':popover-open')) $(id).hidePopover();
@@ -3604,7 +3624,6 @@ $('employee-new-audit').addEventListener('click', () => {
 });
 
 export async function startWorkbench(user, scope) {
-  installMotion();
   addEventListener('workbench:theme',drawTrend);
   if (user.role === 'employee') $('chat-model').before($('chat-mode'));
   installSelects();
@@ -3619,6 +3638,15 @@ export async function startWorkbench(user, scope) {
   $('operator-navigation').hidden = !operator;
   document.querySelectorAll('[data-employee]').forEach(control => { control.hidden = operator; });
   employeeScope = scope ?? user.username;
+  if (!operator) {
+    const guide = $('audit-start-guide');
+    const key = 'o2:' + employeeScope + ':audit-guide-dismissed';
+    guide.hidden = localStorage.getItem(key) === 'true';
+    $('close-audit-guide').addEventListener('click', () => {
+      guide.hidden = true;
+      localStorage.setItem(key, 'true');
+    });
+  }
   paintDetails();
   employeeSidebarOpen=localStorage.getItem('o2-nav-rail:'+operator)!=='closed';
   menuState(!mobile.matches && employeeSidebarOpen);

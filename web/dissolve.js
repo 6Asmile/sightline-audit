@@ -125,14 +125,9 @@ async function snapshot(el,rect,dpr) {
   } else root.append(copy);
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="'+rect.width+'" height="'+rect.height+'"><foreignObject width="100%" height="100%">'+
     new XMLSerializer().serializeToString(root)+'</foreignObject></svg>';
-  const blobUrl = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
   const image = new Image();
-  try {
-    image.src = blobUrl;
-    await image.decode();
-  } finally {
-    URL.revokeObjectURL(blobUrl);
-  }
+  image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  await image.decode();
   const canvas = document.createElement('canvas');
   canvas.width = Math.ceil(rect.width*dpr);
   canvas.height = Math.ceil(rect.height*dpr);
@@ -198,11 +193,9 @@ function animate(el,rect,canvas,particles,dpr) {
       if (elapsed>0) {
         align();
         ctx.clearRect(0,0,width,height);
-        let count = 0;
         for (const particle of particles) {
           const plotted = particleFrame(particle,elapsed);
           if (!plotted) continue;
-          count++;
           const { x,y,w,h } = particle;
           const { dx,dy,scale,alpha } = plotted;
           const iw = w*rect.width/canvas.width;
@@ -211,7 +204,6 @@ function animate(el,rect,canvas,particles,dpr) {
           ctx.drawImage(canvas,x,y,w,h,padding+x*rect.width/canvas.width+dx+(1-scale)*iw/2,
             padding+y*rect.height/canvas.height+dy+(1-scale)*ih/2,iw*scale,ih*scale);
         }
-        if (!count) { finish(); return; }
       }
       request = requestAnimationFrame(frame);
     }
@@ -219,7 +211,7 @@ function animate(el,rect,canvas,particles,dpr) {
   });
 }
 
-async function dissolve(el,{ reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches } = {}) {
+async function dissolve(el,{ reducedMotion = document.documentElement.dataset.motion==='reduced' || window.matchMedia('(prefers-reduced-motion: reduce)').matches } = {}) {
   const rect = el.getBoundingClientRect();
   if (reducedMotion || !el.isConnected || rect.width===0 || rect.height===0) { el.remove(); return; }
   el.inert = true;
@@ -230,7 +222,7 @@ async function dissolve(el,{ reducedMotion = window.matchMedia('(prefers-reduced
     particles = split(image);
     if (!particles.length) throw new Error('卡片快照为空。');
   } catch {
-    if (el.isConnected) await el.animate([{opacity:1},{opacity:0}],{ duration:350,easing:'ease-out',fill:'forwards' }).finished;
+    if (el.isConnected) await el.animate([{opacity:1},{opacity:0}],{ duration:350,easing:'ease-out',fill:'forwards' }).finished.catch(()=>{});
     el.remove();
     return;
   }
@@ -241,4 +233,16 @@ export function dissolveElement(el,options) {
   if (!el) return Promise.resolve();
   if (!active.has(el)) active.set(el,dissolve(el,options));
   return active.get(el);
+}
+
+export const dissolveRegistry = new Map([
+  ['session','.chat-thread-line'],['template','.employee-template'],['pending','.employee-import-pending-row'],
+  ['draft','[data-draft-id], form'],['candidate','.release-card'],['verification','tr, .audit-verdict-heading'],
+  ['build','tr'],['employee','tr, .section-body, .drawer-body > section'],['provider','.model-provider-card'],
+]);
+
+export function dissolveFor(kind, node, options) {
+  const selector=dissolveRegistry.get(kind);
+  if(!selector || !node) return Promise.resolve();
+  return dissolveElement(node.closest(selector) ?? node,options);
 }

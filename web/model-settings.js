@@ -1,4 +1,5 @@
 import { api, element } from './states.js';
+import { dissolveFor } from './dissolve.js';
 import { animateDamped, dismissDialog, installBackdropDismiss } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
@@ -163,7 +164,7 @@ export function installModelSettings({ save, updateHealth }) {
         if (await change(config=>{
           config.profiles=config.profiles.filter(item=>item.id!==profile.id);
           if (config.ocr===profile.id) config.ocr='auto';
-        },'已删除 '+profile.name)) checks.delete(profile.id);
+        },'已删除 '+profile.name,()=>dissolveFor('provider',card))) checks.delete(profile.id);
         else confirm.disabled=false;
       },'button small danger');
       confirmation.append(element('span','删除「'+profile.name+'」及其接入配置？'),cancel,confirm);
@@ -176,14 +177,14 @@ export function installModelSettings({ save, updateHealth }) {
     return card;
   }
 
-  async function change(edit,message) {
+  async function change(edit,message,beforeRender) {
     const out=$('model-settings-status');
     if (saving) return false;
     saving=true;
     const next=structuredClone(settings.suppliers);
     edit(next);
     status(out,'正在保存…','loading');
-    try { await save(next); status(out,message,'ok'); return true; }
+    try { await save(next,beforeRender); status(out,message,'ok'); return true; }
     catch (error) { render(settings); status(out,error.message,'error'); return false; }
     finally { saving=false; }
   }

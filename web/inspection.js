@@ -158,15 +158,16 @@ export function inspectWorkflow({button, table, drawer, notify, busy, refresh}) 
         target.replaceChildren();
         if (rows.length) target.append(button('下载 CSV',()=>exportRows(rows),'button small'));
         const listing=element('div','','inspection-table');
-        table(listing,['规则','构建状态','依赖能力','耗时','产物摘要','准确率','机审率'],rows.map(row=>{
+        listing.id='build-ledger-rows';
+        target.append(listing);
+        clientPage(listing,rows,'ledger',visible=>table(listing,['规则','构建状态','依赖能力','耗时','产物摘要','准确率','机审率'],visible.map(row=>{
           const hash=element('code',row.artifact_sha256?.slice(0,12) ?? '—');hash.title=row.artifact_sha256??'';
           const states={built:'已就绪',completed:'已完成',not_built:'待构建',queued:'已排队',running:'构建中',error:'失败'};
           return [row.rule_id+' · '+row.rule_version,states[row.build_status] ?? row.build_status,
             row.shared_capabilities?.split('|').map(code=>capabilities[code]??code).join('、') ?? '—',
             row.build_seconds!=null && row.build_seconds!==''?Number(row.build_seconds).toFixed(3)+' s':'—',hash,
             row.accuracy ? percent(Number(row.accuracy)) : '—',row.machine_review_rate ? percent(Number(row.machine_review_rate)) : '—'];
-        }),{title:'导入规则后可查看构建台账'});
-        target.append(listing);
+        }),{title:'导入规则后可查看构建台账'}));
       });
     } catch(error){show(target=>errorView(target,error));}
   });
@@ -206,12 +207,13 @@ export function inspectWorkflow({button, table, drawer, notify, busy, refresh}) 
           validate();
           if (!selected) {stateView(data,'empty',{title:'选择共享能力查看重建范围',compact:true});return;}
           const rows=[...result.rows].sort((a,b)=>Number(b.affected)-Number(a.affected));
-          table(data,['规则','构建影响','当前产物摘要'],rows.map(row=>[row.rule_id+' · '+row.title,
+          data.id='build-impact-rows';
+          clientPage(data,rows,select.value,visible=>{ table(data,['规则','构建影响','当前产物摘要'],visible.map(row=>[row.rule_id+' · '+row.title,
             row.affected?'需要重建':row.sha256?'保留现有产物':'无需构建',
             row.sha256?element('code',row.sha256.slice(0,12)):'—']),{title:'请先导入规则'});
           const prerequisites=selected.requires.map(code=>capabilities[code]??code);
           data.prepend(element('p','当前版本 '+selected.version+' · '+rows.filter(row=>row.affected).length+' 条规则需要重建'+
-            (prerequisites.length?' · 依赖 '+prerequisites.join('、'):''),'muted'));
+            (prerequisites.length?' · 依赖 '+prerequisites.join('、'):''),'muted')); });
         }catch(error){if(ticket===request)errorView(data,error,{retry:load});}
       }
       select.addEventListener('change',load);version.addEventListener('input',validate);
@@ -222,3 +224,4 @@ export function inspectWorkflow({button, table, drawer, notify, busy, refresh}) 
     });
   });
 }
+import { clientPage } from './pagination.js';

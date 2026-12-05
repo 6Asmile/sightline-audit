@@ -1,4 +1,5 @@
 import { api, apiPath, element, refreshSession, ruleVersionLabel } from './states.js';
+import { auditEvidence, auditFeedback, auditMeta } from './audit-result.js';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const verdicts = { pass:'通过', reject:'驳回', ambiguous:'待确认' };
@@ -95,10 +96,11 @@ export function proofSource(unit, proof, run) {
   return apiPath(urlWith('/api/material',{unit,id:proof.material_id,page:proof.page_index,...(run && {run})}));
 }
 
-export function annotateImage(frame, proof) {
+export function annotateImage(frame, proof, index) {
   if (!Array.isArray(proof.bbox) || proof.bbox.length!==4) return;
   const [x1,y1,x2,y2]=proof.bbox;
   const box=element('i','','chat-proof-box');
+  if (index!==undefined) box.append(element('span','#'+(index+1),'chat-proof-number'));
   Object.assign(box.style,{left:(x1*100)+'%',top:(y1*100)+'%',width:((x2-x1)*100)+'%',height:((y2-y1)*100)+'%'});
   frame.append(box);
 }
@@ -192,6 +194,8 @@ function auditCard(result, ctx) {
   ].filter(Boolean).join(' · ');
   if (reference) root.append(element('p',reference,'chat-card-meta'));
   if (result.reason) root.append(element('p',result.reason));
+  if (result.rule && result.version && result.artifact_version) root.append(auditMeta({rule_id:result.rule,rule_version:result.version,
+    artifact_version:result.artifact_version,applicability:result.applicability},result.artifact_sha256));
   if (result.verified_items?.length) root.append(element('p',result.verified_items.join(' · '),'chat-card-meta'));
   if (result.id) root.append(ruleExcerpt(result,ctx));
   if (result.run_id) {
@@ -200,26 +204,9 @@ function auditCard(result, ctx) {
     root.append(record);
   }
   const proofs=result.evidence ?? [];
-  if (proofs.length) {
-    const proof=proofs[0];
-    const preview=button('',()=>ctx.showProof(result.id,proof,result.run_id),'chat-card-preview');
-    preview.setAttribute('aria-label','放大查看 '+ctx.proofPage(proof));
-    const image=element('img');
-    image.alt=ctx.proofPage(proof);
-    image.loading='lazy';
-    image.src=proofSource(result.id,proof,result.run_id);
-    image.addEventListener('error',()=>preview.remove());
-    preview.append(image);
-    annotateImage(preview,proof);
-    const list=element('ul','','chat-card-items');
-    for (const evidence of proofs) {
-      const row=element('li');
-      row.append(button(ctx.proofPage(evidence)+(evidence.fact ? ' · '+evidence.fact : ''),
-        ()=>ctx.showProof(result.id,evidence,result.run_id),'chat-evidence-link'));
-      list.append(row);
-    }
-    root.append(preview,list);
-  }
+  if (proofs.length) root.append(auditEvidence(proofs,{url:item=>proofSource(result.id,item,result.run_id),caption:ctx.proofPage,
+    onExpand:figure=>ctx.showAuditEvidence(figure)}));
+  if (!ctx.isOperator && result.run_id && verdicts[result.label]) root.append(auditFeedback(result.run_id,{...result,evidence:proofs}));
   const actions=element('div','','actions');
   if (result.id) actions.append(button('重新审单',()=>ctx.prefill('请重新审单，商品引用为 '+result.id+'。')));
   const materials=result.materials?.length ? result.materials : proofs;
@@ -290,7 +277,7 @@ function supplierCard(id,ctx) {
     const change=(operation,params={})=>urlWith(path+'/'+operation,{revision:row.revision,...params});
     const target='补拍单 '+id+' · '+brief.rule+'@'+brief.version;
     if (!ctx.isOperator && row.state==='to_send') actions.append(button('标记已发出',event=>confirmAction(event.currentTarget,{
-      target,current:supplierStates[row.state],after:'待回件',risk:'只登记进度，由员工自行发送补拍函。',
+      target,current:supplierStates[row.state],after:'待回件',risk:'生成中英补拍函，供你发给供应商。',
     },()=>void run('正在更新…',async()=>{render(await api(change('sent'),{}));})),'chat-action chat-save'));
     if (['to_send','waiting','review'].includes(row.state) && !row.rechecking) {
       actions.append(button('取消补拍',event=>{

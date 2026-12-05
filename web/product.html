@@ -5,18 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="了解 O2 商品审核 Agent 如何按版本核对材料、定位证据、复查记录。">
   <title>产品介绍 · O2 商品审核 Agent</title>
+  <script src="/appearance-boot.js"></script>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/product.css">
+  <link rel="stylesheet" href="/experience.css">
   <script type="module" src="/product.js"></script>
 </head>
 <body class="product-page" id="top">
+  <div class="product-atmosphere" aria-hidden="true"><i class="product-pointer-core"></i><i class="product-pointer-wake"></i></div>
   <header class="product-header">
     <a class="product-brand" href="#top" aria-label="O2 商品审核 Agent，回到顶部"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>商品审核 Agent</span></a>
     <button class="chapter-toggle" type="button" aria-label="产品目录" aria-controls="chapter-nav" aria-expanded="false" hidden><span>目录</span><span aria-hidden="true">⌄</span></button>
     <nav class="chapter-index" id="chapter-nav" aria-label="介绍页目录">
       <a href="#introduction">产品</a><a href="#inspection">取证</a><a href="#workflow">审核流程</a><a href="#work">审核案例</a><a href="#studio">证据与操作</a><a href="#questions">运营答疑</a>
     </nav>
-    <button class="theme-toggle studio-theme" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-label="切换三配色"><span></span></button>
+    <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗">☾</button><button class="theme-toggle studio-theme" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-label="切换三配色"><span></span></button></div>
     <a class="product-login" href="./login">进入 Agent</a>
   </header>
   <div id="theme-picker" class="theme-picker" popover="auto">
@@ -32,13 +35,13 @@
   </div>
   <main class="product-main">
     <div class="emblem-runway" id="introduction">
-      <section class="studio-opening" aria-labelledby="product-title">
+      <section class="studio-opening" aria-labelledby="product-title" data-light-edge>
         <div class="opening-copy" data-reveal>
           <h1 class="opening-type" id="product-title"><span>从商品材料，</span><strong>到审核证据。</strong></h1>
           <p class="opening-summary">同一商品的申报、实拍和质检报告散在各处？交给 Agent 对照尺寸、材质和标识，带着原页证据看差异。</p>
           <div class="opening-foot"><a class="opening-action" href="/login#chat">开启商品初审</a><a class="opening-more" href="#evidence">查看尺寸核对案例</a></div>
         </div>
-        <figure class="opening-photo">
+        <figure class="opening-photo" data-tilt>
           <img decoding="async" src="/dimension-check.webp" width="1440" height="960" alt="工作室里，一双手用尺测量织物" fetchpriority="high">
           <div class="emblem-space">
             <button type="button" class="emblem-object" id="emblem" aria-label="旋转 O2 标志，点击切换材质，左右方向键旋转">
@@ -54,7 +57,7 @@
     <nav class="product-capabilities" aria-label="功能入口">
       <a href="#materials" data-reveal><strong>图文核验</strong><span>对照商品申报、图片和检测报告</span></a>
       <a href="#evidence" data-reveal><strong><span>原页定位</span></strong><span>从结论打开证据页与标注区域</span></a>
-      <a href="#permissions" data-reveal><strong>4 档</strong><span>逐步确认到自主执行</span></a>
+      <a href="#permissions" data-reveal><strong><span data-product-number>4</span> 档</strong><span>逐步确认到自主执行</span></a>
       <a href="#supplier-story" data-reveal><strong>中 / 英</strong><span>同一份补拍要求，双语交接</span></a>
     </nav>
     <section class="inspection" id="inspection" aria-labelledby="inspection-title">
@@ -79,9 +82,9 @@
           </figure>
         </div>
         <ol class="workflow-steps">
-          <li data-scene data-reveal><h3>商品材料一次归拢</h3><p>打开商品对应的图片、证明文件与规则，初审从这一套材料开始。</p><a href="/login#audit">进入审核 Agent</a></li>
-          <li data-scene data-reveal><h3>图文差异一起核对</h3><p>Agent 交叉读取包装照、实物和质检报告，把尺寸、成分与标识的差异集中呈现。</p><a href="/login#chat">立即发起初审</a></li>
-          <li data-scene data-reveal><h3>从结论点回原页</h3><p>打开结论引用的页码和证据区域，接手复核的人直接看到判断的出处。</p><a href="/login#history">查看溯源记录</a></li>
+          <li data-scene data-light-edge data-reveal><h3>商品材料一次归拢</h3><p>打开商品对应的图片、证明文件与规则，初审从这一套材料开始。</p><a href="/login#audit">进入审核 Agent</a></li>
+          <li data-scene data-light-edge data-reveal><h3>图文差异一起核对</h3><p>Agent 交叉读取包装照、实物和质检报告，把尺寸、成分与标识的差异集中呈现。</p><a href="/login#chat">立即发起初审</a></li>
+          <li data-scene data-light-edge data-reveal><h3>从结论点回原页</h3><p>打开结论引用的页码和证据区域，接手复核的人直接看到判断的出处。</p><a href="/login#history">查看溯源记录</a></li>
         </ol>
       </div>
     </section>
@@ -90,7 +93,7 @@
         <header class="case-intro"><h2 id="work-title">审核案例</h2></header>
         <div class="case-list" aria-label="五个审核案例">
           <article class="folio-row" data-reveal data-case="pack" data-expanded>
-            <a class="case-cover" href="#workflow" aria-label="阅读案例：包装与商品同框">
+            <a class="case-cover" data-light-edge href="#workflow" aria-label="阅读案例：包装与商品同框">
               <img src="/packaging-photo.jpg" alt="" loading="lazy" decoding="async" draggable="false">
               <span class="case-caption"><strong>包装与商品同框</strong></span>
             </a>
@@ -107,7 +110,7 @@
             </template>
           </article>
           <article class="folio-row" data-reveal data-case="textile">
-            <a class="case-cover" href="#materials" aria-label="阅读案例：织物与标签取证">
+            <a class="case-cover" data-light-edge href="#materials" aria-label="阅读案例：织物与标签取证">
               <img src="/linen-folds.jpg" alt="" loading="lazy" decoding="async" draggable="false">
               <span class="case-caption"><strong>织物与标签取证</strong></span>
             </a>
@@ -124,7 +127,7 @@
             </template>
           </article>
           <article class="folio-row" data-reveal data-case="paper">
-            <a class="case-cover" href="#evidence" aria-label="阅读案例：证明文件逐项判读">
+            <a class="case-cover" data-light-edge href="#evidence" aria-label="阅读案例：证明文件逐项判读">
               <img src="/inventory-log.jpg" alt="" loading="lazy" decoding="async" draggable="false">
               <span class="case-caption"><strong>证明文件逐项判读</strong></span>
             </a>
@@ -141,7 +144,7 @@
             </template>
           </article>
           <article class="folio-row" data-reveal data-case="handoff">
-            <a class="case-cover" href="#supplier-story" aria-label="阅读案例：供应商补证交接">
+            <a class="case-cover" data-light-edge href="#supplier-story" aria-label="阅读案例：供应商补证交接">
               <img src="/order-packing.jpg" alt="" loading="lazy" decoding="async" draggable="false">
               <span class="case-caption"><strong>供应商补证交接</strong></span>
             </a>
@@ -158,7 +161,7 @@
             </template>
           </article>
           <article class="folio-row" data-reveal data-case="trace">
-            <a class="case-cover" href="#replay" aria-label="阅读案例：审核过程回放">
+            <a class="case-cover" data-light-edge href="#replay" aria-label="阅读案例：审核过程回放">
               <img src="/merchant-desk.jpg" alt="" loading="lazy" decoding="async" draggable="false">
               <span class="case-caption"><strong>审核过程回放</strong></span>
             </a>
@@ -313,7 +316,7 @@
       </div>
     </section>
   </main>
-  <section class="studio-finish" aria-labelledby="finish-heading"><h2 id="finish-heading">开始审核商品</h2><div><a class="opening-action" href="./login#audit">进入 Agent</a><a class="opening-more" href="#introduction">回到顶部</a></div></section>
+  <section class="studio-finish" data-light-edge aria-labelledby="finish-heading"><h2 id="finish-heading">开始审核商品</h2><div><a class="opening-action" href="./login#audit">进入 Agent</a><a class="opening-more" href="#introduction">回到顶部</a></div></section>
   <footer class="product-footer"><a class="product-brand" href="#top">O2 商品审核 Agent</a><nav aria-label="账号入口"><a href="/login">员工入口</a><a href="/admin/login">管理控制台</a></nav></footer>
 </body>
 </html>

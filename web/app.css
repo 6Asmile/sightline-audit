@@ -494,7 +494,7 @@ body:not(.locked) .topbar { view-transition-name: workbench-header; }
 .view-state[data-state=missing] .state-icon { background: #eceffa; color: #4f5b82; }
 .view-state[data-state=loading] .state-icon { font-size: 0; border: 2px solid #dbe6ee; border-right-color: var(--blue); background: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 .state-skeleton { width: 100%; min-height: 94px; display: grid; align-content: center; gap: 9px; }
-.state-skeleton i { display: block; height: 13px; width: 85%; border-radius: 9px; background: linear-gradient(100deg,#e4ecf5 12%,#f6f9fc 43%,#e4ecf5 70%); background-size: 220% 100%; animation: skeleton-flow 1.12s linear infinite; }
+.state-skeleton i { display: block; height: 13px; width: 85%; border-radius: 9px; background: linear-gradient(100deg,#e4ecf5 12%,#f6f9fc 43%,#e4ecf5 70%); background-size: 220% 100%; animation: skeleton-flow 1.3s linear infinite; }
 .state-skeleton i:nth-child(2) { width: 57%; }
 .state-skeleton i:nth-child(3) { width: 72%; }
 @keyframes skeleton-flow { to { background-position: -220% 0; } }

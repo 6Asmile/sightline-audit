@@ -1,7 +1,8 @@
 import { api, apiPath, element, errorView, ruleVersionLabel, stateView } from './states.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installBackdropDismiss, installFileDrop, installSwipeDismiss } from './motion.js';
-import { dissolveElement } from './dissolve.js';
+import { dissolveFor } from './dissolve.js';
+import { recoveryNotice } from './error-recovery.js';
 import { definitionList, familyMetrics, imageEvidence, percent } from './inspection.js';
 
 const $ = (id) => document.getElementById(id);
@@ -198,7 +199,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
                 close.click();
                 await closed;
               }
-              await dissolveElement($('candidate-'+version.id));
+              await dissolveFor('candidate',$('candidate-'+version.id));
             } finally { removingCandidate = false; }
           } else close.click();
           notify(discard ? '版本已废弃' : '备注已保存');
@@ -322,9 +323,10 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     }
     if (rows.length) {
       const results = element('div');
-      table(results, ['商品','规则','当前版本','待发布版本','人工结论','核对结果'], rows.map(row =>
-        [row.unit,row.rule,label(row.before),label(row.after),label(row.expected),row.state === 'error' ? '试审未完成' : row.matches_answer === false ? '结论不符' : row.matches_answer === true ? '结论一致' : '试审完成']));
+      results.id='trial-comparison-rows';
       section.append(results);
+      clientPage(results,rows,report.id,visible=>table(results, ['商品','规则','当前版本','待发布版本','人工结论','核对结果'], visible.map(row =>
+        [row.unit,row.rule,label(row.before),label(row.after),label(row.expected),row.state === 'error' ? '试审未完成' : row.matches_answer === false ? '结论不符' : row.matches_answer === true ? '结论一致' : '试审完成'])));
     }
     section.append(link('返回待发布版本', '#releases?candidate=' + encodeURIComponent(report.version_id)));
     $('comparison-data').replaceChildren(section);
@@ -353,6 +355,18 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
         columns.append(section);
       }
       target.replaceChildren(columns);
+    })).catch(error=>show(target=>errorView(target,error)));
+  }
+
+  function benchmarkItem(id, unit) {
+    const base = '/api/benchmarks/'+id;
+    const show = drawer('商品结论与证据');
+    return api(base+'/item?'+new URLSearchParams({unit})).then(prediction=>show(target=>{
+      if (!prediction) return stateView(target,'empty',{title:'暂无审核结论'});
+      target.replaceChildren(outcomePill(prediction.label ?? prediction.execution_status),element('p',prediction.reason));
+      for (const proof of prediction.evidence ?? []) target.append(imageEvidence(
+        materialURL(base,{...proof,audit_unit_id:unit}),proof,'第 '+proof.page_index+' 页 · '+proof.fact),
+        element('blockquote',proof.rule_quote));
     })).catch(error=>show(target=>errorView(target,error)));
   }
 
@@ -426,11 +440,19 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       const section = element('section', '', 'plugin-report');
       const body = entry.report;
       const heading = element('header', '', 'plugin-report-heading');
-      heading.append(element('h3', cachedState?.plugin_catalog?.find(plugin => plugin.id === entry.id)?.title || pluginLabels[entry.id] || entry.id),
-        element('span', !entry.enabled ? '本次关闭' : body?.errors?.length ? '部分结果待核验' : '评估完成',
+      const title = cachedState?.plugin_catalog?.find(plugin => plugin.id === entry.id)?.title || pluginLabels[entry.id] || entry.id;
+      heading.append(element('h3', title),
+        element('span', !entry.enabled ? '本次关闭' : body?.errors?.length ? '评估失败' : '评估完成',
           'pill ' + (!entry.enabled ? 'history' : body?.errors?.length ? 'warn' : 'completed')));
       section.append(heading);
       if (!entry.enabled || !body) return section;
+      if (body.errors?.length) section.append(recoveryNotice('plugin', {
+        subject: title, errors: body.errors.map(error => ({ ...error, message: error.message || issueText(error.code) })),
+        retry: async () => {
+          entry.report = await api(base+'/retry-plugin',{plugin:entry.id});
+          if (section.isConnected) renderPluginReport(target,report,base);
+        },
+      }));
       const metrics = body.metrics ?? {};
       const featured = entry.id === 'quality'
         ? [['结论质量得分', ratio(metrics.quality)], ['审单准确率', ratio(metrics.accuracy)], ['可自动判定比例', ratio(metrics.machine_review_rate)]]
@@ -492,7 +514,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
           const message = item.code ? [issueText(item.code)] : (item.issues ?? []).map(issueText);
           if (item.reason) message.push(item.reason);
           if (typeof item.grounded === 'boolean') message.unshift(item.grounded ? '证据支持' : '证据不足');
-          return [[product?.name, product?.rule].filter(Boolean).join(' · ') || '本次评估',
+          return [[product?.name, product?.rule].filter(Boolean).join(' · ') || item.audit_unit_id || '本次评估',
             location.childElementCount ? location : '—', [...new Set(message)].join(' · ') || '核验未完成'];
         }),{title:'当前筛选下没有证据'});
         if (rows.some(item=>typeof item.grounded==='boolean')) {
@@ -531,6 +553,14 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       const evidenceLink=element('a','查看插件评估','button small');
       evidenceLink.href='#releases?tab=plugins&benchmark='+encodeURIComponent(benchmarkId);
       actions.append(evidenceLink);
+      const decisions = element('section','','section-body inspection-group');
+      const resultRows = element('div','','inspection-table');
+      resultRows.id = 'benchmark-result-rows';
+      decisions.append(element('h3','逐件审核结果'),resultRows);
+      clientPage(resultRows,report.predictions ?? [],benchmarkId,visible=>table(resultRows,['商品编号','规则','审核结论','证据'],visible.map(item=>[
+        item.audit_unit_id,ruleVersionLabel(item.rule_id,item.rule_version),outcomePill(item.label ?? item.execution_status),
+        button('查看结论与证据',()=>benchmarkItem(benchmarkId,item.audit_unit_id),'text-link'),
+      ]),{title:'暂无审核结果'}));
       const section=element('section','','section-body inspection-group');
       const head=element('div','','inspection-toolbar');
       const start=button(report.annotationRunning?'正在提取标注':'重新提取标注',async event=>{
@@ -542,12 +572,14 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       start.disabled=report.annotationRunning;
       head.append(element('h3','标注提取'),start);
       const list=element('div','','inspection-table');
-      table(list,['标注项目','页码','提取内容','读取状态','审单结论','原图'],report.annotations.map(item=>[
+      list.id='benchmark-annotation-rows';
+      section.append(head,list);
+      clientPage(list,report.annotations,benchmarkId,visible=>table(list,['标注项目','页码','提取内容','读取状态','审单结论','原图'],visible.map(item=>[
         item.annotation_id,item.page_index,item.value ?? '—',
         {value:'已提取',unreadable:'无法读清',invalid_value:'内容不合规'}[item.status] ?? item.status,
         outcomePill(item.label),button('查看标注区域',()=>openEvidenceViewer(
           imageEvidence(materialURL('/api/benchmarks/'+benchmarkId,item,true),item,item.value ?? '遮挡或不可读范围'),'标注原图'),'text-link'),
-      ]),{title:'暂无标注结果'});
+      ]),{title:'暂无标注结果'}));
       const targets=element('input');
       targets.type='file';
       targets.accept='.jsonl,application/x-ndjson';
@@ -566,15 +598,16 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       const targetLabel=element('label','当前验证材料的目标 JSONL');
       targetLabel.append(targets);
       upload.append(targetLabel,custom);
-      section.append(head,list,upload);
+      section.append(upload);
       if (report.customAnnotation) {
         const result=report.customAnnotation;
         const results=element('div','','inspection-table');
-        table(results,['目标','页码','提取内容','原图'],result.rows.map(item=>[
+        results.id='benchmark-custom-rows';
+        section.append(element('h4',`自定义标注 · ${result.rows.length} / ${result.count}`),results);
+        clientPage(results,result.rows,benchmarkId,visible=>table(results,['目标','页码','提取内容','原图'],visible.map(item=>[
           item.annotation_id,item.page_index,item.value ?? '无法读清',button('查看标注区域',()=>openEvidenceViewer(
             imageEvidence(materialURL('/api/benchmarks/'+benchmarkId,item,'custom'),item,item.value ?? '遮挡或不可读范围'),'自定义标注原图'),'text-link'),
-        ]),{title:'本轮没有成功提取的标注'});
-        section.append(element('h4',`自定义标注 · ${result.rows.length} / ${result.count}`),results);
+        ]),{title:'本轮没有成功提取的标注'}));
         if (result.errors.length) {
           const failures=element('ul');
           for (const failure of result.errors) failures.append(element('li',failure.annotation_id+'：'+(failure.message ?? '提取失败')));
@@ -584,7 +617,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       top.append(cards,actions);
       if (report.evidenceStatus === 'error') top.append(element('p', `证据评估失败（${report.evidenceErrors} 项异常）`, 'muted'));
       if (report.evidenceStatus === 'missing') top.append(element('p', '本轮尚无证据评估结果。', 'muted'));
-      data.replaceChildren(top,familyMetrics(report.families,table),section);
+      data.replaceChildren(top,familyMetrics(report.families,table),decisions,section);
       data.setAttribute('aria-busy','false');
       if (report.annotationRunning) annotationPoll=setTimeout(()=>loadBenchmark(benchmarkId),2000);
     } catch(error) { if(ticket===benchmarkRequest)errorView(data,error,{retry:()=>loadBenchmark(benchmarkId)}); }
@@ -808,7 +841,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     info.append(element('strong', next.name), element('span', `${next.payload.items.length} 条反馈`));
     const remove = async () => {
       if (actionActive || pendingFeedback !== next || card.inert) return;
-      await dissolveElement(card);
+      await dissolveFor('candidate',card);
       if (pendingFeedback===next) showDraft(undefined);
       notify('已清除预览', 'info', () => { if (!pendingFeedback) showDraft(next); });
       $('upload-feedback').focus();
@@ -932,3 +965,4 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
   });
   return routeLoad;
 }
+import { clientPage } from './pagination.js';

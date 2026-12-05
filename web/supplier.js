@@ -629,7 +629,9 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
         list.replaceChildren();
         const selected = !op && params.has('new') ? null : params.get('id') || rows[0]?.id;
         $('supplier-new').hidden = op || !selected;
-        for (const row of rows) {
+        clientPage(list,rows,[op,$('supplier-state-filter').value,$('supplier-search').value],visible=>{
+          list.replaceChildren();
+        for (const row of visible) {
           const a = link('', '#supplier?id=' + row.id, 'case-row');
           a.append(
             statusBadge(row.state),
@@ -639,6 +641,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
           if (row.id === selected) a.setAttribute('aria-current', 'page');
           list.append(a);
         }
+        });
         if (!rows.length) {
           stateView(list, 'empty', {
             title: op ? '暂无符合条件的补证单' : '还没有补拍记录',
@@ -800,3 +803,4 @@ export async function profileWork({ operator, panel, runDetail, button, time, re
     },
   );
 }
+import { clientPage } from './pagination.js';

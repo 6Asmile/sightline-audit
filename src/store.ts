@@ -157,6 +157,7 @@ export class PgRuns {
     ALTER TABLE rule_feedback ADD COLUMN IF NOT EXISTS draft_id uuid;
     ALTER TABLE rule_feedback ADD COLUMN IF NOT EXISTS resolution text;
     ALTER TABLE rule_feedback ADD COLUMN IF NOT EXISTS handled_at timestamptz;
+    ALTER TABLE rule_feedback ADD COLUMN IF NOT EXISTS audit_feedback jsonb;
     CREATE INDEX IF NOT EXISTS rule_feedback_status_idx ON rule_feedback (status, created_at DESC);
     CREATE TABLE IF NOT EXISTS rule_drafts (
       id uuid PRIMARY KEY,
@@ -682,6 +683,16 @@ export class PgRuns {
     return rows[0];
   }
 
+  async removePendingProduct(actor: string, id: string) {
+    await this.ensureTable();
+    return pgTransaction(this.pool,async client=>{
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[JSON.stringify([actor,'product-'+id])]);
+      const result = await client.query(`DELETE FROM employee_audit_products p WHERE p.actor=$1 AND p.id=$2 AND p.task IS NULL
+        AND NOT EXISTS(SELECT 1 FROM o2_product_material_heads h WHERE h.owner=p.actor AND h.product_unit='product-'||p.id)`,[actor,id]);
+      return result.rowCount===1;
+    });
+  }
+
   async previousProductTask(actor: string | undefined, unit: string, material: string, page?: string) {
     await this.ensureTable();
     const {rows} = await this.pool.query<{task:Task;actor:string}>(`SELECT chat_task->'task' AS task, actor FROM audit_runs
@@ -866,21 +877,23 @@ export class PgRuns {
   }
 
   async recordRuleFeedback(id: string, actor: string, author: string,
-    rule: { rule_id: string; rule_version: string; artifact_version: string; title: string }, note: string) {
+    rule: { rule_id: string; rule_version: string; artifact_version: string; title: string }, note: string,
+    auditFeedback?: { kind: string; run_id: string; audit_unit_id: string; product_unit: string; sku?: string; evidence: unknown[]; expected?: string; note: string }) {
     await this.ensureTable();
     const { rows } = await this.pool.query(`INSERT INTO rule_feedback
-      (id, actor, author, rule_id, rule_version, artifact_version, title, note)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      (id, actor, author, rule_id, rule_version, artifact_version, title, note, audit_feedback, status)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10)
       ON CONFLICT (id) DO UPDATE SET id=excluded.id
       WHERE rule_feedback.actor=excluded.actor AND rule_feedback.rule_id=excluded.rule_id
         AND rule_feedback.rule_version=excluded.rule_version AND rule_feedback.artifact_version=excluded.artifact_version
-        AND rule_feedback.note=excluded.note
-      RETURNING id`, [id, actor, author, rule.rule_id, rule.rule_version, rule.artifact_version, rule.title, note]);
+        AND rule_feedback.note=excluded.note AND rule_feedback.audit_feedback IS NOT DISTINCT FROM excluded.audit_feedback
+      RETURNING id`, [id, actor, author, rule.rule_id, rule.rule_version, rule.artifact_version, rule.title, note,
+      auditFeedback ? JSON.stringify(auditFeedback) : null, auditFeedback?.kind === 'accurate' ? 'resolved' : 'pending']);
     return rows[0] ?? null;
   }
 
   async ruleFeedback(status?: string, actor?: string, query = '', request?: PageRequest) {
-    return this.listPage(`SELECT id, author, rule_id, rule_version, artifact_version, title, note, created_at, status, draft_id, resolution, handled_at
+    return this.listPage(`SELECT id, author, rule_id, rule_version, artifact_version, title, note, audit_feedback, created_at, status, draft_id, resolution, handled_at
       FROM rule_feedback WHERE ($1::text IS NULL OR status=$1) AND ($2::text IS NULL OR actor=$2)
         AND ($3='' OR strpos(lower(concat_ws(' ',author,rule_id,title,note)),lower($3))>0)
       `, 'created_at DESC,id DESC', [status ?? null, actor ?? null, query], request);
@@ -893,7 +906,7 @@ export class PgRuns {
 
   async feedbackById(id: string, actor?: string) {
     await this.ensureTable();
-    return (await this.pool.query(`SELECT id,author,rule_id,rule_version,artifact_version,title,note,created_at,status,draft_id,resolution,handled_at
+    return (await this.pool.query(`SELECT id,author,rule_id,rule_version,artifact_version,title,note,audit_feedback,created_at,status,draft_id,resolution,handled_at
       FROM rule_feedback WHERE id=$1 AND ($2::text IS NULL OR actor=$2)`, [id, actor ?? null])).rows[0];
   }
 

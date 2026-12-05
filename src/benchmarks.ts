@@ -6,6 +6,7 @@ import { annotate } from './operations.ts';
 import { atomicWrite, checkSchema, officialAsync, packagePath, readContained, type Prediction, type Task } from './protocol.ts';
 import type { Telemetry } from './telemetry.ts';
 import { randomUUID } from 'node:crypto';
+import { runPlugin } from './plugins.ts';
 
 type Metric = { all: number; correct: number; accuracy: number | null; correct_decisive_coverage: number | null;
   quality: number | null; machine_review_rate: number | null };
@@ -92,7 +93,8 @@ export class Benchmarks {
 
   private evidence(root: string): EvidenceReport | undefined {
     try {
-      const report = this.optional(() => readJSON<EvidenceReport>(root,'evidence.json'));
+      const report = this.optional(() => readJSON<EvidenceReport>(root,'evidence-retry.json')) ??
+        this.optional(() => readJSON<EvidenceReport>(root,'evidence.json'));
       if (report && !Array.isArray(report.errors)) return { errors: [{ code: 'plugin_invalid_output' }] };
       return report;
     } catch (error) {
@@ -107,6 +109,7 @@ export class Benchmarks {
   async summary(id: string) {
     const root = this.root(id);
     const quality = readJSON<Metric>(root, 'quality.json');
+    const predictions = readRows<Prediction>(root, 'predictions.jsonl');
     const evidence = this.evidence(root);
     const score=(file:string)=>this.optional(()=>readJSON<{score7:number;correct:number;total:number}>(root,file));
     const annotations = this.optional(() => readRows<Annotation>(root, 'annotations.jsonl')) ?? [];
@@ -125,6 +128,8 @@ export class Benchmarks {
         rows:readRows<Annotation>(root,custom.file),
         errors:readRows<AnnotationFailure>(root,custom.file+'.errors.jsonl')} : undefined,
       annotations: annotationRerun ?? annotations,
+      predictions: predictions.map(({ audit_unit_id, rule_id, rule_version, label, execution_status }) =>
+        ({ audit_unit_id, rule_id, rule_version, label, execution_status })),
       annotationRunning: this.annotations.has(id), annotationRerun: Boolean(annotationRerun), families: family.rows };
   }
 
@@ -132,8 +137,19 @@ export class Benchmarks {
     const root = this.root(id);
     return { plugins: [
       { id: 'quality', enabled: true, report: { metrics: readJSON(root, 'quality.json') } },
-      { id: 'evidence', enabled: true, report: this.evidence(root) },
+      { id: 'evidence', enabled: true, report: this.evidence(root) ?? { errors: [{code:'plugin_report_missing'}] } },
     ], products: {} };
+  }
+
+  async retryPlugin(id: string, plugin: unknown) {
+    if (plugin !== 'evidence') throw new AuditError('bad_request','请选择证据评估。');
+    const root = this.root(id);
+    const output = join(root,'predictions.jsonl');
+    readContained(root,'predictions.jsonl',sizeLimit);
+    const cfg = this.config();
+    const report = await runPlugin(cfg,plugin,this.input(),output,packagePath(cfg,'03_公开开发集','references','audit_gold.jsonl'),this.stop.signal);
+    await atomicWrite(join(root,'evidence-retry.json'),JSON.stringify(report));
+    return report;
   }
 
   prediction(id: string, unit: string) {

@@ -3,13 +3,15 @@ import { animateDamped, motionReduced, settleBlockSize } from './motion.js';
 
 const pages = new Map();
 const pageLoads = new WeakMap();
-const listColumns = {
-  'rules-data': 1, 'history-data': 6, 'traces-data': 1, 'workflow-data': 5,
-  'logs-data': 6, 'employees-data': 5, 'candidate-data': 3, 'comparison-results': 5,
-};
+export const paginationRegistry = new Map([
+  ...[['rules-data',1],['history-data',6],['traces-data',1],['workflow-data',5],['logs-data',6],['employees-data',5],
+    ['candidate-data',3],['comparison-results',5]].map(([id,columns])=>[id,{ columns,adapter:'remote' }]),
+  ...[['employee-task-list',1],['employee-import-pending',3],['employee-batch-results',3],['supplier-list',1],['trial-comparison-rows',6],['benchmark-annotation-rows',6],
+    ['benchmark-custom-rows',4],['benchmark-result-rows',4],['build-ledger-rows',8],['build-impact-rows',5]].map(([id,columns])=>[id,{ columns,adapter:'local' }]),
+]);
 
 export function beginPageLoad(target) {
-  const columns = listColumns[target?.id];
+  const columns = paginationRegistry.get(target?.id)?.columns;
   if (!columns) return;
   pageLoads.get(target)?.(false);
   for (const overlay of target.querySelectorAll(':scope > .page-skeleton')) overlay.remove();
@@ -86,7 +88,8 @@ export function pageQuery(id, filters = {}) {
 }
 
 export function pageControls(target, result, reload) {
-  const state = pages.get(target.id);
+  const state = pages.get(target.id) ?? { page:1,pageSize:20 };
+  pages.set(target.id,state);
   const count = Math.max(1, Math.ceil(result.total / result.pageSize));
   state.page = result.page;
   state.pageSize = result.pageSize;
@@ -157,4 +160,26 @@ export function pageControls(target, result, reload) {
     else (count > 1 ? steps.querySelector(`[data-page-control="${focusKey}"]:not(:disabled)`) || status : total)
       .focus({ preventScroll: true });
   }
+}
+
+export function pageWindow(rows, page, pageSize) {
+  const index=Math.max(1,Math.min(Math.ceil(rows.length/pageSize),page));
+  return {items:rows.slice((index-1)*pageSize,index*pageSize),total:rows.length,page:index,pageSize};
+}
+
+export function clientPage(target, rows, signature, render) {
+  if (paginationRegistry.get(target.id)?.adapter !== 'local') throw Error('Missing list pagination: '+target.id);
+  const draw=()=>{
+    const query=pageQuery(target.id,{signature});
+    const result=pageWindow(rows,Number(query.get('page')),Number(query.get('pageSize')));
+    render(result.items);
+    pageControls(target,result,async()=>{
+      const finish=beginPageLoad(target);
+      target.setAttribute('aria-busy','true');
+      if(!motionReduced()) await new Promise(resolve=>setTimeout(resolve,140));
+      target.setAttribute('aria-busy','false');
+      draw(); finish?.(true);
+    });
+  };
+  draw();
 }

@@ -24,7 +24,7 @@ type Pending = ChatApproval & { rememberable: boolean; settle: (allow: boolean) 
 type Active = { product?: string; displayName: string; owner: string; id: string; turn: ChatTurn; abort: AbortController; pending: Map<string, Pending>; grants: Set<string>; operator?: OperatorTools; done?: Promise<void> };
 type UnitSummary = { audit_unit_id: string; rule_id: string; rule_version: string; product_name?: string; sku?: string };
 type Progress = (event:RunEvent)=>void;
-type AuditResult = Prediction & { run_id: string; verified_items?:string[]; materials?: {material_id:string;page_index:number;role:string;name?:string}[] };
+type AuditResult = Prediction & { run_id: string; artifact_sha256?: string; verified_items?:string[]; materials?: {material_id:string;page_index:number;role:string;name?:string}[] };
 type CatalogProduct = {
   product_id?: string; sku: string; product_name: string; rule: string; version: string;
   review_date: string; metadata: Body; files: Selection[];
@@ -322,7 +322,7 @@ export class EmployeeChat {
       this.step(run, 'audit_result', '执行商品审核', result.execution_status === 'completed',
         JSON.stringify({ id: result.audit_unit_id, run_id: result.run_id, label: result.label, error: result.error_code,
           rule:result.rule_id, version:result.rule_version, artifact_version:result.artifact_version,
-          applicability:result.applicability, reason:employeeReply(result.reason), materials:result.materials, verified_items:result.verified_items,
+          applicability:result.applicability, reason:employeeReply(result.reason), materials:result.materials, verified_items:result.verified_items, artifact_sha256:result.artifact_sha256,
           evidence: result.evidence.slice(0,8).map(proof=>{
             const source=result.materials?.find(material=>material.material_id===proof.material_id && material.page_index===proof.page_index);
             return {...proof,role:source?.role,name:source?.name};
@@ -1106,6 +1106,7 @@ export class EmployeeChat {
       if (typeof title !== 'string' || !title.trim() || title.length > 80) throw new AuditError('bad_request', '请输入 1 至 80 字的会话标题。');
       return send(200, await this.store.rename(owner, id, title.trim()));
     }
+    if (!operation && method === 'DELETE') return send(200, await this.store.removeArchived(owner,id));
     if (operation === 'organize' && method === 'PATCH') {
       const { pinned, archived } = await body();
       if ((pinned === undefined && archived === undefined) || (pinned !== undefined && typeof pinned !== 'boolean')

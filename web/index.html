@@ -4,18 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>O2 审核 Agent</title>
+  <script src="/appearance-boot.js"></script>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/workbench.css">
   <link rel="stylesheet" href="/inspection.css">
   <link rel="stylesheet" href="/admin.css">
+  <link rel="stylesheet" href="/experience.css">
   <script src="/workbench-entry.js" type="module"></script>
 </head>
 <body class="locked">
   <section class="auth-screen" id="auth-screen" aria-labelledby="auth-title">
-    <button class="focus-theme auth-focus-theme" type="button" data-focus-theme hidden></button>
+    <div class="auth-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗">☼</button><button class="theme-toggle" type="button" popovertarget="theme-picker" aria-label="切换配色"><span></span></button></div>
     <div class="auth-stage">
-      <aside class="auth-story" aria-labelledby="story-title">
+      <aside class="auth-story" aria-labelledby="story-title" data-tilt>
+        <div class="auth-photo-marker" aria-hidden="true"><i></i></div>
         <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span><span id="auth-brand-name">O2 审核 Agent</span></div>
         <div class="auth-story-copy"><h2 id="story-title">从商品原件，<br>看到审单结论。</h2></div>
         <a class="auth-product-link" href="/product" data-product-link>了解产品 <span aria-hidden="true">↗</span></a>
@@ -91,6 +94,7 @@
     <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><span></span><span></span></button>
     <a href="#chat" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a><span class="workspace-role" id="workspace-role"></span><span id="employee-page-title" class="employee-crumb" data-employee hidden></span>
     <div class="top-right">
+      <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗">☼</button><button class="theme-toggle" type="button" popovertarget="theme-picker" aria-label="切换配色"><span></span></button></div>
       <button id="employee-new-audit" class="button primary employee-create" type="button" data-employee hidden><span aria-hidden="true">＋</span> 新建审单</button>
       <button id="employee-inbox-toggle" class="icon-button employee-inbox-toggle" type="button" popovertarget="employee-inbox" aria-label="待办通知" data-employee hidden><i class="chat-icon" data-glyph="bell" aria-hidden="true"></i><span id="employee-inbox-dot" hidden></span></button>
       <a class="workbench-product-link" href="/product" data-product-link>产品介绍</a><a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a><button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单"><span id="avatar-initial" aria-hidden="true"></span><span id="profile-short-name"></span></button></div>
@@ -157,16 +161,13 @@
         </div>
       <div id="chat-thread-menu" class="chat-thread-menu" popover role="dialog" aria-label="会话操作"></div>
     </section>
-    <nav class="employee-archive" aria-label="业务档案" data-employee hidden>
-      <details id="employee-archive-nav">
-        <summary title="业务档案"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>业务档案</span><b aria-hidden="true"></b></summary>
+    <nav class="employee-archive" aria-label="审单工作区" data-employee hidden>
         <div class="employee-nav-items">
-        <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品清单</span></a>
+        <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>待审工作台</span></a>
         <a href="#supplier"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>供应商补拍</span></a>
         <a href="#memory"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>合规规则库</span></a>
         <a href="#history"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span>审单记录</span></a>
         </div>
-      </details>
     </nav>
     <nav class="employee-footer-nav" aria-label="系统设置" data-employee hidden>
       <a href="#settings"><i aria-hidden="true">⚙</i><span>设置</span></a>
@@ -340,7 +341,8 @@
         <div><h1>商品审核</h1></div>
         <button id="operator-audit-rule" type="button" class="button" disabled>查看适用规则</button>
       </div>
-      <header class="page-heading employee-audit-heading" data-employee hidden><h1>商品清单</h1></header>
+      <header class="page-heading employee-audit-heading" data-employee hidden><h1>待审工作台</h1></header>
+      <aside id="audit-start-guide" class="audit-start-guide" aria-label="开始审单" data-employee hidden><ol><li>选商品</li><li>看红框与规则依据</li><li>放行、补拍或一键纠错</li></ol><button class="icon-button" type="button" id="close-audit-guide" aria-label="关闭流程提示">×</button></aside>
       <div class="audit-grid">
         <section class="surface" data-reveal>
           <div class="surface-heading"><h2 id="audit-pick-title">商品与材料</h2></div>

@@ -1,6 +1,6 @@
 import { api, apiPath, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
 import { annotateImage, conversationCard, proofSource } from './chat-cards.js';
-import { dissolveElement } from './dissolve.js';
+import { dissolveFor } from './dissolve.js';
 import { auditActivity, dismissDialog, installBackdropDismiss, motionReduced, updateMetricValue } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
@@ -394,6 +394,14 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (!session.archived_at) items.push(item(session.pinned_at ? '取消置顶' : '置顶会话', () => void organize(session, { pinned: !session.pinned_at })));
     items.push(item(session.archived_at ? '恢复归档' : '归档会话', () => void organize(session, { archived: !session.archived_at })),
       item('导出 Markdown', () => void exportThread(session)));
+    if (session.archived_at) {
+      const remove = button('删除会话', () => {
+        const cancel = item('取消',()=>{});
+        menu.replaceChildren(cancel,item('确认删除',()=>void removeArchived(session)));
+        cancel.focus();
+      },'chat-action');
+      items.push(remove);
+    }
     menu.replaceChildren(...items);
     const area = anchor.getBoundingClientRect();
     menuAnchor = anchor;
@@ -418,7 +426,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       const line = document.getElementById('chat-row-' + updated.id);
       if (patch.archived===true && !archiveView && line && !rail.hidden && !rail.inert) {
         departing.add(updated.id);
-        try { await dissolveElement(line); }
+        try { await dissolveFor('session',line); }
         finally { departing.delete(updated.id); }
       }
       sessions = sessions.map((item) => item.id === updated.id ? updated : item);
@@ -426,7 +434,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       if (selected?.id === updated.id && patch.archived === false) archiveView = false;
       renderRail();
       if (document.activeElement === document.body && !rail.hidden && !rail.inert) search.focus({ preventScroll: true });
-      const notice = patch.archived === true ? '已归档，可在「已归档」中找到。' : patch.archived === false ? '已恢复到当前会话。'
+      const notice = patch.archived === true ? '已归档' : patch.archived === false ? '已恢复到当前会话。'
         : patch.pinned ? '已置顶。' : '已取消置顶。';
       railNotice(notice);
       if (rail.hidden || rail.inert) message(notice);
@@ -437,6 +445,34 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       organizing.delete(session.id);
       controls();
     }
+  }
+
+  async function removeArchived(session) {
+    if (organizing.has(session.id)) return;
+    organizing.add(session.id);
+    try {
+      await api(endpoint(session.id), undefined, 'DELETE');
+      const line = document.getElementById('chat-row-' + session.id);
+      departing.add(session.id);
+      try { await dissolveFor('session',line); }
+      finally { departing.delete(session.id); }
+      sessions = sessions.filter(item=>item.id!==session.id);
+      drafts.delete(session.id);
+      if (selected?.id===session.id) {
+        selected = undefined;
+        turns = []; approvals = [];
+        ++ticket; clearTimeout(refresh); closeEditor(); clearCards(); turnNodes.clear();
+        $('chat-messages').replaceChildren();
+        sessionStorage.removeItem(sessionKey());
+        if (location.hash.startsWith('#chat?')) history.replaceState(history.state,'','#chat');
+        prompt.value = draft().text;
+        composerFiles(); render();
+      }
+      renderRail();
+      railNotice('会话已删除');
+      search.focus({preventScroll:true});
+    } catch (error) { railNotice(error.message,'error'); }
+    finally { organizing.delete(session.id); controls(); }
   }
 
   async function exportThread(session) {
@@ -681,6 +717,14 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     display.replaceChildren(figure);
     image.src = source;
     dialog.showModal();
+  }
+
+  function showAuditEvidence(figure) {
+    const dialog=$('chat-proof-dialog');
+    $('chat-proof-title').textContent='原图证据';
+    $('chat-proof-download').hidden=true;
+    $('chat-proof-body').replaceChildren(figure);
+    if(!dialog.open) dialog.showModal();
   }
 
   function connection(text, retry = false) {
@@ -962,7 +1006,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       if (nodes.cards.has(key)) return;
       const controller=new AbortController();
       const card=conversationCard(step,{
-        signal:controller.signal,session:selected?.id,turn:nodes.turn.id,proofPage,showProof,showFile:showImage,
+        signal:controller.signal,session:selected?.id,turn:nodes.turn.id,proofPage,showProof,showAuditEvidence,showFile:showImage,
         isOperator:isOperator(),
         addCase:id=>add({kind:'supplier_case',detail:id}),
         prefill:text=>{
