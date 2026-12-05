@@ -2,6 +2,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { AssistantMessageEvent } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import { setTimeout as delay } from 'node:timers/promises';
+import { providerAccountBlocked } from './model-retry.ts';
 
 /** Retry provider requests without replaying tools, counting extra agent turns, or leaking partial failed text. */
 export function resilientStream(stream: StreamFn, timeoutMs: number, onRetry?: (code: string, attempt: number) => void): StreamFn {
@@ -23,7 +24,7 @@ export function resilientStream(stream: StreamFn, timeoutMs: number, onRetry?: (
         const last = buffered.at(-1);
         const message = last?.type === 'error' ? last.error : undefined;
         const reason = message?.errorMessage ?? '';
-        const retry = message && !options?.signal?.aborted &&
+        const retry = message && !options?.signal?.aborted && !providerAccountBlocked(reason) &&
           (deadline.aborted || /429|5\d\d|timeout|timed out|network|fetch|connect|socket|terminated|rate.limit/i.test(reason));
         if (retry && attempt < 3) {
           onRetry?.(deadline.aborted ? 'request_timeout' : 'transport_retry', attempt);

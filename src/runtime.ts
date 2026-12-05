@@ -17,6 +17,7 @@ export type RunEvent = {
   ok?: boolean;
   usage?: ModelUsage;
   code?: string;
+  stop_reason?: string;
   model_id?: string;
   duration_ms?: number;
   subagent?: string;
@@ -218,7 +219,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
         ...(summary && { summary }),
-        code: providerError?.code, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined, usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null } });
+        code: providerError?.code, stop_reason: lastStop, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined, usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null } });
     }
   };
   const unsubscribe = session.agent.subscribe(observe);
@@ -241,7 +242,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
     if (providerError) throw providerError;
     if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
-      throw new AuditError('agent_incomplete', '模型运行未完成');
+      throw new AuditError('agent_incomplete', lastStop === 'length' ? '模型输出截断（finish_reason=length）。' : '模型运行未完成');
     }
     if (terminalTool?.accepted()) {
       if (memory && options.memoryScope && options.memoryEpisode) {

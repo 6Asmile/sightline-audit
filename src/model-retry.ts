@@ -1,6 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { AuditError } from './config.ts';
 
+export function providerAccountBlocked(message: string) {
+  return /(?:^|\bHTTP\s)(?:401|402|403)\b|invalid_api_key|authentication_error|permission_denied|insufficient_(?:quota|balance|funds|credits)|billing_(?:hard_limit(?:_reached)?|not_active)|arrearage|(?:insufficient|out of) (?:balance|credits|funds)|exceeded your current quota|余额不足|欠费/iu.test(message);
+}
+
 export function retriableModelError(error: unknown) {
   return error instanceof AuditError && (
     ['model_failed','model_rate_limited','model_timeout','ocr_timeout','ocr_transport_error'].includes(error.code) ||

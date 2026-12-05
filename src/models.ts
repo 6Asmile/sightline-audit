@@ -89,7 +89,7 @@ export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, 
     input: role === 'vision' ? ['text', 'image'] : ['text'],
     reasoning: Boolean(thinkingFormat),
     ...(thinkingFormat && { thinkingLevelMap: { minimal: null, low: null, medium: null, high: null, xhigh: null } }),
-    contextWindow: 32768, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128000, maxTokens: 16384, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...(adapter.completionsCompat && { compat: {
       supportsDeveloperRole: false, supportsStore: false, supportsReasoningEffort: false,
       ...(thinkingFormat && { thinkingFormat }), ...dialect.resolveCompat?.(modelId, maxTokensField), maxTokensField,

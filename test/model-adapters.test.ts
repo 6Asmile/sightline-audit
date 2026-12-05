@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,13 +8,14 @@ import { test, type TestContext } from 'node:test';
 import { AuditEvidenceRegistry } from '../src/audit-evidence-registry.ts';
 import { config } from '../src/config.ts';
 import { applyProfiles, mergeProfiles, presets, type Profiles } from '../src/model-profiles.ts';
-import { auditModels, fetchModelList, ModelHttpError, probeChat, recognizeImage } from '../src/models.ts';
+import { auditModels, fetchModelList, ModelHttpError, openChatModel, probeChat, recognizeImage } from '../src/models.ts';
+import { evaluateEvidence } from '../src/evidence.ts';
 import { detectProviderKind, registerProviderDialect } from '../src/models/dialect-registry.ts';
 import { configureLocalModel } from '../src/models/local-config.ts';
 import { registerOcrAdapter } from '../src/models/ocr-registry.ts';
 import { asRecord, getProtocolAdapter, registerProtocolAdapter } from '../src/models/protocol-registry.ts';
 import { sourceText } from '../src/ocr-verification.ts';
-import type { Task } from '../src/protocol.ts';
+import { jsonl, official, packagePath, type Prediction, type Task } from '../src/protocol.ts';
 import { runAgent } from '../src/runtime.ts';
 
 const image = { type: 'image', mimeType: 'image/png', data: 'YQ==' } as const;
@@ -88,13 +89,16 @@ test('actual OpenAI Chat probes and Pi streams choose max_completion_tokens, wit
   });
   const cfg = config({ OPENAI_BASE_URL: root + '/v1', OPENAI_API_KEY: fakeKey, AUDIT_DATA_DIR: await localAgentDir(t) });
   cfg.model.provider = 'openai';
+  const { model } = await openChatModel(cfg, 'rule', 'gpt-6-luna');
+  assert.equal(model.contextWindow, 128000);
+  assert.equal(model.maxTokens, 16384);
   for (const id of ['gpt-6.1-luna', 'gpt-5', 'o3']) {
     await probeChat(cfg.model, id, fixtureSignal());
     await runAgent(cfg, { role: 'rule', modelId: id, system: 'Fixture.', prompt: 'Reply OK.' });
   }
   assert.equal(packets.length, 6);
-  for (const packet of packets) {
-    assert.equal(typeof packet.max_completion_tokens, 'number');
+  for (const [index, packet] of packets.entries()) {
+    assert.equal(packet.max_completion_tokens, index % 2 === 0 ? 128 : 16384);
     assert.equal('max_tokens' in packet, false);
   }
   cfg.model.maxTokensField = 'max_tokens';
@@ -323,25 +327,68 @@ test('vision OCR reads the shared fenced JSON format and redacts invalid respons
 
 test('DeepSeek Flash vision OCR retries once without thinking after a reasoning-heavy length stop', async t => {
   const requests: Record<string, unknown>[] = [];
-  let reasoningTokens = 4096;
+  let reasoningTokens = 8192;
   const root = await mockServer(t, (_req, res, body) => {
     const packet = JSON.parse(body.toString());
     requests.push(packet);
-    assert.equal(packet.max_tokens, 4096);
+    assert.equal(packet.max_tokens, 8192);
     const completed = packet.thinking?.type === 'disabled';
     const content = completed ? '{"lines":[{"text":"EDU-753","bbox_2d":[481,293,635,317]}]}' : '';
     res.end(JSON.stringify({ choices: [{ finish_reason: completed ? 'stop' : 'length', message: { content } }],
-      usage: { prompt_tokens: 1036, completion_tokens: completed ? 50 : 4096,
+      usage: { prompt_tokens: 1036, completion_tokens: completed ? 50 : 8192,
         completion_tokens_details: { reasoning_tokens: completed ? 0 : reasoningTokens } } }));
   });
   const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash' }, {});
   const result = await recognizeImage(cfg, image);
   assert.equal(result.lines[0]?.text, 'EDU-753');
-  assert.deepEqual(result.usage, { input: 2072, output: 4146 });
+  assert.deepEqual(result.usage, { input: 2072, output: 8242 });
   assert.deepEqual(requests.map(packet => packet.thinking), [undefined, { type: 'disabled' }]);
   reasoningTokens = 0;
   await assert.rejects(recognizeImage(cfg, image), { code: 'ocr_response_invalid', message: /结束原因：length.*正文前 200 字：（空）/u });
   assert.equal(requests.length, 3);
+});
+
+test('evidence model failures never split into format repairs and quota denial stops later groups', {skip: !process.env.AUDIT_PACKAGE_DIR}, async t => {
+  let scenario = 'quota';
+  let calls = 0;
+  const root = await mockServer(t, (_req, res, body) => {
+    calls++;
+    if (scenario === 'quota' || scenario === 'request') {
+      res.writeHead(scenario === 'quota' ? 429 : 400, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ error: { code: scenario === 'quota' ? 'insufficient_quota' : 'invalid_parameter',
+          message: 'Gateway error for ' + fakeKey } }));
+      return;
+    }
+    const { model } = JSON.parse(body.toString());
+    const event = { id: 'length-fixture', object: 'chat.completion.chunk', created: 1, model,
+      choices: [{ index: 0, delta: { role: 'assistant', content: 'partial' }, finish_reason: 'length' }] };
+    res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(event) + '\n\ndata: [DONE]\n\n');
+  });
+  const data = await localAgentDir(t);
+  const cfg = config({ OPENAI_BASE_URL: root + '/v1', OPENAI_API_KEY: fakeKey, AUDIT_DATA_DIR: data,
+    AUDIT_PACKAGE_DIR: process.env.AUDIT_PACKAGE_DIR, AUDIT_MODEL_CONCURRENCY: '1', AUDIT_OCR_TASK: 'text_recognition' });
+  cfg.model.provider = 'openai';
+  const inputs = packagePath(cfg, '03_公开开发集', 'inputs', 'audit_inputs.jsonl');
+  const reference = packagePath(cfg, '03_公开开发集', 'reference_predictions.jsonl');
+  const rows = official<Prediction[]>(cfg, 'rows', [reference]).filter(row => row.evidence.length).slice(0, 2);
+  const output = join(data, 'results.jsonl');
+  await writeFile(output, jsonl(rows.map(row => ({ ...row,
+    evidence: [1, 2, 3].map(n => ({ ...row.evidence[0], fact: '标签核查 ' + n })) }))));
+  for (const [mode, expectedCalls, reason] of [
+    ['quota', 1, /429.*insufficient_quota/u],
+    ['request', 2, /400.*invalid_parameter/u],
+    ['length', 2, /finish_reason=length/u],
+  ] as const) {
+    scenario = mode;
+    calls = 0;
+    const report = await evaluateEvidence(cfg, inputs, output);
+    assert.equal(calls, expectedCalls);
+    assert.equal(report.metrics.model_calls, expectedCalls);
+    assert.equal(report.metrics.format_retries, 0);
+    assert.equal(report.errors.length, 6);
+    assert.ok(report.errors.every(({message}) => reason.test(message) && !message.includes(fakeKey)));
+    if (mode === 'length') assert.ok(report.errors.every(({code}) => code === 'agent_incomplete'));
+  }
 });
 
 test('local benchmark settings also accept legacy files and validate adapter overrides', () => {
