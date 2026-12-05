@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Profiles, ProviderKind, RequestOptions } from './model-profiles.ts';
 import type { ModelSlots } from './model-slots.ts';
+import { detectProviderKind, getProviderDialect, resolveProviderDialect, type OcrAdapterKind } from './models/dialect-registry.ts';
 
 export const projectDir = fileURLToPath(new URL('../', import.meta.url));
 
@@ -29,8 +30,11 @@ function webOrigins(env: NodeJS.ProcessEnv) {
   return list;
 }
 
-export type OcrVision = RequestOptions & {kind:'vision'; url:string; key?:string; id:string; provider:ProviderKind; providerId?:string};
-export type OcrConnection = OcrVision | (Omit<OcrVision,'kind'> & {kind:'native'; task?:string; fallback?:OcrVision});
+export type OcrConnection = RequestOptions & {
+  kind: OcrAdapterKind; url: string; key?: string; id: string; provider: ProviderKind; providerId?: string;
+  task?: string; fallback?: OcrConnection;
+};
+export type OcrVision = OcrConnection & { kind: 'vision' };
 
 export type ModelConnection = RequestOptions & {
   key?: string; compatibleUrl: string; nativeUrl: string; vision: string; rule: string; ocr: string; ocrTask: string;
@@ -40,15 +44,30 @@ export type ModelConnection = RequestOptions & {
   onHealth?: (connection: ModelConnection, id: string, code?: string, message?: string) => void;
 };
 
+export function defaultOcrRoute(connection: ModelConnection): OcrConnection {
+  const dialect = resolveProviderDialect(connection);
+  const kind = connection.ocrAdapter ?? dialect.defaultOcrAdapter ?? 'vision';
+  const { protocol, authHeader, headers, extraBody, fullUrl, maxTokensField, key, providerId } = connection;
+  const vision: OcrVision = { kind: 'vision', url: connection.compatibleUrl, id: connection.vision, provider: dialect.kind,
+    protocol, authHeader, headers, extraBody, fullUrl, maxTokensField, key, providerId };
+  const id = kind === 'vision'
+    ? (connection.ocr === dialect.defaultOcrId ? connection.vision : connection.ocr || connection.vision)
+    : connection.ocr || dialect.defaultOcrId || '';
+  return { ...vision, kind, id,
+    url: kind !== 'vision' && dialect.nativeOcrBaseUrl ? connection.nativeUrl : connection.compatibleUrl,
+    task: connection.ocrTask,
+  };
+}
+
 export function config(env: NodeJS.ProcessEnv = process.env) {
   const compatibleUrl=env.OPENAI_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
   const nativeUrl=env.DASHSCOPE_BASE_URL || 'https://dashscope.aliyuncs.com/api/v1';
   const hostname = URL.canParse(compatibleUrl) ? new URL(compatibleUrl).hostname : '';
-  const provider: ProviderKind = hostname === 'api.openai.com' ? 'openai' : hostname === 'api.deepseek.com' ? 'deepseek' :
-    hostname === 'open.bigmodel.cn' ? 'glm' : /(^|\.)(?:dashscope(?:-intl)?\.aliyuncs\.com|maas\.aliyuncs\.com)$/.test(hostname) ? 'dashscope' : 'compatible';
-  const key = (provider === 'dashscope' ? env.DASHSCOPE_API_KEY || env.OPENAI_API_KEY : env.OPENAI_API_KEY || env.DASHSCOPE_API_KEY)?.trim();
-  const vision = env.AUDIT_VISION_MODEL || 'qwen3-vl-plus-2025-12-19';
-  const ocr = env.AUDIT_OCR_MODEL || (provider === 'dashscope' ? 'qwen3.5-ocr' : vision);
+  const provider = detectProviderKind(hostname);
+  const dialect = getProviderDialect(provider);
+  const key = (dialect.nativeOcrBaseUrl ? env.DASHSCOPE_API_KEY || env.OPENAI_API_KEY : env.OPENAI_API_KEY || env.DASHSCOPE_API_KEY)?.trim();
+  const vision = env.AUDIT_VISION_MODEL || dialect.defaultVisionId || 'qwen3-vl-plus-2025-12-19';
+  const ocr = env.AUDIT_OCR_MODEL || dialect.defaultOcrId || vision;
   const defaultCostRates=compatibleUrl.startsWith('https://dashscope.aliyuncs.com/') && nativeUrl.startsWith('https://dashscope.aliyuncs.com/') ?
     JSON.stringify({version:'dashscope-cn-beijing-20261129-lowest-tier-cny',currency:'CNY',models:{
       'qwen3-vl-plus':{input_per_million:1,output_per_million:10},
@@ -76,9 +95,8 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
     modelProfiles: undefined as Profiles | undefined,
     model: {
       key, provider, compatibleUrl, nativeUrl, vision,
-      rule: env.AUDIT_RULE_MODEL || 'qwen-plus-2025-07-28',
+      rule: env.AUDIT_RULE_MODEL || dialect.defaultRuleId || 'qwen-plus-2025-07-28',
       ocr,
-      ...(provider !== 'dashscope' && {ocrConnection:{kind:'vision',id:ocr,url:compatibleUrl,key,provider}}),
       ocrTask: env.AUDIT_OCR_TASK || 'advanced_recognition',
     } as ModelConnection,
   };

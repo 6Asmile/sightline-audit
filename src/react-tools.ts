@@ -59,6 +59,7 @@ async function python(script: string, input: string | Buffer, args: string[], si
 }
 export function createReactTools(deps: ReactToolDependencies, registry = new ToolRegistry(deps.onEvent)) {
   const { task, policy, cfg } = deps;
+  const frozenText = [policy.rule.rule_text, policy.general, policy.supplement].join('\n').normalize('NFKC');
   const state: ReactToolState = { evidence: new AuditEvidenceRegistry(task, [policy.rule.rule_text, policy.general, policy.supplement]),
     plan: [], ocrFailures: new Map(), grounding: [], checks: [] };
   const getPage = (args: ToolArgs) => {
@@ -67,16 +68,16 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     return { material: task.materials[index], index };
   };
   const quote = (args: ToolArgs) => {
-    const value = state.evidence.context().quotes[String(args.quote_id)];
-    if (!value) throw new AuditError('quote_not_found', 'Select a frozen Q* clause.');
-    return value;
+    const quotes = state.evidence.context().quotes;
+    const id = String(args.quote_id);
+    if (!Object.hasOwn(quotes, id)) throw new AuditError('quote_not_found', 'Select a frozen Q* clause.');
+    return quotes[id];
   };
   const requireLiteral = (args: ToolArgs, value: unknown) => {
     if (value === undefined) return;
     quote(args);
-    const documents = [policy.rule.rule_text, policy.general, policy.supplement].map(text => text.normalize('NFKC'));
     const token = String(value).normalize('NFKC');
-    if (!token || !documents.some(text => text.includes(token))) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + token);
+    if (!token || !frozenText.includes(token)) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + token);
   };
   const sourceValues = (args: ToolArgs) => {
     const ids = (args.source_ids ?? []) as string[];

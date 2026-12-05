@@ -2,6 +2,7 @@ import { appendFile, mkdir, open, readFile, readdir, writeFile } from 'node:fs/p
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { config, projectDir } from '../src/config.ts';
+import { configureLocalModel } from '../src/models/local-config.ts';
 import { build, loadArtifacts } from '../src/artifacts.ts';
 import { auditUnit, mapConcurrent } from '../src/audit.ts';
 import { auditInputs } from '../src/operations.ts';
@@ -9,10 +10,11 @@ import { runPlugin } from '../src/plugins.ts';
 import { atomicWrite, jsonl, official, readContained, sha256, type Prediction } from '../src/protocol.ts';
 
 const modelFile = resolve('var/react-model.local.json');
-let localModel: { key: string; endpoint: string; model: string; nativeOcr: boolean } | undefined;
-try { localModel = JSON.parse(await readFile(modelFile, 'utf8')) as typeof localModel; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-const cfg = localModel ? config({ ...process.env, OPENAI_API_KEY: localModel.key, DASHSCOPE_API_KEY: localModel.key, OPENAI_BASE_URL: localModel.endpoint,
-  AUDIT_VISION_MODEL: localModel.model, AUDIT_RULE_MODEL: localModel.model, AUDIT_OCR_MODEL: localModel.nativeOcr && new URL(localModel.endpoint).hostname.includes('dashscope') ? 'qwen3.5-ocr' : localModel.model }) : config();
+const localModel = await readFile(modelFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
+  if (error.code !== 'ENOENT') throw error;
+  return undefined;
+});
+const cfg = localModel === undefined ? config() : configureLocalModel(JSON.parse(localModel));
 if (!cfg.pack) throw new Error('AUDIT_PACKAGE_DIR is required.');
 const mode = process.argv[2];
 if (!['smoke', 'public', 'stress'].includes(mode)) throw new Error('Usage: react-benchmark.ts smoke|public|stress OUTPUT [STRESS_INPUT]');

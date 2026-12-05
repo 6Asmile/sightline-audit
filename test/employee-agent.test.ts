@@ -37,7 +37,8 @@ test('auto OCR falls back after native 401, including for a selected conversatio
   base.model.onHealth=(model,id,code)=>{if (code) health.push([model.providerId ?? '',id,code]);};
   const profiles={active:vision.id,ocr:'auto',fixed:false,profiles:[native,vision]};
   const cfg=applyProfiles(base,profiles);
-  const expected={content:[{lines:[{text:'SKU 123',bbox:[.1,.2,.6,.7]}]}],usage:{input:9,output:6}};
+  const lines=[{text:'SKU 123',bbox:[.1,.2,.6,.7]}];
+  const expected={content:[{lines}],lines,usage:{input:9,output:6}};
   assert.deepEqual(await recognizeImage(cfg,image),{model:'vision-default',...expected});
   const selection=resolveChatModel(applyProfiles(base,{...profiles,active:native.id}),'custom-fixture:vision:vision-picked');
   assert.deepEqual(await recognizeImage(selection.cfg,image),{model:'vision-picked',...expected});
@@ -47,8 +48,8 @@ test('auto OCR falls back after native 401, including for a selected conversatio
   assert.deepEqual(health,[[native.id,native.ocr,'ocr_http_401'],[native.id,native.ocr,'ocr_http_401']]);
   await assert.rejects(recognizeImage(applyProfiles(base,{...profiles,ocr:native.id}),image),{code:'ocr_http_401'});
   assert.equal(requests.length,5);
-  assert.equal(presets.find(item=>item.kind==='deepseek')?.vision,'');
-  assert.equal(presets.find(item=>item.kind==='deepseek')?.rule,'deepseek-chat');
+  assert.equal(presets.find(item=>item.kind==='deepseek')?.vision,'deepseek-flash');
+  assert.equal(presets.find(item=>item.kind==='deepseek')?.rule,'deepseek-flash');
 });
 
 test('employee tool intent distinguishes an action, a query, and a veto', () => {
@@ -97,18 +98,19 @@ test('provider catalog separates legacy templates, supports duplicate presets an
       nativeUrl:legacyDashscope.nativeUrl,vision:legacyDashscope.vision,rule:legacyDashscope.rule,ocr:legacyDashscope.ocr,models:[]},
     {id:'deepseek',name:'DeepSeek',kind:'deepseek',url:'https://api.deepseek.com',vision:'deepseek-flash',rule:'deepseek-flash',ocr:'',models:[]},
   ]},old,true);
-  assert.deepEqual(migrated.profiles.map(row=>row.id),[active.id]);
+  assert.deepEqual(migrated.profiles.map(row=>row.id),[active.id,'deepseek']);
+  assert.equal(migrated.profiles[1].vision,'deepseek-flash');
   const copy={...active,id:'custom-copy',key:'copy-key',note:'采购',visionLabel:'商品图',headers:{'X-Project':'private-role'}};
   const extended=mergeProfiles({...migrated,profiles:[...migrated.profiles,copy]},migrated);
   const view=publicProfiles(extended);
-  assert.equal(view.profiles[1].headers?.['x-project'],'••••••••');
+  assert.equal(view.profiles[2].headers?.['x-project'],'••••••••');
   assert.ok(!JSON.stringify(view).includes('private-role') && !JSON.stringify(view).includes('copy-key'));
-  assert.equal(mergeProfiles(view,extended).profiles[1].headers?.['x-project'],'private-role');
-  assert.equal(mergeProfiles(view,extended).profiles[1].key,'copy-key');
-  view.profiles[1].url='https://other.example.com/v1';
+  assert.equal(mergeProfiles(view,extended).profiles[2].headers?.['x-project'],'private-role');
+  assert.equal(mergeProfiles(view,extended).profiles[2].key,'copy-key');
+  view.profiles[2].url='https://other.example.com/v1';
   const changed=mergeProfiles(view,extended);
-  assert.equal(changed.profiles[1].key,undefined);
-  assert.equal(changed.profiles[1].headers,undefined);
+  assert.equal(changed.profiles[2].key,undefined);
+  assert.equal(changed.profiles[2].headers,undefined);
   for (const headers of [{'Host':'bad'},{'Content-Length':'0'},{'X-Test':'good\r\nbad'}])
     assert.throws(()=>mergeProfiles({...extended,profiles:[extended.profiles[0],{...copy,headers}]},extended),{code:'bad_request'});
   assert.throws(()=>mergeProfiles({...extended,profiles:[extended.profiles[0],{...copy,extraBody:{messages:[]}}]},extended),{code:'bad_request'});
