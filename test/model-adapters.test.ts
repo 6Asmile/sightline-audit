@@ -297,6 +297,53 @@ test('native OCR auto mode falls back on access errors or unlocatable responses,
   assert.deepEqual(chatPackets.at(-1)?.thinking, { type: 'enabled' });
 });
 
+test('vision OCR reads the shared fenced JSON format and redacts invalid response previews', async t => {
+  const rows = { lines: [{ text: '型号 EDU-753', bbox_2d: [481, 293, 635, 317] }] };
+  const fence = '\x60'.repeat(3);
+  let content = '识别结果：\n' + fence + 'json\n' + JSON.stringify(rows) + '\n' + fence;
+  const root = await mockServer(t, (_req, res) => {
+    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content } }] }));
+  });
+  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash' }, {});
+  assert.deepEqual((await recognizeImage(cfg, image)).lines, [{ text: '型号 EDU-753', bbox: [.481, .293, .635, .317] }]);
+  for (const invalid of ['bad body ' + fakeKey + ' ' + 'x'.repeat(240), '{"items":[]}', '']) {
+    content = invalid;
+    await assert.rejects(recognizeImage(cfg, image), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as Error & { code: string }).code, 'ocr_response_invalid');
+      const preview = error.message.split('正文前 200 字：')[1];
+      assert.ok(preview.length <= 200);
+      assert.ok(!error.message.includes(fakeKey));
+      assert.match(error.message, /结束原因：stop/u);
+      assert.ok(preview.includes(invalid.startsWith('bad') ? '[redacted]' : invalid || '（空）'));
+      return true;
+    });
+  }
+});
+
+test('DeepSeek Flash vision OCR retries once without thinking after a reasoning-heavy length stop', async t => {
+  const requests: Record<string, unknown>[] = [];
+  let reasoningTokens = 4096;
+  const root = await mockServer(t, (_req, res, body) => {
+    const packet = JSON.parse(body.toString());
+    requests.push(packet);
+    assert.equal(packet.max_tokens, 4096);
+    const completed = packet.thinking?.type === 'disabled';
+    const content = completed ? '{"lines":[{"text":"EDU-753","bbox_2d":[481,293,635,317]}]}' : '';
+    res.end(JSON.stringify({ choices: [{ finish_reason: completed ? 'stop' : 'length', message: { content } }],
+      usage: { prompt_tokens: 1036, completion_tokens: completed ? 50 : 4096,
+        completion_tokens_details: { reasoning_tokens: completed ? 0 : reasoningTokens } } }));
+  });
+  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash' }, {});
+  const result = await recognizeImage(cfg, image);
+  assert.equal(result.lines[0]?.text, 'EDU-753');
+  assert.deepEqual(result.usage, { input: 2072, output: 4146 });
+  assert.deepEqual(requests.map(packet => packet.thinking), [undefined, { type: 'disabled' }]);
+  reasoningTokens = 0;
+  await assert.rejects(recognizeImage(cfg, image), { code: 'ocr_response_invalid', message: /结束原因：length.*正文前 200 字：（空）/u });
+  assert.equal(requests.length, 3);
+});
+
 test('local benchmark settings also accept legacy files and validate adapter overrides', () => {
   const legacy = { endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1', key: fakeKey, model: 'qwen3-vl-plus' };
   const native = configureLocalModel({ ...legacy, nativeOcr: true }, {});
