@@ -13,16 +13,19 @@ export interface ReactDependencies {
 export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDependencies & { signal?: AbortSignal; onState?: (state: ReactToolState) => void }) {
   const { registry, state } = createReactTools(deps, deps.toolRegistry);
   deps.onState?.(state);
+  const { general, supplement, rule } = deps.policy;
+  const documents = [general, supplement, rule.rule_text];
+  const system = [REACT_AUDITOR_SYSTEM, '【总则】\n' + general, '【补充说明】\n' + supplement, '【规则原文】\n' + rule.rule_text].join('\n\n');
   const scope = deps.memoryScope ?? { mode: 'benchmark' as const, rule_id: deps.task.rule_id, rule_version: deps.task.rule_version, tenant: 'evaluation' };
   const memory = isolatedMemory(scope, deps.memoryProvider ?? (scope.mode === 'benchmark' || scope.mode === 'blind' ? undefined : createMemoryProvider(deps.cfg.memoryProvider)));
   try {
   const result = await (deps.runner ?? runAgent)(deps.cfg, {
-    role: 'vision', reasoningMode: 'default', subagent: 'audit_react', maxTurns: 50, perRequestTimeoutMs: 90000, sessionTimeoutMs: 360000, system: REACT_AUDITOR_SYSTEM,
-    prompt: JSON.stringify({ task: deps.task, rule_text: deps.policy.rule.rule_text, general: deps.policy.general, supplement: deps.policy.supplement,
+    role: 'vision', reasoningMode: 'default', subagent: 'audit_react', maxTurns: 50, perRequestTimeoutMs: 90000, sessionTimeoutMs: 360000, system,
+    prompt: JSON.stringify({ task: deps.task,
       quotes: state.evidence.context().quotes, focus_quotes: deps.policy.clarifications?.map(item => item.quote) ?? [] }),
     toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
     contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
-    pinned: () => ({ system: REACT_AUDITOR_SYSTEM, documents: [deps.policy.rule.rule_text, deps.policy.general, deps.policy.supplement],
+    pinned: () => ({ system, documents,
       quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks }),
     memoryProvider: memory, memoryScope: scope,
     memoryEpisode: () => ({ audit_unit_id: deps.task.audit_unit_id, summary: state.verdict?.reason ?? '', outcome: state.verdict?.label ?? 'error', tools_used: registry.calls.map(call => call.name) }),
