@@ -3,6 +3,7 @@ import { createCompactor, type ContextCompactor } from './context/compactor.ts';
 import { createMemoryProvider, isolatedMemory, type MemoryProvider, type MemoryScope } from './memory/provider.ts';
 import type { SessionManager } from '@earendil-works/pi-coding-agent';
 import { REACT_AUDITOR_SYSTEM, budgetReminder } from './prompts/react-auditor.ts';
+import { sha256 } from './protocol.ts';
 import { createReactTools, type ReactToolDependencies, type ReactToolState } from './react-tools.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { runAgent } from './runtime.ts';
@@ -15,13 +16,15 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
   deps.onState?.(state);
   const { general, supplement, rule } = deps.policy;
   const documents = [general, supplement, rule.rule_text];
-  const system = [REACT_AUDITOR_SYSTEM, '【总则】\n' + general, '【补充说明】\n' + supplement, '【规则原文】\n' + rule.rule_text].join('\n\n');
+  const system = [REACT_AUDITOR_SYSTEM, '【总则】\n' + general, '【补充说明】\n' + supplement].join('\n\n');
+  const promptCacheKey = 'audit-prefix-' + sha256(system).slice(0, 16);
   const scope = deps.memoryScope ?? { mode: 'benchmark' as const, rule_id: deps.task.rule_id, rule_version: deps.task.rule_version, tenant: 'evaluation' };
   const memory = isolatedMemory(scope, deps.memoryProvider ?? (scope.mode === 'benchmark' || scope.mode === 'blind' ? undefined : createMemoryProvider(deps.cfg.memoryProvider)));
   try {
   const result = await (deps.runner ?? runAgent)(deps.cfg, {
-    role: 'vision', reasoningMode: 'default', subagent: 'audit_react', maxTurns: 50, perRequestTimeoutMs: 90000, sessionTimeoutMs: 360000, system,
-    prompt: JSON.stringify({ task: deps.task,
+    role: 'vision', reasoningMode: 'default', subagent: 'audit_react', maxTurns: 50, perRequestTimeoutMs: 90000, sessionTimeoutMs: 360000,
+    system, promptCacheKey,
+    prompt: JSON.stringify({ rule_text: rule.rule_text, task: deps.task,
       quotes: state.evidence.context().quotes, focus_quotes: deps.policy.clarifications?.map(item => item.quote) ?? [] }),
     toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
     contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
