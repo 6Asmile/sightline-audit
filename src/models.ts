@@ -75,13 +75,15 @@ export async function fetchModelList(connection: ModelConnection, signal: AbortS
 }
 
 export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, modelId = cfg.model[role],
-  { reasoningMode = 'default' }: { reasoningMode?: ReasoningMode } = {}) {
+  { reasoningMode = 'default', promptCacheKey }: { reasoningMode?: ReasoningMode; promptCacheKey?: string } = {}) {
   const connection = cfg.model;
   const key = configuredKey(cfg);
   if (!modelId) throw new AuditError('model_not_configured', role === 'vision' ? '当前供应商未配置视觉模型。' : '当前供应商未配置文本模型。');
   const dialect = resolveProviderDialect(connection);
   const adapter = protocolFor(connection);
   const reasoningBody = dialect.resolveReasoningExtraBody?.(modelId, reasoningMode, adapter.protocol);
+  const cacheBody = adapter.protocol === 'openai_responses' && promptCacheKey && !Object.hasOwn(connection.extraBody ?? {}, 'prompt_cache_key')
+    ? { prompt_cache_key: promptCacheKey } : undefined;
   const thinkingFormat = adapter.completionsCompat ? dialect.resolveThinkingFormat?.(modelId) : undefined;
   const maxTokensField = maximumTokensField(connection, modelId);
   const provider = 'audit-' + (connection.providerId ?? dialect.kind);
@@ -104,7 +106,8 @@ export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, 
       fetch: (_url, init) => streamFetch(connection, target, init),
       onPayload: async (payload, selectedModel) => {
         const replacement = await options?.onPayload?.(payload, selectedModel) ?? payload;
-        return connection.extraBody || reasoningBody ? { ...asRecord(replacement), ...connection.extraBody, ...reasoningBody } : replacement;
+        return connection.extraBody || reasoningBody || cacheBody
+          ? { ...asRecord(replacement), ...connection.extraBody, ...reasoningBody, ...cacheBody } : replacement;
       },
     }),
   });

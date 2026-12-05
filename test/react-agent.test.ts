@@ -289,7 +289,7 @@ test('default compaction leaves ordinary histories intact and spaces large-histo
 test('ReAct shares frozen system prefixes across tasks and keeps numbered quotes in the first task prompt', officialTest, async () => {
   const { deps, state } = fixture({ general: '保留原始材料。', supplement: '以指定版本为准。' });
   const stop = new Error('prompt captured');
-  const systemPrompts: string[] = [];
+  const prefixes: { system: string; key: string }[] = [];
   for (const id of ['first', 'second', 'different-rule']) {
     const rule = id === 'different-rule' ? rules[7] : deps.policy.rule;
     const task = { ...deps.task, audit_unit_id: id, rule_id: rule.rule_id, rule_version: rule.version };
@@ -298,23 +298,22 @@ test('ReAct shares frozen system prefixes across tasks and keeps numbered quotes
       const initial = JSON.parse(options.prompt);
       const context = await options.toolRegistry!.dispatch('inspect_task_context', {});
       assert.equal(options.reasoningMode, 'default');
-      assert.deepEqual(Object.keys(initial), ['task', 'quotes', 'focus_quotes']);
+      assert.deepEqual(Object.keys(initial), ['rule_text', 'task', 'quotes', 'focus_quotes']);
+      assert.equal(initial.rule_text, rule.rule_text);
       assert.deepEqual(initial.task, task);
       assert.ok(Object.keys(initial.quotes).length > 0);
       if (rule === deps.policy.rule) assert.deepEqual(initial.quotes, state.evidence.context().quotes);
       assert.deepEqual(initial.quotes, context.quotes);
-      assert.equal(options.system, [REACT_AUDITOR_SYSTEM, '【总则】\n' + general,
-        '【补充说明】\n' + supplement, '【规则原文】\n' + rule.rule_text].join('\n\n'));
+      assert.equal(options.system, [REACT_AUDITOR_SYSTEM, '【总则】\n' + general, '【补充说明】\n' + supplement].join('\n\n'));
       assert.equal(options.pinned!().system, options.system);
       assert.deepEqual(options.pinned!().documents, [general, supplement, rule.rule_text]);
-      systemPrompts.push(options.system);
+      assert.match(options.promptCacheKey ?? '', /^audit-prefix-[0-9a-f]{16}$/u);
+      prefixes.push({ system: options.system, key: options.promptCacheKey! });
       throw stop;
     } }), stop);
   }
-  assert.equal(systemPrompts[0], systemPrompts[1]);
-  assert.notEqual(systemPrompts[0], systemPrompts[2]);
-  const commonPrefix = systemPrompts[0].slice(0, systemPrompts[0].indexOf('【规则原文】'));
-  assert.ok(systemPrompts[2].startsWith(commonPrefix));
+  assert.deepEqual(prefixes[1], prefixes[0]);
+  assert.deepEqual(prefixes[2], prefixes[0]);
 });
 test('memory isolation covers version, tenant, session and forced no-op benchmarks', async () => {
   const provider = new InMemoryProvider();

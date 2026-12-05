@@ -72,6 +72,39 @@ test('reasoning off uses only the registered provider mapping and leaves the def
   assert.equal('reasoning_effort' in packets[2], false);
 });
 
+test('Responses share an explicit prompt cache key across sessions and honor the profile override', async t => {
+  const packets: { url?: string; body: Record<string, unknown> }[] = [];
+  const root = await mockServer(t, (request, response, body) => {
+    const packet = JSON.parse(body.toString());
+    packets.push({ url: request.url, body: packet });
+    if (request.url !== '/v1/responses') return chatFixture(response, packet);
+    const item = { id: 'msg-fixture', type: 'message', role: 'assistant', status: 'completed',
+      content: [{ type: 'output_text', text: 'OK', annotations: [] }] };
+    const events = [
+      { type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { id: 'resp-fixture', status: 'completed', output: [item] } },
+    ];
+    response.writeHead(200, { 'content-type': 'text/event-stream' })
+      .end(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''));
+  });
+  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'openai',
+    protocol: 'openai_responses', model: 'gpt-6-luna' }, { AUDIT_DATA_DIR: await localAgentDir(t) });
+  const promptCacheKey = 'audit-prefix-1234567890abcdef';
+  const request = { role: 'vision' as const, system: 'Shared fixture.', prompt: 'First task.', promptCacheKey };
+  const first = await runAgent(cfg, request);
+  const second = await runAgent(cfg, { ...request, prompt: 'Second task.' });
+  assert.notEqual(first.sessionId, second.sessionId);
+  assert.equal(first.text, 'OK');
+  assert.equal(second.text, 'OK');
+  await runAgent({ ...cfg, model: { ...cfg.model, extraBody: { prompt_cache_key: 'profile-key' } } }, request);
+  await runAgent({ ...cfg, model: { ...cfg.model, protocol: 'openai_chat' } }, request);
+  assert.deepEqual(packets.map(({ url, body }) => [url, body.prompt_cache_key]), [
+    ['/v1/responses', promptCacheKey], ['/v1/responses', promptCacheKey],
+    ['/v1/responses', 'profile-key'], ['/v1/chat/completions', undefined],
+  ]);
+  assert.ok(!Object.hasOwn(packets[3].body, 'prompt_cache_key'));
+});
+
 test('registering a dialect, protocol and OCR adapter routes real Pi traffic and image OCR dispatch', async t => {
   const path = '/v1/acme/chat';
   const requests: { path?: string; header?: string | string[]; stream: unknown }[] = [];

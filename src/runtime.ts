@@ -33,6 +33,7 @@ export type RunOptions = {
   maxTurns?: number;
   role: ChatRole;
   reasoningMode?: ReasoningMode;
+  promptCacheKey?: string;
   modelId?: string;
   system: string;
   prompt: string;
@@ -76,7 +77,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   if (options.signal?.aborted) throw new AuditError('cancelled', '运行已取消');
   const agentDir = join(cfg.data, 'pi');
   await mkdir(agentDir, { recursive: true, mode: 0o700 });
-  const { runtime, model } = await openChatModel(cfg, options.role, options.modelId, { reasoningMode: options.reasoningMode });
+  const { runtime, model } = await openChatModel(cfg, options.role, options.modelId, {
+    reasoningMode: options.reasoningMode, promptCacheKey: options.promptCacheKey,
+  });
   const settings = SettingsManager.inMemory();
   const tools = options.toolRegistry?.definitions() ?? options.tools ?? [];
   const skills = [...new Set([...(options.skill ? [options.skill] : []), ...options.skills ?? []])];
