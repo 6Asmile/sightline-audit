@@ -38,7 +38,8 @@ test('auto OCR falls back after native 401, including for a selected conversatio
   const profiles={active:vision.id,ocr:'auto',fixed:false,profiles:[native,vision]};
   const cfg=applyProfiles(base,profiles);
   const lines=[{text:'SKU 123',bbox:[.1,.2,.6,.7]}];
-  const expected={content:[{lines}],lines,usage:{input:9,output:6}};
+  const expected={content:[{lines}],lines,usage:{input:9,output:6},
+    fallback:{from:'dashscope_native',to:'vision',code:'ocr_http_401',message:'OCR HTTP 401'}};
   assert.deepEqual(await recognizeImage(cfg,image),{model:'vision-default',...expected});
   const selection=resolveChatModel(applyProfiles(base,{...profiles,active:native.id}),'custom-fixture:vision:vision-picked');
   assert.deepEqual(await recognizeImage(selection.cfg,image),{model:'vision-picked',...expected});

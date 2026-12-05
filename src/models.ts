@@ -114,18 +114,26 @@ export async function recognizeImage(cfg: Pick<Config, 'model' | 'modelTimeout'>
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const route = cfg.model.ocrConnection ?? defaultOcrRoute(cfg.model);
   if (!route.key || !route.id) throw new AuditError('ocr_not_configured', '请配置原生 OCR 或可接收图片的 OCR 模型。');
-  const execute = (selected: typeof route) => getOcrAdapter(selected.kind).recognize({
-    route: selected, image, defaultTask: cfg.model.ocrTask, slots: cfg.model.slots, signal: requestSignal,
-  });
+  const execute = async (selected: typeof route) => {
+    try {
+      return await getOcrAdapter(selected.kind).recognize({
+        route: selected, image, defaultTask: cfg.model.ocrTask, slots: cfg.model.slots, signal: requestSignal,
+      });
+    } catch (error) {
+      if (error instanceof SyntaxError) throw new AuditError('ocr_response_invalid', 'OCR 回复格式无效。');
+      throw error;
+    }
+  };
   try {
     try { return await execute(route); }
     catch (error) {
-      if (!(error instanceof ModelHttpError) || ![401, 403, 404].includes(error.status)) throw error;
+      if (!(error instanceof AuditError) || route.kind === 'vision' ||
+        !(error.code === 'ocr_response_invalid' || error instanceof ModelHttpError && [401, 403, 404].includes(error.status))) throw error;
       const summary = upstreamSummary(error.message, route);
       cfg.model.onHealth?.({ ...cfg.model, provider: route.provider, providerId: route.providerId, compatibleUrl: route.url }, route.id, error.code, summary);
       const fallback = route.fallback;
-      if (!fallback?.key || !fallback.id || requestSignal.aborted) throw error;
-      try { return await execute(fallback); }
+      if (fallback?.kind !== 'vision' || !fallback.key || !fallback.id || requestSignal.aborted) throw error;
+      try { return { ...await execute(fallback), fallback: { from: route.kind, to: fallback.kind, code: error.code, message: summary } }; }
       catch (failure) {
         if (failure instanceof AuditError) failure.message += '。原 OCR 接口：' + summary;
         throw failure;
@@ -135,7 +143,6 @@ export async function recognizeImage(cfg: Pick<Config, 'model' | 'modelTimeout'>
     if (error instanceof AuditError) throw error;
     if (signal?.aborted) throw new AuditError('cancelled', 'OCR 已取消。');
     if (deadline.aborted) throw new AuditError('ocr_timeout', 'OCR 请求超时。');
-    if (error instanceof SyntaxError) throw new AuditError('ocr_response_invalid', 'OCR 回复格式无效。');
     throw new AuditError('ocr_transport_error', 'OCR 请求失败。');
   }
 }

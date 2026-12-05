@@ -43,7 +43,7 @@ const builtins: ProviderDialect[] = [
   compatible,
   { kind: 'openai', matchHost: host => host === 'api.openai.com',
     resolveMaxTokensField: id => /luna/i.test(id) ? 'max_completion_tokens' : tokenField(id) },
-  { kind: 'deepseek', matchHost: host => host === 'api.deepseek.com', defaultOcrAdapter: 'deepseek_native', defaultOcrId: 'deepseek-ocr',
+  { kind: 'deepseek', matchHost: host => host === 'api.deepseek.com', defaultOcrAdapter: 'vision', defaultOcrId: 'deepseek-ocr',
     defaultVisionId: 'deepseek-flash', defaultRuleId: 'deepseek-flash',
     resolveThinkingFormat: id => legacyDeepSeek(id) ? 'deepseek' : undefined,
     resolveProbeExtraBody: id => legacyDeepSeek(id) ? disableThinking() : undefined,

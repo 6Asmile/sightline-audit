@@ -135,15 +135,15 @@ test('model profile migration retains DeepSeek Flash and persists request and OC
   assert.equal(merged.profiles[0].maxTokensField, 'max_tokens');
   assert.equal(merged.profiles[0].key, fakeKey);
   assert.equal(applyProfiles(config({}), merged).model.ocrConnection?.id, 'deepseek-flash');
-  const nativeRoute = applyProfiles(config({}), saved).model.ocrConnection;
-  assert.equal(nativeRoute?.kind, 'deepseek_native');
-  assert.equal(nativeRoute?.fallback?.id, 'deepseek-flash');
+  const defaultRoute = applyProfiles(config({}), saved).model.ocrConnection;
+  assert.equal(defaultRoute?.kind, 'vision');
+  assert.equal(defaultRoute?.id, 'deepseek-flash');
   const envOnly = config({ OPENAI_BASE_URL: deepseek.url, OPENAI_API_KEY: fakeKey });
   assert.equal(envOnly.model.vision, 'deepseek-flash');
   assert.equal(envOnly.model.rule, 'deepseek-flash');
   const frozen = auditModels(envOnly, { vision: 'deepseek-flash', ocr: 'qwen3.5-ocr', ocrTask: 'advanced_recognition' });
-  assert.equal(frozen.model.ocrConnection?.kind, 'deepseek_native');
-  assert.equal(frozen.model.ocrConnection?.id, 'deepseek-ocr');
+  assert.equal(frozen.model.ocrConnection?.kind, 'vision');
+  assert.equal(frozen.model.ocrConnection?.id, 'deepseek-flash');
 });
 
 test('probe and runtime preserve a real HTTP 400 diagnostic and redact the configured key', async t => {
@@ -230,7 +230,8 @@ test('DeepSeek OCR sends multipart and maps document page coordinates into regis
     res.end('\n \n' + JSON.stringify({ page_count: 1, pages: [{ index: 0, text, finish_reason: 'stop' }],
       usage: { input_tokens: 14, output_tokens: 5 } }));
   });
-  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash' }, {});
+  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash',
+    ocrAdapter: 'deepseek_native' }, {});
   const result = await recognizeImage(cfg, image);
   assert.ok(request);
   assert.equal(request.url, '/v1/tools/ocr');
@@ -253,7 +254,7 @@ test('DeepSeek OCR sends multipart and maps document page coordinates into regis
     lines.map((line, i) => ({ id: 'O' + (i + 1), fact: line.text, bbox: line.bbox, page: 2 })));
 });
 
-test('DeepSeek auto OCR only falls back for 401/403/404 and Flash emits no implicit thinking', async t => {
+test('native OCR auto mode falls back on access errors or unlocatable responses, preserving diagnostics', async t => {
   let status = 401;
   let body200 = { error: { message: 'OCR did not finish in time' } } as unknown;
   const chatPackets: Record<string, unknown>[] = [];
@@ -267,8 +268,10 @@ test('DeepSeek auto OCR only falls back for 401/403/404 and Flash emits no impli
     if (packet.stream) chatFixture(res, packet);
     else res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ lines: [] }) } }] }));
   });
-  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash' },
-    { AUDIT_DATA_DIR: await localAgentDir(t) });
+  const base = config({ AUDIT_DATA_DIR: await localAgentDir(t) });
+  const profile = { ...presets.find(item => item.kind === 'deepseek')!, url: root + '/v1', key: fakeKey, ocrAdapter: 'deepseek_native' as const };
+  const profiles = { active: profile.id, ocr: 'auto', fixed: false, profiles: [profile] };
+  const cfg = applyProfiles(base, profiles);
   const health: string[] = [];
   cfg.model.onHealth = (_connection, model, code, message) => { if (model === 'deepseek-ocr' && code) health.push(message ?? ''); };
   for (status of [401, 403, 404]) assert.equal((await recognizeImage(cfg, image)).model, 'deepseek-flash');
@@ -278,9 +281,15 @@ test('DeepSeek auto OCR only falls back for 401/403/404 and Flash emits no impli
   await assert.rejects(recognizeImage(cfg, image), { code: 'ocr_http_422' });
   status = 200;
   await assert.rejects(recognizeImage(cfg, image), { code: 'ocr_response_error', message: /did not finish in time/u });
-  body200 = { pages: [{ index: 0, text: '', finish_reason: 'length' }] };
-  await assert.rejects(recognizeImage(cfg, image), { code: 'ocr_response_invalid' });
-  assert.equal(chatPackets.length, 3);
+  body200 = { pages: [{ index: 0, text: '包装资料 / 正面\n\n外包装\n\n型号：EDU-753', finish_reason: 'stop' }] };
+  const fallback = await recognizeImage(cfg, image);
+  assert.equal(fallback.model, 'deepseek-flash');
+  assert.deepEqual(fallback.lines, []);
+  assert.equal(fallback.fallback?.code, 'ocr_response_invalid');
+  assert.match(fallback.fallback!.message, /HTTP 200.*未含可用坐标框/u);
+  assert.match(health.at(-1)!, /未含可用坐标框/u);
+  await assert.rejects(recognizeImage(applyProfiles(base, { ...profiles, ocr: profile.id }), image), { code: 'ocr_response_invalid' });
+  assert.equal(chatPackets.length, 4);
   await probeChat(cfg.model, 'deepseek-flash', fixtureSignal());
   await runAgent(cfg, { role: 'vision', system: 'Fixture.', prompt: 'Reply OK.' });
   assert.ok(chatPackets.every(packet => packet.model === 'deepseek-flash' && !('thinking' in packet)));

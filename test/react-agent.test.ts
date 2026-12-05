@@ -118,6 +118,32 @@ test('submit validates applicability, Q IDs, image grounding and repairs in the 
   assert.equal((await registry.dispatch('submit_verdict', args)).accepted, true);
   assert.equal((state.verdict as import('../src/protocol.ts').Verdict | undefined)?.label, 'pass');
 });
+
+test('same-page visual evidence repairs OCR format errors and still passes through original-image verification', officialTest, async () => {
+  for (const code of ['ocr_response_invalid', 'ocr_no_coordinates', 'ocr_http_401', 'ocr_transport_error', 'ocr_timeout']) {
+    const { deps, registry, state } = fixture();
+    const page = { material_id: 'page', page_index: 1 };
+    deps.ocr = async () => { throw new AuditError(code, 'fixture'); };
+    assert.equal((await registry.dispatch('ocr_material', page)).error_code, code);
+    const verdict = { applicability: 'applicable', label: 'pass', reason_code: 'model_match', reason: '型号一致。',
+      evidence_refs: [{ source_id: 'V1', quote_id: 'Q1' }] };
+    assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'ocr_execution_failed');
+    deps.task.materials.push({ ...deps.task.materials[0], material_id: 'other' });
+    assert.equal((await registry.dispatch('inspect_image_region', { ...page, material_id: 'other', question: 'Read model.' })).ok, true);
+    assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'ocr_execution_failed');
+    assert.equal((await registry.dispatch('inspect_image_region', { ...page, question: 'Read model.' })).ok, true);
+    verdict.evidence_refs[0].source_id = 'V2';
+    if (code === 'ocr_response_invalid' || code === 'ocr_no_coordinates') {
+      deps.confirm = async () => [false];
+      assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'evidence_not_supported');
+      deps.confirm = async () => [true];
+      assert.equal((await registry.dispatch('submit_verdict', verdict)).accepted, true);
+      assert.deepEqual(state.grounding, [{ source_id: 'V2', supported: false }, { source_id: 'V2', supported: true }]);
+    } else {
+      assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'ocr_execution_failed');
+    }
+  }
+});
 test('literal parameters may come from another frozen sentence, general policy or supplement', officialTest, async () => {
   const general = readFileSync(join(kit, '01_规则包/规则总则.md'), 'utf8');
   const supplement = readFileSync(join(kit, '01_规则包/规则口径补充说明.md'), 'utf8');

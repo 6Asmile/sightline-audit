@@ -59,6 +59,8 @@ npm run web -- --input "$INPUT" --artifacts var/artifacts
 
 工作台审单默认使用当前供应商的模型。复跑历史产物时可勾选「审单遵循规则产物固定模型 ID」。OCR 可单独指定供应商，自动模式优先使用已配置的百炼原生 OCR，否则使用视觉模型。员工可在会话工具栏选择已配置的供应商和具体模型。比赛 CLI 继续按规则产物指定的模型运行。
 
+DeepSeek 默认使用所选视觉模型识别文字和坐标。2026-12-05 用同一张公开样本原页验证原生 OCR 时，`text_recognition` 返回的文字没有坐标框，`rich_layout_recognition` 的页文本为空。显式选择原生 OCR 时，仅登记响应实际提供的坐标。已配置视觉回退的自动模式会在原生响应无法解析时切换，并在运行轨迹中记录原因。
+
 使用 Docker 运行 PostgreSQL 时，将 `.env` 的连接项设为 127.0.0.1、55432、shein_o2_app 和 shein_o2_audit，并让示例里的密码与 `PGPASSWORD` 一致。
 
 ```bash

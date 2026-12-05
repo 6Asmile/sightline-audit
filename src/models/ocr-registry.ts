@@ -20,6 +20,7 @@ export interface OcrResult {
   lines: OcrLine[];
   content: unknown[];
   usage: ModelUsage;
+  fallback?: { from: OcrAdapterKind; to: OcrAdapterKind; code: string; message: string };
 }
 export interface OcrAdapter {
   readonly kind: OcrAdapterKind;
@@ -104,7 +105,12 @@ registerOcrAdapter({
     if (pages.length !== 1 || page?.index !== 0 || typeof page.text !== 'string' || page.finish_reason !== 'stop')
       throw new AuditError('ocr_response_invalid', 'OCR 未返回完整的单页识别结果。');
     const lines = deepseekLines(page.text);
-    if (page.text.trim() && !lines.length) throw new AuditError('ocr_response_invalid', 'OCR 未返回可定位的文字。');
+    if (!lines.length) {
+      const layout = page.text.trim() ? '返回页文本未含可用坐标框' : '返回页文本为空';
+      throw new AuditError('ocr_response_invalid',
+        'DeepSeek 原生 OCR 无法给出坐标，请使用视觉模型 OCR。上游 HTTP ' + response.status +
+        '，text_recognition 第 ' + page.index + ' 页，' + layout + '，finish_reason=stop。');
+    }
     const usage = asRecord(data?.usage);
     return { model: route.id, lines, content: [{ lines }],
       usage: { input: tokenCount(usage?.input_tokens), output: tokenCount(usage?.output_tokens) } };
