@@ -3,7 +3,7 @@ import { AuditError, defaultOcrRoute } from './config.ts';
 import { modelUrl } from './models/transport.ts';
 import { getProviderDialect, listProviderDialects, type OcrAdapterKind, type ProviderKind } from './models/dialect-registry.ts';
 import { getProtocolAdapter, listProtocolAdapters, type AuthHeaderKind, type MaxTokensField, type ProtocolKind } from './models/protocol-registry.ts';
-import { listOcrAdapters } from './models/ocr-registry.ts';
+import { getOcrAdapter, listOcrAdapters } from './models/ocr-registry.ts';
 
 export type { ProviderKind } from './models/dialect-registry.ts';
 export type ModelRole = 'vision' | 'rule';
@@ -114,7 +114,7 @@ function mergeProfile(raw: unknown, prior?: Profile): Profile {
   const fullUrl = row.fullUrl===true;
   const url = modelUrl(line(row.url,2048,'请求地址'),fullUrl);
   const nativeBase = line(row.nativeUrl,2048,'原生 OCR 接口地址',true);
-  const nativeUrl = dialect.nativeOcrBaseUrl && nativeBase ? modelUrl(nativeBase) : undefined;
+  const nativeUrl = nativeBase ? modelUrl(nativeBase) : undefined;
   const sameTarget = prior?.url===url && prior.nativeUrl===nativeUrl && (prior.fullUrl===true)===fullUrl &&
     (prior.protocol ?? 'openai_chat')===protocol && (prior.authHeader ?? 'bearer')===authHeader;
   const key = line(row.key,2048,'API Key',true) || (sameTarget ? prior?.key : undefined);
@@ -209,13 +209,14 @@ function chooseOcr(cfg:Config, profiles:Profiles, active:Profile, vision=active.
   const nativeKind = (profile: Profile) => {
     const dialect = getProviderDialect(profile.kind);
     const kind = profile.ocrAdapter ?? dialect.defaultOcrAdapter;
-    return kind && kind !== 'vision' && profile.ocr && (!dialect.nativeOcrBaseUrl || profile.nativeUrl) ? kind : undefined;
+    return kind && kind !== 'vision' && profile.ocr && (!getOcrAdapter(kind).separateBaseUrl || profile.nativeUrl) ? kind : undefined;
   };
   const automatic = [active, ...profiles.profiles].find(profile => profile.key && nativeKind(profile));
   const selected = explicit ?? (active.ocrAdapter ? active : automatic) ?? active;
   const kind = nativeKind(selected) ?? 'vision';
   const selectedVision = selected.id === active.id ? vision : selected.vision;
   const route = defaultOcrRoute({ ...profileConnection(cfg,selected), vision:selectedVision, ocrAdapter:kind });
+  if (getOcrAdapter(kind).separateBaseUrl && selected.nativeUrl) route.url=selected.nativeUrl;
   if (profiles.ocr === 'auto' && kind !== 'vision' && active.key && vision)
     route.fallback = defaultOcrRoute({ ...profileConnection(cfg,active), ocr:'', vision, ocrAdapter:'vision' });
   return route;

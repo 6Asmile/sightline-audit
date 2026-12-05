@@ -159,7 +159,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
   const modelChecks = new Map<string, {state:'ready'|'failed'; code?:string; message?:string; at:string}>();
   const modelCheckKey = (model: ModelConnection, id: string) =>
     sha256(JSON.stringify([model.providerId,model.compatibleUrl,model.key,model.protocol ?? 'openai_chat',model.authHeader ?? 'bearer',
-      Boolean(model.fullUrl),model.headers,model.extraBody,id]));
+      Boolean(model.fullUrl),model.maxTokensField,model.headers,model.extraBody,id]));
   const recordModelCheck: NonNullable<ModelConnection['onHealth']> = (model, id, code, message) => {
     const key = modelCheckKey(model, id);
     modelChecks.delete(key);
@@ -1745,12 +1745,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           code:error.code,message:error.message});
         try {
           const target=settings.modelCandidate(runtime,suppliers,profile);
+          if (!target.key?.trim()) throw new AuditError('model_key_missing','请先填写该供应商的 API Key。');
           if (action==='list') {
             const {models,status}=await fetchModelList(target,AbortSignal.any([shutdown.signal,AbortSignal.timeout(8000)]));
             return json(response,200,{ok:true,models,status,latency_ms:latency(),message:'已获取模型列表。'});
           }
           const ids=[...new Set([target.vision,target.rule].filter(Boolean))];
-          if (!ids.length) throw new AuditError('model_not_configured','请至少填写一个要测试的模型 ID。');
+          if (!ids.length) throw new AuditError('model_not_configured','请先填写至少一个看图模型或对话模型。');
           const results=await Promise.all(ids.map(async id=>{
             const began=performance.now();
             try {

@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test';
 import { AuditEvidenceRegistry } from '../src/audit-evidence-registry.ts';
 import { config } from '../src/config.ts';
 import { applyProfiles, mergeProfiles, presets, type Profiles } from '../src/model-profiles.ts';
-import { auditModels, ModelHttpError, probeChat, recognizeImage } from '../src/models.ts';
+import { auditModels, fetchModelList, ModelHttpError, probeChat, recognizeImage } from '../src/models.ts';
 import { detectProviderKind, registerProviderDialect } from '../src/models/dialect-registry.ts';
 import { configureLocalModel } from '../src/models/local-config.ts';
 import { registerOcrAdapter } from '../src/models/ocr-registry.ts';
@@ -167,6 +167,57 @@ test('probe and runtime preserve a real HTTP 400 diagnostic and redact the confi
     return checkMessage(error);
   });
   await assert.rejects(runAgent(cfg, { role: 'rule', system: 'Fixture.', prompt: 'Check a field.' }), checkMessage);
+});
+
+test('admin model probes explain incomplete credentials, invalid responses, upstream errors and timeouts', async t => {
+  let reply: number | 'invalid' | 'wait' = 401;
+  let calls = 0;
+  const root = await mockServer(t, (_req, res) => {
+    calls++;
+    if (reply === 'wait') return;
+    if (reply === 'invalid') { res.end('<html>Unexpected gateway page</html>'); return; }
+    res.writeHead(reply).end('Fixture upstream message');
+  });
+  const { model } = config({ OPENAI_BASE_URL: root + '/v1' });
+  const missingKey = { code: 'model_key_missing', message: '请先填写该供应商的 API Key。' };
+  await assert.rejects(probeChat(model, 'fixture', fixtureSignal()), missingKey);
+  await assert.rejects(fetchModelList(model, fixtureSignal()), missingKey);
+  model.key = fakeKey;
+  await assert.rejects(probeChat(model, ' ', fixtureSignal()),
+    { code: 'model_not_configured', message: '请先填写至少一个看图模型或对话模型。' });
+  assert.equal(calls, 0);
+  for (const [code, help] of [[400, /请求参数/u], [401, /未通过验证/u], [403, /没有调用权限/u], [404, /模型 ID 和接口地址/u]] as const) {
+    reply = code;
+    for (const request of [() => probeChat(model, 'fixture', fixtureSignal()), () => fetchModelList(model, fixtureSignal())])
+      await assert.rejects(request, (error: Error) => {
+        assert.ok(error instanceof ModelHttpError);
+        assert.equal(error.status, code);
+        assert.match(error.message, help);
+        assert.match(error.message, /Fixture upstream message/u);
+        return true;
+      });
+  }
+  reply = 'invalid';
+  await assert.rejects(fetchModelList(model, fixtureSignal()), { code: 'model_response_invalid', message: /不是有效 JSON/u });
+  reply = 'wait';
+  await assert.rejects(probeChat(model, 'fixture', AbortSignal.timeout(50)), { code: 'model_timeout', message: /测试连接超时/u });
+});
+
+test('custom profile advanced OCR keeps the separate native address and token override', () => {
+  const cfg = config({});
+  const profile = { id:'custom-ocr-route', kind:'compatible', name:'Fixture', url:'https://chat.example.test/v1',
+    key:fakeKey, vision:'vision', rule:'rule', ocr:'qwen3.5-ocr', ocrAdapter:'dashscope_native',
+    nativeUrl:'https://ocr.example.test/api/v1', maxTokensField:'max_completion_tokens', models:[] } as const;
+  const form = { active:profile.id, ocr:'auto', fixed:false, profiles:[profile] };
+  const settings = mergeProfiles(form, { ...form, profiles:[] });
+  const { model } = applyProfiles(cfg, settings);
+  assert.equal(model.ocrConnection?.kind, 'dashscope_native');
+  assert.equal(model.ocrConnection?.url, profile.nativeUrl);
+  assert.equal(model.ocrConnection?.fallback?.url, profile.url);
+  assert.equal(model.maxTokensField, profile.maxTokensField);
+  const vision = mergeProfiles({ ...form, profiles:[{ ...profile, ocrAdapter:'vision', key:'' }] }, settings);
+  assert.equal(vision.profiles[0].key, fakeKey);
+  assert.equal(vision.profiles[0].nativeUrl, profile.nativeUrl);
 });
 
 test('DeepSeek OCR sends multipart and maps document page coordinates into registered OCR evidence', async t => {

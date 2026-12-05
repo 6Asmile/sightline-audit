@@ -1,6 +1,6 @@
 import { api, apiPath, element, errorView, ruleVersionLabel, stateView } from './states.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
-import { installFileDrop, installSwipeDismiss } from './motion.js';
+import { installBackdropDismiss, installFileDrop, installSwipeDismiss } from './motion.js';
 import { dissolveElement } from './dissolve.js';
 import { definitionList, familyMetrics, imageEvidence, percent } from './inspection.js';
 
@@ -77,7 +77,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
   slider.addEventListener('input', sliderFill);
   slider.addEventListener('change', () => { if (Number(slider.value) === 100) confirm.close('confirmed'); });
   slider.addEventListener('pointercancel', () => { slider.value = '0'; sliderFill(); });
-  confirm.addEventListener('click', (event) => { if (event.target === confirm) confirm.close('cancel'); });
+  installBackdropDismiss(confirm, () => confirm.close('cancel'));
   function confirmRelease(title, version, formalEligible = false, showFormal = false) {
     if (confirm.open) return Promise.resolve(false);
     $('confirm-title').textContent = title;

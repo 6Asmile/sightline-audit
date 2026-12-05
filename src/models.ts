@@ -15,6 +15,28 @@ export function configuredKey(cfg: Pick<Config, 'model'>) {
   return cfg.model.key;
 }
 
+const probeHttpHints = new Map([
+  [400, '模型接口拒绝了请求参数，请检查接口格式、模型 ID 和附加参数。'],
+  [401, 'API Key 未通过验证，请核对密钥是否有效并属于当前接口。'],
+  [403, '当前 API Key 没有调用权限，请检查项目、模型和地域授权。'],
+  [404, '找不到模型或接口，请核对模型 ID 和接口地址。'],
+  [408, '模型接口等待超时，请稍后重试。'],
+  [422, '模型接口无法处理请求，请检查附加参数的格式和值。'],
+  [429, '模型请求受限，请检查账户额度或稍后重试。'],
+  [504, '模型接口响应超时，请稍后重试。'],
+]);
+function modelDiagnostic(error: unknown, signal: AbortSignal, operation: string): AuditError {
+  if (error instanceof ModelHttpError) {
+    const hint = probeHttpHints.get(error.status);
+    return hint ? new ModelHttpError(error.status, error.code, hint + ' ' + error.message) : error;
+  }
+  if (error instanceof AuditError) return error;
+  if (signal.aborted) return new AuditError('model_timeout', operation + '超时，请检查网络后重试。');
+  if (error instanceof SyntaxError)
+    return new AuditError('model_response_invalid', '接口返回的内容不是有效 JSON，请核对接口地址和接口格式。');
+  return new AuditError('model_connection_failed', operation + '失败，请检查网络和接口地址。');
+}
+
 export function auditModels(cfg: Config, snapshot: { vision: string; ocr: string; ocrTask: string }): Config {
   if (cfg.model.fixed === false) return cfg;
   const route = cfg.model.ocrConnection ?? defaultOcrRoute(cfg.model);
@@ -24,20 +46,19 @@ export function auditModels(cfg: Config, snapshot: { vision: string; ocr: string
 }
 
 export async function probeChat(connection: ModelConnection, id: string, signal: AbortSignal) {
-  configuredKey({ model: connection });
+  if (!connection.key?.trim()) throw new AuditError('model_key_missing', '请先填写该供应商的 API Key。');
+  if (!id?.trim()) throw new AuditError('model_not_configured', '请先填写至少一个看图模型或对话模型。');
   try {
     const { data, status } = await requestJson(connection, endpoint(connection), signal, completionPayload(connection, id, 'Reply with OK.', 128));
     if (!protocolFor(connection).extractText(data).trim())
       throw new ModelHttpError(status, 'model_response_invalid', '聊天接口未返回可用回复。');
     return status;
   } catch (error) {
-    if (error instanceof AuditError) throw error;
-    throw new AuditError(signal.aborted ? 'model_timeout' : 'model_connection_failed',
-      signal.aborted ? '模型连接测试超时。' : '无法读取模型接口，请核对 API 地址和网络。');
+    throw modelDiagnostic(error, signal, '测试连接');
   }
 }
 export async function fetchModelList(connection: ModelConnection, signal: AbortSignal) {
-  configuredKey({ model: connection });
+  if (!connection.key?.trim()) throw new AuditError('model_key_missing', '请先填写该供应商的 API Key。');
   try {
     const { data, status } = await requestJson(connection, endpoint(connection, true), signal);
     const body = asRecord(data);
@@ -49,9 +70,7 @@ export async function fetchModelList(connection: ModelConnection, signal: AbortS
     if (!models.length) throw new ModelHttpError(status, 'model_list_empty', '该接口没有返回模型，可手动填写模型 ID。');
     return { models: [...new Set(models)].slice(0, 500), status };
   } catch (error) {
-    if (error instanceof AuditError) throw error;
-    throw new AuditError(signal.aborted ? 'model_timeout' : 'model_connection_failed',
-      signal.aborted ? '读取模型列表超时。' : '无法读取模型列表，可手动填写模型 ID。');
+    throw modelDiagnostic(error, signal, '拉取模型列表');
   }
 }
 

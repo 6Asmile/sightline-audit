@@ -24,6 +24,7 @@ export interface OcrResult {
 export interface OcrAdapter {
   readonly kind: OcrAdapterKind;
   readonly endpointOnly?: boolean;
+  readonly separateBaseUrl?: boolean;
   recognize(input: OcrDispatchInput): Promise<OcrResult>;
 }
 const ocrRegistry = new Map<OcrAdapterKind, OcrAdapter>();
@@ -41,6 +42,7 @@ const transport = ({ route, slots }: OcrDispatchInput) => ({ ...route, compatibl
 
 registerOcrAdapter({
   kind: 'dashscope_native',
+  separateBaseUrl: true,
   async recognize(input) {
     const { route, image, defaultTask, signal } = input;
     const url = modelUrl(route.url) + '/services/aigc/multimodal-generation/generation';

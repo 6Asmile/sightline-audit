@@ -686,11 +686,13 @@
       <div class="model-editor-body">
         <details class="model-section" id="model-presets">
           <summary>预设供应商</summary>
-          <div class="model-preset-tools">
-            <input id="model-preset-search" type="search" placeholder="搜索预设" aria-label="搜索预设供应商">
-            <button type="button" class="model-icon-action" id="model-preset-sort" aria-label="按名称排序" title="按名称排序" aria-pressed="false"></button>
+          <div class="model-presets-body">
+            <div class="model-preset-tools">
+              <input id="model-preset-search" type="search" placeholder="搜索预设" aria-label="搜索预设供应商">
+              <button type="button" class="model-icon-action" id="model-preset-sort" aria-label="按名称排序" title="按名称排序" aria-pressed="false"></button>
+            </div>
+            <div id="model-preset-grid" class="model-preset-grid"></div>
           </div>
-          <div id="model-preset-grid" class="model-preset-grid"></div>
         </details>
         <section class="model-section" aria-labelledby="model-basic-title">
           <h3 id="model-basic-title">基础配置</h3>
@@ -700,18 +702,19 @@
             <div class="model-field-wide">
               <label class="setting-field" for="model-api-key">API Key</label>
               <div class="model-secret">
-                <input id="model-api-key" name="key" type="password" maxlength="2048" autocomplete="new-password">
+                <input id="model-api-key" name="key" type="password" maxlength="2048" autocomplete="new-password" aria-describedby="model-key-error">
                 <button id="model-reveal-key" type="button" class="model-icon-action" aria-label="显示 API Key" title="显示 API Key" aria-controls="model-api-key" aria-pressed="false"></button>
               </div>
+              <p id="model-key-error" class="model-field-error" role="alert" hidden></p>
             </div>
             <div class="model-field-wide">
               <label class="setting-field" for="model-endpoint">接口地址</label>
               <div class="model-inline-field model-endpoint-row">
                 <input id="model-endpoint" type="url" name="url" required maxlength="2048" spellcheck="false">
                 <label class="model-check"><input type="checkbox" name="fullUrl" role="switch">完整地址</label>
-                <button id="model-test-profile" class="button small" type="button">测试</button>
-                <output class="model-test-pill model-pill" id="model-test-status" role="status" hidden></output>
+                <button id="model-test-profile" class="button small" type="button" aria-controls="model-test-status">测试</button>
               </div>
+              <output class="model-status" id="model-test-status" role="status" hidden></output>
             </div>
             <div class="model-field-wide model-website">
               <label class="setting-field">官网链接<input type="url" name="website" maxlength="2048" spellcheck="false" placeholder="可选"></label>
@@ -722,7 +725,7 @@
         <section class="model-section" aria-labelledby="model-mapping-title">
           <div class="model-section-head">
             <h3 id="model-mapping-title">模型</h3>
-            <div class="actions"><button class="button small" id="fetch-model-list" type="button">获取模型</button><button class="button small" id="model-refill" type="button">重置默认</button></div>
+            <div class="actions"><button class="button small" id="fetch-model-list" type="button" aria-controls="model-fetch-status model-fetched">获取模型</button><button class="button small" id="model-refill" type="button">重置默认</button></div>
           </div>
           <div class="model-fields">
             <label class="setting-field">看图模型<input name="vision" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
@@ -731,8 +734,10 @@
           <datalist id="supplier-model-list"></datalist>
           <p class="model-status" id="model-fetch-status" role="status" hidden></p>
           <details id="model-fetched" class="model-fetched" hidden><summary>选择模型</summary>
-            <input id="model-fetched-search" type="search" placeholder="搜索模型" aria-label="搜索已获取模型">
-            <div id="model-fetched-list" class="model-fetched-list"></div>
+            <div class="model-fetched-body">
+              <input id="model-fetched-search" type="search" placeholder="搜索模型" aria-label="搜索已获取模型">
+              <div id="model-fetched-list" class="model-fetched-list"></div>
+            </div>
           </details>
           <div class="model-chip-heading">
             <h4>会话可用模型</h4>
@@ -748,6 +753,8 @@
           <div class="model-fields">
             <label class="setting-field">接口格式<select name="protocol"><option value="openai_chat">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option><option value="anthropic_messages">Anthropic Messages</option></select></label>
             <label class="setting-field">认证方式<select name="authHeader"><option value="bearer">Authorization: Bearer</option><option value="x-api-key">x-api-key</option></select></label>
+            <label class="setting-field">OCR 模式<select name="ocrAdapter"><option value="auto">自动</option><option value="vision">视觉模型 OCR</option><option value="dashscope_native" data-native-fields>阿里云百炼原生</option><option value="deepseek_native">DeepSeek 原生</option></select></label>
+            <label class="setting-field">输出 Token 参数<select name="maxTokensField"><option value="auto">自动</option><option value="max_tokens">max_tokens</option><option value="max_completion_tokens">max_completion_tokens</option></select></label>
             <label class="setting-field">看图模型显示名称<input name="visionLabel" maxlength="170"></label>
             <label class="setting-field">对话与分析模型显示名称<input name="ruleLabel" maxlength="170"></label>
             <label class="setting-field">独立文字识别模型<input name="ocr" list="supplier-model-list" spellcheck="false" maxlength="170"></label>
