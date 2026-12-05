@@ -156,7 +156,8 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         if (typeof data !== 'string') throw new AuditError('crop_failed', 'Image crop failed.');
         image = { type: 'image', mimeType: 'image/png', data };
       }
-      const response = await (deps.vision ?? runAgent)(cfg, { role: 'vision', images: [image], maxTurns: 1, signal, onEvent: deps.onEvent,
+      const response = await (deps.vision ?? runAgent)(cfg, { role: 'vision', reasoningMode: 'off', subagent: 'inspect_image_region',
+        images: [image], maxTurns: 1, signal, onEvent: deps.onEvent,
         system: '只描述当前图像的可见事实，禁止给出审核结论或臆测被遮挡文字。返回 JSON: {facts:[{fact:string,state:"readable"|"occluded"|"absent"|"unreadable",bbox_2d:[左,上,右,下],carrier?:"outer"|"attached_tag",void_mark?:boolean,table_complete?:boolean}]}。bbox_2d 是本次所见图的 0..1000 整数坐标。字符串和编号逐字记录，字段名和值放在同一条 fact 内。几何点、轮廓、多边形顶点请记录归一化坐标，不做数值推算。',
         prompt: String(args.question),
       });

@@ -52,6 +52,26 @@ async function localAgentDir(t: TestContext) {
   return dir;
 }
 
+test('reasoning off uses only the registered provider mapping and leaves the default caller unchanged', async t => {
+  const packets: Record<string, unknown>[] = [];
+  const root = await mockServer(t, (_request, response, body) => {
+    const packet = JSON.parse(body.toString());
+    packets.push(packet);
+    chatFixture(response, packet);
+  });
+  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash' },
+    { AUDIT_DATA_DIR: await localAgentDir(t) });
+  const prompt = { role: 'vision' as const, system: 'Fixture.', prompt: 'Reply OK.' };
+  await runAgent(cfg, { ...prompt, reasoningMode: 'default' });
+  await runAgent(cfg, { ...prompt, reasoningMode: 'off' });
+  await runAgent({ ...cfg, model: { ...cfg.model, provider: 'openai' } }, { ...prompt, reasoningMode: 'off' });
+  assert.equal('thinking' in packets[0], false);
+  assert.deepEqual(packets[1].thinking, { type: 'disabled' });
+  assert.equal('thinking' in packets[2], false);
+  assert.equal('reasoning' in packets[2], false);
+  assert.equal('reasoning_effort' in packets[2], false);
+});
+
 test('registering a dialect, protocol and OCR adapter routes real Pi traffic and image OCR dispatch', async t => {
   const path = '/v1/acme/chat';
   const requests: { path?: string; header?: string | string[]; stream: unknown }[] = [];
@@ -296,7 +316,9 @@ test('native OCR auto mode falls back on access errors or unlocatable responses,
   assert.equal(chatPackets.length, 4);
   await probeChat(cfg.model, 'deepseek-flash', fixtureSignal());
   await runAgent(cfg, { role: 'vision', system: 'Fixture.', prompt: 'Reply OK.' });
-  assert.ok(chatPackets.every(packet => packet.model === 'deepseek-flash' && !('thinking' in packet)));
+  assert.ok(chatPackets.every(packet => packet.model === 'deepseek-flash'));
+  assert.deepEqual(chatPackets.slice(0, 4).map(packet => packet.thinking), Array.from({ length: 4 }, () => ({ type: 'disabled' })));
+  assert.ok(chatPackets.slice(4).every(packet => !('thinking' in packet)));
   await probeChat({ ...cfg.model, extraBody: { thinking: { type: 'enabled' } } }, 'deepseek-flash', fixtureSignal());
   assert.deepEqual(chatPackets.at(-1)?.thinking, { type: 'enabled' });
 });
@@ -325,27 +347,39 @@ test('vision OCR reads the shared fenced JSON format and redacts invalid respons
   }
 });
 
-test('DeepSeek Flash vision OCR retries once without thinking after a reasoning-heavy length stop', async t => {
+test('vision OCR disables reasoning on the first request only for a configured dialect', async t => {
   const requests: Record<string, unknown>[] = [];
-  let reasoningTokens = 8192;
-  const root = await mockServer(t, (_req, res, body) => {
+  let finish = 'stop';
+  const root = await mockServer(t, (req, res, body) => {
     const packet = JSON.parse(body.toString());
     requests.push(packet);
+    const content = finish === 'stop' ? '{"lines":[{"text":"EDU-753","bbox_2d":[481,293,635,317]}]}' : '';
+    if (req.url?.endsWith('/responses')) {
+      assert.equal(packet.max_output_tokens, 8192);
+      res.end(JSON.stringify({ output: [{ type: 'message', content: [{ type: 'output_text', text: content }] }],
+        usage: { input_tokens: 1036, output_tokens: 50 } }));
+      return;
+    }
     assert.equal(packet.max_tokens, 8192);
-    const completed = packet.thinking?.type === 'disabled';
-    const content = completed ? '{"lines":[{"text":"EDU-753","bbox_2d":[481,293,635,317]}]}' : '';
-    res.end(JSON.stringify({ choices: [{ finish_reason: completed ? 'stop' : 'length', message: { content } }],
-      usage: { prompt_tokens: 1036, completion_tokens: completed ? 50 : 8192,
-        completion_tokens_details: { reasoning_tokens: completed ? 0 : reasoningTokens } } }));
+    res.end(JSON.stringify({ choices: [{ finish_reason: finish, message: { content } }],
+      usage: { prompt_tokens: 1036, completion_tokens: 50 } }));
   });
-  const cfg = configureLocalModel({ endpoint: root + '/v1', key: fakeKey, provider: 'deepseek', model: 'deepseek-flash' }, {});
+  const base = { endpoint: root + '/v1', key: fakeKey, provider: 'deepseek' as const, model: 'deepseek-flash' };
+  const cfg = configureLocalModel(base, {});
+  cfg.model.ocrConnection!.extraBody = { thinking: { type: 'enabled' } };
   const result = await recognizeImage(cfg, image);
   assert.equal(result.lines[0]?.text, 'EDU-753');
-  assert.deepEqual(result.usage, { input: 2072, output: 8242 });
-  assert.deepEqual(requests.map(packet => packet.thinking), [undefined, { type: 'disabled' }]);
-  reasoningTokens = 0;
+  assert.deepEqual(result.usage, { input: 1036, output: 50 });
+  assert.deepEqual(requests.map(packet => packet.thinking), [{ type: 'disabled' }]);
+  for (const provider of ['deepseek', 'openai'] as const) {
+    const responses = configureLocalModel({ ...base, provider, protocol: 'openai_responses' }, {});
+    assert.equal((await recognizeImage(responses, image)).lines[0]?.text, 'EDU-753');
+  }
+  assert.deepEqual(requests.slice(1).map(packet => packet.reasoning), [{ effort: 'none' }, undefined]);
+  assert.ok(requests.slice(1).every(packet => !('thinking' in packet)));
+  finish = 'length';
   await assert.rejects(recognizeImage(cfg, image), { code: 'ocr_response_invalid', message: /结束原因：length.*正文前 200 字：（空）/u });
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 4);
 });
 
 test('evidence model failures never split into format repairs and quota denial stops later groups', {skip: !process.env.AUDIT_PACKAGE_DIR}, async t => {

@@ -33,7 +33,7 @@ export class DefaultSlidingCompactor implements ContextCompactor {
   private lastTurn = 0;
   private thresholdChars: number;
   private interval: number;
-  constructor(thresholdChars = 48000, interval = 6) { this.thresholdChars = thresholdChars; this.interval = interval; }
+  constructor(thresholdChars = 220000, interval = 8) { this.thresholdChars = thresholdChars; this.interval = interval; }
   shouldCompact(ctx: CompactionContext) {
     return ctx.turn > 2 && ctx.turn - this.lastTurn >= this.interval &&
       JSON.stringify(ctx.messages).length > this.thresholdChars;

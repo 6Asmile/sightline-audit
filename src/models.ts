@@ -1,14 +1,14 @@
 import { InMemoryCredentialStore, type ImageContent, type Model, type Api } from '@earendil-works/pi-ai';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { AuditError, defaultOcrRoute, type Config, type ModelConnection } from './config.ts';
-import { resolveProviderDialect } from './models/dialect-registry.ts';
+import { resolveProviderDialect, type ReasoningMode } from './models/dialect-registry.ts';
 import { arrayOf, asRecord } from './models/protocol-registry.ts';
 import { getOcrAdapter, type OcrResult } from './models/ocr-registry.ts';
 import { completionPayload, endpoint, maximumTokensField, ModelHttpError, protocolFor, requestJson, streamFetch, upstreamSummary } from './models/transport.ts';
 
 export { modelUrl, ModelHttpError, upstreamSummary } from './models/transport.ts';
 export type ChatRole = 'vision' | 'rule';
-export type ModelUsage = { input: number | null; output: number | null };
+export type ModelUsage = { input: number | null; output: number | null; cacheRead?: number; cacheWrite?: number };
 
 export function configuredKey(cfg: Pick<Config, 'model'>) {
   if (!cfg.model.key) throw new AuditError('model_key_missing', '审核服务暂时不可用，请联系管理员配置模型。');
@@ -74,12 +74,14 @@ export async function fetchModelList(connection: ModelConnection, signal: AbortS
   }
 }
 
-export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, modelId = cfg.model[role]) {
+export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, modelId = cfg.model[role],
+  { reasoningMode = 'default' }: { reasoningMode?: ReasoningMode } = {}) {
   const connection = cfg.model;
   const key = configuredKey(cfg);
   if (!modelId) throw new AuditError('model_not_configured', role === 'vision' ? '当前供应商未配置视觉模型。' : '当前供应商未配置文本模型。');
   const dialect = resolveProviderDialect(connection);
   const adapter = protocolFor(connection);
+  const reasoningBody = dialect.resolveReasoningExtraBody?.(modelId, reasoningMode, adapter.protocol);
   const thinkingFormat = adapter.completionsCompat ? dialect.resolveThinkingFormat?.(modelId) : undefined;
   const maxTokensField = maximumTokensField(connection, modelId);
   const provider = 'audit-' + (connection.providerId ?? dialect.kind);
@@ -102,7 +104,7 @@ export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, 
       fetch: (_url, init) => streamFetch(connection, target, init),
       onPayload: async (payload, selectedModel) => {
         const replacement = await options?.onPayload?.(payload, selectedModel) ?? payload;
-        return connection.extraBody ? { ...asRecord(replacement), ...connection.extraBody } : replacement;
+        return connection.extraBody || reasoningBody ? { ...asRecord(replacement), ...connection.extraBody, ...reasoningBody } : replacement;
       },
     }),
   });
