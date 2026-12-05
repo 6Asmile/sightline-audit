@@ -1,14 +1,24 @@
 import { AuditError } from './config.ts';
-import { decimal, compareRational, grams, isoDate, normalizeModel, parseQuantity } from './verification.ts';
+import { decimal, compareRational, grams, isoDate, parseQuantity } from './verification.ts';
+import { capabilityParameters } from './react-capabilities.ts';
 import type { ToolArgs, ToolResult } from './react-tool-registry.ts';
 
 const invalid = (message: string): never => { throw new AuditError('operator_arguments', message); };
 const finish = (passed: boolean | null, detail: Record<string, unknown> = {}): ToolResult => ({ ok: true, passed, ...detail });
-export function textOperator(operation: string, values: string[], expected: unknown, args: ToolArgs): ToolResult {
-  const nfkc = args.nfkc !== false;
-  const normalize = (text: string) => {
-    const normalized = (nfkc ? text.normalize('NFKC') : text).trim();
-    return args.case_sensitive === false ? normalized.toLocaleLowerCase('en-US') : normalized;
+export function textOperator(operation: string, values: string[], expected: unknown, args: ToolArgs,
+  { text, model, identifier } = { text: capabilityParameters.text_exact, model: capabilityParameters.model_norm,
+    identifier: capabilityParameters.identifier_format }): ToolResult {
+  const useNfkc = args.nfkc !== false;
+  const caseSensitive = args.case_sensitive ?? (operation === 'identifier_prefix_digits' ? identifier.case_sensitive : text.case_sensitive);
+  const normalizeModel = (value: string) => {
+    const normalized = value.normalize(model.unicode).trim();
+    const compact = model.ignore_ascii_space_and_hyphen ? normalized.replace(/[ -]/gu, '') : normalized;
+    return model.fold_latin_case ? compact.replace(/[A-Z]/gu, letter => letter.toLowerCase()) : compact;
+  };
+  const normalize = (value: string) => {
+    const input = useNfkc ? value.normalize(text.unicode) : value;
+    const normalized = text.trim ? input.trim() : input;
+    return caseSensitive ? normalized : normalized.toLocaleLowerCase('en-US');
   };
   const actual = values.map(normalize);
   const target = typeof expected === 'string' || typeof expected === 'number' ? normalize(String(expected)) : undefined;
@@ -24,7 +34,8 @@ export function textOperator(operation: string, values: string[], expected: unkn
     case 'model_prefix': return finish(target === undefined ? null : actual.every(text => normalizeModel(text).startsWith(normalizeModel(target))));
     case 'identifier_prefix_digits': {
       if (!target || !Number.isSafeInteger(args.digits) || Number(args.digits) < 1) invalid('Provide a rule-quoted prefix and positive digits.');
-      return finish(actual.every(text => text.startsWith(target!) && /^\d+$/u.test(text.slice(target!.length)) && text.slice(target!.length).length === args.digits));
+      const digits = new RegExp(identifier.digits, 'u');
+      return finish(actual.every(text => text.startsWith(target!) && digits.test(text.slice(target!.length)) && text.slice(target!.length).length === args.digits));
     }
     case 'positive_integer_unit': return finish(actual.every(text => /^[1-9]\d*\s*\S+$/u.test(text) && (target === undefined || text.endsWith(target))));
     case 'https_url': return finish(actual.every(text => { try { const url = new URL(text); return url.protocol === 'https:' && Boolean(url.hostname) && !/\s/u.test(text); } catch { return false; } }));
@@ -51,7 +62,7 @@ export function textOperator(operation: string, values: string[], expected: unkn
   }
   return invalid('Unknown text operation: ' + operation);
 }
-export function dateOperator(operation: string, values: string[], reviewDate: string, args: ToolArgs): ToolResult {
+export function dateOperator(operation: string, values: string[], reviewDate: string, args: ToolArgs, settings = capabilityParameters.date_calendar): ToolResult {
   const dates = values.map(isoDate);
   const clock = isoDate(reviewDate);
   switch (operation) {
@@ -64,7 +75,7 @@ export function dateOperator(operation: string, values: string[], reviewDate: st
     case 'in_closed_interval': return finish(dates.length < 2 || !clock ? null : Boolean(dates[0] && dates[1] && dates[0] <= clock && clock <= dates[1]), { review_date: reviewDate });
     case 'elapsed_days': {
       if (!dates[0] || !clock) return finish(false, { reason: 'invalid_date' });
-      const days = (Date.parse(clock) - Date.parse(dates[0])) / 86400000;
+      const days = (Date.parse(clock) - Date.parse(dates[0])) / settings.milliseconds_per_day;
       const threshold = Number(args.threshold);
       if (!Number.isFinite(threshold)) invalid('Provide rule-quoted threshold days.');
       return finish(days >= 0 && days <= threshold, { days, threshold });
@@ -80,7 +91,8 @@ export function dateOperator(operation: string, values: string[], reviewDate: st
 type Rational = { n: bigint; d: bigint };
 const number = (text: string) => decimal(text.trim().replace(/%$/u, ''));
 const quantity = (text: string) => grams(text) ?? parseQuantity(text, { ml: 1n, l: 1000n, '毫升': 1n, '升': 1000n, mm: 1n, cm: 10n, m: 1000n, '毫米': 1n, '厘米': 10n, '米': 1000n }) ?? number(text);
-export function unitOperator(operation: string, values: string[], args: ToolArgs): ToolResult {
+export function unitOperator(operation: string, values: string[], args: ToolArgs, settings = capabilityParameters.unit_math): ToolResult {
+  const hundred = BigInt(settings.hundred);
   const parser = operation === 'percent_sum_100' ? number : operation === 'capacity_equal'
     ? (text: string) => parseQuantity(text, { ml: 1n, l: 1000n, '毫升': 1n, '升': 1000n }) ?? decimal(text)
     : operation === 'relative_tolerance' || operation === 'net_le_gross' ? (text: string) => grams(text) ?? decimal(text) : quantity;
@@ -97,7 +109,7 @@ export function unitOperator(operation: string, values: string[], args: ToolArgs
       const diff = compareRational(a, b);
       const distance = { n: diff < 0n ? -diff : diff, d: a.d * b.d };
       const reference = compareRational(a, b) >= 0n ? a : b;
-      return done(a.n > 0n && b.n > 0n && compareRational(distance, { n: reference.n * tolerance!.n, d: reference.d * tolerance!.d * 100n }) <= 0n);
+      return done(a.n > 0n && b.n > 0n && compareRational(distance, { n: reference.n * tolerance!.n, d: reference.d * tolerance!.d * hundred }) <= 0n);
     }
     case 'capacity_equal': return done(ns.length < 2 ? null : compareRational(a, b) === 0n);
     case 'net_le_gross': return done(ns.length < 2 ? null : a.n > 0n && compareRational(a, b) <= 0n);
@@ -108,18 +120,18 @@ export function unitOperator(operation: string, values: string[], args: ToolArgs
     }
     case 'percent_sum_100': {
       const denominator = ns.reduce((d, value) => d * value.d, 1n);
-      return done(ns.length > 0 && ns.every(value => value.n >= 0n && value.n <= 100n * value.d) &&
-        ns.reduce((sum, value) => sum + value.n * (denominator / value.d), 0n) === 100n * denominator);
+      return done(ns.length > 0 && ns.every(value => value.n >= 0n && value.n <= hundred * value.d) &&
+        ns.reduce((sum, value) => sum + value.n * (denominator / value.d), 0n) === hundred * denominator);
     }
   }
   return invalid('Unknown arithmetic operation: ' + operation);
 }
-export function insidePolygon(point: number[], vertices: number[][]) {
+export function insidePolygon(point: number[], vertices: number[][], boundaryEpsilon = capabilityParameters.visual_matrix.boundary_epsilon) {
   let inside = false;
   for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
     const [x, y] = point, [a, b] = vertices[i], [c, d] = vertices[j];
     const cross = (x - a) * (d - b) - (y - b) * (c - a);
-    if (Math.abs(cross) < 1e-9 && x >= Math.min(a, c) && x <= Math.max(a, c) && y >= Math.min(b, d) && y <= Math.max(b, d)) return 'boundary';
+    if (Math.abs(cross) < boundaryEpsilon && x >= Math.min(a, c) && x <= Math.max(a, c) && y >= Math.min(b, d) && y <= Math.max(b, d)) return 'boundary';
     if ((b > y) !== (d > y) && x < (c - a) * (y - b) / (d - b) + a) inside = !inside;
   }
   return inside ? 'inside' : 'outside';

@@ -24,7 +24,7 @@ O2 审核 Agent 根据指定版本的规则核对商品申报、包装照片、�
 登录及员工会话空状态的包装实拍由 [Ron Lach](https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/) 拍摄。商品介绍首屏与商品审核使用 [Anna Shvets 的织物测量实拍](https://www.pexels.com/photo/crop-tailor-measuring-piece-of-fabric-in-workshop-5830642/)。审核流程、运行记录和个人中心的实拍分别来自 [Kampus Production](https://www.pexels.com/photo/woman-putting-the-sticker-on-the-box-7289727/)、[Daniel Andraski](https://www.pexels.com/photo/close-up-shot-of-a-person-doing-a-checklist-12234106/) 和 [MART PRODUCTION](https://www.pexels.com/photo/online-business-selling-clothes-7679452/)，按 [Pexels 许可](https://www.pexels.com/license/) 使用。
 工作台底纹和产品介绍页的织物实拍来自 [Artem Podrez](https://www.pexels.com/photo/close-up-shot-of-a-beige-textile-7232409/)，使用同一许可。
 
-准备 Node.js 24、Python 3 和百炼 API Key。Windows 可在 Git Bash 运行下方命令，也可在 PowerShell 使用 `node --env-file=.env src/cli.ts` 加相同子命令和参数。使用 npm ci 按 package-lock.json 安装依赖。Python 环境安装 Pillow，PDF 需要 Poppler 的 pdftoppm 和 pdfinfo，压缩包需要 libarchive。Web 和桌面工作台还需要 PostgreSQL。
+准备 Node.js 24、Python 3 和所选模型供应商的 API Key。Windows 可在 Git Bash 运行下方命令，也可在 PowerShell 使用 `node --env-file=.env src/cli.ts` 加相同子命令和参数。使用 npm ci 按 package-lock.json 安装依赖。Python 环境安装 Pillow，PDF 需要 Poppler 的 pdftoppm 和 pdfinfo，压缩包需要 libarchive。Web 和桌面工作台还需要 PostgreSQL。
 
 ```bash
 git clone https://github.com/6Asmile/shein-o2-audit.git
@@ -57,7 +57,7 @@ npm run web -- --input "$INPUT" --artifacts var/artifacts
 
 管理端可在「设置 → 服务配置 → 模型接入」分别保存百炼北京／新加坡、OpenAI、DeepSeek、智谱 GLM 和自建中转站。可直接用表单草稿测试聊天接口。自建中转站可拉取模型列表，或手动填写模型 ID 和视觉／文本能力。更改接口地址后需为新地址填写密钥。
 
-工作台审单默认使用当前供应商的模型。复跑历史产物时可勾选「审单遵循规则产物固定模型 ID」。OCR 可单独指定供应商，自动模式优先使用已配置的百炼原生 OCR，否则使用视觉模型。员工可在会话工具栏选择已配置的供应商和具体模型。比赛 CLI 继续按规则产物指定的模型运行。
+工作台审单默认使用当前供应商的模型。复跑历史产物时可勾选「审单遵循规则产物固定模型 ID」。OCR 可单独指定供应商，自动模式优先使用已配置的百炼原生 OCR，否则使用视觉模型。员工可在会话工具栏选择已配置的供应商和具体模型。CLI 优先使用标准环境变量。没有配置环境密钥时，五类命令可复用工作台当前保存的模型配置。
 
 DeepSeek 默认使用所选视觉模型识别文字和坐标。2026-12-05 用同一张公开样本原页验证原生 OCR 时，`text_recognition` 返回的文字没有坐标框，`rich_layout_recognition` 的页文本为空。显式选择原生 OCR 时，仅登记响应实际提供的坐标。已配置视觉回退的自动模式会在原生响应无法解析时切换，并在运行轨迹中记录原因。
 
@@ -84,6 +84,18 @@ docker stop o2-postgres
 
 下方使用前面构建的 `var/artifacts`。反馈包的基线哈希取 build 输出的 `digest`，反馈中的商品编号来自当前输入。
 
+使用 OpenAI 时，把 `OPENAI_API_KEY` 设置在本地环境或 `.env` 中，再按以下配置从 `build` 开始执行。相同的模型配置适用于后续四类命令。
+
+```bash
+export OPENAI_BASE_URL=https://api.openai.com/v1
+export AUDIT_MODEL_PROTOCOL=openai_responses
+export AUDIT_MODEL_AUTH_HEADER=bearer
+export AUDIT_VISION_MODEL=gpt-6-luna AUDIT_RULE_MODEL=gpt-6-luna
+export AUDIT_OCR_ADAPTER=vision AUDIT_OCR_MODEL=gpt-6-luna
+```
+
+`AUDIT_MODEL_PROTOCOL` 也支持 `openai_chat` 和 `anthropic_messages`。DeepSeek 可用 `OPENAI_BASE_URL=https://api.deepseek.com/v1`、`openai_chat` 和 `deepseek-flash`，并使用该供应商的密钥。`AUDIT_OCR_ADAPTER` 接受 `auto`、`vision`、`dashscope_native` 和 `deepseek_native`。`AUDIT_MODEL_AUTH_HEADER` 接受 `bearer` 或 `x-api-key`，可留空采用协议默认值。
+
 ```bash
 ./run.sh infer --input "$INPUT" --artifacts var/artifacts --out var/predictions.jsonl
 ANNO="$KIT/03_公开开发集/标注样例/inputs"
@@ -101,7 +113,7 @@ GOLD="$KIT/03_公开开发集/references/audit_gold.jsonl"
 
 | 命令 | 用途 |
 | --- | --- |
-| `build` | 从规则原文生成版本化产物 |
+| `build` | 从规则原文生成分离的 SOP、建设 policy、共享能力依赖和建设台账 |
 | `infer` | 批量审核并输出预测和 Trace |
 | `annotate` | 提取指定材料页的值、状态和证据区域 |
 | `iterate` | 根据反馈生成候选规则版本 |
@@ -148,7 +160,7 @@ o2_offline evaluate --plugin quality --inputs "$DEV/inputs/audit_inputs.jsonl" \
   --out /out/quality.json
 ```
 
-这组离线命令检查五个入口和文件契约。infer 和 annotate 输出模型未配置的诊断，evaluate 使用公开参考输出核对评分接口。使用真实模型时提供 `DASHSCOPE_API_KEY`、相应接入点和网络访问。
+这组离线命令检查五个入口和文件契约。infer 和 annotate 输出模型未配置的诊断，evaluate 使用公开参考输出核对评分接口。联网运行时提供所选供应商的密钥、协议、接入点与模型 ID。
 
 ```bash
 npm run typecheck
@@ -158,7 +170,9 @@ python3 "$KIT/04_最小对接样例/smoke.py"
 node --env-file-if-exists=.env scripts/public-benchmark.ts var/public-benchmark-acceptance
 ```
 
-提交时将 `sop/` 下 B001 的两个版本、`policy/`、`engine/`、`artifact_manifest.json` 和 `build_ledger.csv` 与本轮结果一并归档。公开验收脚本输出 60 条进阶规则台账、预测及链路、标注、结论质量与证据复核文件。随仓库提供的独立插件为 `quality` 与 `evidence`。
+归档完整构建目录。`artifact_manifest.json` 指向 `policy/`，每条建设策略绑定 `sop/` 中的结构化核验计划和 `engine/` 中的能力依赖。`build-traces/` 保存构建耗时、引用和摘要，`build_ledger.csv` 记录进阶规则建设结果。坏行写入 `build_errors.json`，有效规则继续构建。调整能力版本可在配置加入 `capability_versions`，用 `build --previous var/artifacts --out var/artifacts-next` 建立新快照。变更会沿能力依赖传递到规则摘要，无关规则复用原产物和构建记录。独立重建的耗时记录可不同，规则产物摘要仍可复现。
+
+公开验收脚本输出 60 条进阶规则台账、预测及链路、标注、结论质量与证据复核文件。评估插件为 `quality` 与 `evidence`。
 
 ## 项目结构
 

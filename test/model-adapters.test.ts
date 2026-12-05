@@ -22,6 +22,19 @@ const image = { type: 'image', mimeType: 'image/png', data: 'YQ==' } as const;
 const fakeKey = 'adapter-fixture-key-9379';
 const fixtureSignal = () => AbortSignal.timeout(2_000);
 
+test('CLI environment chooses the existing chat, Responses and OCR adapters explicitly', () => {
+  const env = { OPENAI_BASE_URL: 'https://api.openai.com/v1', AUDIT_VISION_MODEL: 'gpt-6-luna', OPENAI_API_KEY: fakeKey };
+  const openai = config({ ...env, AUDIT_MODEL_PROTOCOL: 'openai_responses', AUDIT_OCR_ADAPTER: 'vision', AUDIT_MODEL_AUTH_HEADER: 'bearer' });
+  assert.equal(openai.model.protocol, 'openai_responses');
+  assert.equal(openai.model.ocrAdapter, 'vision');
+  assert.equal(openai.model.authHeader, 'bearer');
+  assert.equal(config({ ...env, AUDIT_OCR_ADAPTER: 'auto' }).model.ocrAdapter, undefined);
+  assert.equal(config({ ...env, AUDIT_MODEL_PROTOCOL: 'openai_chat' }).model.protocol, 'openai_chat');
+  assert.equal(config({ ...env, AUDIT_MODEL_PROTOCOL: 'anthropic_messages', AUDIT_MODEL_AUTH_HEADER: 'x-api-key' }).model.authHeader, 'x-api-key');
+  for (const key of ['AUDIT_MODEL_PROTOCOL', 'AUDIT_OCR_ADAPTER', 'AUDIT_MODEL_AUTH_HEADER'])
+    assert.throws(() => config({ ...env, [key]: 'unsupported' }), { code: 'invalid_model_config' });
+});
+
 async function mockServer(t: TestContext, handler: (req: IncomingMessage, res: ServerResponse, body: Buffer) => void) {
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];

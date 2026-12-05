@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import type { Profiles, ProviderKind, RequestOptions } from './model-profiles.ts';
 import type { ModelSlots } from './model-slots.ts';
 import { detectProviderKind, getProviderDialect, resolveProviderDialect, type OcrAdapterKind } from './models/dialect-registry.ts';
+import type { AuthHeaderKind, ProtocolKind } from './models/protocol-registry.ts';
 
 export const projectDir = fileURLToPath(new URL('../', import.meta.url));
 
@@ -65,9 +66,12 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
   const hostname = URL.canParse(compatibleUrl) ? new URL(compatibleUrl).hostname : '';
   const provider = detectProviderKind(hostname);
   const dialect = getProviderDialect(provider);
-  const key = (dialect.nativeOcrBaseUrl ? env.DASHSCOPE_API_KEY || env.OPENAI_API_KEY : env.OPENAI_API_KEY || env.DASHSCOPE_API_KEY)?.trim();
+  const key = (provider === 'dashscope' ? env.DASHSCOPE_API_KEY || env.OPENAI_API_KEY : env.OPENAI_API_KEY)?.trim();
   const vision = env.AUDIT_VISION_MODEL || dialect.defaultVisionId || 'qwen3-vl-plus-2025-12-19';
   const ocr = env.AUDIT_OCR_MODEL || dialect.defaultOcrId || vision;
+  const protocol = modelOption<ProtocolKind>(env, 'AUDIT_MODEL_PROTOCOL', ['openai_chat', 'openai_responses', 'anthropic_messages']);
+  const ocrAdapter = modelOption<OcrAdapterKind | 'auto'>(env, 'AUDIT_OCR_ADAPTER', ['auto', 'vision', 'dashscope_native', 'deepseek_native']);
+  const authHeader = modelOption<AuthHeaderKind>(env, 'AUDIT_MODEL_AUTH_HEADER', ['bearer', 'x-api-key']);
   const defaultCostRates=compatibleUrl.startsWith('https://dashscope.aliyuncs.com/') && nativeUrl.startsWith('https://dashscope.aliyuncs.com/') ?
     JSON.stringify({version:'dashscope-cn-beijing-20261129-lowest-tier-cny',currency:'CNY',models:{
       'qwen3-vl-plus':{input_per_million:1,output_per_million:10},
@@ -94,12 +98,20 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
     },
     modelProfiles: undefined as Profiles | undefined,
     model: {
-      key, provider, compatibleUrl, nativeUrl, vision,
+      key, provider, compatibleUrl, nativeUrl, vision, protocol, authHeader, ocrAdapter: ocrAdapter === 'auto' ? undefined : ocrAdapter,
       rule: env.AUDIT_RULE_MODEL || dialect.defaultRuleId || 'qwen-plus-2025-07-28',
       ocr,
       ocrTask: env.AUDIT_OCR_TASK || 'advanced_recognition',
     } as ModelConnection,
   };
+}
+
+function modelOption<T extends string>(env: NodeJS.ProcessEnv, name: string, options: readonly T[]): T | undefined {
+  const value = env[name]?.trim();
+  if (!value) return;
+  const option = options.find(item => item === value);
+  if (!option) throw new AuditError('invalid_model_config', `${name} 可用值为 ${options.join('、')}`);
+  return option;
 }
 
 export type Config = ReturnType<typeof config>;

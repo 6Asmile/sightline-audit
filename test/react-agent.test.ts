@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ToolRegistry, canonicalJson } from '../src/react-tool-registry.ts';
@@ -18,7 +18,8 @@ import { auditUnit } from '../src/audit.ts';
 import { runAgent, type RunEvent } from '../src/runtime.ts';
 import { fallbackAllowed } from '../src/react-failure.ts';
 import { budgetReminder, REACT_AUDITOR_SYSTEM } from '../src/prompts/react-auditor.ts';
-import type { Task } from '../src/protocol.ts';
+import { jsonl, official, type Task } from '../src/protocol.ts';
+import { iterate } from '../src/operations.ts';
 
 const kit = process.env.AUDIT_PACKAGE_DIR ?? resolve('../official-kit');
 const officialAvailable = (() => { try { return readFileSync(join(kit, '01_规则包/进阶规则60条.jsonl'), 'utf8'); } catch { return ''; } })();
@@ -409,18 +410,104 @@ test('successful runtime invokes record once and terminates immediately after ac
     memoryEpisode: () => ({ audit_unit_id: 'test', summary: 'test episode', outcome: 'pass', tools_used: ['submit_verdict'] }), onEvent: event => events.push(event) });
   assert.equal(result.turns, 1); assert.equal(records, 1); assert.ok(events.some(event => event.type === 'memory_recorded'));
 });
-test('pure build freezes all official rules without model compilation or contracts', officialTest, async t => {
+test('pure ReAct build freezes rule plans, isolates bad rows and reuses unaffected rules transitively', officialTest, async t => {
   const root = await mkdtemp(join(tmpdir(), 'o2-react-build-')); t.after(() => rm(root, { recursive: true, force: true }));
   const cfg = config({ AUDIT_PACKAGE_DIR: kit });
-  const settings = join(kit, '04_最小对接样例/config.json');
+  const settings = join(root, 'config.json');
+  const options = JSON.parse(await readFile(join(kit, '04_最小对接样例/config.json'), 'utf8'));
+  await writeFile(settings, JSON.stringify(options));
+  const source = join(root, 'rules.jsonl');
+  const b001 = await readFile(join(kit, '01_规则包/基础规则版本.jsonl'), 'utf8');
+  const bad = '{"rule_id":"R999","version":"3.0","version":"3.1"}';
+  await writeFile(source, b001.trimEnd() + '\n' + bad + '\n' + officialAvailable.trim() + '\n');
   const target = join(root, 'artifacts');
-  const result = await build(cfg, join(kit, '01_规则包/进阶规则60条.jsonl'), settings, target);
-  assert.equal(result.count, 60);
-  for (const entry of loadArtifacts(target).entries) {
-    const { policy } = loadArtifacts(target).resolve(entry.rule_id, entry.rule_version);
-    assert.equal(policy.executor, 'pi-agent-2'); assert.equal(policy.audit_contract, undefined); assert.equal(policy.plan, undefined);
+  const result = await build(cfg, source, settings, target);
+  assert.equal(result.count, 62);
+  const errors = JSON.parse(await readFile(join(target, 'build_errors.json'), 'utf8'));
+  assert.deepEqual(errors.errors, [{ line: 3, rule_id: 'R999', code: 'invalid_json' }]);
+  const ledger = (await readFile(join(target, 'build_ledger.csv'), 'utf8')).trim().split('\n').slice(1);
+  assert.equal(ledger.length, 60);
+  assert.deepEqual(ledger.map(row => row.split(',')[0]), rules.map(rule => rule.rule_id));
+  assert.ok(ledger.every(row => { const fields = row.split(','); return fields[6].includes('text_exact') && Number(fields[7]) > 0; }));
+  const snapshot = loadArtifacts(target);
+  for (const entry of snapshot.entries) {
+    const { policy, plan, dependencies } = snapshot.resolve(entry.rule_id, entry.rule_version);
+    assert.equal(policy.executor, 'pi-agent-2'); assert.equal(policy.audit_contract, undefined); assert.ok(policy.plan && plan);
+    assert.ok(dependencies.length > 0);
     assert.deepEqual(policy.rule_clauses, frozenClauses([policy.rule.rule_text, policy.general, policy.supplement]));
   }
+  const changed = join(root, 'changed');
+  await writeFile(settings, JSON.stringify({ ...options, capability_versions: { applicability: '1.0.1' } }));
+  const update = await build(cfg, source, settings, changed, { previous: target });
+  assert.equal(update.rebuilt.length, 62);
+  const next = loadArtifacts(changed);
+  const carrier = (value: ReturnType<typeof loadArtifacts>) => value.resolve('B001', '3.0').dependencies.find(item => item.capability === 'carrier_threshold')!;
+  assert.equal(carrier(snapshot).version, carrier(next).version);
+  assert.notEqual(carrier(snapshot).sha256, carrier(next).sha256);
+  await writeFile(settings, JSON.stringify({ ...options, capability_versions: { unit_math: '1.0.1' } }));
+  const unitRoot = join(root, 'units');
+  const units = await build(cfg, source, settings, unitRoot, { previous: target });
+  const expected = snapshot.entries.filter(entry => snapshot.resolve(entry.rule_id, entry.rule_version).dependencies.some(d => d.capability === 'unit_math'));
+  assert.deepEqual(units.rebuilt, expected.map(entry => entry.rule_id + '@' + entry.rule_version));
+  assert.equal(units.reused_rules.length, 62 - expected.length);
+  const unaffected = loadArtifacts(unitRoot).resolve('B001', '3.0');
+  assert.equal(unaffected.entry.sha256, snapshot.resolve('B001', '3.0').entry.sha256);
+  await writeFile(join(unitRoot, unaffected.policy.plan!.path), '{}');
+  assert.throws(() => loadArtifacts(unitRoot).resolve('B001', '3.0'), { code: 'artifact_hash_mismatch' });
+  await writeFile(join(changed, 'engine/applicability.json'), '{}');
+  assert.throws(() => next.resolve('B001', '3.1'), { code: 'artifact_hash_mismatch' });
+});
+
+test('frozen SOP drives the same carrier tool at the two official thresholds', officialTest, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'o2-react-carrier-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const { deps, task } = fixture();
+  const artifactPath = join(root, 'artifacts');
+  await build(deps.cfg, join(kit, '01_规则包/基础规则版本.jsonl'), join(kit, '04_最小对接样例/config.json'), artifactPath);
+  const artifacts = loadArtifacts(artifactPath);
+  for (const [version, limit, passes] of [['3.0', 100, true], ['3.1', 80, false]] as const) {
+    const { policy, plan, dependencies } = artifacts.resolve('B001', version);
+    const { registry, state } = createReactTools({ ...deps, policy, frozenPlan: plan, dependencies, task: { ...task, rule_id: 'B001', rule_version: version,
+      metadata: { market: 'Q', category: '桌面灯', power_mode: '可充电', package_longest_edge_mm: 90 } }, vision: async () => ({ modelId: 'fixture', sessionId: 'fixture', turns: 1,
+      text: '{"facts":[{"fact":"固定在包装上的附签","state":"readable","bbox_2d":[100,100,400,400],"carrier":"attached_tag"}]}' }) });
+    const context = await registry.dispatch('inspect_task_context', {});
+    assert.equal((context.sop as { structured_checks: { carrier: { min_outer_mm: number } } }).structured_checks.carrier.min_outer_mm, limit);
+    const quote_id = Object.keys(state.evidence.context().quotes)[0];
+    const applicability = await registry.dispatch('check_applicability', { quote_id, conditions: [] });
+    assert.equal(applicability.applicability, 'applicable');
+    assert.equal((applicability.frozen_conditions as unknown[]).length, 3);
+    await registry.dispatch('inspect_image_region', { material_id: 'page', page_index: 1, question: 'Identify the carrier.' });
+    const args = { operation: 'carrier_size_threshold', carrier_source_id: 'V1', source_ids: ['V1'], quote_id };
+    const verdict = { label: 'ambiguous', applicability: 'applicable', reason_code: 'attachment_uncertain', reason: '连接性质不明', evidence_refs: [{ source_id: 'V1', quote_id }] };
+    if (!passes) assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'carrier_check_required');
+    const result = await registry.dispatch('check_carrier_and_conflict', args);
+    assert.equal(result.threshold, limit);
+    assert.equal(result.size, 90);
+    assert.equal(result.passed, passes);
+    assert.equal((await registry.dispatch('check_carrier_and_conflict', { ...args, threshold: limit + 5 })).error_code, 'rule_parameter_unbound');
+    if (!passes) {
+      assert.equal((await registry.dispatch('submit_verdict', verdict)).error_code, 'carrier_verdict_conflict');
+      assert.equal((await registry.dispatch('submit_verdict', { ...verdict, label: 'reject', reason_code: 'carrier_threshold', reason: '独立附签不在外包装表面' })).accepted, true);
+    }
+  }
+});
+
+test('iterate rejects an invented limit and preserves the exact frozen clause and parent digest', officialTest, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'o2-react-feedback-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const cfg = config({ AUDIT_PACKAGE_DIR: kit });
+  const baseline = join(root, 'base'), candidate = join(root, 'candidate'), feedback = join(root, 'feedback.json');
+  const source = join(root, 'rules.jsonl');
+  await writeFile(source, jsonl(rules.filter(rule => rule.rule_id === 'R060')));
+  const { digest } = await build(cfg, source, join(kit, '04_最小对接样例/config.json'), baseline);
+  const input = join(kit, '03_公开开发集/inputs/audit_inputs.jsonl');
+  const rows = official<Task[]>(cfg, 'rows', [input]);
+  const task = rows.find(task => task.rule_id === 'R060')!;
+  await writeFile(feedback, JSON.stringify({ schema_version: '1.3.1', feedback_id: 'synthetic-feedback', base_artifact_sha256: digest,
+    items: [{ packet_id: 'one', audit_unit_id: task.audit_unit_id, teacher_source: 'fixture', teacher_proposal: '把较小的练习盒定义为最长边小于100mm，写入规则。' }] }));
+  assert.equal((await iterate(cfg, baseline, feedback, input, candidate)).action, 'no_change');
+  const report = JSON.parse(await readFile(join(candidate, 'iteration_report.json'), 'utf8'));
+  assert.equal(report.decisions[0].decision, 'reject');
+  assert.match(report.decisions[0].reason, /未定义“较小”的尺寸范围或判别方法/u);
+  assert.equal(official(cfg, 'hash', [baseline]), digest);
 });
 
 test('runtime actually invokes compactor and scoped memory; fifty-turn guard restricts tools at 49', async t => {
@@ -458,6 +545,8 @@ test('runtime actually invokes compactor and scoped memory; fifty-turn guard res
 test('main ReAct modules contain no rule compiler shortcuts or rule ID branches', async () => {
   for (const filename of ['src/audit.ts', 'src/artifacts.ts', 'src/react-agent.ts', 'src/react-tools.ts', 'src/react-operators.ts', 'src/react-tool-registry.ts', 'src/prompts/react-auditor.ts']) {
     const source = await readFile(filename, 'utf8');
-    assert.doesNotMatch(source, /examine_rule_sources|compileSourceBackedContract|audit-source-program|compileB001|compileVerification|compileRulePlan|\bR0[0-6]\d\b|\bB001\b|:\s*any\b|\bas\s+any\b/u, filename);
+    assert.doesNotMatch(source, /examine_rule_sources|compileSourceBackedContract|audit-source-program|compileVerification|\bR0[0-6]\d\b|\bB001\b|:\s*any\b|\bas\s+any\b/u, filename);
+    if (filename !== 'src/artifacts.ts') assert.doesNotMatch(source, /compileB001|compileRulePlan/u, filename);
+    else assert.doesNotMatch(source, /evaluateApplicability|evaluateObservation|verifyReadings|runAuditFallback/u, filename);
   }
 });

@@ -304,6 +304,7 @@ export class Releases {
       const defaults = inherited ? inherited.policy : JSON.parse(await readFile(packagePath(runtime,'04_最小对接样例','config.json'),'utf8'));
       const settings = { general: defaults.general, supplement: defaults.supplement,
         executor:draft.executor ?? (original ? (original.policy.executor===candidateExecutor ? candidateExecutor : usesAuditAgent(original.policy.executor) ? agentExecutor : currentExecutor) : agentExecutor),
+        ...(inherited?.dependencies.length && { capability_versions: Object.fromEntries(inherited.dependencies.map(dep => [dep.capability, dep.version])) }),
         ...(original && { model: original.policy.models.vision }) };
       const model = original ? { ...runtime.model, ...original.policy.models } : runtime.model;
       const source = join(pending, 'rule.jsonl');
@@ -340,6 +341,8 @@ export class Releases {
       await rm(join(target, 'iteration_report.json'), { force:true });
       await copyRuleDependencies(root, target, policy);
       await atomicWrite(join(target, entry.path), readContained(root, entry.path, 1024 * 1024).toString('utf8'));
+      const trace = `build-traces/${entry.rule_id}-${entry.rule_version}.json`;
+      if (policy.artifact_schema) await atomicWrite(join(target, trace), readContained(root, trace, 1024 * 1024).toString('utf8'));
       const entries = [...parent.snapshot.entries.filter(r => ruleKey(r) !== ruleKey(entry)), entry];
       entries.sort((a,b) => a.path.localeCompare(b.path, 'en'));
       await atomicWrite(join(target, 'artifact_manifest.json'), JSON.stringify({ entries }, null, 2) + '\n');
