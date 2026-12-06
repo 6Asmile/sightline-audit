@@ -197,7 +197,7 @@
           <div class="chat-empty" id="chat-empty" hidden>
             <i class="chat-icon chat-empty-mark" data-glyph="audit" aria-hidden="true"></i>
             <h2 id="chat-empty-title">今天要审核哪件商品？</h2>
-            <p class="chat-model-empty" id="chat-model-empty" role="status" hidden>暂未接入会话模型，请联系管理员配置。</p>
+            <p class="chat-model-empty" id="chat-model-empty" role="status" hidden>未配置审单模型。请联系管理员接入。</p>
 
             <div class="chat-starters" id="chat-starters" aria-label="审核入口">
               <button type="button" data-intake data-chat-start="请核对这件商品的材料，告诉我还缺什么。"><i data-glyph="audit" aria-hidden="true"></i><strong>审一件新商品</strong></button>
@@ -317,7 +317,7 @@
         <input id="rule-import-folder" type="file" webkitdirectory multiple hidden>
       </div></div>
       <div id="rule-drop" class="drop-zone"><span>拖入规则文件或文件夹</span><button id="import-folder" class="button small" type="button">选择文件夹</button></div>
-      <div class="workflow-actions actions"><select id="workflow-executor" aria-label="审核执行器"><option value="pi-visual-18">历史执行器</option><option value="pi-agent-1">通用 Agent</option><option value="pi-agent-2">通用 Agent 候选</option></select><button id="build-all" class="button" type="button" disabled>解析全部</button><button id="build-selected" class="button" type="button" disabled>解析所选</button><button id="clear-selected-builds" class="button" type="button" disabled>删除所选任务</button><button id="workflow-ledger" class="button" type="button">构建台账</button><button id="workflow-impact" class="button" type="button">变更影响</button></div>
+      <div class="workflow-actions actions"><select id="workflow-executor" aria-label="审核引擎"><option value="pi-visual-18">经典图文审核</option><option value="pi-agent-1">通用核验</option><option value="pi-agent-2" selected>自主核验</option></select><button id="build-all" class="button" type="button" disabled>解析全部</button><button id="build-selected" class="button" type="button" disabled>解析所选</button><button id="clear-selected-builds" class="button" type="button" disabled>删除所选任务</button><button id="workflow-ledger" class="button" type="button">构建台账</button><button id="workflow-impact" class="button" type="button">变更影响</button></div>
       <div id="workflow-feedback" role="status"></div>
       <section class="surface">
         <div class="surface-heading filters"><h2>规则解析任务</h2><input id="build-filter" type="search" placeholder="搜规则编号或标题" aria-label="搜索解析任务"><label class="sr-only" for="build-state">解析状态</label><select id="build-state"><option value="">全部状态</option><option value="not_built">待解析</option><option value="queued">等待解析</option><option value="running">解析中</option><option value="built">已就绪</option><option value="error">解析失败</option><option value="import_error">格式有误</option></select></div>
