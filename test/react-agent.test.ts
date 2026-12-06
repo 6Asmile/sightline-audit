@@ -43,7 +43,7 @@ function fixture(policyOverrides: Partial<ReactToolDependencies['policy']> = {})
   return { ...createReactTools(deps), deps, task };
 }
 type RuntimePacket = { model: string; tools?: { function: { name: string } }[]; messages: { content: unknown }[] };
-async function localRuntimeModel(t: TestContext, action: (packet: RuntimePacket, turn: number) => { name: string; args?: object }) {
+async function localRuntimeModel(t: TestContext, action: (packet: RuntimePacket, turn: number) => { name: string; args?: object } | { text: string }) {
   const root = await mkdtemp(join(tmpdir(), 'o2-react-regression-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const packets: RuntimePacket[] = [];
@@ -51,8 +51,11 @@ async function localRuntimeModel(t: TestContext, action: (packet: RuntimePacket,
     const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(chunk);
     const packet = JSON.parse(Buffer.concat(chunks).toString()) as RuntimePacket; packets.push(packet);
     const call = action(packet, packets.length);
+    const delta = 'text' in call ? { content: call.text } : {
+      tool_calls: [{ index: 0, id: 'regression_' + packets.length, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } }],
+    };
     const reply = { id: String(packets.length), object: 'chat.completion.chunk', created: 1, model: packet.model, choices: [{ index: 0,
-      delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'regression_' + packets.length, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } }] }, finish_reason: 'tool_calls' }] };
+      delta: { role: 'assistant', ...delta }, finish_reason: 'text' in call ? 'stop' : 'tool_calls' }] };
     response.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(reply) + '\n\ndata: [DONE]\n\n');
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -343,6 +346,41 @@ test('final failure really enters isolated fallback; an invalid submission never
   assert.ok(failed.trace.events.some(event => event.type === 'fallback_triggered'));
   const rejected = await auditUnit(cfg, task, false, root, artifacts, undefined, { fallback: true, react: { runner: async () => { throw new AuditError('evidence_invalid', 'invalid source'); } } });
   assert.equal(rejected.trace.fallback_used, false); assert.equal(rejected.prediction.error_code, 'evidence_invalid');
+});
+test('isolated fallback reads a private chat attachment and reuses its OCR cache', officialTest, async t => {
+  const rule = rules.find(row => row.rule_id === 'R001')!;
+  const material = { ...fixture().task.materials[0], relative_path: 'chat:private-page' };
+  const task = { ...fixture().task, rule_id: rule.rule_id, rule_version: rule.version, metadata: { scenario: { has_outer_package: true } }, materials: [material] };
+  const image = { ...pixel, data: 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAAAAABWESUoAAAAJElEQVR4nGP4SgAw0EmBCA6AUIBd86iCUQVDWQGhZI8P0EEBAOsCg1KRiCfnAAAAAElFTkSuQmCC' };
+  const lines = [{ text: '私有附件的缓存文字', bbox: [.1, .1, .8, .3] }];
+  const ocr = new Map([[0, Promise.resolve({ content: [{ lines }], lines, model: 'mock-ocr', usage: { input: 1, output: 1 } })]]);
+  const verdict = { label: 'pass', applicability: 'applicable', reason_code: 'package_boundaries_visible', reason: '包装主面四个边界均可见。',
+    evidence: [{ material_id: material.material_id, page_index: material.page_index, bbox: [.1, .1, .8, .8],
+      fact: '包装主面的四边均可见。', rule_quote: rule.rule_text.split('。')[0] + '。' }] };
+  const { cfg, root, packets } = await localRuntimeModel(t, (_packet, turn) => turn === 1
+    ? { name: 'ocr_material', args: { image_index: 1 } } : { text: JSON.stringify(verdict) });
+  cfg.model.nativeUrl = cfg.model.compatibleUrl;
+  const rulePath = join(root, 'rules.jsonl'), artifactsPath = join(root, 'artifacts');
+  await writeFile(rulePath, JSON.stringify(rule) + '\n');
+  await build(cfg, rulePath, join(kit, '04_最小对接样例/config.json'), artifactsPath);
+
+  const readMaterials: Task['materials'] = [];
+  const result = await auditUnit(cfg, task, true, root, loadArtifacts(artifactsPath), undefined, {
+    fallback: true,
+    react: { runner: async () => { throw new AuditError('model_failed', 'simulated provider failure'); } },
+    image: async requested => { readMaterials.push(requested); return image; },
+    ocr,
+  });
+
+  assert.equal(result.trace.fallback_used, true);
+  assert.equal(result.trace.fallback_reason, 'model_failed');
+  assert.equal(result.prediction.error_code, undefined);
+  assert.equal(result.prediction.execution_status, 'completed');
+  assert.equal(result.prediction.label, 'pass');
+  assert.deepEqual(readMaterials, [material]);
+  assert.equal(packets.length, 2);
+  assert.ok(JSON.stringify(packets[0]).includes(`data:image/png;base64,${image.data}`));
+  assert.ok(JSON.stringify(packets[1]).includes(lines[0].text));
 });
 test('actual fifty-turn exhaustion reaches the final fallback with agent_turn_limit', officialTest, async t => {
   const { cfg, root, packets } = await localRuntimeModel(t, packet => ({ name: packet.tools?.some(tool => tool.function.name === 'inspect_task_context') ? 'inspect_task_context' : 'submit_verdict' }));
