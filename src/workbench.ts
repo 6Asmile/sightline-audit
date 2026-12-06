@@ -330,7 +330,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       can_retry:!operator && row.state==='error' && Boolean(chat_task && !chat_task.receipt),
       can_correct:operator && Boolean(releases && task),
       manual_review:manual_reviews[0] ?? null, manual_reviews,
-      artifact_sha256:trace?.artifact_sha256, materials:await describeSources(task?.materials ?? [],actor ?? owner),
+      artifact_sha256:trace?.artifact_sha256, verified_items:trace?.verified_items ?? [], materials:await describeSources(task?.materials ?? [],actor ?? owner),
       ...productIdentity(task),
       ...(operator ? {trace,submitted_by:actor?.replace(/^~(?:employee|operator)~/,'')} : {approval:await store.auditApproval(owner,row.run_id)})};
   }

@@ -10,7 +10,7 @@ import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
-import { auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, materialCaptions, verdictRegistry } from './audit-result.js';
+import { auditEssentials, auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, materialCaptions, verdictRegistry } from './audit-result.js';
 import { agentPaneRoutes, installAgentDesk } from './agent-desk.js';
 import { icon, installIcons } from './icons.js';
 import { recoveryNotice } from './error-recovery.js';
@@ -178,7 +178,8 @@ for (const [id, key] of Object.entries({
 })) {
   $(id).addEventListener('change', ({ target }) => {
     const feedback = $(id + '-feedback');
-    feedback.textContent = '';
+    feedback.replaceChildren();
+    delete feedback.dataset.saved;
     const change = { value: target.type === 'checkbox' ? target.checked : target.value };
     pendingPreferences.set(key, change);
     if (key === 'dot') paintInbox();
@@ -187,6 +188,10 @@ for (const [id, key] of Object.entries({
       try {
         const saved = await api('/api/preferences', { preferences: { ...confirmedPreferences(), [key]: change.value } }, 'PATCH');
         employeeWorkspace.preferences = saved.preferences;
+        if (pendingPreferences.get(key) === change) {
+          feedback.dataset.saved = 'true';
+          feedback.replaceChildren(icon('check'),'已保存');
+        }
       } catch {
         if (pendingPreferences.get(key) === change) feedback.textContent = '未保存，请重试。';
       } finally {
@@ -921,7 +926,7 @@ function renderRun(target, row) {
   const heading = element('div', '', 'audit-verdict-heading');
   heading.dataset.verdict = label;
   const badge = element('strong', verdictRegistry.get(label)?.title ?? '审核结果', 'result-verdict');
-  const explanation = auditReason(reason,label,{focus:compact});
+  const explanation = auditReason(reason,label,{focus:compact,evidence});
   heading.append(badge, explanation, primaryActions);
   if (operator) {
     primaryActions.append(ruleLink);
@@ -962,7 +967,7 @@ function renderRun(target, row) {
       const rerun = button('重新审单', () => {
         requestedRerun = row.product_unit ?? unit;
         activateRoute('#audit?' + qs({ unit:requestedRerun }));
-      });
+      },'result-menu-item');
       const menu = element('div','','result-action-menu');
       menu.popover = 'auto';
       menu.setAttribute('aria-label','审单操作');
@@ -971,6 +976,7 @@ function renderRun(target, row) {
       more.setAttribute('aria-label','更多操作');
       more.popoverTargetElement = menu;
       more.append(icon('more'));
+      for (const action of [secondary,ruleLink,report]) action.className = 'result-menu-item';
       menu.append(secondary,rerun,ruleLink,report);
       menu.addEventListener('click',event=>{ if(event.target.closest('button,a')) menu.hidePopover(); });
       primaryActions.append(more,menu);
@@ -993,11 +999,12 @@ function renderRun(target, row) {
     url:item=>apiPath('/api/material?'+qs({unit,id:item.material_id,page:item.page_index,...(row.run_id&&{run:row.run_id})})),
     caption:compact ? materialCaptions(materials,materialNames) : item=>(materialNames[roleOf(item)] || '商品材料')+' · 第 '+item.page_index+' 页',
     compact,
+    essentials:compact && evidence.length<=2 ? auditEssentials(prediction,materials,row.verified_items) : undefined,
     focusValues:[...explanation.querySelectorAll('mark')].map(mark=>mark.textContent.replace(/^[“「"‘]|[”」"’]$/gu,'')),
     onExpand:openEvidenceViewer,
   }));
   if (links.childElementCount) target.append(links);
-  if (!operator && row.run_id) target.append(auditFeedback(row.run_id,prediction));
+  if (!operator && row.run_id) target.append(auditFeedback(row.run_id,prediction,{compact}));
   renderManualReviewSection(target, row, materials);
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
   const meta=element('details','','inspection-disclosure audit-execution-details');
@@ -3296,6 +3303,12 @@ async function settingsPage(reload = false) {
   } finally { clearTimeout(loading); readingSettings = false; busy($('reload-settings'), false); updateSettingsControls(); }
 }
 
+function revealSettingsPanel(panel, visible, duration) {
+  const entering = visible && panel.hidden;
+  panel.hidden = !visible;
+  if (entering) animateDamped(panel,[{opacity:0,translate:'0 6px'},{opacity:1,translate:'0 0'}],duration,'cubic-bezier(.22,1,.36,1)');
+}
+
 function selectSettingsTab(selected) {
   settingsForm.dataset.selected=selected.getAttribute('aria-controls');
   settingsForm.querySelector('.settings-tabs').dataset.index = String(settingsTabs.indexOf(selected));
@@ -3303,7 +3316,7 @@ function selectSettingsTab(selected) {
     const active = tab === selected;
     tab.setAttribute('aria-selected', String(active));
     tab.tabIndex = active ? 0 : -1;
-    $(tab.getAttribute('aria-controls')).hidden = !active;
+    revealSettingsPanel($(tab.getAttribute('aria-controls')),active,160);
   }
 }
 
@@ -3389,20 +3402,23 @@ detailSwitch.addEventListener('change',() => {
 function profilePage() {
   const query = new URLSearchParams(location.hash.split('?')[1]);
   const requested = query.get('tab');
-  const allowed=['info','security','appearance',operator ? 'settings' : 'preferences',...(detailSwitch.checked ? ['activity'] : [])];
+  const allowed=['info','security','appearance',operator ? 'settings' : 'preferences','activity'];
   const selected=allowed.includes(requested) ? requested : 'info';
-  const group = !operator && selected === 'security' ? 'info'
+  const group = selected === 'security' ? 'info'
     : !operator && selected === 'preferences' ? 'appearance' : selected;
-  const shown = !operator && group === 'info' ? ['info','security']
+  const shown = group === 'info' ? ['info','security']
     : !operator && group === 'appearance' ? ['appearance','preferences'] : [selected];
   $('view-profile').toggleAttribute('data-section',query.has('tab'));
   for (const [tab, content] of [['activity','profile-activity'],['info','profile-info'],['security','profile-security'],
     ['appearance','profile-appearance'],['preferences','profile-preferences'],['settings','service-settings']]) {
-    $(content).hidden = !shown.includes(tab);
+    revealSettingsPanel($(content),shown.includes(tab),180);
     if (tab === group) $('profile-'+tab+'-tab').setAttribute('aria-current','page');
     else $('profile-'+tab+'-tab').removeAttribute('aria-current');
   }
-  if (selected === 'security' && query.get('focus') === 'email') $('profile-recovery-detail').open = true;
+  if (selected === 'security') {
+    if (query.get('focus') === 'email') $('profile-recovery-detail').open = true;
+    $('profile-security').scrollIntoView({block:'nearest'});
+  }
   if (shown.includes('preferences')) { renderEmployeeSettings(); renderEmployeeTemplates(); }
   if (selected === 'activity') return profileWork({operator,panel,runDetail,button,time,renderStats:renderEmployeeStats});
   if (selected === 'settings') return settingsPage();
@@ -3841,7 +3857,7 @@ export async function startWorkbench(user, scope) {
   }
   installSegmentIndicators(document.querySelectorAll([
     '#history-verdicts','.memory-toolbar .segmented','.chat-library-tabs','#employee-states',
-    '.release-tabs','.trace-presets','.settings-tabs',
+    '.release-tabs','.trace-presets','.settings-tabs','#profile-tabs',
   ].join(',')));
   mountPaneResizers();
   const brand = document.querySelector('.topbar .brand');

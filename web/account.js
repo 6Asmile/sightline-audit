@@ -1,5 +1,6 @@
 import { adminPortal, isAdminPath, api, apiPath, errorView, refreshSession, stateView } from './states.js';
 import { animateDamped, settleBlockSize } from './motion.js';
+import { icon } from './icons.js';
 
 export function installAccount(loadWorkbench, onPortalChange) {
   const $ = (id) => document.getElementById(id);
@@ -546,10 +547,12 @@ export function installAccount(loadWorkbench, onPortalChange) {
     button.setAttribute('aria-busy', 'true');
     button.textContent = '正在保存…';
     profileFeedback.replaceChildren();
+    delete profileFeedback.dataset.saved;
     try {
       const updated = await api('/api/auth/profile', { display_name: $('profile-name').value }, 'PATCH');
       showProfile(updated);
-      profileFeedback.textContent = '资料已保存';
+      profileFeedback.dataset.saved = 'true';
+      profileFeedback.replaceChildren(icon('check'),'已保存');
     } catch (error) { errorView(profileFeedback, error, { compact: true }); }
     finally {
       button.textContent = '保存资料';

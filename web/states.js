@@ -29,8 +29,12 @@ export function refreshSession() {
 }
 
 export function ruleVersionLabel(code, version) { return code + ' · ' + version + ' 版'; }
-export function readableRuleReferences(text) {
-  return text.replace(/\b([A-Z][A-Z0-9-]{0,31})\s*@\s*(\d+(?:\.\d+)*)\b/g, (_, code, version) => ruleVersionLabel(code, version));
+const verdictWords = new Map([['ambiguous','待确认'],['reject','驳回'],['pass','通过']]);
+
+export function readableRuleReferences(text, { verdicts = false } = {}) {
+  const readable = text.replace(/\b([A-Z][A-Z0-9-]{0,31})\s*@\s*(\d+(?:\.\d+)*)\b/g, (_, code, version) => ruleVersionLabel(code, version));
+  return verdicts ? readable.replace(/\b(ambiguous|reject|pass)\b/g, value => verdictWords.get(value))
+    .replace(/(?<=\p{Script=Han})[ \t]+(?=\p{Script=Han})/gu,'') : readable;
 }
 
 export async function api(path, body, method = body ? 'POST' : 'GET', format = 'json', retry = true) {

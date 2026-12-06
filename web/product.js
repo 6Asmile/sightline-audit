@@ -1,5 +1,5 @@
 import { installMotion, motionReduced } from './motion.js';
-import { storedPalette, installThemes } from './theme.js';
+import { installThemes } from './theme.js';
 
 const frameJobs = new Set();
 let productFrame = 0;
@@ -537,7 +537,6 @@ function installInspection() {
   apply();
 }
 
-document.documentElement.dataset.theme = storedPalette();
 installMotion({ revealThreshold: .15, liveReload: false });
 installHome();
 installThemes(() => {});

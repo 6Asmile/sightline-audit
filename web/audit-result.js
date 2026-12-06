@@ -1,6 +1,6 @@
 import { icon } from './icons.js';
-import { motionReduced } from './motion.js';
-import { api, element } from './states.js';
+import { installSegmentIndicators, motionReduced } from './motion.js';
+import { api, element, readableRuleReferences, ruleVersionLabel } from './states.js';
 
 export const verdictRegistry = new Map([
   ['pass', { title:'通过', action:'conversation' }],
@@ -11,7 +11,7 @@ const applicabilityLabels = new Map([['applicable','适用'],['not_applicable','
 const applicabilityPrefix = /^(?:经核对[，,、]\s*)?(?:(?:本|该|当前)?规则(?:对(?:该|本)商品)?(?:适用|不适用)|适用性(?:为|[:：])\s*(?:适用|不适用|待确认))[。！？；：，,;.!?]\s*/u;
 const reasonCues = new Map([
   ['reject',/不符合|不满足|不一致|缺少|缺失|超出|超过|不足|过期|无效|漏标|未标|位于[^。；]{1,18}之外/u],
-  ['ambiguous',/无法确认|无法辨认|无法判断|看不清|被遮挡|待核实|尚不明确/u],
+  ['ambiguous',/无法确认|无法确定|无法辨认|无法判断|看不清|被遮挡|待核实|尚不明确/u],
 ]);
 
 function button(label, run, style = 'button small') {
@@ -75,7 +75,7 @@ export function coreAuditReason(reason, verdict) {
 const quotedValues = () => /“([^”]+)”|「([^」]+)」|"([^"]+)"|‘([^’]+)’/gu;
 
 function highlightReason(target,text) {
-  const marks = /“[^”]+”|「[^」]+」|"[^"]+"|‘[^’]+’|(?:[0-9]+(?:\.[0-9]+)?)[ ]?(?:毫米|厘米|千克|毫升|mm|cm|kg|mL|%|％)|(?:缺少|未找到)[ ]*[^，。；、： ]{2,12}/gu;
+  const marks = /“[^”]+”|「[^」]+」|"[^"]+"|‘[^’]+’|\b[A-Z]{2,}(?:-[A-Z0-9]+)*-\d[A-Z0-9-]*\b|(?:[0-9]+(?:\.[0-9]+)?)[ ]?(?:毫米|厘米|千克|毫升|mm|cm|kg|mL|%|％)|(?:缺少|未找到)[ ]*[^，。；、： ]{2,12}/gu;
   let from = 0;
   for (const match of text.matchAll(marks)) {
     target.append(text.slice(from,match.index),element('mark',match[0],'reason-focus'));
@@ -103,20 +103,45 @@ export function materialCaptions(materials, roleNames) {
   };
 }
 
-export function auditReason(reason, verdict, { focus = false } = {}) {
+export function auditReason(reason, verdict, { focus = false, evidence = [] } = {}) {
   const text=String(reason ?? '').trim();
-  const comparison = focus && text.match(/[^。！？]+[。！？]?/gu)?.find(sentence =>
-    /分别|不一致|不同|冲突|不符/u.test(sentence) && [...sentence.matchAll(quotedValues())].length > 1);
-  const short = comparison ? coreAuditReason(comparison.includes('但') ? comparison.slice(comparison.indexOf('但')+1) : comparison)
+  const localize = value => readableRuleReferences(value,{verdicts:true})
+    .replace(/\bdeclared_quantity\b/g,'申报数量')
+    .replace(/[(（](?:[OVCQ]\d+[、,，\s]*)+[)）]/gu,'');
+  const sentences = text.match(/[^。！？]+[。！？]?/gu) ?? [];
+  const comparisonIndex = focus ? sentences.findIndex(sentence =>
+    /分别|不一致|不同|冲突|不符/u.test(sentence) && [...sentence.matchAll(quotedValues())].length > 1) : -1;
+  const context = sentences[comparisonIndex-1]?.trim();
+  const complete = comparisonIndex >= 0
+    ? (context && /作废|撤销|失效|有效期/u.test(context) ? context : '') + sentences[comparisonIndex]
     : coreAuditReason(text,verdict);
+  const short = focus ? localize(complete) : complete;
   const body=element('div','','result-reason');
   const headline = element('p','','response');
-  if (focus) highlightReason(headline,short);
-  else headline.textContent = short;
-  body.append(headline);
+  if (focus) {
+    highlightReason(headline,short);
+    body.classList.add('result-comparison');
+    const top = element('div','','comparison-line');
+    top.append(element('span',verdict==='pass'?'核验结论':'本次问题','comparison-label'),headline);
+    body.append(top);
+    const values = [...headline.querySelectorAll('mark')].map(mark=>mark.textContent.replace(/^[“「"‘]|[”」"’]$/gu,''));
+    const quotes = new Map();
+    for (const item of evidence) {
+      const quote = item.rule_quote?.trim();
+      if (!quote) continue;
+      const weight = values.some(value=>value && item.fact.includes(value)) ? 3 : 1;
+      quotes.set(quote,(quotes.get(quote) ?? 0)+weight);
+    }
+    const [requirement] = [...quotes].sort((a,b)=>b[1]-a[1])[0] ?? [];
+    if (requirement) {
+      const rule = element('div','','comparison-line comparison-requirement');
+      rule.append(element('span','规则要求','comparison-label'),element('p',localize(requirement),'comparison-quote'));
+      body.append(rule);
+    }
+  } else body.append(headline);
   if (short!==text) {
     const details=element('details','','result-reason-details');
-    details.append(element('summary','完整判定说明'),element('p',text)); body.append(details);
+    details.append(element('summary','完整判定说明'),element('p',focus ? localize(text) : text)); body.append(details);
   }
   return body;
 }
@@ -152,7 +177,7 @@ function sumEvidenceOverlap(spot, bounds) {
   return bounds.reduce((sum,box)=>sum+overlap(spot,box),0);
 }
 
-export function auditEvidence(items, { url, caption, onExpand, compact = false, focusValues = [] } = {}) {
+export function auditEvidence(items, { url, caption, onExpand, compact = false, focusValues = [], essentials } = {}) {
   const stage=element('section','','result-evidence'); stage.setAttribute('aria-label','原图与证据');
   stage.toggleAttribute('data-compact-evidence',compact);
   const groups=Map.groupBy(items.map((item,index)=>({item,index})),({item})=>`${item.material_id}@${item.page_index}`);
@@ -177,7 +202,7 @@ export function auditEvidence(items, { url, caption, onExpand, compact = false, 
     const entry=rows[0].item, name=caption(entry);
     const figure=element('figure','','result-figure');
     const header=element('figcaption',name);
-    if(!enlarge && onExpand) header.append(button('放大原图',()=>onExpand(preview(rows,true))));
+    if(!compact && !enlarge && onExpand) header.append(button('放大原图',()=>onExpand(preview(rows,true))));
     const media=element('div','','result-image-scroll');
     const mat=element('div','','result-image');
     const image=element('img'); image.alt=name; image.loading='lazy';
@@ -214,12 +239,17 @@ export function auditEvidence(items, { url, caption, onExpand, compact = false, 
       });
       resize.observe(image);
     });
-    image.src=url(entry); media.append(mat); figure.append(header,media,failure);
+    image.src=url(entry); media.append(mat);
+    if (!compact || enlarge) figure.append(header);
+    figure.append(media,failure);
     return figure;
   }
   for(const [key,rows] of groups) {
     const control=button(caption(rows[0].item),()=>select(rows[0].index),'button page-proof');
-    if (focusValues.some(value => rows.some(({item}) => item.fact.includes(value)))) control.dataset.issuePage = '';
+    if (groups.size > 1 && focusValues.some(value => value && rows.some(({item}) => item.fact.includes(value)))) {
+      control.dataset.issuePage = '';
+      control.append(element('span','涉及冲突','result-source-issue'));
+    }
     const frame=preview(rows); buttons.set(key,control); frames.set(key,frame);
     selectors.append(control); canvas.append(frame);
   }
@@ -228,7 +258,7 @@ export function auditEvidence(items, { url, caption, onExpand, compact = false, 
     const choice=button('',()=>select(index),'result-claim');
     choice.append(element('span',`#${index+1} · ${caption(item)}`,'result-claim-page'),element('strong',item.fact));
     if (item.rule_quote) {
-      const quote = element('span',item.rule_quote,'result-quote');
+      const quote = element('span',compact ? readableRuleReferences(item.rule_quote,{verdicts:true}).replace(/\bdeclared_quantity\b/g,'申报数量') : item.rule_quote,'result-quote');
       if (compact) {
         const fold = element('span','','result-quote-fold');
         fold.append(quote);
@@ -238,9 +268,44 @@ export function auditEvidence(items, { url, caption, onExpand, compact = false, 
     choice.addEventListener('pointerenter',()=>select(index)); choice.addEventListener('focus',()=>select(index));
     row.append(choice); cards.append(row); claims.set(index,choice);
   });
-  if (groups.size>1) left.append(selectors);
-  left.append(canvas); stage.append(left,cards); select(0);
+  if (compact) {
+    const sourcebar = element('div','','result-sourcebar');
+    if (groups.size > 1) {
+      sourcebar.append(selectors);
+      installSegmentIndicators([selectors]);
+    } else sourcebar.append(element('span',caption(items[0]),'result-single-source'));
+    if (onExpand) sourcebar.append(button('放大原图',()=>{
+      const item=items[activeIndex];
+      onExpand(preview(groups.get(item.material_id+'@'+item.page_index),true));
+    },'button small result-enlarge'));
+    stage.append(sourcebar);
+  } else if (groups.size > 1) left.append(selectors);
+  const aside = element('div','','result-evidence-aside');
+  aside.append(cards);
+  if (compact && items.length <= 2 && essentials) aside.append(essentials);
+  left.append(canvas); stage.append(left,aside); select(0);
   return stage;
+}
+
+export function auditEssentials(prediction, materials, verifiedItems = []) {
+  const region = element('section','','result-essentials');
+  region.append(element('h3','核验要素'));
+  const rows = element('dl');
+  const pages = new Set(materials.map(item=>item.material_id+'@'+item.page_index)).size;
+  const rule = ruleVersionLabel(prediction.rule_id,prediction.rule_version);
+  const declared = prediction.applicability === 'applicable'
+    ? prediction.reason?.match(/[^。！？]*(?:(?:申报|declared_)[^。！？]*(?:规则|R\d{3})[^。！？]*适用|申报[^。！？]*适用条件)[^。！？]*/u)?.[0]
+    : undefined;
+  const facts = [['材料页数',pages+' 页'],['规则版本',rule],['适用性',applicabilityLabels.get(prediction.applicability)]];
+  if (declared) facts.push(['已核验申报项',readableRuleReferences(declared.split('；')[0],{verdicts:true})
+    .replace(/\bdeclared_quantity\b[ \t]*/g,'申报数量').replace(/\bR\d{3} 因此适用/u,'符合适用条件')]);
+  else if (verifiedItems.length) facts.push(['已核验事项',verifiedItems.slice(0,2)
+    .map(value=>readableRuleReferences(value,{verdicts:true})).join(' · ')]);
+  for (const [key,value] of facts) {
+    const row=element('div'); row.append(element('dt',key),element('dd',value)); rows.append(row);
+  }
+  region.append(rows);
+  return region;
 }
 
 export const feedbackActionRegistry = new Map([
@@ -259,8 +324,10 @@ export const feedbackActionRegistry = new Map([
   ['rule', { title:'规则有歧义', fields() {} }],
 ]);
 
-export function auditFeedback(run, prediction) {
+export function auditFeedback(run, prediction, { compact = false } = {}) {
   const region=element('section','','quick-audit-feedback');
+  region.toggleAttribute('data-compact-feedback',compact);
+  const header=element('div','','review-feedback-bar');
   const toolbar=element('div','','actions');
   const outcome=element('p','','quick-feedback-status'); outcome.setAttribute('role','status');
   const form=element('form','','quick-feedback-form'); form.hidden=true;
@@ -280,7 +347,8 @@ export function auditFeedback(run, prediction) {
     finally { for(const control of region.querySelectorAll('button')) control.disabled=false; }
   }
   function update() { fields.replaceChildren(); feedbackActionRegistry.get(kind.value)?.fields(fields,prediction); }
-  const wrong=button('✕ 判定有误',()=>{form.hidden=!form.hidden;wrong.setAttribute('aria-expanded',String(!form.hidden));if(!form.hidden)kind.focus();});
+  const wrong=button('判定有误',()=>{form.hidden=!form.hidden;wrong.setAttribute('aria-expanded',String(!form.hidden));if(!form.hidden)kind.focus();});
+  wrong.prepend(icon('close'));
   wrong.setAttribute('aria-expanded','false');
   const accurate = button('结论准确',()=>save({kind:'accurate',note:'',evidence_indexes:[]}));
   accurate.prepend(icon('check'));
@@ -291,5 +359,7 @@ export function auditFeedback(run, prediction) {
     if(kind.value==='evidence' && !evidence_indexes.length) { outcome.textContent='请选择需要调整的证据框。';return; }
     void save({kind:kind.value,note:note.value,evidence_indexes,...(data.get('expected') && {expected:data.get('expected')})});
   });
-  form.append(kind,fields,note,submit); region.append(toolbar,form,outcome); return region;
+  if (compact) header.append(element('span','人工复核确认','review-feedback-label'));
+  header.append(toolbar);
+  form.append(kind,fields,note,submit); region.append(header,form,outcome); return region;
 }

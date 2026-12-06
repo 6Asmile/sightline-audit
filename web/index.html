@@ -16,7 +16,7 @@
 </head>
 <body class="locked">
   <section class="auth-screen" id="auth-screen" aria-labelledby="auth-title">
-    <div class="auth-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="sun" aria-hidden="true"></i></button><button class="theme-toggle" type="button" popovertarget="theme-picker" aria-label="切换配色"><span></span></button></div>
+    <div class="auth-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="sun" aria-hidden="true"></i></button></div>
     <div class="auth-stage">
       <aside class="auth-story" aria-labelledby="story-title" data-tilt>
         <div class="auth-photo-marker" aria-hidden="true"><i></i></div>
@@ -95,7 +95,7 @@
     <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><i data-glyph="menu" aria-hidden="true"></i></button>
     <a href="#chat" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a><span class="workspace-role" id="workspace-role"></span><span id="employee-page-title" class="employee-crumb" data-employee hidden></span>
     <div class="top-right">
-      <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="sun" aria-hidden="true"></i></button><button class="theme-toggle" type="button" popovertarget="theme-picker" aria-label="切换配色"><span></span></button></div>
+      <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="sun" aria-hidden="true"></i></button></div>
       <button id="employee-new-audit" class="button primary employee-create" type="button" data-employee hidden><span aria-hidden="true" data-glyph="plus"></span> 新建审单</button>
       <button id="employee-inbox-toggle" class="icon-button employee-inbox-toggle" type="button" popovertarget="employee-inbox" aria-label="待办通知" data-employee hidden><i class="chat-icon" data-glyph="bell" aria-hidden="true"></i><span id="employee-inbox-dot" hidden></span></button>
       <a class="workbench-product-link" href="/product" data-product-link>产品介绍</a><a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a><button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单"><span id="avatar-initial" aria-hidden="true"></span><span id="profile-short-name"></span></button></div>
@@ -533,12 +533,12 @@
           </div>
           <nav id="profile-tabs" class="profile-tabs" aria-label="设置分类">
             <div class="profile-nav-group">
-              <a href="#settings?tab=info" id="profile-info-tab">账号资料</a>
-              <a href="#settings?tab=security" id="profile-security-tab">账号安全</a>
-              <a href="#settings?tab=appearance" id="profile-appearance-tab">外观与动效</a>
+              <a href="#settings?tab=info" id="profile-info-tab">账号与安全</a>
+              <a href="#settings?tab=security" id="profile-security-tab" hidden>账号安全</a>
+              <a href="#settings?tab=appearance" id="profile-appearance-tab">外观与偏好</a>
               <a href="#settings?tab=preferences" id="profile-preferences-tab" data-employee hidden>审单偏好</a>
               <a href="#settings?tab=settings" id="profile-settings-tab" data-operator hidden>服务配置</a>
-              <a href="#settings?tab=activity" id="profile-activity-tab" data-optional-detail>工作记录</a>
+              <a href="#settings?tab=activity" id="profile-activity-tab">工作记录</a>
             </div>
           </nav>
           <div class="profile-side-summary" hidden>
@@ -548,7 +548,7 @@
         <div class="profile-content">
           <a id="settings-back" class="button small settings-back" href="#settings"><i data-glyph="left" aria-hidden="true"></i> 返回设置</a>
           <section class="surface profile-surface" id="profile-appearance" hidden>
-            <div class="surface-heading"><h2>外观与动效</h2></div>
+            <div class="surface-heading"><h2>外观与动效</h2><output class="settings-save-status" id="appearance-save-status" aria-live="polite"></output></div>
             <div class="section-body settings-preferences">
               <div class="employee-theme-choices" role="group" aria-label="界面外观">
                 <button type="button" data-employee-theme-choice="light" aria-pressed="false"><i aria-hidden="true"></i><strong>浅色</strong></button>
@@ -593,8 +593,7 @@
                 <label>登录账号<input id="profile-username" autocomplete="username" readonly></label>
                 <label>显示名称<input id="profile-name" autocomplete="nickname" maxlength="40" required></label>
               </div>
-              <div class="actions"><button id="save-profile" class="button primary" type="submit">保存资料</button></div>
-              <div id="profile-feedback" role="status"></div>
+              <div class="actions"><button id="save-profile" class="button primary" type="submit">保存资料</button><div class="settings-save-status" id="profile-feedback" role="status"></div></div>
             </form></div>
             <div class="profile-preference">
               <div><h3>恢复邮箱</h3><p id="profile-recovery-state">未绑定</p></div>
@@ -632,7 +631,7 @@
             </details>
           </section>
           <form id="service-settings" class="surface settings-shell" autocomplete="off" hidden>
-            <div class="surface-heading settings-heading"><div class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="配置分类" data-index="0">
+            <div class="surface-heading settings-heading"><div class="settings-tabs" role="tablist" aria-orientation="horizontal" aria-label="配置分类" data-index="0">
               <button id="settings-tab-model" type="button" role="tab" aria-selected="true" aria-controls="settings-model">模型接入</button>
               <button id="settings-tab-database" type="button" role="tab" aria-selected="false" aria-controls="settings-database" tabindex="-1">数据库</button>
               <button id="settings-tab-mail" role="tab" aria-selected="false" aria-controls="settings-mail" tabindex="-1" type="button">邮件</button><button id="settings-tab-runtime" type="button" role="tab" aria-selected="false" aria-controls="settings-runtime" tabindex="-1">执行参数</button>

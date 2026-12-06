@@ -290,7 +290,7 @@ export function installSegmentIndicators(groups) {
     group.prepend(marker);
     let last, animation;
     const paint = (animate = false) => {
-      const selected = group.querySelector('button:is([aria-pressed=true],[aria-selected=true])');
+      const selected = group.querySelector('button:is([aria-pressed=true],[aria-selected=true]),a[aria-current=page]');
       const wasVisible = !marker.hidden && Boolean(last);
       const from = wasVisible ? marker.getBoundingClientRect() : null;
       marker.hidden = !selected?.offsetWidth;
@@ -305,18 +305,20 @@ export function installSegmentIndicators(groups) {
       const to = marker.getBoundingClientRect();
       const dx = from.left - to.left, dy = from.top - to.top;
       const stretch = Math.abs(dx) > 1 && Math.abs(dy) < 3 ? 1 + Math.min(.12,Math.abs(dx)/w*.12) : 1;
-      const lead = dx < 0 ? 0 : -w * (stretch-1);
+      const verticalStretch = Math.abs(dy) > 1 && Math.abs(dx) < 3 ? 1 + Math.min(.12,Math.abs(dy)/h*.12) : 1;
+      const leadX = dx < 0 ? 0 : -w * (stretch-1);
+      const leadY = dy < 0 ? 0 : -h * (verticalStretch-1);
       animation = animateDamped(marker,[
         {offset:0,transform:'translate('+dx+'px,'+dy+'px) scale('+(from.width/w)+','+(from.height/h)+')',easing:'cubic-bezier(.2,.73,.4,1)'},
-        {offset:.45,transform:'translate('+lead+'px,0) scaleX('+stretch+')',easing:'cubic-bezier(.22,1.15,.36,1)'},
+        {offset:.45,transform:'translate('+leadX+'px,'+leadY+'px) scale('+stretch+','+verticalStretch+')',easing:'cubic-bezier(.22,1.15,.36,1)'},
         {offset:1,transform:'none'},
       ],300,'linear');
     };
     const resize = new ResizeObserver(() => paint());
     resize.observe(group);
-    for (const control of group.querySelectorAll('button')) resize.observe(control);
+    for (const control of group.querySelectorAll('button,a')) resize.observe(control);
     new MutationObserver(() => paint(true)).observe(group, {
-      subtree:true, attributes:true, attributeFilter:['aria-pressed','aria-selected'],
+      subtree:true, attributes:true, attributeFilter:['aria-pressed','aria-selected','aria-current'],
     });
     paint();
   }

@@ -307,12 +307,12 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (!suffix) return title;
     const sequence = [...suffix.matchAll(/ · 分支(?: ([1-9]\d*))?/gu)]
       .reduce((last, match) => Math.max(last + 1, Number(match[1] ?? 1)), 0);
-    return title.slice(0, -suffix.length) + ' · 分支' + (sequence > 1 ? ' ' + sequence : '');
+    return title.slice(0, -suffix.length) + ' (' + sequence + ')';
   }
 
   function parentLabel(session) {
     const parent = sessions.find(({ id }) => id === session?.fork_id);
-    return parent ? '分支自「' + readableSessionTitle(parent.title) + '」' : '';
+    return parent ? '源自「' + readableSessionTitle(parent.title) + '」' : '';
   }
 
   function renderRail() {
@@ -354,7 +354,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       const actions = button('', () => openThreadMenu(session, actions), 'chat-action chat-thread-more');
       actions.append(icon('more'));
       actions.setAttribute('aria-haspopup', 'dialog');
-      actions.setAttribute('aria-label', session.title + ' 的会话操作');
+      actions.setAttribute('aria-label', readableSessionTitle(session.title) + ' 的会话操作');
       actions.setAttribute('aria-controls', menu.id);
       line.addEventListener('contextmenu', (event) => { event.preventDefault(); openThreadMenu(session, actions); });
       line.append(row, actions);
@@ -504,14 +504,14 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   async function exportThread(session) {
     try {
       const detail = await api(endpoint(session.id));
-      const lines = [`# ${detail.session.title.replace(/[\r\n]+/g, ' ')}`, ''];
+      const lines = [`# ${readableSessionTitle(detail.session.title).replace(/[\r\n]+/g, ' ')}`, ''];
       for (const turn of detail.turns) {
         lines.push('## 提问', '', turn.prompt, '');
         if (turn.files.length) lines.push('附件：' + turn.files.map(({ name }) => name.replace(/[\r\n]+/g, ' ')).join('、'), '');
         lines.push('## 审单助手', '', turn.answer || turn.error || '此轮暂无回复。', '');
       }
       if (!detail.turns.length) lines.push('（此会话暂无消息。）');
-      const filename = detail.session.title.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 72) || '会话';
+      const filename = readableSessionTitle(detail.session.title).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 72) || '会话';
       const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' }));
       const link = element('a');
       link.href = url;
@@ -1548,7 +1548,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   const dialog = $('chat-name-dialog');
   function openRename(session) {
     renameId = session.id;
-    $('chat-name-input').value = session.title;
+    $('chat-name-input').value = readableSessionTitle(session.title);
     dialog.showModal();
     $('chat-name-input').select();
   }
