@@ -9,17 +9,18 @@
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/product.css">
   <link rel="stylesheet" href="/experience.css">
+  <link rel="stylesheet" href="/agent-redesign.css">
   <script type="module" src="/product.js"></script>
 </head>
 <body class="product-page" id="top">
   <div class="product-atmosphere" aria-hidden="true"><i class="product-pointer-core"></i><i class="product-pointer-wake"></i></div>
   <header class="product-header">
     <a class="product-brand" href="#top" aria-label="O2 商品审核 Agent，回到顶部"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>商品审核 Agent</span></a>
-    <button class="chapter-toggle" type="button" aria-label="产品目录" aria-controls="chapter-nav" aria-expanded="false" hidden><span>目录</span><span aria-hidden="true">⌄</span></button>
+    <button class="chapter-toggle" type="button" aria-label="产品目录" aria-controls="chapter-nav" aria-expanded="false" hidden><span>目录</span><span aria-hidden="true" data-glyph="down"></span></button>
     <nav class="chapter-index" id="chapter-nav" aria-label="介绍页目录">
       <a href="#introduction">产品</a><a href="#inspection">取证</a><a href="#workflow">审核流程</a><a href="#work">审核案例</a><a href="#studio">证据与操作</a><a href="#questions">运营答疑</a>
     </nav>
-    <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗">☾</button><button class="theme-toggle studio-theme" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-label="切换三配色"><span></span></button></div>
+    <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="moon" aria-hidden="true"></i></button><button class="theme-toggle studio-theme" type="button" popovertarget="theme-picker" aria-controls="theme-picker" aria-label="切换三配色"><span></span></button></div>
     <a class="product-login" href="./login">进入 Agent</a>
   </header>
   <div id="theme-picker" class="theme-picker" popover="auto">
@@ -49,7 +50,7 @@
             </button>
           </div>
           <figcaption class="opening-finding"><a href="#evidence">
-            <span class="finding-status">尺寸案例 · 发现差异</span><strong>48.0 mm → 63.0 mm <em>+15.0 mm</em></strong>
+            <span class="finding-status">尺寸案例 · 发现差异</span><strong>48.0 mm 至 63.0 mm <em>+15.0 mm</em></strong>
           </a></figcaption>
         </figure>
       </section>

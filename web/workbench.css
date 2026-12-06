@@ -1079,7 +1079,6 @@ body[data-role] .drawer .drawer-body { padding:24px; }
 .drawer .drawer-head h2 { min-width:0; flex:1; overflow-wrap:anywhere; }
 .drawer .drawer-head :is(.drawer-back,.icon-button) { flex:none; min-height:44px; }
 .drawer .drawer-head .icon-button { min-width:44px; }
-.drawer-back::before { content:'‹'; margin-inline-end:4px; font-size:1.35em; }
 :root[data-employee-theme] body[data-role] .view h1[data-page-heading]:focus { outline:none; box-shadow:none; }
 .rule-reading { line-height:1.65; }
 .rule-reading > :is(pre,.employee-rule-content) { max-inline-size:720px; font-family:inherit; white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -1341,7 +1340,6 @@ body[data-role=employee][data-page=chat] .audit-activity summary {
 }
 body[data-role=employee][data-page=chat] .audit-activity summary:hover { background:var(--chat-hover); }
 body[data-role=employee][data-page=chat] .audit-activity summary strong { color:inherit; font-weight:480; }
-body[data-role=employee][data-page=chat] .audit-activity summary::after { content:'›'; margin-inline-start:3px; font-size:16px; line-height:1; }
 body[data-role=employee][data-page=chat] .audit-activity[open] summary::after { rotate:90deg; }
 body[data-role=employee][data-page=chat] .audit-activity[data-state=running] summary::before {
   content:''; width:6px; height:6px; margin-inline-end:3px; border-radius:50%; background:var(--muted);

@@ -1,3 +1,4 @@
+import { icon } from './icons.js';
 import { api, apiPath, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
 import { annotateImage, conversationCard, proofSource } from './chat-cards.js';
 import { dissolveFor } from './dissolve.js';
@@ -170,7 +171,14 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     railStatus.hidden = !text;
     railStatus.textContent = text;
     railStatus.dataset.tone = tone;
-    if (text) railNoticeTimer = setTimeout(() => { railStatus.hidden = true; }, 4300);
+    if (text) {
+      railStatus.getAnimations().forEach(animation => animation.cancel());
+      animateDamped(railStatus, [{ opacity:0 }, { opacity:1 }], 200, 'ease-out');
+      railNoticeTimer = setTimeout(async () => {
+        await animateDamped(railStatus, [{ opacity:1 }, { opacity:0 }], 180, 'ease-in')?.finished.catch(() => {});
+        if (railStatus.textContent === text) railStatus.hidden = true;
+      }, 2500);
+    }
   }
 
   function controls() {
@@ -250,7 +258,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       card.append(content);
     }
     if (remove) {
-      const discard = button('×', remove, 'chat-action chat-file-remove');
+      const discard = button('', remove, 'chat-action chat-file-remove');
+      discard.append(icon('close'));
       discard.setAttribute('aria-label', '移除 ' + file.name);
       card.append(discard);
     }
@@ -321,12 +330,13 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       line.dataset.pinned = String(Boolean(session.pinned_at));
       const open = !folded.has(session.id);
       if (children.length) {
-        const toggle = button(open ? '⌄' : '›', () => {
+        const toggle = button('', () => {
           if (open) folded.add(session.id);
           else folded.delete(session.id);
           renderRail(open ? undefined : session.id);
           document.getElementById('chat-fold-' + session.id)?.focus({ preventScroll: true });
         }, 'chat-action chat-thread-fold');
+        toggle.append(icon(open ? 'down' : 'right'));
         toggle.id = 'chat-fold-' + session.id;
         toggle.setAttribute('aria-label', (open ? '收起 ' : '展开 ') + session.title + ' 的分支');
         toggle.setAttribute('aria-expanded', String(open));
@@ -1140,7 +1150,16 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     const changed = selected.title !== detail.session.title || selected.updated_at !== detail.session.updated_at;
     const prior = runningTurn();
     const finished = prior && detail.turns.find(turn => turn.id === prior.id);
-    if (finished?.state === 'completed' && finished.answer) onReply();
+    if (finished?.state === 'completed') {
+      if (finished.answer) onReply();
+      const handlers = new Map([
+        ['audit_result', step => { try { return { runId:JSON.parse(step.detail).run_id }; } catch { return null; } }],
+        ['supplier_case', step => ({ caseId:step.detail })],
+      ]);
+      const outcome = [...finished.steps].reverse().find(step => handlers.has(step.kind));
+      const result = outcome && handlers.get(outcome.kind)(outcome);
+      if (result?.runId || result?.caseId) window.dispatchEvent(new CustomEvent('o2:agent-result', { detail:result }));
+    }
     loadStatus.hidden = true;
     selected = detail.session;
     turns = detail.turns;
@@ -1596,9 +1615,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       glyph.setAttribute('aria-hidden', 'true');
       const copy = element('span');
       copy.append(element('strong', item.label));
-      const arrow = element('b', '↗');
-      arrow.setAttribute('aria-hidden', 'true');
-      btn.append(glyph, copy, arrow);
+      btn.append(glyph, copy);
       btn.addEventListener('click', () => {
         prompt.value = item.prompt;
         draft().text = prompt.value;
@@ -1624,7 +1641,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       try { await loadList(); }
       catch { railNotice('暂时无法读取会话。','error'); }
     },
-    async enter() {
+    async enter({ readRoute = true } = {}) {
       shown = true;
       configureOperatorEmpty();
       if (!isOperator()) addMenu.querySelector('[data-pick="chat-file"] span').textContent = '上传材料';
@@ -1642,7 +1659,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
         if (!shown || expected !== visit) return;
         const currentSessions = sessions.filter((session) => !session.archived_at);
         const last = currentSessions.find(({ id }) => id === sessionStorage.getItem(sessionKey())) ?? currentSessions[0];
-        const params = new URLSearchParams(location.hash.split('?')[1]);
+        const params = new URLSearchParams(readRoute ? location.hash.split('?')[1] : '');
         const requested = params.get('session');
         const unit = params.get('unit');
         if (params.has('new') || unit) {

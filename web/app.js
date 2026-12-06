@@ -11,12 +11,19 @@ import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
 import { auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, verdictRegistry } from './audit-result.js';
+import { agentPaneRoutes, installAgentDesk } from './agent-desk.js';
+import { installIcons } from './icons.js';
 import { recoveryNotice } from './error-recovery.js';
 
 const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'profile', 'not-found']);
 const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onReply: playReplySound, isOperator: () => operator });
 const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify, isOperator: () => operator });
+const agentDesk = installAgentDesk({ renderProof:renderRun, supplierPage, openAudit(action) {
+  const target = '#audit?' + qs({ action });
+  if (location.hash !== target) { location.hash = target; return; }
+  $('employee-batch').click();
+} });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '待确认', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
 const materialNames = { label_photos:'标签照片', package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
@@ -39,6 +46,7 @@ const selectedUnits = new Set();
 let selectedAudit;
 let taskRead = 0;
 let activeTaskId = '';
+let requestedRerun;
 let employeeSidebarOpen = true;
 let employeeScope;
 let employeeWorkspace = {};
@@ -414,15 +422,14 @@ async function overview() {
   await Promise.all([
     panel('ops-queue', () => api('/api/overview/queue'), ({ feedback, ready, failed, supplierReview = 0 }) => {
       $('ops-queue').replaceChildren(...[
-        ['待处理员工反馈', feedback, '#rules?tab=feedback&state=pending'],
-        ['待核验补拍', supplierReview, '#supplier?state=review'],
-        ['待确认上线', ready, '#releases?state=ready'],
-        ['近 24 小时异常审单', failed, '#history?state=error&range=24h'],
-      ].map(([label, count, href]) => {
-        const link = element('a');
-        link.href = href;
-        link.append(element('span', label), element('strong', number.format(count)));
-        return link;
+        ['待处理员工反馈', feedback],
+        ['待核验补拍', supplierReview],
+        ['待确认上线', ready],
+        ['近 24 小时异常审单', failed],
+      ].map(([label, count]) => {
+        const item = element('div');
+        item.append(element('span', label), element('strong', number.format(count)));
+        return item;
       }));
     }),
     panel('recent-traces', () => api('/api/traces'), (rows) => renderTraces($('recent-traces'), rows.slice(0, 4))),
@@ -919,9 +926,9 @@ function renderRun(target, row) {
       if (page === 'history') await history();
     }), 'button small'));
   } else {
-    const follow = element('a', '转入追问');
+    const follow = element('a', '在对话中追问');
     follow.href = '#chat?' + qs({ unit, run: row.run_id ?? '' });
-    const supplement = element('a', '发起补拍');
+    const supplement = element('a', '发起补证');
     const conflict = /conflict|mismatch/.test(prediction.reason_code) || /不一致|对不上/.test(reason);
     const issue = conflict ? 'conflict' : /missing|absent/.test(prediction.reason_code) ? 'missing' :
       /unreadable|blur/.test(prediction.reason_code) ? 'blurred' : '';
@@ -934,7 +941,14 @@ function renderRun(target, row) {
     primary.className = 'button primary';
     secondary.className = 'text-link';
     primaryActions.append(primary);
-    links.append(secondary, ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'button small'));
+    if (target.id === 'agent-proof') primaryActions.append(secondary);
+    links.append(...(target.id === 'agent-proof' ? [] : [secondary]), ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'button small'));
+    if (target.id === 'agent-proof') primaryActions.append(button('重审', () => {
+      requestedRerun = row.product_unit ?? unit;
+      const next = '#audit?' + qs({ unit:requestedRerun });
+      if (location.hash === next) navigate();
+      else location.hash = next;
+    }));
     if (target.id === 'audit-result') {
       links.append(button('重新审单', () => {
         if (activeTaskId === (row.product_unit ?? unit)) $('audit').requestSubmit();
@@ -988,8 +1002,10 @@ async function auditPage() {
     const loaded = new Set(auditCatalog().map(task => task.audit_unit_id));
     for (const unit of selectedUnits) if (!loaded.has(unit)) selectedUnits.delete(unit);
     batchButton();
+    const requestedUnit = new URLSearchParams(location.hash.split('?')[1]).get('unit');
+    if (requestedUnit && loaded.has(requestedUnit)) activeTaskId = requestedUnit;
     populateTasks();
-    void selectedTask();
+    await selectedTask();
     if (!operator) void watchBatch();
   } catch (error) {
     tasks = []; activeTaskId = ''; $('employee-task-list').replaceChildren();
@@ -1338,6 +1354,7 @@ async function watchBatch(id) {
     });
     set('employee-batch-progress',done+' / '+batch.items.length);
     if (done<batch.items.length) batchTimer=setTimeout(()=>void watchBatch(batch.id),1400);
+    else window.dispatchEvent(new Event('o2:agent-refresh'));
   } catch (error) {
     if (ticket !== batchFetch || page !== 'audit') return;
     $('employee-batch-panel').hidden = false;
@@ -1464,6 +1481,7 @@ async function executeAudit(unit, id, approval, resume = false) {
       return;
     }
     lastAuditRun = row;
+    if (!operator && row.run_id) window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{runId:row.run_id}}));
     const current = tasks.find(t => t.audit_unit_id === unit) ?? importedProducts.find(t => t.task?.audit_unit_id === unit)?.task;
     if (current) {
       current.audit_state = row.state === 'error' ? 'error' : 'done';
@@ -1960,6 +1978,7 @@ async function traces(force = false) {
   }
 }
 async function runDetail(id, opener) {
+  if (!operator && $('main').hasAttribute('data-agent')) return agentDesk.inspect(id);
   const show = drawer(inOperations() ? '审核执行详情' : '审单详情', opener, true);
   try { const run = await api(`/api/runs/${id}`); show((target) => renderRun(target, run)); }
   catch (error) { show((target) => errorView(target, error, { retry: () => runDetail(id), missingTitle: '审核记录不存在' })); }
@@ -3337,11 +3356,11 @@ function menuState(open) {
     document.body.classList.toggle('nav-mobile-open', open);
     $('nav-scrim').hidden = false;
     $('navigation').inert = !open;
-    $('view-' + page).inert = open;
+    $('main').inert = open;
     document.body.classList.toggle('nav-lock',open);
   } else {
     document.body.classList.toggle('nav-collapsed', !open);
-    $('view-' + page).inert = false;
+    $('main').inert = false;
     document.body.classList.remove('nav-lock');
     $('nav-scrim').hidden = true;
     $('navigation').inert = false;
@@ -3356,7 +3375,7 @@ $('menu').addEventListener('click', () => {
     sidebarAnimation?.cancel();
     sidebarAnimation = animateDamped($('navigation'), [{ translate: open ? '-5px' : '-3px' }, { translate: '0px' }], 170);
   }
-  if (open && mobile.matches) $('navigation').querySelector('nav:not([hidden]) a')?.focus();
+  if (open && mobile.matches) $('navigation').querySelector('#chat-rail:not([hidden]) button, nav:not([hidden]) a')?.focus();
 });
 const closeNavigation = () => { menuState(false); $('menu').focus({ preventScroll: true }); };
 $('nav-scrim').addEventListener('click', closeNavigation);
@@ -3424,8 +3443,14 @@ function navigate(event) {
     page = 'chat';
     window.history.replaceState(window.history.state, '', '#chat');
   }
-  if (previousPage === 'chat' && page !== 'chat') chat.leave();
-  document.body.dataset.page = page;
+  const embedded = !operator && agentPaneRoutes.has(page);
+  const main = $('main');
+  if (page !== 'audit') requestedRerun = undefined;
+  const wasEmbedded = main.hasAttribute('data-agent');
+  const wasChat = wasEmbedded || operator && previousPage === 'chat';
+  main.toggleAttribute('data-agent', embedded);
+  if (wasChat && !embedded && page !== 'chat') chat.leave();
+  document.body.dataset.page = embedded ? 'chat' : page;
   $('workspace-role').textContent = operator ? '管理端' : '';
   set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || 'O2 Agent');
   $('chat-rail').hidden = operator && page !== 'chat';
@@ -3449,7 +3474,11 @@ function navigate(event) {
     tracePoll = undefined;
     traceRead++;
   }
-  for (const view of views) $('view-' + view).hidden = view !== page;
+  for (const view of views) $('view-' + view).hidden = view !== page && !(embedded && view === 'chat');
+  if (embedded) {
+    agentDesk.route(page, params);
+    if (!wasEmbedded && page !== 'chat') void chat.enter({ readRoute:false });
+  } else agentDesk.collapse();
   for (const link of document.querySelectorAll('.sidebar nav a')) {
     const group = link.closest('details');
     const active = link.hash.split('?')[0] === '#' + page && page !== 'profile' || page==='profile' && link.hash==='#settings' || page === 'rules' && link.hash === '#memory';
@@ -3499,8 +3528,17 @@ function navigate(event) {
   if (operator && page === 'traces' && params.get('state') === 'error') setTraceState('error');
   void Promise.resolve(page === 'traces' ? traces(previousPage !== 'traces') : handlers[page]()).catch((error) => {
     if (page === 'audit') set('audit-status', error.message);
+  }).then(() => {
+    if (!embedded || page !== 'audit' || location.hash.slice(1).split('?')[1] !== query) return;
+    const actions = new Map([
+      ['batch', () => $('employee-batch').click()],
+    ]);
+    actions.get(params.get('action'))?.();
+    const rerun = requestedRerun;
+    requestedRerun = undefined;
+    if (rerun && activeTaskId === rerun && params.get('unit') === rerun) $('audit').requestSubmit();
   });
-  if (page === 'history' && /^[0-9a-f-]{36}$/i.test(params.get('run') || '')) void runDetail(params.get('run'));
+  if (!embedded && page === 'history' && /^[0-9a-f-]{36}$/i.test(params.get('run') || '')) void runDetail(params.get('run'));
   if (page === 'rules' && params.has('rule') && params.has('version')) {
     void ruleDetail({ rule_id: params.get('rule'), rule_version: params.get('version'), artifact_version: params.get('artifact') });
   }
@@ -3649,7 +3687,8 @@ $('employee-new-audit').addEventListener('click', () => {
 
 export async function startWorkbench(user, scope) {
   addEventListener('workbench:theme',drawTrend);
-  if (user.role === 'employee') $('chat-model').before($('chat-mode'));
+  installIcons();
+  if (user.role === 'employee') { $('chat-model').before($('chat-mode')); agentDesk.mount(); }
   installSelects();
   installTooltips();
   installTextSizing();

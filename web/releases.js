@@ -83,7 +83,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     if (confirm.open) return Promise.resolve(false);
     $('confirm-title').textContent = title;
     $('confirm-versions').replaceChildren(element('span', cachedState?.currentRelease.title || '初始上线版本'),
-      element('span', '→'), element('strong', version));
+      element('span', '至'), element('strong', version));
     confirm.returnValue = 'cancel';
     slider.value = '0';
     $('confirm-notify').checked = false;

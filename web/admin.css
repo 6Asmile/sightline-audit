@@ -78,7 +78,6 @@ body[data-role=operator] .sidebar :is(summary,.nav-items a) {
 }
 body[data-role=operator] .sidebar .nav-items { gap: 4px; }
 body[data-role=operator] .sidebar b { color: var(--muted); translate:0 .1em; }
-body[data-role=operator] .sidebar b[data-icon=settings]::before { content: "⚙"; }
 body[data-role=operator] .sidebar .nav-items a:hover,
 body[data-role=operator] .sidebar summary:hover { background: var(--ops-selected); color: var(--ink); }
 body[data-role=operator] .sidebar .nav-items a[aria-current=page] {
@@ -99,7 +98,6 @@ body[data-role=operator] :is(.view:not(.chat-layout),main) :is(.surface,.metric-
 }
 body[data-role=operator] :is(.surface-heading,.metric-strip > div,.section-body,.release-card-head) { border-color: var(--ops-line); }
 body[data-role=operator] .metric-strip > div { background: var(--ops-panel); box-shadow: none; }
-body[data-role=operator] .metric-strip a { color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
 body[data-role=operator] .photo-heading {
   min-height: auto; background: var(--ops-panel); color: var(--ink); border: 1px solid var(--ops-line); border-radius: 15px; padding: 18px 21px;
 }

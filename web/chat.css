@@ -300,7 +300,6 @@ body[data-role=operator] .chat-layout { max-width: none; }
 .chat-picker button:focus-visible { outline-offset: -2px; }
 .chat-picker small { display: block; font-size: 11px; color: var(--chat-muted); font-weight: 450; line-height: 1.45; margin-top: 2px; }
 .chat-picker-check { margin-inline-start:auto; color:var(--chat-cool); font-style:normal; }
-.chat-picker [aria-checked=true] .chat-picker-check::before { content:'✓'; }
 .chat-icon[data-glyph=folder]::before { content: ''; width: 15px; height: 11px; border: 1.5px solid currentColor; border-radius: 3px; }
 .chat-icon[data-glyph=clipboard]::before { content: ''; width: 11px; height: 14px; border: 1.5px solid currentColor; border-radius: 3px; }
 .chat-icon[data-glyph=clipboard]::after { content:''; width: 6px; height: 3px; border:1px solid currentColor; border-radius:2px; background:var(--chat-surface); translate:0 -6px; }

@@ -1,3 +1,5 @@
+import { icon } from './icons.js';
+import { motionReduced } from './motion.js';
 import { api, element } from './states.js';
 
 export const verdictRegistry = new Map([
@@ -23,13 +25,34 @@ export function auditMeta(prediction, sha) {
   for (const [label,value] of [['规则',`${prediction.rule_id} · ${prediction.rule_version}`],
     ['适用性',applicabilityLabels.get(prediction.applicability)],['产物版本',prediction.artifact_version],['SHA-256',sha]]) {
     const item=element('div'); const content=element('dd');
-    content.append(element(label==='SHA-256'?'code':'span',value || '未记录'));
-    if (label==='SHA-256' && sha) {
-      const copy=button('复制',async event=>{
-      const control=event.currentTarget;
-      try { await navigator.clipboard.writeText(sha); control.textContent='已复制'; }
-      catch { const range=document.createRange(); range.selectNodeContents(content.firstChild); getSelection()?.removeAllRanges(); getSelection()?.addRange(range); }
-      },'text-link');
+    const compact = label === 'SHA-256' && sha ? sha.slice(0,6) + '…' + sha.slice(-6)
+      : label === '产物版本' && value?.length > 18 ? value.slice(0,14) + '…' : value;
+    const field = element(label === 'SHA-256' ? 'code' : 'span', compact || '未记录');
+    if (compact !== value && value) field.title = value;
+    content.append(field);
+    if (label === 'SHA-256' && sha) {
+      let reset;
+      const copy = button('', async () => {
+        try {
+          await navigator.clipboard.writeText(sha);
+          copy.replaceChildren(icon('check'));
+          copy.setAttribute('aria-label','已复制完整 SHA-256');
+          clearTimeout(reset);
+          reset = setTimeout(() => {
+            copy.replaceChildren(icon('copy'));
+            copy.setAttribute('aria-label','复制完整 SHA-256');
+          },1800);
+        } catch {
+          const full = element('code',sha);
+          field.replaceWith(full);
+          const range = document.createRange();
+          range.selectNodeContents(full);
+          getSelection()?.removeAllRanges();
+          getSelection()?.addRange(range);
+        }
+      },'result-identity-copy');
+      copy.append(icon('copy'));
+      copy.title = sha;
       copy.setAttribute('aria-label','复制完整 SHA-256');
       content.append(copy);
     }
@@ -109,9 +132,7 @@ export function auditEvidence(items, { url, caption, onExpand } = {}) {
     if (focusCard) {
       const claim=claims.get(index);
       claim?.focus({preventScroll:true});
-      const row=claim?.getBoundingClientRect(), area=cards.getBoundingClientRect();
-      if (row && row.top<area.top) cards.scrollTop+=row.top-area.top;
-      if (row && row.bottom>area.bottom) cards.scrollTop+=row.bottom-area.bottom;
+      claim?.scrollIntoView({ behavior:motionReduced()?'auto':'smooth', block:'nearest', container:'nearest' });
     }
   }
   function preview(rows, enlarge=false) {
@@ -215,7 +236,9 @@ export function auditFeedback(run, prediction) {
   function update() { fields.replaceChildren(); feedbackActionRegistry.get(kind.value)?.fields(fields,prediction); }
   const wrong=button('✕ 判定有误',()=>{form.hidden=!form.hidden;wrong.setAttribute('aria-expanded',String(!form.hidden));if(!form.hidden)kind.focus();});
   wrong.setAttribute('aria-expanded','false');
-  toolbar.append(button('✓ 结论准确',()=>save({kind:'accurate',note:'',evidence_indexes:[]})),wrong);
+  const accurate = button('结论准确',()=>save({kind:'accurate',note:'',evidence_indexes:[]}));
+  accurate.prepend(icon('check'));
+  toolbar.append(accurate,wrong);
   kind.addEventListener('change',update); update();
   form.addEventListener('submit',event=>{
     event.preventDefault(); const data=new FormData(form); const evidence_indexes=data.getAll('evidence').map(Number);

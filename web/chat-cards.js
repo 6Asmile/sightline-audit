@@ -208,6 +208,7 @@ function auditCard(result, ctx) {
     onExpand:figure=>ctx.showAuditEvidence(figure)}));
   if (!ctx.isOperator && result.run_id && verdicts[result.label]) root.append(auditFeedback(result.run_id,{...result,evidence:proofs}));
   const actions=element('div','','actions');
+  if (!ctx.isOperator && result.run_id) actions.append(button('打开侧栏取证',()=>window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{runId:result.run_id}}))));
   if (result.id) actions.append(button('重新审单',()=>ctx.prefill('请重新审单，商品引用为 '+result.id+'。')));
   const materials=result.materials?.length ? result.materials : proofs;
   if (result.id && result.artifact_version && result.label!=='pass' && materials.length) {

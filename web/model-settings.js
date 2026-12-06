@@ -1,3 +1,4 @@
+import { icon as uiIcon } from './icons.js';
 import { api, element } from './states.js';
 import { dissolveFor } from './dissolve.js';
 import { animateDamped, dismissDialog, installBackdropDismiss } from './motion.js';
@@ -91,7 +92,7 @@ export function installModelSettings({ save, updateHealth }) {
   }
 
   function badge(profile) {
-    const icon=element('span',templateFor(profile)?.icon || profile.name.trim().slice(0,1) || '＋','model-badge');
+    const icon=element('span',templateFor(profile)?.icon || profile.name.trim().slice(0,1) || 'AI','model-badge');
     icon.setAttribute('aria-hidden','true');
     return icon;
   }
@@ -428,7 +429,8 @@ export function installModelSettings({ save, updateHealth }) {
         role.setAttribute('aria-label',item.id+' 当前'+role.textContent+'，'+role.title);
       };
       paintRole();
-      const remove=button('×',()=>removeChip(item,tag,true),'model-chip-remove');
+      const remove=button('',()=>removeChip(item,tag,true),'model-chip-remove');
+      remove.append(uiIcon('close'));
       remove.setAttribute('aria-label','移除模型 '+item.id);
       tag.append(name,role,remove);
       return tag;

@@ -1,3 +1,4 @@
+import { icon, installIcons } from './icons.js';
 import { motionReduced } from './motion.js';
 import { adminPortal, element } from './states.js';
 export const paletteNames = new Map([['cobalt','深蓝 · 白 · 粉'],['midnight','午夜黑 · 电蓝 · 橙'],['sapphire','宝石蓝 · 海蓝 · 绿'],
@@ -73,6 +74,7 @@ export function createThemeTransition(themeKey, paint) {
 }
 
 export function installThemes(afterChange = () => {}) {
+  installIcons();
   let picker = document.querySelector('#theme-picker');
   if (!picker) {
     picker=element('section','','theme-picker'); picker.id='theme-picker'; picker.setAttribute('popover','auto');
@@ -103,7 +105,7 @@ export function installThemes(afterChange = () => {}) {
     for (const choice of choices) choice.checked = choice.value === palette;
     for (const choice of modeChoices) choice.setAttribute('aria-pressed',String(choice.dataset.employeeThemeChoice===mode));
     for (const control of focus) {
-      control.textContent=mode==='dark'?'☾':'☼'; control.setAttribute('aria-label',mode==='dark'?'切换到浅色':'切换到深色');
+      control.replaceChildren(icon(mode==='dark'?'moon':'sun')); control.setAttribute('aria-label',mode==='dark'?'切换到浅色':'切换到深色');
     }
     for (const toggle of toggles) toggle.title = `配色 · ${paletteNames.get(palette)}`;
     afterChange();

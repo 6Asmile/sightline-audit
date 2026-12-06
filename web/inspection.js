@@ -120,7 +120,7 @@ export function familyMetrics(rows, table, paired = false) {
   const keys=['accuracy','correct_decisive_coverage','quality','machine_review_rate'];
   const heads=['规则族','商品数',...['A 准确率','U 正确覆盖','Q 结论质量','M 机审率']];
   table(target,heads,rows.map(row=>[row.group,row.candidate.all,...keys.map(key=>paired
-    ? percent(row.baseline[key])+' → '+percent(row.candidate[key]) : percent(row.candidate[key]))]),{title:'暂无可评估的规则族'});
+    ? percent(row.baseline[key])+' 至 '+percent(row.candidate[key]) : percent(row.candidate[key]))]),{title:'暂无可评估的规则族'});
   target.querySelectorAll('tbody tr').forEach(row=>[...row.cells].forEach((cell,index)=>{cell.dataset.label=heads[index];}));
   surface.append(target);
   return surface;

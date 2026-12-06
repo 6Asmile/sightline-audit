@@ -1,3 +1,4 @@
+import { icon } from './icons.js';
 import { element } from './states.js';
 import { animateDamped, motionReduced, settleBlockSize } from './motion.js';
 
@@ -132,11 +133,9 @@ export function pageControls(target, result, reload) {
   }
   size.value = result.pageSize;
   size.addEventListener('change', () => move(1, Number(size.value), 'size'));
-  function step(label, icon, key, disabled, page) {
+  function step(label, glyph, key, disabled, page) {
     const control = element('button', '', 'button page-step');
-    const arrow = element('span', icon);
-    arrow.setAttribute('aria-hidden', 'true');
-    control.append(arrow);
+    control.append(icon(glyph));
     control.setAttribute('aria-label', label);
     control.dataset.tooltip = label;
     control.type = 'button';
@@ -149,8 +148,8 @@ export function pageControls(target, result, reload) {
   status.tabIndex = -1;
   status.setAttribute('aria-label', `第 ${result.page} 页，共 ${count} 页`);
   const steps = element('div', '', 'page-steps');
-  steps.append(step('上一页', '‹', 'previous', result.page <= 1, result.page - 1), status,
-    step('下一页', '›', 'next', result.page >= count, result.page + 1));
+  steps.append(step('上一页', 'left', 'previous', result.page <= 1, result.page - 1), status,
+    step('下一页', 'right', 'next', result.page >= count, result.page + 1));
   const controls = element('div', '', 'page-controls');
   controls.append(size);
   if (count > 1) controls.append(steps);
