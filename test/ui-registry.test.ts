@@ -5,7 +5,7 @@ test('workbench registries cover review actions, recovery, deletion and paged wo
   Object.assign(globalThis,{location:{pathname:'/'}, matchMedia:()=>({matches:false})});
   try {
     const ui = (name:string) => import(new URL('../web/'+name+'.js',import.meta.url).href);
-    const [{verdictRegistry,auditPresentation,displayVerdict,feedbackActionRegistry,coreAuditReason,positionEvidenceLabels},
+    const [{verdictRegistry,auditPresentation,displayVerdict,feedbackActionRegistry,coreAuditReason,auditSummary,positionEvidenceLabels},
       {errorRecoveryRegistry},{dissolveRegistry},{paginationRegistry,pageWindow},{readableRuleReferences}] =
       await Promise.all(['audit-result','error-recovery','dissolve','pagination','states'].map(ui));
     assert.deepEqual([...verdictRegistry.keys()],['pass','reject','ambiguous']);
@@ -25,6 +25,14 @@ test('workbench registries cover review actions, recovery, deletion and paged wo
     assert.equal(coreAuditReason('规则适用。外包装缺少编号。应补拍原图。'),'外包装缺少编号。');
     assert.equal(coreAuditReason('本规则适用。90毫米达到80毫米门槛，标签须印贴于外包装。标签在外包装外。'),'90毫米达到80毫米门槛，标签须印贴于外包装。');
     assert.equal(coreAuditReason('本规则适用。'),'本规则适用。');
+    assert.equal(coreAuditReason('R053适用。两个型号相同；但包装编号与证明的编号不匹配。','reject'),'包装编号与证明的编号不匹配。');
+    assert.equal(coreAuditReason('外包装显示蓝色。附签被遮挡，无法判断连接方式。','ambiguous'),'附签被遮挡，无法判断连接方式。');
+    assert.equal(auditSummary({label:'ambiguous',reason_code:'unresolved_same_level_conflict',evidence:[
+      {rule_quote:'本条要求所有练习盒正面展示空心圆；'},
+      {rule_quote:'本条另规定蓝色练习盒正面不得出现空心圆。'},
+      {rule_quote:'本条要求所有练习盒正面展示空心圆；'},
+      {rule_quote:'两项为同级要求，未指定例外或优先级。'},
+    ]}),'「所有练习盒正面展示空心圆」与「蓝色练习盒正面不得出现空心圆」是同级规定，相互冲突，无法裁定。');
     const labels=positionEvidenceLabels([
       {index:0,bbox:[0,.01,.24,.08]}, {index:1,bbox:[0,.01,.24,.08]}, {index:2,bbox:[.9,.6,.98,.8]},
     ],300,200);

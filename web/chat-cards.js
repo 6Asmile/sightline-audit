@@ -1,5 +1,5 @@
-import { api, apiPath, element, refreshSession, ruleVersionLabel } from './states.js';
-import { auditEvidence, auditFeedback, auditMeta } from './audit-result.js';
+import { api, apiPath, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
+import { auditAlignment, auditEvidence, auditFeedback, auditMeta, auditPresentation, displayVerdict, materialCaptions } from './audit-result.js';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const verdicts = { pass:'通过', reject:'驳回', ambiguous:'待确认' };
@@ -186,30 +186,43 @@ function openSupplierForm(result, materials, ctx) {
 function auditCard(result, ctx) {
   const root=element('section','','chat-tool-card');
   root.dataset.card='audit_result';
-  const head=heading('审核结果',verdicts[result.label] ?? (result.error ? '执行失败' : '审核结束'),result.label ?? 'error');
+  const status=displayVerdict(result);
+  const head=heading('审核结果',auditPresentation.get(status)?.title ?? (result.error ? '执行失败' : '审核结束'),status ?? 'error');
   root.append(head);
   const reference=[
     result.applicability && applicability[result.applicability],
     result.rule && result.version && ruleVersionLabel(result.rule,result.version),
   ].filter(Boolean).join(' · ');
   if (reference) root.append(element('p',reference,'chat-card-meta'));
-  if (result.reason) root.append(element('p',result.reason));
+  const proofs=result.evidence ?? [];
+  if (auditPresentation.has(status)) {
+    const comparison=element('div','','chat-audit-comparison');
+    const show=(row,prediction)=> {
+      const materials=row.materials ?? result.materials;
+      const {grid,headline}=auditAlignment(row,prediction,prediction.evidence ?? [],materials?.length ? materialCaptions(materials) : ctx.proofPage);
+      comparison.replaceChildren(headline,grid);
+    };
+    show({}, {...result,rule_id:result.rule,rule_version:result.version});
+    root.append(comparison);
+    if (result.run_id) void api('/api/runs/'+encodeURIComponent(result.run_id)).then(row=>{
+      if (!ctx.signal.aborted && row.prediction?.execution_status==='completed') show(row,row.prediction);
+    }).catch(()=>{});
+  } else if (result.reason) root.append(element('p',readableRuleReferences(result.reason,{verdicts:true})));
   if (result.rule && result.version && result.artifact_version) root.append(auditMeta({rule_id:result.rule,rule_version:result.version,
     artifact_version:result.artifact_version,applicability:result.applicability},result.artifact_sha256));
-  if (result.verified_items?.length) root.append(element('p',result.verified_items.join(' · '),'chat-card-meta'));
+  if (result.verified_items?.length) root.append(element('p',readableRuleReferences(result.verified_items.join(' · '),{verdicts:true}),'chat-card-meta'));
   if (result.id) root.append(ruleExcerpt(result,ctx));
   if (result.run_id) {
     const record=element('details','','chat-card-details');
     record.append(element('summary','审核记录编号'),element('code',result.run_id));
     root.append(record);
   }
-  const proofs=result.evidence ?? [];
   if (proofs.length) root.append(auditEvidence(proofs,{url:item=>proofSource(result.id,item,result.run_id),caption:ctx.proofPage,
-    onExpand:figure=>ctx.showAuditEvidence(figure)}));
+    tone:status,onExpand:figure=>ctx.showAuditEvidence(figure)}));
   if (!ctx.isOperator && result.run_id && verdicts[result.label]) root.append(auditFeedback(result.run_id,{...result,evidence:proofs}));
   const actions=element('div','','actions');
   if (!ctx.isOperator && result.run_id) {
-    const proof = button('打开侧栏取证',()=>window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{runId:result.run_id}})));
+    const proof = button('在右侧查看取证对比',()=>window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{runId:result.run_id}})));
     proof.dataset.revealAgent = '';
     actions.append(proof);
   }

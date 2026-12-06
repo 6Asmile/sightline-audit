@@ -10,7 +10,7 @@ import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
-import { auditAlignment, auditCredential, auditEvidence, auditFeedback, auditMeta, auditPresentation, auditReason, auditScope, displayVerdict, feedbackActionRegistry, materialCaptions } from './audit-result.js';
+import { auditAlignment, auditCredential, auditEvidence, auditFeedback, auditMaterialNames as materialNames, auditMeta, auditPresentation, displayVerdict, feedbackActionRegistry, materialCaptions } from './audit-result.js';
 import { agentPaneRoutes, installAgentDesk } from './agent-desk.js';
 import { icon, installIcons } from './icons.js';
 import { recoveryNotice } from './error-recovery.js';
@@ -25,7 +25,6 @@ const agentDesk = installAgentDesk({ renderProof:renderRun, activate:activateRou
 } });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '待确认', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
-const materialNames = { label_photos:'标签照片', package_photos: '包装照片', product_photos: '商品照片', tag_photos: '附签照片', certificate_pages: '证明文件' };
 const number = new Intl.NumberFormat('zh-CN');
 const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 let operator = false;
@@ -927,11 +926,9 @@ function renderRun(target, row) {
   const status=displayVerdict(prediction);
   heading.dataset.verdict = status;
   const badge = element('strong', auditPresentation.get(status)?.title ?? '审核结果', 'result-verdict');
-  const caption=compact ? materialCaptions(materials,materialNames) : item=>(materialNames[roleOf(item)] || '商品材料')+' · 第 '+item.page_index+' 页';
-  const scope = status==='not_applicable' ? auditScope(row,prediction) : undefined;
-  const alignment = scope ?? (compact ? auditAlignment(row,prediction,evidence,caption) : undefined);
-  const explanation = alignment?.headline ?? auditReason(reason,label);
-  heading.append(badge, explanation, primaryActions);
+  const caption=materialCaptions(materials,materialNames);
+  const alignment=auditAlignment(row,prediction,evidence,caption);
+  heading.append(badge,alignment.headline,primaryActions);
   if (operator) {
     primaryActions.append(ruleLink);
     links.append(button('导出审单报告', () => downloadAuditReport(row), 'button small'));
@@ -993,21 +990,22 @@ function renderRun(target, row) {
       }));
     }
   }
-  const hero=element('section','',compact?'result-overview proof-overview':'result-overview');
-  hero.append(heading,alignment?.grid ?? auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256));
+  const hero=element('section','','result-overview proof-overview');
+  hero.append(heading,alignment.grid);
+  if (!compact) hero.append(auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256));
   target.replaceChildren(hero);
-  const proof = compact ? element('section','','proof-stage') : target;
+  const proof=element('section','','proof-stage');
   if (evidence.length) proof.append(auditEvidence(evidence, {
     url:item=>apiPath('/api/material?'+qs({unit,id:item.material_id,page:item.page_index,...(row.run_id&&{run:row.run_id})})),
     caption,
-    compact,
-    focusValues:alignment?.focusValues,
-    skipRule:Boolean(scope), ruleInSummary:alignment?.ruleInSummary,
+    compact:true,
+    focusValues:alignment.focusValues,
+    skipRule:status==='not_applicable',shownRules:alignment.shownRules,tone:status,
     onExpand:openEvidenceViewer,
   }));
+  if (!operator && row.run_id) proof.append(auditFeedback(row.run_id,prediction,{compact:true,grouped:true}));
+  if (proof.childElementCount) target.append(proof);
   if (links.childElementCount) target.append(links);
-  if (!operator && row.run_id) proof.append(auditFeedback(row.run_id,prediction,{compact}));
-  if (compact && proof.childElementCount) target.append(proof);
   renderManualReviewSection(target, row, materials);
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
   const meta=element('details','','inspection-disclosure audit-execution-details');

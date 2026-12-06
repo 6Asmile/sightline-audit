@@ -1,5 +1,7 @@
 /* Product introduction */
 .product-page {
+  --product-solid:#f8fafc;
+  --product-solid-ink:#02020a;
   --ink: #f3f8fc;
   --soft: #c9d7e4;
   --night: #02020A;
@@ -243,7 +245,11 @@ html:has(.case-view[open]) { overflow: hidden; }
 .record-controls button strong { line-height: 1.02; font-size: clamp(23px,3vw,37px); font-variant-numeric: tabular-nums; }
 .record-controls button small { font-size: .56em; color: inherit; }
 .record-controls button:is(:hover,[aria-pressed=true]) { border-color: var(--rim); }
-.record-controls button[aria-pressed=true] { background: var(--rim); color: #151620; }
+:root[data-employee-theme=light] .product-page { --product-solid:#090b14; --product-solid-ink:#fff; }
+.record-controls button[aria-pressed=true],.studio-finish .opening-action {
+  background:var(--product-solid);border-color:var(--product-solid);color:var(--product-solid-ink);
+}
+.studio-finish .opening-action:hover { box-shadow:0 4px 12px color-mix(in srgb,var(--ink) 21%,transparent); }
 .record-verdict { padding: 13px 0 10px; margin-top: 13px; }
 .record-verdict .record-difference {
   display: flex; flex-wrap: wrap; width: fit-content; align-items: center; gap: 7px 12px;
@@ -299,10 +305,9 @@ html:has(.case-view[open]) { overflow: hidden; }
 .questions-grid { display: grid; grid-template-columns: minmax(0,.63fr) minmax(0,1.37fr); gap: clamp(16px,4.4vw,68px); align-items: start; }
 .product-faq { display: grid; gap: 10px; }
 .product-faq details { padding: 0; }
-.product-faq summary { color: var(--ink); display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; list-style: none; min-height: 54px; padding: 14px clamp(15px,2vw,22px); font-size: clamp(15px,1.35vw,19px); font-weight: 610; }
+.product-faq summary { color: var(--ink); display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; list-style: none; min-height: 54px; padding: 14px clamp(15px,2vw,22px); font-size: clamp(15px,1.35vw,19px); font-weight: 610; text-align:start; }
 .product-faq summary::-webkit-details-marker { display: none; }
-.product-faq summary::after { content: '+'; display: grid; flex: 0 0 24px; width: 24px; height: 24px; place-items: center; border-radius: 50%; color: var(--rim); background: #ffffff0d; font-size: 19px; transition: rotate 240ms var(--product-ease); }
-.product-faq details[open] summary::after { rotate: 45deg; }
+.product-faq summary > .disclosure-icon { order:1;flex:none;margin-inline:auto 0;translate:none;color:var(--product-solid); }
 .faq-answer { padding: 0 clamp(15px,2vw,22px) 17px; }
 .studio-finish { position: relative; text-align: center; margin-bottom: 32px; padding: clamp(42px,7.2vw,105px) 15px; border-radius: 26px; border: 1px solid var(--hairline); background: radial-gradient(ellipse at 50% 110%,color-mix(in srgb,var(--palette-primary) 29%,transparent),transparent 73%),var(--surface); }
 .studio-finish h2 { font-size: clamp(33px,6vw,85px); margin-bottom: 21px; }
