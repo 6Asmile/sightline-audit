@@ -52,7 +52,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
       fallback_used = true; fallback_reason = code;
       report({ type: 'fallback_triggered', time: new Date().toISOString(), code });
       const { runAuditFallback } = await import('./audit-fallback.ts');
-      const result = await runAuditFallback(cfg, task, visualRequired, inputRoot, artifact, signal, report);
+      const result = await runAuditFallback(cfg, task, visualRequired, inputRoot, artifact, signal, report, tracking);
       prediction = { ...result.prediction, ...base() }; fallbackTrace = result.trace;
     }
   } catch (error) {
