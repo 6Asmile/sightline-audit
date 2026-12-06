@@ -776,11 +776,10 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (tool === 'read_chat_attachment') return '读取指定附件内容，供本轮核验使用。';
     return '把查询结果带入本轮会话。';
   }
-  function renderApprovals(turn, pending, decision) {
-    const items = turn.steps.filter(step => step.kind === 'approval_decision' || step.kind === 'approval_wait');
-    if (!items.length && !pending.length) return null;
+  function renderPendingApprovals(pending, decision) {
+    if (!pending.length) return null;
     const section = element('section', '', 'chat-approval');
-    section.append(element('h3', pending.length ? '待确认操作' : '审批记录'));
+    section.append(element('h3', '待确认操作'));
     for (const request of pending) {
       const row = element('div', '', 'chat-approval-row');
       const actions = element('div', '', 'actions');
@@ -800,23 +799,27 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       row.append(actions);
       section.append(row);
     }
-    const decided = items.filter(item => item.kind === 'approval_decision');
-    if (decided.length) {
-      const history = element('details');
-      history.open = false;
-      history.append(element('summary', '已处理 ' + decided.length + ' 项'));
-      const list = element('ul', '', 'chat-approval-history');
-      for (const item of decided) {
-        const row = element('li');
-        row.append(element('strong', toolName(item.tool) || '核验操作'),
-          element('span', [item.detail && readableRuleReferences(item.detail), approvalImpact(item.tool)].filter(Boolean).join(' · ')), element('time', stamp(item.at)),
-          element('span', item.cancelled ? '随会话停止' : item.ok ? '已允许' : '已跳过'));
-        list.append(row);
-      }
-      history.append(list);
-      section.append(history);
-    }
     return section;
+  }
+
+  function renderApprovalHistory(nodes, decisions) {
+    const key = JSON.stringify(decisions);
+    if (nodes.approvalKey === key) return;
+    nodes.approvalKey = key;
+    const slot = nodes.approvalHistory;
+    if (!decisions.length) { slot.replaceChildren(); return; }
+    const history = element('details', '', 'chat-approval-record');
+    history.open = slot.firstElementChild?.open ?? false;
+    const list = element('ul', '', 'chat-approval-history');
+    for (const item of decisions) {
+      const row = element('li');
+      row.append(element('strong', toolName(item.tool)),
+        element('span', [item.detail && readableRuleReferences(item.detail), approvalImpact(item.tool)].filter(Boolean).join(' · ')),
+        element('time', stamp(item.at)), element('span', item.cancelled ? '随会话停止' : item.ok ? '已允许' : '已跳过'));
+      list.append(row);
+    }
+    history.append(element('summary', '已处理 ' + decisions.length + ' 项授权'), list);
+    slot.replaceChildren(history);
   }
 
   function closeEditor(focus = false) {
@@ -984,7 +987,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     const answer = element('div', '', 'chat-bubble');
     const prose = element('div', '', 'chat-prose');
     const answerExtras = element('div', '', 'chat-answer-extras');
-    answer.append(prose, answerExtras);
+    const approvalHistory = element('div', '', 'chat-approval-slot');
+    answer.append(prose, answerExtras, approvalHistory);
     const responseMeta = element('div', '', 'chat-msg-meta chat-response-meta');
     responseMeta.append(responseTrace);
     const copy = isOperator() ? undefined : button('复制', async () => {
@@ -1004,7 +1008,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     const cardSlot=element('div','','chat-tool-cards');
     assistant.append(assistantMeta, activity.region, answer, cardSlot, responseMeta, responseSlot);
     block.append(user, assistant);
-    const nodes = { block, user, content, promptText, edit, fork, requestTrace, responseTrace, duration, finishTime, live, requestSlot, responseSlot, trace, answer, prose, answerExtras, activity, copy, cardSlot, cards:new Map(), turn };
+    const nodes = { block, user, content, promptText, edit, fork, requestTrace, responseTrace, duration, finishTime, live, requestSlot, responseSlot, trace, answer, prose, answerExtras, approvalHistory, activity, copy, cardSlot, cards:new Map(), turn };
     activity.region.addEventListener('toggle', () => {
       if (activity.region.open && nodes.turn.state !== 'running') tracePositions.delete(nodes.turn.id);
       syncTrace(nodes);
@@ -1080,7 +1084,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       const pending = turn.state === 'running' ? approvals : [];
       const decisions = turn.steps.filter(step => step.kind === 'approval_decision');
       paintReply(nodes.prose, turn.answer, animateText && turn.state === 'running' && !motionReduced());
-      const key = JSON.stringify([Boolean(turn.answer), turn.error, turn.state, pending, decisions]);
+      renderApprovalHistory(nodes, decisions);
+      const key = JSON.stringify([Boolean(turn.answer), turn.error, turn.state, pending]);
       if (nodes.answerKey !== key) {
         nodes.answerKey = key;
         const pieces = [];
@@ -1117,12 +1122,12 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
             pieces.push(skeleton);
           } else if (turn.state !== 'running') pieces.push(element('span', '这轮已结束', 'chat-muted'));
         }
-        const approval = renderApprovals(turn, pending, decide);
+        const approval = renderPendingApprovals(pending, decide);
         if (approval) pieces.push(approval);
         nodes.answer.toggleAttribute('data-answer-ready', Boolean(turn.answer));
         nodes.answerExtras.replaceChildren(...pieces);
-        nodes.answer.hidden = !turn.answer && !pieces.length;
       }
+      nodes.answer.hidden = !turn.answer && !nodes.answerExtras.childElementCount && !decisions.length;
       syncTrace(nodes);
       syncCards(nodes);
     }

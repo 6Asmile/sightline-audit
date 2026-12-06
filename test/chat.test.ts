@@ -18,6 +18,24 @@ import { workerHost } from '../src/worker-owner.ts';
 import { startWorkbench } from '../src/workbench.ts';
 import { authPayload, testCaptcha } from './auth-fixture.ts';
 
+type FixtureMessage = { role: string; content: string | { type: string; text?: string }[] };
+
+function messageTexts(message?: FixtureMessage) {
+  return typeof message?.content === 'string' ? [message.content] :
+    message?.content.flatMap(part => part.type === 'text' && part.text ? [part.text] : []) ?? [];
+}
+
+function fixtureJson<T>(text: string): T | undefined {
+  try { return JSON.parse(text) as T; } catch { return undefined; }
+}
+
+function fixtureTool(name: string, args: object) {
+  return { tool_calls: [{ index: 0, id: 'call_' + randomUUID(), type: 'function',
+    function: { name, arguments: JSON.stringify(args) } }] };
+}
+
+const imageFact = '包装主面四个边界都可见。';
+
 async function* chatEvents(response: Response) {
   assert.ok(response.body);
   const reader = response.body.getReader();
@@ -68,17 +86,24 @@ test('employee conversations preserve history, branches, private uploads, and en
       return;
     }
     calls.push(payload);
-    const last = payload.messages.at(-1);
+    const messages: FixtureMessage[] = payload.messages;
+    const last = messages.at(-1);
     const foundTool = last?.role === 'tool';
     const local = JSON.stringify(last?.content).includes('查找夹具');
     const openCase = JSON.stringify(last?.content).includes('开补证夹具');
     const readCase = JSON.stringify(last?.content).includes('回查补证夹具');
     const scripted = requested && JSON.stringify(last?.content).includes("业务链夹具") ? requested : undefined;
     const needsTool = scripted || openCase || readCase || local || JSON.stringify(last?.content).includes('读取夹具');
-    const visualText = Array.isArray(last?.content) ? last.content.find((part: {type:string;text?:string}) => part.type === 'text' && part.text?.includes('任务数据：'))?.text : undefined;
+    const react = payload.tools?.some((tool: { function: { name: string } }) => tool.function.name === 'submit_verdict');
+    const imageRequest = Array.isArray(last?.content) && last.content.some(part => part.type === 'image_url');
+    const imageInput = imageRequest ? messageTexts(last).map(text => fixtureJson<unknown>(text)) : [];
+    const claims = imageInput.find(Array.isArray);
+    const observation = imageInput.find((item): item is { fact: string } =>
+      !!item && typeof item === 'object' && 'fact' in item && item.fact === imageFact);
+    const visualText = imageRequest && messageTexts(last).find(text => text.includes('任务数据：'));
     const sourceId = visualText && (receiptEvidenceId && visualText.includes(receiptEvidenceId)
       ? receiptEvidenceId : /"material_id":"([^"]+)"/.exec(visualText)?.[1]);
-    if (visualText && holdVisual) await Promise.race([delay(6000),once(response,'close')]);
+    if ((visualText || observation) && holdVisual) await Promise.race([delay(6000),once(response,'close')]);
     if (response.destroyed) return;
     const verdict = sourceId ? JSON.stringify({label:'pass',applicability:'applicable',reason_code:'verified',reason:'测试网关确认包装主视图。',
       evidence:[{material_id:sourceId,page_index:1,fact:'测试图可定位'}]}) : undefined;
@@ -86,14 +111,44 @@ test('employee conversations preserve history, branches, private uploads, and en
     const readOffset = longRead && (longContent.includes('连续读取夹具') ? 0 : foundTool && longContent.includes('next_offset') && longContent.includes('6000') ? 6000 : undefined);
     const translating = payload.messages.some((message:{role:string;content:unknown}) =>
       message.role==='system' && String(message.content).includes('将补拍要求准确翻成英文'));
-    const delta = translating ? {content:'Please include the product declaration fields.'}
+    let reactDelta;
+    if (react) {
+      const input = messages.filter(message => message.role === 'user').flatMap(messageTexts)
+        .map(text => fixtureJson<{ task: Task; quotes: Record<string,string>; rule_text: string }>(text))
+        .find(value => value?.task?.materials && value.quotes);
+      assert.ok(input, 'ReAct fixture needs structured task and frozen quotes');
+      const quotes = Object.entries(input.quotes);
+      const quote = (quotes.find(([,text]) => input.rule_text.includes(text)) ?? quotes[0])?.[0];
+      assert.ok(quote, 'ReAct fixture needs a frozen quote ID');
+      const results = messages.filter(message => message.role === 'tool').flatMap(messageTexts)
+        .map(text => fixtureJson<{ applicability?: 'applicable' | 'not_applicable' | 'unknown'; facts?: { id: string }[] }>(text));
+      const applicability = results.find(result => result?.applicability)?.applicability;
+      const facts = results.flatMap(result => result?.facts ?? []);
+      const material = input.task.materials.find(page => page.material_id === receiptEvidenceId) ?? input.task.materials[0];
+      if (!applicability) reactDelta = fixtureTool('check_applicability', { quote_id: quote, conditions: [] });
+      else if (applicability === 'applicable' && !facts.length && material) {
+        reactDelta = fixtureTool('inspect_image_region', { material_id: material.material_id, page_index: material.page_index,
+          question: JSON.stringify({ fact: imageFact }) });
+      } else {
+        reactDelta = fixtureTool('submit_verdict', {
+          label: applicability === 'unknown' ? 'ambiguous' : 'pass', applicability,
+          reason_code: applicability === 'unknown' ? 'applicability_unknown' : applicability === 'not_applicable' ? 'rule_not_applicable' : 'verified',
+          reason: applicability === 'applicable' ? imageFact : '本次未进入材料核验。',
+          evidence_refs: facts.map(fact => ({ source_id: fact.id, quote_id: quote })),
+        });
+      }
+    }
+    const delta = reactDelta ?? (observation ? {content:JSON.stringify({
+      facts: [{ fact: observation.fact, state: 'readable', bbox_2d: [100, 100, 900, 900] }],
+    })} : claims ? {content:JSON.stringify({ supported: claims.map(() => true) })}
+      : translating ? {content:'Please include the product declaration fields.'}
       : readOffset!==undefined && longRead ? {tool_calls:[{index:0,id:'read_'+readOffset,type:'function',
       function:{name:'read_chat_attachment',arguments:JSON.stringify({id:longRead,offset:readOffset})}}]} : needsTool && !foundTool
       ? { tool_calls: [{ index: 0, id: 'tool_fixture', type: 'function', function: {
         name: scripted ? scripted.name : openCase ? 'open_supplier_case' : readCase ? 'read_supplier_case' : local ? 'find_audit_units' : 'read_chat_attachment',
         arguments: JSON.stringify(scripted ? scripted.arguments : openCase ? supplierArgs : readCase ? {id:supplierId} : local ? { query: '' } : { id: fileId }),
       } }] }
-      : { content: verdict ?? (foundTool && JSON.stringify(last?.content).includes('fixture private material') ? '已读取夹具材料' : '对话夹具回复') };
+      : { content: verdict ?? (foundTool && JSON.stringify(last?.content).includes('fixture private material') ? '已读取夹具材料' : '对话夹具回复') });
     const common = { id: 'chat-fixture', object: 'chat.completion.chunk', created: 1, model: payload.model };
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const frame = (part: object, finish_reason: string | null = null) =>
@@ -261,7 +316,8 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(await (await call('/api/chat/files/' + fileId)).text(), 'fixture private material');
     const textPreview = await call('/api/chat/files/' + fileId + '?preview=1');
     assert.match(textPreview.headers.get('content-disposition') ?? '', /^attachment/);
-    const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=', 'base64');
+    // A valid 32 × 32 grayscale PNG with four visible edges, accepted by Pi's image decoder.
+    const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAAAAABWESUoAAAAJElEQVR4nGP4SgAw0EmBCA6AUIBd86iCUQVDWQGhZI8P0EEBAOsCg1KRiCfnAAAAAElFTkSuQmCC', 'base64');
     const imageUpload = await fetch(app.url + route + '/upload?name=fixture.png', { method: 'POST', headers: { cookie }, body: pixel });
     assert.equal(imageUpload.status, 201);
     const imageFile = await imageUpload.json();
@@ -625,7 +681,12 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal((await call('/api/task?unit='+conversationProduct,undefined,{cookie:other})).status,404);
     const catalogAudit=await invoke('run_product_audit',{id:conversationProduct});
     const catalogProof=resultOf(catalogAudit);
-    assert.equal(catalogProof.label,'pass');
+    const {rows:[catalogRecord]}=await db.query(`SELECT trace FROM ${schema}.audit_runs WHERE run_id=$1`,[catalogProof.run_id]);
+    const diagnosis=JSON.stringify({prediction:catalogProof,fallback_reason:catalogRecord?.trace?.fallback_reason,
+      recent_events:catalogRecord?.trace?.events?.slice(-5)});
+    assert.equal(catalogProof.label,'pass',diagnosis);
+    assert.equal(catalogRecord?.trace?.fallback_used,false,diagnosis);
+    assert.ok(catalogRecord?.trace?.grounding?.some((item: {supported: boolean}) => item.supported),diagnosis);
     const cardInput={unit:catalogProof.id,artifact_version:catalogProof.artifact_version,
       material:imageFile.id,page:1,issue:'blurred',note:'请补齐完整的商品型号。',
       conversation_id:route.split('/').at(-1),turn_id:catalogAudit.id,request_id:randomUUID()};
