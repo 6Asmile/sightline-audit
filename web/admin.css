@@ -36,7 +36,8 @@ body[data-role=operator] :is(.topbar,.sidebar) {
   color: var(--ink); background: var(--ops-paper); border-color: var(--ops-line); box-shadow: none; backdrop-filter: none;
 }
 body[data-role=operator] .topbar :is(.brand,.workbench-product-link,.icon-button) { color: var(--ink); }
-body[data-role=operator] .topbar .brand-mark { color: var(--desk-on-blue); background: var(--blue); }
+body[data-role=operator] .topbar .brand-mark { color: #fff; background: #12346d; }
+body[data-role=operator] .topbar .brand-mark > span { color:#a6c7ff; }
 body[data-role=operator] .topbar .menu-button span { background: var(--ink); }
 body[data-role=operator] .topbar #overall-status { color: var(--muted); border-color: var(--ops-line); }
 body[data-role=operator] .topbar::after { display: none; }
@@ -204,6 +205,9 @@ body[data-role=operator] :is(#rules-data,#workflow-data,#history-data,#logs-data
 .plugin-metric-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(210px,100%),1fr)); gap: 5px 18px; }
 .plugin-metric-list > div { display: flex; gap: 8px; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--desk-line); }
 .plugin-breakdown .table-wrap { margin-inline: 0; }
+.plugin-breakdown > .inspection-table { max-block-size:min(24dvh,218px); overflow:auto; }
+.plugin-breakdown > .pagination { position:static; margin:0; background:var(--desk-panel); }
+.plugin-breakdown > .pagination .page-step { width:36px; height:36px; flex-basis:36px; }
 .release-confirm #confirm-integrity-ack { margin-block: 12px; }
 @media (max-width: 500px) {
   .active-release > .surface-heading { display: grid; gap: 8px; }
@@ -240,6 +244,18 @@ body[data-role=operator] .memory-list > li { border: 0; }
 .operator-draft-batch { padding-inline: 12px; margin-block: 9px 3px; }
 body[data-role=operator] .employee-rule-body { max-width: 68ch; }
 body[data-role=operator] .employee-rule-content > .pill { justify-self: start; }
+.operator-feedback-detail.employee-rule-content {gap:12px;align-content:start;}
+.operator-feedback-detail > header {display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
+.operator-feedback-detail > header h2,.operator-feedback-byline,.operator-feedback-detail .operator-feedback-note {margin:0;}
+.operator-feedback-detail .operator-feedback-list {margin:0;padding-inline-start:18px;}
+.operator-feedback-detail .actions {justify-content:flex-start;}
+.operator-feedback-detail > .button {justify-self:start;}
+.operator-feedback-facts {
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr));gap:9px 14px;
+  margin:0;padding:10px 12px;background:var(--desk-slot);border:1px solid var(--desk-line);border-radius:10px;
+}
+.operator-feedback-facts dt {color:var(--muted);font-size:12px;}
+.operator-feedback-facts dd {margin:2px 0 0;font-weight:590;overflow-wrap:anywhere;}
 body[data-role=operator] #rules-data .view-state { padding-block: 18px; }
 body[data-role=operator] .employee-rule-head .button { align-self: start; }
 .operator-rule-compare { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; margin-top: 10px; }
@@ -255,9 +271,14 @@ body[data-role=operator] .release-card[data-active] { background: var(--ops-sele
 body[data-role=operator] .ops-segment-group { position: relative; isolation: isolate; }
 body[data-role=operator] .ops-segment-group button { position: relative; z-index: 1; }
 body[data-role=operator] .ops-segment-group button[aria-pressed=true] { background: transparent; box-shadow: none; }
+body[data-role=operator] .release-tabs {
+  position:sticky;top:calc(var(--header) + 8px);z-index:2;max-width:100%;
+  flex-wrap:wrap;background:var(--desk-slot);
+}
+body[data-role=operator] .release-tabs button::before { content:none; }
 .ops-segment-marker {
   position: absolute; inset: 0 auto auto 0; pointer-events: none; border-radius: 999px; z-index: 0;
-  background: var(--ops-panel); box-shadow: 0 1px 2px #15223d18;
+  background: var(--desk-panel); box-shadow: 0 1px 2px #15223d18;
   transition: transform 240ms var(--ease-damped),width 240ms var(--ease-damped),height 240ms var(--ease-damped);
 }
 body[data-role=operator] #employees-data tbody tr { cursor: pointer; }

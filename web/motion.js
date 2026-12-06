@@ -282,7 +282,7 @@ export function updateMetricValue(target, value) {
 
 export function installSegmentIndicators(groups) {
   for (const group of groups) {
-    const marker = document.createElement('i');
+    const marker = document.createElement('span');
     marker.className = 'ops-segment-marker';
     marker.setAttribute('aria-hidden', 'true');
     group.classList.add('ops-segment-group');
@@ -297,6 +297,7 @@ export function installSegmentIndicators(groups) {
     };
     const resize = new ResizeObserver(paint);
     resize.observe(group);
+    for (const control of group.querySelectorAll('button')) resize.observe(control);
     const attributes = new MutationObserver(paint);
     attributes.observe(group, { subtree: true, attributes: true, attributeFilter: ['aria-pressed'] });
     paint();

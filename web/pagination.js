@@ -7,7 +7,8 @@ export const paginationRegistry = new Map([
   ...[['rules-data',1],['history-data',6],['traces-data',1],['workflow-data',5],['logs-data',6],['employees-data',5],
     ['candidate-data',3],['comparison-results',5]].map(([id,columns])=>[id,{ columns,adapter:'remote' }]),
   ...[['employee-task-list',1],['employee-import-pending',3],['employee-batch-results',3],['supplier-list',1],['trial-comparison-rows',6],['benchmark-annotation-rows',6],
-    ['benchmark-custom-rows',4],['benchmark-result-rows',4],['build-ledger-rows',8],['build-impact-rows',5]].map(([id,columns])=>[id,{ columns,adapter:'local' }]),
+    ['benchmark-custom-rows',4],['benchmark-result-rows',4],['build-ledger-rows',8],['build-impact-rows',5],
+    ['plugin-quality-rows',3],['plugin-evidence-rows',3]].map(([id,columns])=>[id,{ columns,adapter:'local' }]),
 ]);
 
 export function beginPageLoad(target) {
@@ -100,6 +101,7 @@ export function pageControls(target, result, reload) {
     nav.setAttribute('aria-label', '列表分页');
     target.after(nav);
   }
+  nav.setAttribute('aria-controls',target.id);
   const focused = document.activeElement;
   const focusKey = focused.closest('[data-page-control]')?.dataset.pageControl ?? state.returnControl;
   const restoreFocus = nav.contains(focused) || Boolean(state.returnControl &&
@@ -178,7 +180,9 @@ export function clientPage(target, rows, signature, render) {
       target.setAttribute('aria-busy','true');
       if(!motionReduced()) await new Promise(resolve=>setTimeout(resolve,140));
       target.setAttribute('aria-busy','false');
-      draw(); finish?.(true);
+      draw();
+      target.scrollTop=0;
+      finish?.(true);
     });
   };
   draw();

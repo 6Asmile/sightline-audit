@@ -10,7 +10,7 @@ import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
-import { auditEvidence, auditFeedback, auditMeta, auditReason, verdictRegistry } from './audit-result.js';
+import { auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, verdictRegistry } from './audit-result.js';
 import { recoveryNotice } from './error-recovery.js';
 
 const $ = (id) => document.getElementById(id);
@@ -892,16 +892,20 @@ function renderRun(target, row) {
   target.setAttribute('aria-busy', 'false');
   const materials = row.materials ?? (selectedAudit?.task?.audit_unit_id === unit ? selectedAudit.materials : []) ?? [];
   const roleOf = proof => materials.find(m => m.material_id === proof.material_id && m.page_index === proof.page_index)?.role;
-  const links = element('div', '', 'actions audit-result-primary');
+  const links = element('div', '', 'actions audit-result-actions');
+  const primaryActions = element('div', '', 'actions audit-result-primary');
   const inspect = inOperations();
   const ruleLink = completeRuleLink(prediction);
   const heading = element('div', '', 'audit-verdict-heading');
-  heading.append(pill(label || 'error'));
+  heading.dataset.verdict = label;
+  const badge = element('strong', verdictRegistry.get(label)?.title ?? '审核结果', 'result-verdict');
+  heading.append(badge, auditReason(reason,label), primaryActions);
   if (operator) {
-    links.append(ruleLink, button('导出审单报告', () => downloadAuditReport(row), 'button small'));
+    primaryActions.append(ruleLink);
+    links.append(button('导出审单报告', () => downloadAuditReport(row), 'button small'));
     if (inspect && row.trace?.trace_id) links.append(button('查看运行链路', () => traceDetail(row.trace.trace_id)));
     if (row.submitted_by) {
-      heading.append(element('span', '提交人 · ' + row.submitted_by, 'muted'));
+      links.append(element('span', '提交人 · ' + row.submitted_by, 'muted'));
     }
     if (row.test_run && row.run_id && row.state !== 'running') links.append(button('清理验证记录', () => confirmAction(links, '移除这条验证记录？', async () => {
       await api('/api/runs/' + row.run_id, {}, 'DELETE');
@@ -915,7 +919,7 @@ function renderRun(target, row) {
       if (page === 'history') await history();
     }), 'button small'));
   } else {
-    const follow = element('a', '转入对话追问');
+    const follow = element('a', '转入追问');
     follow.href = '#chat?' + qs({ unit, run: row.run_id ?? '' });
     const supplement = element('a', '发起补拍');
     const conflict = /conflict|mismatch/.test(prediction.reason_code) || /不一致|对不上/.test(reason);
@@ -929,24 +933,23 @@ function renderRun(target, row) {
     const secondary = [...actions.values()].find(link=>link!==primary);
     primary.className = 'button primary';
     secondary.className = 'text-link';
-    links.append(primary, secondary);
+    primaryActions.append(primary);
+    links.append(secondary, ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'button small'));
     if (target.id === 'audit-result') {
       links.append(button('重新审单', () => {
         if (activeTaskId === (row.product_unit ?? unit)) $('audit').requestSubmit();
       }));
     }
-    const more = element('div', '', 'actions audit-result-more');
-    more.append(ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'button small'));
-    heading.append(more);
   }
   const hero=element('section','','result-overview');
-  hero.append(heading,auditReason(reason),auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256),links);
+  hero.append(heading,auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256));
   target.replaceChildren(hero);
   if (evidence.length) target.append(auditEvidence(evidence, {
     url:item=>apiPath('/api/material?'+qs({unit,id:item.material_id,page:item.page_index,...(row.run_id&&{run:row.run_id})})),
     caption:item=>`${materialNames[roleOf(item)] || '商品材料'} · 第 ${item.page_index} 页`,
     onExpand:openEvidenceViewer,
   }));
+  target.append(links);
   if (!operator && row.run_id) target.append(auditFeedback(row.run_id,prediction));
   renderManualReviewSection(target, row, materials);
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
@@ -1509,25 +1512,28 @@ $('preflight').addEventListener('click', async () => {
   finally { busy($('preflight'), false); setRunControls(false); }
 });
 
-function drawer(title, opener = actionSource ?? document.activeElement) {
+function drawer(title, opener = actionSource ?? document.activeElement, wide = false) {
   const body = $('drawer-body');
   if (drawerPanel.open && body.contains(opener) && $('drawer-title').textContent !== title) {
     drawerFrames.push({
       title: $('drawer-title').textContent,
       content: [...body.childNodes],
-      scroll: drawerPanel.scrollTop,
+      scroll: (drawerPanel.hasAttribute('data-audit-drawer') ? body : drawerPanel).scrollTop,
+      wide: drawerPanel.hasAttribute('data-audit-drawer'),
       opener,
     });
     pushDrawerLayer('detail');
   } else openWorkbenchDrawer(drawerPanel, 'detail', opener);
+  drawerPanel.toggleAttribute('data-audit-drawer',wide);
   const ticket = ++drawerRequest;
   set('drawer-title', title);
   stateView(body, 'loading');
-  drawerPanel.scrollTop = 0;
+  (wide ? body : drawerPanel).scrollTop = 0;
   return (render) => {
     if (!drawerPanel.open || drawerPanel.classList.contains('closing') || ticket !== drawerRequest) return;
     body.setAttribute('aria-busy', 'false');
     render(body);
+    (wide ? body : drawerPanel).scrollTop = 0;
     animateDamped(body, [{ opacity: .5 }, { opacity: 1 }], 180);
   };
 }
@@ -1590,8 +1596,10 @@ window.addEventListener('popstate', () => {
     while (drawerFrames.length >= depth) frame = drawerFrames.pop();
     ++drawerRequest;
     set('drawer-title', frame.title);
-    $('drawer-body').replaceChildren(...frame.content);
-    drawerPanel.scrollTop = frame.scroll;
+    const body = $('drawer-body');
+    drawerPanel.toggleAttribute('data-audit-drawer',frame.wide);
+    body.replaceChildren(...frame.content);
+    (frame.wide ? body : drawerPanel).scrollTop = frame.scroll;
     frame.opener.focus({ preventScroll:true });
   }
 });
@@ -1952,7 +1960,7 @@ async function traces(force = false) {
   }
 }
 async function runDetail(id, opener) {
-  const show = drawer(inOperations() ? '审核执行详情' : '审单详情', opener);
+  const show = drawer(inOperations() ? '审核执行详情' : '审单详情', opener, true);
   try { const run = await api(`/api/runs/${id}`); show((target) => renderRun(target, run)); }
   catch (error) { show((target) => errorView(target, error, { retry: () => runDetail(id), missingTitle: '审核记录不存在' })); }
 }
@@ -2606,6 +2614,7 @@ async function ruleDetail(rule, inline = false, openHistory = false, opener = ac
 
 
 const feedbackStates = { pending: '待处理', accepted: '已采纳', resolved: '已处理', ignored: '已忽略' };
+const feedbackKindLabels = new Map([['accurate','结论准确'], ...[...feedbackActionRegistry].map(([id,action])=>[id,action.title])]);
 function changeRuleTab(tab, selection) {
   ruleTab = tab;
   operatorRuleSelection = selection;
@@ -2614,16 +2623,31 @@ function changeRuleTab(tab, selection) {
   void rulesPage();
 }
 function operatorFeedbackDetail(target, item) {
-  const main = element('article', '', 'employee-rule-content');
-  main.append(element('h2', item.title), element('p', ruleVersionLabel(item.rule_id, item.rule_version) + ' · ' + item.author + ' · ' + time(item.created_at), 'muted'),
-    pill(item.status === 'pending' ? 'info' : 'completed', feedbackStates[item.status]), element('p', item.note, 'operator-feedback-note'));
+  const main = element('article', '', 'employee-rule-content operator-feedback-detail');
+  const heading=element('header');
+  heading.append(element('h2', item.title),pill(item.status === 'pending' ? 'info' : 'completed', feedbackStates[item.status]));
+  main.append(heading,element('p', ruleVersionLabel(item.rule_id, item.rule_version) + ' · ' + item.author, 'muted operator-feedback-byline'));
   if (item.audit_feedback) {
-    const { run_id, sku, evidence = [] } = item.audit_feedback;
+    const { run_id, sku, kind, note, evidence = [] } = item.audit_feedback;
+    const verdict=element('span','正在读取');
     const evidenceList = element('ul', '', 'operator-feedback-list');
-    for (const claim of evidence) evidenceList.append(element('li', claim.fact));
-    if (sku) main.append(element('p', sku));
-    main.append(button('打开该次审核', () => runDetail(run_id), 'button'), evidenceList);
-  }
+    for (const claim of evidence) evidenceList.append(element('li', `#${claim.index+1} · ${claim.fact}`));
+    const facts=element('dl','','operator-feedback-facts');
+    for (const [label,value] of [['反馈类型',feedbackKindLabels.get(kind)],['原审单结论',verdict],
+      ['涉及证据',evidence.map(claim=>'#'+(claim.index+1)).join('、') || '未指定'],['提交时间',time(item.created_at)],['商品编号',sku]]) {
+      if (!value) continue;
+      const row=element('div'), data=element('dd');
+      data.append(value); row.append(element('dt',label),data); facts.append(row);
+    }
+    const tools=element('div','','actions');
+    tools.append(button('打开该次审核', () => runDetail(run_id), 'button small primary'));
+    main.append(facts,element('p',note || '无补充说明','operator-feedback-note'));
+    if (evidenceList.childElementCount) main.append(evidenceList);
+    main.append(tools);
+    void api('/api/runs/'+encodeURIComponent(run_id)).then(({prediction})=>{
+      verdict.textContent=verdictRegistry.get(prediction?.label)?.title ?? '暂无结论';
+    }).catch(()=>{verdict.textContent='暂未读取到结论';});
+  } else main.append(element('p',time(item.created_at),'muted'),element('p',item.note,'operator-feedback-note'));
   if (item.resolution) main.append(element('p', item.resolution));
   if (item.draft_id) main.append(button('打开关联草稿', () => changeRuleTab('draft', item.draft_id), 'button primary'));
   if (item.status === 'pending') {

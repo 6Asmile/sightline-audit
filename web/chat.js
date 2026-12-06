@@ -1,7 +1,7 @@
 import { api, apiPath, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
 import { annotateImage, conversationCard, proofSource } from './chat-cards.js';
 import { dissolveFor } from './dissolve.js';
-import { auditActivity, dismissDialog, installBackdropDismiss, motionReduced, updateMetricValue } from './motion.js';
+import { animateDamped, auditActivity, dismissDialog, installBackdropDismiss, motionReduced, updateMetricValue } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
@@ -70,6 +70,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   const modelValue = value => modelDefaults.get(value) ?? value;
 
   function setConversationModel(value) {
+    if (model.disabled) return;
     const id = modelValue(value);
     if (![...model.options].some(option=>option.value===id)) {
       const unavailable = new Option('该模型已不可用，请重新选择',id);
@@ -80,10 +81,10 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     model.value = id;
   }
 
-  function renderModels(choices, defaults) {
+  function renderModels(choices, defaults, configured) {
     const current = model.value;
     const providers = new Map();
-    const items = choices.length ? choices : defaults;
+    const items = configured ? (choices.length ? choices : defaults) : [];
     modelDefaults.clear();
     for (const preferred of defaults) {
       const existing = items.find(item=>item.profileId===preferred.profileId && item.modelId===preferred.modelId && item.role===preferred.role) ??
@@ -102,8 +103,14 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       option.dataset.search = [item.provider,item.modelId].filter(Boolean).join(' ');
       providers.get(key).append(option);
     }
-    model.replaceChildren(...providers.values());
-    if (current) setConversationModel(current);
+    const empty=$('chat-model-empty');
+    model.disabled=!items.length;
+    empty.hidden=Boolean(items.length);
+    const placeholder=new Option('未选择模型','',true,true);
+    placeholder.disabled=true;
+    model.replaceChildren(...(items.length ? providers.values() : [placeholder]));
+    if (current && items.length) setConversationModel(current);
+    else if (items.length) model.value=modelDefaults.get('vision') ?? items[0].id;
   }
   const scroll = $('chat-scroll');
   const loadStatus = $('chat-load-status');
@@ -170,7 +177,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     prompt.dispatchEvent(new Event('workbench:resize-text', { bubbles: true }));
     const active = running();
     const files = draft().files;
-    $('chat-send').disabled = !loadStatus.hidden || sending || files.some(file => file.state === 'uploading') || active || !(prompt.value.trim() || mode.value !== 'dialogue' && files.some(file => file.id));
+    $('chat-send').disabled = !loadStatus.hidden || !modelAvailable(model.value) || sending || files.some(file => file.state === 'uploading') || active || !(prompt.value.trim() || mode.value !== 'dialogue' && files.some(file => file.id));
     $('chat-send').hidden = active;
     $('chat-cancel').hidden = !active;
     for (const nodes of turnNodes.values()) {
@@ -417,6 +424,21 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     }
   });
 
+  const railRows=()=>[...rail.querySelectorAll('.chat-thread-line')];
+  function railPositions() {
+    return new Map(motionReduced() ? [] : railRows().map(row=>[row.id,row.getBoundingClientRect().top]));
+  }
+  function settleRail(positions) {
+    renderRail();
+    if (!positions?.size) return;
+    for (const row of railRows()) {
+      const before=positions.get(row.id);
+      if (before===undefined) continue;
+      const shift=before-row.getBoundingClientRect().top;
+      if (Math.abs(shift)>1) animateDamped(row,[{translate:'0 '+shift+'px'},{translate:'0 0'}],210);
+    }
+  }
+
   async function organize(session, patch) {
     if (!session || organizing.has(session.id)) return;
     organizing.add(session.id);
@@ -424,7 +446,9 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     try {
       const updated = await api(endpoint(session.id) + '/organize', patch, 'PATCH');
       const line = document.getElementById('chat-row-' + updated.id);
+      let positions;
       if (patch.archived===true && !archiveView && line && !rail.hidden && !rail.inert) {
+        positions=railPositions();
         departing.add(updated.id);
         try { await dissolveFor('session',line); }
         finally { departing.delete(updated.id); }
@@ -432,7 +456,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       sessions = sessions.map((item) => item.id === updated.id ? updated : item);
       if (selected?.id === updated.id) selected = updated;
       if (selected?.id === updated.id && patch.archived === false) archiveView = false;
-      renderRail();
+      settleRail(positions);
       if (document.activeElement === document.body && !rail.hidden && !rail.inert) search.focus({ preventScroll: true });
       const notice = patch.archived === true ? '已归档' : patch.archived === false ? '已恢复到当前会话。'
         : patch.pinned ? '已置顶。' : '已取消置顶。';
@@ -453,6 +477,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     try {
       await api(endpoint(session.id), undefined, 'DELETE');
       const line = document.getElementById('chat-row-' + session.id);
+      const positions=railPositions();
       departing.add(session.id);
       try { await dissolveFor('session',line); }
       finally { departing.delete(session.id); }
@@ -468,7 +493,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
         prompt.value = draft().text;
         composerFiles(); render();
       }
-      renderRail();
+      settleRail(positions);
       railNotice('会话已删除');
       search.focus({preventScroll:true});
     } catch (error) { railNotice(error.message,'error'); }
@@ -1196,7 +1221,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (selected) return selected;
     const pending = draft();
     const expected = ticket;
-    if (!creating) creating = api('/api/chat', { mode: mode.value, model: model.value }).then((next) => {
+    if (!creating) creating = api('/api/chat', { mode: mode.value, model: model.value || 'vision' }).then((next) => {
       sessions = [next, ...sessions];
       drafts.set(next.id, pending);
       drafts.delete('');
@@ -1589,8 +1614,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (!shown) return;
     const request=++modelRead;
     try {
-      const {models,defaults}=await api('/api/chat/models');
-      if (shown && request===modelRead) {renderModels(models,defaults); controls();}
+      const {models,defaults,configured}=await api('/api/chat/models');
+      if (shown && request===modelRead) {renderModels(models,defaults,configured); controls();}
     } catch { /* Keep the current choices during a temporary connection failure. */ }
   }
   window.addEventListener('storage',event=>{if (event.key==='o2-model-settings') void reloadModels();});
@@ -1612,7 +1637,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       try {
         const { models, defaults:defaultModels, configured } = await api('/api/chat/models');
         if (!shown || expected !== visit) return;
-        if (modelsRequest===modelRead) {renderModels(models,defaultModels);controls();}
+        if (modelsRequest===modelRead) {renderModels(models,defaultModels,configured);controls();}
         await loadList();
         if (!shown || expected !== visit) return;
         const currentSessions = sessions.filter((session) => !session.archived_at);
@@ -1658,7 +1683,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
         else {
           if (!draft().text && !uploads && !sending) {
             const saved = defaults();
-            model.value = saved.model;
+            if (!model.disabled) model.value = saved.model;
             mode.value = saved.mode;
           }
           render();
@@ -1677,7 +1702,6 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
           setConversationModel('rule');
           controls();
         }
-        if (modelsRequest===modelRead && !configured) message('暂时无法开始审单，请联系管理员。');
       } catch (error) { if (shown) message(error.message, 'error'); }
     },
     leave() {

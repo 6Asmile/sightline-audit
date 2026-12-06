@@ -491,14 +491,14 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
       }
       if (rows.length) {
         const details = element('details', '', 'plugin-breakdown');
-        details.setAttribute('data-optional-detail','');
         details.append(element('summary', `查看 ${rows.length} 条核验明细`));
         const list = element('div','','inspection-table');
+        list.id = 'plugin-'+entry.id+'-rows';
         const select = element('select');
         select.setAttribute('aria-label','筛选证据判定');
         select.append(new Option('全部证据',''),new Option('证据不足','unsupported'),new Option('未能核验','unverified'));
         const filtered = () => rows.filter(item => !select.value || (select.value === 'unsupported' ? item.grounded === false : item.grounded === undefined));
-        const draw = () => table(list, ['商品 / 规则', '位置', '核验结果'], filtered().map(item => {
+        const draw = () => clientPage(list, filtered(), [base,entry.id,select.value], visible => table(list, ['商品 / 规则', '位置', '核验结果'], visible.map(item => {
           const product = report.products[item.audit_unit_id];
           const location = element('div');
           if (item.page_index != null) location.append(element('span', `第 ${item.page_index} 页`));
@@ -516,15 +516,15 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
           if (typeof item.grounded === 'boolean') message.unshift(item.grounded ? '证据支持' : '证据不足');
           return [[product?.name, product?.rule].filter(Boolean).join(' · ') || item.audit_unit_id || '本次评估',
             location.childElementCount ? location : '—', [...new Set(message)].join(' · ') || '核验未完成'];
-        }),{title:'当前筛选下没有证据'});
+        }),{title:'当前筛选下没有证据'}));
         if (rows.some(item=>typeof item.grounded==='boolean')) {
           select.addEventListener('change',draw);
           const controls=element('div','','inspection-toolbar');
           controls.append(select);details.append(controls);
         }
-        draw();
         details.append(list);
         section.append(details);
+        draw();
       }
       return section;
     });

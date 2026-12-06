@@ -5,6 +5,12 @@ export const verdictRegistry = new Map([
   ['reject', { title:'驳回', action:'supplier' }],
   ['ambiguous', { title:'待确认', action:'supplier' }],
 ]);
+const applicabilityLabels = new Map([['applicable','适用'],['not_applicable','不适用'],['unknown','待确认']]);
+const applicabilityPrefix = /^(?:经核对[，,、]\s*)?(?:(?:本|该|当前)?规则(?:对(?:该|本)商品)?(?:适用|不适用)|适用性(?:为|[:：])\s*(?:适用|不适用|待确认))[。！？；：，,;.!?]\s*/u;
+const reasonCues = new Map([
+  ['reject',/不符合|不满足|不一致|缺少|缺失|超出|超过|不足|过期|无效|漏标|未标|位于[^。；]{1,18}之外/u],
+  ['ambiguous',/无法确认|无法辨认|无法判断|看不清|被遮挡|待核实|尚不明确/u],
+]);
 
 function button(label, run, style = 'button small') {
   const control=element('button',label,style);
@@ -14,25 +20,38 @@ function button(label, run, style = 'button small') {
 
 export function auditMeta(prediction, sha) {
   const info=element('dl','','result-identity');
-  const applicable=new Map([['applicable','适用'],['not_applicable','不适用'],['unknown','待确认']]);
   for (const [label,value] of [['规则',`${prediction.rule_id} · ${prediction.rule_version}`],
-    ['适用性',applicable.get(prediction.applicability)],['产物版本',prediction.artifact_version],['SHA-256',sha]]) {
+    ['适用性',applicabilityLabels.get(prediction.applicability)],['产物版本',prediction.artifact_version],['SHA-256',sha]]) {
     const item=element('div'); const content=element('dd');
     content.append(element(label==='SHA-256'?'code':'span',value || '未记录'));
-    if (label==='SHA-256' && sha) content.append(button('复制',async event=>{
+    if (label==='SHA-256' && sha) {
+      const copy=button('复制',async event=>{
       const control=event.currentTarget;
       try { await navigator.clipboard.writeText(sha); control.textContent='已复制'; }
       catch { const range=document.createRange(); range.selectNodeContents(content.firstChild); getSelection()?.removeAllRanges(); getSelection()?.addRange(range); }
-    },'text-link'));
+      },'text-link');
+      copy.setAttribute('aria-label','复制完整 SHA-256');
+      content.append(copy);
+    }
     item.append(element('dt',label),content); info.append(item);
   }
   return info;
 }
 
-export function auditReason(reason) {
+export function coreAuditReason(reason, verdict) {
   const text=String(reason ?? '').trim();
-  const first=text.match(/^.*?[。！？](?=\s*\S)/u)?.[0] ?? text;
-  const short=Array.from(first).length>112 ? Array.from(first).slice(0,109).join('')+'…' : first;
+  const core=text.replace(applicabilityPrefix,'') || text;
+  const sentences=core.match(/[^。！？]+[。！？]?/gu)?.map(sentence=>sentence.trim()) ?? [];
+  const cue=reasonCues.get(verdict);
+  const selected=(cue && sentences.find(sentence=>cue.test(sentence))) || sentences[0] || core;
+  const clause=(cue && selected.split('；').find(part=>cue.test(part))) || selected;
+  const readable=clause.replace(/[(（](?:[OVCQ]\d+[、,，\s]*)+[)）]/gu,'');
+  return clause!==selected && !/[。！？]$/u.test(readable) ? readable+'。' : readable;
+}
+
+export function auditReason(reason, verdict) {
+  const text=String(reason ?? '').trim();
+  const short=coreAuditReason(text,verdict);
   const body=element('div','','result-reason');
   body.append(element('p',short,'response'));
   if (short!==text) {
@@ -42,19 +61,58 @@ export function auditReason(reason) {
   return body;
 }
 
+function overlap(a,b) {
+  return Math.max(0, Math.min(a.x+a.w,b.x+b.w)-Math.max(a.x,b.x)) *
+    Math.max(0, Math.min(a.y+a.h,b.y+b.h)-Math.max(a.y,b.y));
+}
+
+export function positionEvidenceLabels(boxes, width, height) {
+  const placed = [];
+  const bounds = boxes.map(({bbox:[x,y,right,bottom]})=>({x:x*width,y:y*height,w:(right-x)*width,h:(bottom-y)*height}));
+  return boxes.map(({index},i)=>{
+    const box=bounds[i], h=16, w=String(index+1).length*6+14;
+    const top=box.y>=h+4 ? box.y-h-3 : 2;
+    const left=box.x, right=box.x+box.w-w;
+    const candidates=[[left,top],[right,top],[left-w-3,top],[right+w+3,top],
+      [left,top-h-3],[right,top-h-3],[left,top+h+3],[right,top+h+3],
+      [left,box.y+box.h+3],[right,box.y+box.h+3],[left-w-8,top],[right+w+8,top]];
+    let best, bestScore=Infinity;
+    for (const [x,y] of candidates) {
+      const spot={x:Math.max(0,Math.min(width-w,x)),y:Math.max(0,Math.min(height-h,y)),w,h};
+      const score=placed.reduce((sum,other)=>sum+overlap(spot,other)*12,sumEvidenceOverlap(spot,bounds));
+      if (score<bestScore) {best=spot;bestScore=score;}
+      if (!score) break;
+    }
+    placed.push(best);
+    return {...best,offsetX:best.x-box.x,offsetY:best.y-box.y};
+  });
+}
+
+function sumEvidenceOverlap(spot, bounds) {
+  return bounds.reduce((sum,box)=>sum+overlap(spot,box),0);
+}
+
 export function auditEvidence(items, { url, caption, onExpand } = {}) {
   const stage=element('section','','result-evidence'); stage.setAttribute('aria-label','原图与证据');
   const groups=Map.groupBy(items.map((item,index)=>({item,index})),({item})=>`${item.material_id}@${item.page_index}`);
   const left=element('div','','result-evidence-visual'), cards=element('ol','','result-claims'), selectors=element('div','','result-page-nav');
   const canvas=element('div');
   const frames=new Map(), buttons=new Map(), claims=new Map(), markers=new Map();
+  let activeIndex=0;
   function select(index, focusCard=false) {
     const item=items[index]; if (!item) return;
+    activeIndex=index;
     const id=`${item.material_id}@${item.page_index}`;
     for(const [key,frame] of frames) frame.hidden=key!==id;
     for(const [key,control] of buttons) control.setAttribute('aria-pressed',String(key===id));
     for(const entries of [claims,markers]) for(const [key,control] of entries) control.setAttribute('aria-pressed',String(key===index));
-    if(focusCard) claims.get(index)?.focus({preventScroll:true});
+    if (focusCard) {
+      const claim=claims.get(index);
+      claim?.focus({preventScroll:true});
+      const row=claim?.getBoundingClientRect(), area=cards.getBoundingClientRect();
+      if (row && row.top<area.top) cards.scrollTop+=row.top-area.top;
+      if (row && row.bottom>area.bottom) cards.scrollTop+=row.bottom-area.bottom;
+    }
   }
   function preview(rows, enlarge=false) {
     const entry=rows[0].item, name=caption(entry);
@@ -65,19 +123,38 @@ export function auditEvidence(items, { url, caption, onExpand } = {}) {
     const mat=element('div','','result-image');
     const image=element('img'); image.alt=name; image.loading='lazy';
     const failure=button('重新读取原图',()=>{failure.hidden=true; image.src=url(entry);}); failure.hidden=true;
-    image.addEventListener('load',()=>{mat.dataset.ready='true'; failure.hidden=true;});
     image.addEventListener('error',()=>{delete mat.dataset.ready; failure.hidden=false;});
     mat.append(image);
+    const boxes=[];
     for (const {item,index} of rows) {
       const b=item.bbox;
       if(!Array.isArray(b) || b.length!==4 || !b.every(x=>Number.isFinite(x)&&x>=0&&x<=1) || b[2]<=b[0] || b[3]<=b[1]) continue;
       const marker=enlarge ? element('span','','result-marker') : button('',()=>select(index,true),'result-marker');
-      marker.append(element('span','#'+(index+1))); marker.dataset.evidenceIndex=String(index);
-      if(!enlarge) { marker.setAttribute('aria-label','证据 '+(index+1)); markers.set(index,marker); marker.addEventListener('pointerenter',()=>select(index)); }
+      const badge=element('span','#'+(index+1)); badge.setAttribute('aria-hidden','true');
+      marker.append(badge); marker.dataset.evidenceIndex=String(index);
+      if (enlarge) marker.toggleAttribute('data-active',index===activeIndex);
+      else { marker.setAttribute('aria-label','证据 '+(index+1)); markers.set(index,marker); marker.addEventListener('pointerenter',()=>select(index)); }
       const [x,y,x2,y2]=b;
       Object.assign(marker.style,{left:x*100+'%',top:y*100+'%',width:(x2-x)*100+'%',height:(y2-y)*100+'%'});
       mat.append(marker);
+      boxes.push({index,bbox:b,badge});
     }
+    const placeLabels=()=>{
+      if (!image.clientWidth || !image.clientHeight) return;
+      positionEvidenceLabels(boxes,image.clientWidth,image.clientHeight).forEach((spot,index)=>{
+        const style=boxes[index].badge.style;
+        style.left=spot.offsetX+'px'; style.top=spot.offsetY+'px'; style.width=spot.w+'px';
+      });
+    };
+    let resize;
+    image.addEventListener('load',()=>{
+      mat.dataset.ready='true'; failure.hidden=true; placeLabels();
+      resize ??= new ResizeObserver(()=>{
+        if (!image.isConnected) {resize.disconnect(); resize=undefined; return;}
+        placeLabels();
+      });
+      resize.observe(image);
+    });
     image.src=url(entry); media.append(mat); figure.append(header,media,failure);
     return figure;
   }
