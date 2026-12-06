@@ -713,8 +713,10 @@ export class ChatStore {
 
   async finish(id: string, state: ChatTurn['state'], answer: string, steps: ChatStep[], error: string | null) {
     await this.open();
-    await this.pool.query(`UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
-      WHERE id=$1 AND state='running'`, [id, state, answer, JSON.stringify(steps), error]);
+    const { rows: [turn] } = await this.pool.query<ChatTurn>(
+      `UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
+       WHERE id=$1 AND state='running' RETURNING ${turnFields}`, [id, state, answer, JSON.stringify(steps), error]);
+    return turn;
   }
 
   async close() { await Promise.all([this.pool.end(),...this.retiring]); }

@@ -323,7 +323,6 @@ body[data-role=operator] .table-wrap :is(th,td) { border-color: var(--ops-line);
 .model-more { position:relative; }
 .model-more summary { cursor:pointer; list-style:none; }
 .model-more summary::-webkit-details-marker { display:none; }
-.model-more summary::after { content:'⌄'; margin-inline-start:6px; }
 .model-global-options {
   position:absolute; z-index:3; inset:calc(100% + 8px) 0 auto auto;
   width:min(280px,calc(100vw - 38px)); display:grid; gap:8px; padding:12px 14px;

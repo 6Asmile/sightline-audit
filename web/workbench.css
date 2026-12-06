@@ -469,8 +469,6 @@ body[data-role=employee] .chat-agent .chat-msg-meta:first-child { margin-bottom:
 .audit-activity summary {
   display: flex; align-items: center; gap: 9px; padding: 8px 12px; cursor: pointer; list-style: none;
 }
-.audit-activity summary::after { content: '⌄'; margin-inline-start: auto; color: var(--muted); }
-.audit-activity[open] summary::after { rotate: 180deg; }
 .audit-activity summary::-webkit-details-marker { display: none; }
 .audit-activity[data-state=error] summary strong { color: var(--desk-error-text); }
 .activity-clock,.activity-step-clock { color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -1309,10 +1307,6 @@ body[data-role=employee][data-page=chat] .chat-starters :is(i,b) { display:none;
 
 body[data-role=employee][data-page=chat] .chat-messages { width:min(100%,800px); padding:12px 20px 22px; }
 body[data-role=employee][data-page=chat] .chat-turn { gap:16px; margin-bottom:26px; }
-body[data-role=employee][data-page=chat] .chat-agent .chat-bubble { padding:0; border:0; border-radius:0; background:transparent; line-height:1.7; }
-body[data-role=employee][data-page=chat] .chat-agent .chat-bubble:empty,
-body[data-role=employee][data-page=chat] .chat-agent .chat-msg-meta:first-child { display:none; }
-body[data-role=employee][data-page=chat] .chat-user .chat-bubble { padding:9px 14px; border:0; border-radius:16px; background:var(--chat-hover); }
 body[data-role=employee][data-page=chat] .chat-msg-meta :is(.chat-action,time) { font-size:12px; color:var(--muted); }
 body[data-role=employee][data-page=chat] .chat-msg-meta .chat-action { border:0; }
 body[data-role=employee][data-page=chat] .chat-msg-meta .chat-action:hover { background:var(--chat-hover); }
@@ -1323,31 +1317,13 @@ body[data-role=employee][data-page=chat] .chat-card-drop input[type=file] {
 body[data-role=employee][data-page=chat] .chat-card-drop input[type=file]::file-selector-button {
   padding:6px 10px; border:1px solid var(--chat-rule); border-radius:6px; background:var(--chat-hover); color:var(--ink);
 }
-body[data-role=employee][data-page=chat] .chat-tool-card,body[data-role=employee][data-page=chat] .chat-approval {
+body[data-role=employee][data-page=chat] .chat-approval {
   margin-block:10px; padding:12px 14px; border:1px solid var(--chat-rule); border-radius:11px; background:var(--desk-panel); box-shadow:none;
 }
 body[data-role=employee][data-page=chat] .chat-approval-preview { gap:4px 12px; }
-body[data-role=employee][data-page=chat] .audit-activity { margin:0 0 8px; overflow:visible; border:0; border-radius:0; background:transparent; color:var(--muted); }
-body[data-role=employee][data-page=chat] .audit-activity summary {
-  width:fit-content; min-height:25px; gap:5px; padding:2px 4px; border-radius:5px; font-size:12px;
-}
-body[data-role=employee][data-page=chat] .audit-activity summary:hover { background:var(--chat-hover); }
-body[data-role=employee][data-page=chat] .audit-activity summary strong { color:inherit; font-weight:480; }
-body[data-role=employee][data-page=chat] .audit-activity[open] summary::after { rotate:90deg; }
-body[data-role=employee][data-page=chat] .audit-activity[data-state=running] summary::before {
-  content:''; width:6px; height:6px; margin-inline-end:3px; border-radius:50%; background:var(--muted);
-}
-body[data-role=employee][data-page=chat] .activity-body { padding:0 3px; }
-body[data-role=employee][data-page=chat] .chat-inline-trace { border:0; padding:4px 6px; border-radius:0; background:transparent; }
-body[data-role=employee][data-page=chat] .chat-inline-trace .chat-event { display:grid; align-items:stretch; padding:2px 0 7px 11px; border-radius:0; }
-body[data-role=employee][data-page=chat] .activity-body > .chat-inline-trace { margin:3px 0; }
 @media (hover:hover) and (pointer:fine) {
-  body[data-role=employee][data-page=chat] .chat-message:not(:hover,:focus-within) .chat-msg-meta { opacity:0; }
+  body[data-role=employee][data-page=chat] .chat-message:not(:hover,:focus-within) .chat-msg-meta:not(.chat-identity) { opacity:0; }
 }
-@media (prefers-reduced-motion:no-preference) {
-  :root:not([data-motion=reduced]) body[data-role=employee][data-page=chat] .audit-activity[data-state=running] summary::before { animation:chat-pulse 1.5s ease-in-out infinite; }
-}
-@keyframes chat-pulse { 50% { opacity:.4; } }
 
 body[data-role=employee][data-page=chat] .chat-compose-area { width:min(100%,788px); padding:5px 14px 18px; }
 body[data-role=employee][data-page=chat] .chat-input-shell { border-radius:22px; }

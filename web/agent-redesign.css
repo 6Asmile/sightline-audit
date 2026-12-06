@@ -534,7 +534,6 @@ body[data-role] #agent-proof .button.result-more:hover { background:color-mix(in
 }
 .proof-alignment,.proof-uploads,.proof-source-cards { display:grid;min-width:0;gap:12px; }
 .proof-source-cards { grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr)); }
-.chat-audit-comparison .proof-source-cards { grid-template-columns:repeat(auto-fill,minmax(min(160px,100%),1fr)); }
 .proof-alignment-cell {
   min-width:0;padding:14px 16px;border:1px solid var(--interface-border);border-radius:13px;
   background:var(--interface-slot);font-size:13.5px;line-height:1.5;overflow-wrap:anywhere;
@@ -562,7 +561,7 @@ body[data-role] #agent-proof .button.result-more:hover { background:color-mix(in
   color:color-mix(in srgb,var(--proof-mark) 78%,var(--interface-ink));
 }
 :root[data-employee-theme=dark] .proof-row-badge { color:color-mix(in srgb,var(--proof-mark) 44%,#fff); }
-.proof-row-value,.chat-audit-comparison .response { margin:0; }
+.proof-row-value { margin:0; }
 .proof-row-value .proof-evidence-pin { margin-inline-end:6px;vertical-align:middle; }
 .proof-contact-name { white-space:nowrap; }
 .proof-inline-badge { display:inline-block;margin-inline-start:6px; }
@@ -642,7 +641,6 @@ body[data-role] .floating-card > :is(.drawer-body,#viewer-body) {
 @media(prefers-reduced-motion:reduce) {
   body[data-role] .floating-card[open],body[data-role] .floating-card[open]::backdrop { animation:none; }
 }
-.chat-audit-comparison { display:grid;gap:9px; }
 .chat-audit-actions { display:flex;flex-wrap:wrap;gap:6px; }
 body[data-role] .audit-verdict-heading[data-verdict=not_applicable] { --verdict-bg:var(--interface-slot);--verdict-text:var(--interface-muted);--verdict-line:var(--interface-border); }
 .audit-verdict-heading[data-verdict=not_applicable] .result-verdict::before,.pill.not_applicable::before {

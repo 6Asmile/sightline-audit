@@ -497,10 +497,13 @@ export function auditActivity(compact = false) {
   const region = document.createElement('details');
   region.className = 'audit-activity';
   const summary = document.createElement('summary');
+  const dot = document.createElement('span');
+  dot.className = 'activity-indicator';
+  dot.setAttribute('aria-hidden', 'true');
   const status = document.createElement('strong');
   const clock = document.createElement('time');
   clock.className = 'activity-clock';
-  summary.append(status, clock);
+  summary.append(dot, status, clock);
   const body = document.createElement('div');
   body.className = 'activity-body';
   const detail = compact ? null : document.createElement('p');

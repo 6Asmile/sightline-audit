@@ -80,7 +80,7 @@ export function coreAuditReason(reason, verdict) {
   return visibleText(clauses.slice(Math.max(0,decision)).join('；').replace(/^但/u,''));
 }
 
-function highlightReason(target,text) {
+export function highlightReason(target,text) {
   const marks = /“[^”]+”|「[^」]+」|"[^"]+"|‘[^’]+’|\b\d{4}-\d{2}-\d{2}\b|\b[A-Z]{2,}(?:-[A-Z0-9]+)*-(?:\d[A-Z0-9-]*)?|(?:[0-9]+(?:\.[0-9]+)?)[ ]?(?:毫米|厘米|千克|毫升|mm|cm|kg|mL|%|％)|(?:缺少|未找到)[ ]*[^，。；、： ]{2,12}/gu;
   let from = 0;
   for (const match of text.matchAll(marks)) {
@@ -318,6 +318,21 @@ const verdictCopy=new Map([
   }],
 ]);
 
+function verdictContext(row, prediction, facts, quotes) {
+  const status=displayVerdict(prediction);
+  const reason=visibleText(prediction.reason);
+  const conflict=materialConflict(facts,reason,status);
+  const expectedPrefix=status==='reject' && reason.match(/(?:前缀|开头|(?:当天|该日)及之后)[^。；]{0,24}?(?:须为|应为|必须为|应以|必须以|应使用|要求(?:为|以)?)\s*["“「]?([A-Z][A-Z0-9]*-)/u)?.[1];
+  const modelDiffs=status==='reject' ? modelSpecDifferences(facts,row.declared,reason) : new Map();
+  const [summary,next]=verdictCopy.get(status)?.({row,prediction,facts,conflict,quotes,expectedPrefix,modelDiffs}) ?? [auditSummary(prediction)];
+  return {summary,next,reason,conflictField:conflict?.[0],modelDiffs};
+}
+
+export function compactAuditSummary(prediction, row = {}) {
+  const evidence=prediction.evidence ?? [];
+  return verdictContext(row,prediction,evidenceGroups(evidence).map(describeFact),uniqueQuotes(evidence)).summary;
+}
+
 export function auditAlignment(row, prediction, evidence, caption, {onOpenRule,onEvidence} = {}) {
   const status=displayVerdict(prediction);
   const grid=element('div','','proof-alignment');
@@ -357,9 +372,7 @@ export function auditAlignment(row, prediction, evidence, caption, {onOpenRule,o
   grid.append(uploadsBody,ruleCard);
   const headline=element('div','','audit-verdict-copy');
   const facts=evidenceGroups(evidence).map(describeFact);
-  const reason=visibleText(prediction.reason);
-  const conflict=materialConflict(facts,reason,status);
-  const conflictField=conflict?.[0];
+  const {reason,conflictField,summary,next,modelDiffs}=verdictContext(row,prediction,facts,quotes);
   const citedInReason=({value})=>value.length>1 && reason.includes(value);
   const preferred=reasonCues.get(status);
   const relevantField=new Set(facts.map(item=>item.field).filter(field=>field && reason.split(/[。；]/u)
@@ -370,9 +383,6 @@ export function auditAlignment(row, prediction, evidence, caption, {onOpenRule,o
     status==='reject' && /(?:外包装|包装表面).{0,8}(?:之外|外部)|未(?:印|粘)贴/u.test(item.value) ||
     status==='ambiguous' && preferred.test(item.value)));
   const focusValues=[];
-  const expectedPrefix=status==='reject' && reason.match(/(?:前缀|开头|(?:当天|该日)及之后)[^。；]{0,24}?(?:须为|应为|必须为|应以|必须以|应使用|要求(?:为|以)?)\s*["“「]?([A-Z][A-Z0-9]*-)/u)?.[1];
-  const modelDiffs=status==='reject' ? modelSpecDifferences(facts,row.declared,reason) : new Map();
-  const [summary,next]=verdictCopy.get(status)?.({row,prediction,facts,conflict,quotes,expectedPrefix,modelDiffs}) ?? [auditSummary(prediction)];
   if (summary) {
     const card=element('p','','response audit-verdict-summary');
     highlightReason(card,summary);

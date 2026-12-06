@@ -21,7 +21,22 @@ const supplierStates = { to_send: '待发出', waiting: '待供应商回件', re
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 type Body = Record<string, unknown>;
 type Pending = ChatApproval & { rememberable: boolean; settle: (allow: boolean) => void };
-type Active = { product?: string; displayName: string; owner: string; id: string; turn: ChatTurn; abort: AbortController; pending: Map<string, Pending>; grants: Set<string>; operator?: OperatorTools; done?: Promise<void> };
+type Active = { product?: string; displayName: string; owner: string; id: string; turn: ChatTurn; abort: AbortController; pending: Map<string, Pending>; grants: Set<string>; subscribers: Set<ServerResponse>; operator?: OperatorTools; done?: Promise<void> };
+
+function writeChatEvent(response: ServerResponse, event: string, value: unknown) {
+  if (response.destroyed || response.writableEnded) return;
+  if (response.writableLength > 256 * 1024) { response.destroy(); return; }
+  response.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`);
+}
+
+function approvalsFor(run: Active) {
+  return [...run.pending.values()].map(({ id, tool, detail, preview, rememberable }) => ({ id, tool, detail, preview, rememberable }));
+}
+
+function publish(run: Active, event: string, value: Body) {
+  const frame = { turn_id: run.turn.id, ...value };
+  for (const response of run.subscribers) writeChatEvent(response, event, frame);
+}
 type UnitSummary = { audit_unit_id: string; rule_id: string; rule_version: string; product_name?: string; sku?: string };
 type Progress = (event:RunEvent)=>void;
 type AuditResult = Prediction & { run_id: string; artifact_sha256?: string; verified_items?:string[]; materials?: {material_id:string;page_index:number;role:string;name?:string}[] };
@@ -236,7 +251,18 @@ export class EmployeeChat {
   }
 
   private step(run: Active, kind: string, tool?: string, ok?: boolean, detail?: string, cancelled?: true) {
-    if (run.turn.steps.length < 160) run.turn.steps.push({ kind, tool, ok, detail, cancelled, at: new Date().toISOString() });
+    const index = run.turn.steps.length;
+    if (index >= 160) return;
+    const step = { kind, tool, ok, detail, cancelled, at: new Date().toISOString() };
+    run.turn.steps.push(step);
+    publish(run, 'step', { index, step });
+  }
+
+  private answer(run: Active, answer: string) {
+    const previous = run.turn.answer;
+    if (previous === answer) return;
+    run.turn.answer = answer;
+    publish(run, 'delta', answer.startsWith(previous) ? { delta: answer.slice(previous.length) } : { answer });
   }
 
   private async permission(run: Active, id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal, force = false, preview?: ApprovalPreview) {
@@ -261,11 +287,13 @@ export class EmployeeChat {
         runSignal.removeEventListener('abort', stop);
         run.pending.delete(id);
         this.step(run, 'approval_decision', tool, allow, detail, cancelled);
+        publish(run, 'approval', { approvals: approvalsFor(run) });
         void Promise.all([this.store.decideApproval(run.turn.id,id,cancelled?'expired':allow?'allowed':'skipped'),
           this.store.checkpoint(run.turn.id,run.turn.steps)]).then(()=>resolve(allow),()=>resolve(false));
       };
       run.pending.set(id, { id, tool, detail, preview, rememberable, settle });
       runSignal.addEventListener('abort', stop, { once: true });
+      publish(run, 'approval', { approvals: approvalsFor(run) });
     });
   }
 
@@ -958,9 +986,9 @@ export class EmployeeChat {
           this.step(run,event.type,event.tool,event.ok,event.code);
           this.telemetry?.runtime('chat.agent',event,turn.id);
         },
-        onText: (answer) => { turn.answer = replyText(answer); },
+        onText: answer => this.answer(run, replyText(answer)),
       });
-      turn.answer = replyText(result.text);
+      this.answer(run, replyText(result.text));
     } catch (error) {
       state = run.abort.signal.aborted ? 'cancelled' : 'error';
       problem = state === 'cancelled' ? (run.abort.signal.reason?.message === '等待确认已超时，请重新发送。' ? run.abort.signal.reason.message : '已停止本次回复。') : error instanceof AuditError ? error.message : 'Agent 回复失败，可以再试一次。';
@@ -968,8 +996,17 @@ export class EmployeeChat {
     const complete=state==='completed';
     this.telemetry?.record({level:complete?'info':'error',action:'chat.finish',message:complete?'会话回复完成':'会话回复结束',
       state:complete?'completed':'error',trace_id:turn.id,duration_ms:performance.now()-started});
-    try { await this.store.finish(turn.id, state, turn.answer, turn.steps, problem); }
+    try {
+      const finished = await this.store.finish(turn.id, state, turn.answer, turn.steps, problem);
+      if (finished) publish(run, 'done', { turn: finished });
+      else for (const response of run.subscribers) response.destroy();
+    } catch (error) {
+      for (const response of run.subscribers) response.destroy();
+      throw error;
+    }
     finally {
+      for (const response of run.subscribers) response.end();
+      run.subscribers.clear();
       run.abort.abort();
       this.active.delete(run.id);
     }
@@ -1089,18 +1126,46 @@ export class EmployeeChat {
         'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
       return response.end(file.bytes);
     }
-    const route = /^\/api\/chat\/([0-9a-f-]+)(?:\/(branch|send|cancel|approval|upload|organize))?$/.exec(path);
+    const route = /^\/api\/chat\/([0-9a-f-]+)(?:\/(branch|send|cancel|approval|upload|organize|stream))?$/.exec(path);
     if (!route || !uuid.test(route[1])) throw new AuditError('chat_missing', '找不到该会话入口。');
     const [, id, operation] = route;
-    const active = this.active.get(id);
-    if (!operation && method === 'GET') {
-      const detail = await this.store.detail(owner, id);
-      if (active?.owner === owner) return send(200, { ...detail,
-        turns: detail.turns.map((turn) => turn.id === active.turn.id && turn.state === 'running' ? active.turn : turn),
-        approvals: [...active.pending.values()].map(({ id, tool, detail, preview, rememberable }) => ({ id, tool, detail, preview, rememberable })),
+    if (method === 'GET' && (!operation || operation === 'stream')) {
+      let detail = await this.store.detail(owner, id);
+      if (operation && !this.active.has(id) && detail.turns.some(turn => turn.state === 'running')) {
+        // The turn may have committed while the snapshot was being read.
+        detail = await this.store.detail(owner, id);
+      }
+      const active = this.active.get(id);
+      const live = active?.owner === owner && detail.turns.some(turn => turn.id === active.turn.id && turn.state === 'running') ? active : undefined;
+      const snapshot = { ...detail,
+        turns: live ? detail.turns.map(turn => turn.id === live.turn.id ? live.turn : turn) : detail.turns,
+        approvals: live ? approvalsFor(live) : [],
+        ...(!live && { waiting_for_reconnect: detail.pending.length > 0 }),
+      };
+      if (!operation) return send(200, snapshot);
+      if (response.destroyed) return;
+      response.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'private, no-store, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
       });
-      return send(200, { ...detail, approvals: [], waiting_for_reconnect:detail.pending.length>0 });
+      if (live) {
+        live.subscribers.add(response);
+        const heartbeat = setInterval(() => {
+          if (response.writableLength > 256 * 1024) response.destroy();
+          else if (!response.destroyed && !response.writableEnded) response.write(': keepalive\n\n');
+        }, 15_000).unref();
+        response.once('close', () => {
+          clearInterval(heartbeat);
+          live.subscribers.delete(response);
+        });
+      }
+      writeChatEvent(response, 'snapshot', { ...snapshot, turn: live?.turn ?? snapshot.turns.at(-1), live: Boolean(live) });
+      if (!live) response.end();
+      return;
     }
+    const active = this.active.get(id);
     if (!operation && method === 'PATCH') {
       const { title } = await body();
       if (typeof title !== 'string' || !title.trim() || title.length > 80) throw new AuditError('bad_request', '请输入 1 至 80 字的会话标题。');
@@ -1158,7 +1223,7 @@ export class EmployeeChat {
       if (started.prior) {
         const runtime = started.turn.mode === 'full' ? cfg : { ...cfg, modelTimeout: Math.max(cfg.modelTimeout, 180000) };
         const run: Active = { product:started.product, owner, displayName, id, turn: started.turn, abort: new AbortController(),
-          pending: new Map(), grants: new Set(started.grants), operator: operatorTools };
+          pending: new Map(), grants: new Set(started.grants), subscribers: new Set(), operator: operatorTools };
         this.active.set(id, run);
         run.done = this.execute(runtime, run, started.prior, sources).catch(() => undefined);
       }

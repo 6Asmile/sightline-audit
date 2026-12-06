@@ -18,9 +18,30 @@ import { workerHost } from '../src/worker-owner.ts';
 import { startWorkbench } from '../src/workbench.ts';
 import { authPayload, testCaptcha } from './auth-fixture.ts';
 
+async function* chatEvents(response: Response) {
+  assert.ok(response.body);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true });
+      let end;
+      while ((end = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const match = /^event: (\w+)\ndata: (.+)$/.exec(frame);
+        if (match) yield { event: match[1], value: JSON.parse(match[2]) };
+      }
+    }
+  } finally { await reader.cancel(); }
+}
+
 test('employee conversations preserve history, branches, private uploads, and enforce every tool mode', {
   skip: process.env.AUDIT_CHAT_ACCEPTANCE !== '1', timeout: 60000,
-}, async () => {
+}, async t => {
   const cfg = config();
   const root = await mkdtemp(join(tmpdir(), 'o2-chat-test-'));
   const schema = 'o2_chat_' + randomUUID().replaceAll('-', '');
@@ -34,6 +55,9 @@ test('employee conversations preserve history, branches, private uploads, and en
   let requested: { name: string; arguments: Record<string, unknown> } | undefined;
   let longRead: string | undefined;
   let holdVisual = false;
+  const openStream = Promise.withResolvers<void>();
+  const nextChunk = Promise.withResolvers<void>();
+  const streamTool = Promise.withResolvers<void>();
   const fixture = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -72,8 +96,21 @@ test('employee conversations preserve history, branches, private uploads, and en
       : { content: verdict ?? (foundTool && JSON.stringify(last?.content).includes('fixture private material') ? '已读取夹具材料' : '对话夹具回复') };
     const common = { id: 'chat-fixture', object: 'chat.completion.chunk', created: 1, model: payload.model };
     response.writeHead(200, { 'content-type': 'text/event-stream' });
-    response.end(`data: ${JSON.stringify({ ...common, choices: [{ index: 0, delta: { role: 'assistant', ...delta },
-      finish_reason: 'tool_calls' in delta ? 'tool_calls' : 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    const frame = (part: object, finish_reason: string | null = null) =>
+      `data: ${JSON.stringify({ ...common, choices: [{ index: 0, delta: part, finish_reason }] })}\n\n`;
+    if (JSON.stringify(last?.content).includes('流式查找夹具')) {
+      response.flushHeaders();
+      const closed = once(response, 'close');
+      await Promise.race([openStream.promise, closed]);
+      if (response.destroyed) return;
+      response.write(frame({ role: 'assistant', content: '先核对' }));
+      await Promise.race([nextChunk.promise, closed]);
+      if (response.destroyed) return;
+      response.write(frame({ content: '商品清单。' }));
+      await Promise.race([streamTool.promise, closed]);
+      if (response.destroyed) return;
+    }
+    response.end(frame({ role: 'assistant', ...delta }, 'tool_calls' in delta ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
   });
   let app: Awaited<ReturnType<typeof startWorkbench>> | undefined;
   const identity = { username: 'chat-reviewer', password: 'temporary-local-chat-password' };
@@ -239,6 +276,54 @@ test('employee conversations preserve history, branches, private uploads, and en
     const send = (prompt: string, mode: string, model = 'vision', files: string[] = []) =>
       value(route + '/send', { turn_id: randomUUID(), prompt, mode, model, files });
     const done = () => wait(route, (result) => result.turns.at(-1)?.state !== 'running');
+    await t.test('chat SSE pushes deltas, steps, approvals and persisted completion with ownership checks', async () => {
+      const chat = await value('/api/chat', { mode:'manual', model:'vision' });
+      const path = '/api/chat/' + chat.id;
+      const started = await value(path+'/send', { turn_id:randomUUID(), prompt:'流式查找夹具', mode:'manual', model:'vision', files:[] });
+      assert.equal((await call(path+'/stream',undefined,{cookie:''})).status,401);
+      assert.equal((await call(path+'/stream',undefined,{cookie:other})).status,404);
+      const operatorChat = await (await call('/api/admin/chat',{mode:'llm',model:'vision'},{cookie:admin})).json();
+      const operatorStream = await call('/api/admin/chat/'+operatorChat.id+'/stream',undefined,{cookie:admin});
+      assert.match(operatorStream.headers.get('content-type') ?? '', /^text\/event-stream/u);
+      for await (const frame of chatEvents(operatorStream)) {
+        assert.equal(frame.event,'snapshot');
+        assert.equal(frame.value.session.id,operatorChat.id);
+        assert.equal(frame.value.live,false);
+      }
+      const stream = await call(path+'/stream');
+      assert.equal(stream.status,200);
+      assert.equal(stream.headers.get('content-type'),'text/event-stream; charset=utf-8');
+      assert.equal(stream.headers.get('cache-control'),'private, no-store, no-transform');
+      assert.equal(stream.headers.get('x-accel-buffering'),'no');
+      const reader = chatEvents(stream);
+      try {
+        const snapshot = (await reader.next()).value;
+        assert.equal(snapshot?.event,'snapshot');
+        assert.equal(snapshot?.value.turn.id,started.id);
+        assert.equal(snapshot?.value.turn.state,'running');
+        openStream.resolve();
+        assert.deepEqual((await reader.next()).value?.value,{turn_id:started.id,delta:'先核对'});
+        nextChunk.resolve();
+        assert.deepEqual((await reader.next()).value?.value,{turn_id:started.id,delta:'商品清单。'});
+      } finally { await reader.return(undefined); }
+      const reconnected = chatEvents(await call(path+'/stream'));
+      try {
+        assert.equal((await reconnected.next()).value?.value.turn.answer,'先核对商品清单。');
+        streamTool.resolve();
+        const events = [];
+        for await (const frame of reconnected) {
+          events.push(frame.event);
+          if (frame.event==='approval' && frame.value.approvals.length)
+            await value(path+'/approval',{id:frame.value.approvals[0].id,allow:true});
+          if (frame.event==='done') {
+            assert.equal(frame.value.turn.state,'completed');
+            assert.deepEqual((await value(path)).turns.at(-1),frame.value.turn);
+          }
+        }
+        assert.ok(events.includes('step') && events.includes('approval') && events.includes('delta'));
+        assert.equal(events.at(-1),'done');
+      } finally { await reconnected.return(undefined); }
+    });
     await send('读取夹具', 'full', 'vision', [fileId, imageFile.id]);
     const first = (await done()).turns[0];
     assert.equal(first.answer, '已读取夹具材料');

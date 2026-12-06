@@ -1,5 +1,6 @@
 import { api, apiPath, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
-import { auditAlignment, auditPresentation, displayVerdict, materialCaptions } from './audit-result.js';
+import { auditPresentation, compactAuditSummary, displayVerdict, highlightReason } from './audit-result.js';
+import { icon } from './icons.js';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const verdicts = { pass:'通过', reject:'驳回', ambiguous:'待确认' };
@@ -163,28 +164,38 @@ function auditCard(result, ctx) {
   const root=element('section','','chat-tool-card');
   root.dataset.card='audit_result';
   const status=displayVerdict(result);
-  const head=heading('审核结果',auditPresentation.get(status)?.title ?? (result.error ? '执行失败' : '审核结束'),status ?? 'error');
-  root.append(head);
+  const tone=status ?? 'error';
+  root.dataset.tone=tone;
+  const head=heading(result.product_name || result.sku || '商品审核',auditPresentation.get(status)?.title ?? (result.error ? '执行失败' : '审核结束'),tone);
+  const title=head.querySelector('h3');
+  const identity=element('div','','chat-card-identity');
+  title.replaceWith(identity);
+  identity.append(title);
+  if (result.rule && result.version) identity.append(element('span',result.rule+' · '+result.version,'chat-card-rule'));
+  const summary=element('p','','chat-card-summary');
+  highlightReason(summary,compactAuditSummary(result) || '审核结束');
+  root.append(head,summary);
   const proofs=result.evidence ?? [];
-  if (auditPresentation.has(status)) {
-    const comparison=element('div','','chat-audit-comparison');
-    const show=(row,prediction)=> {
-      const materials=row.materials ?? result.materials;
-      const {grid,headline}=auditAlignment(row,prediction,prediction.evidence ?? [],materials?.length ? materialCaptions(materials) : ctx.proofPage);
-      comparison.replaceChildren(headline,grid);
-    };
-    show({}, {...result,rule_id:result.rule,rule_version:result.version});
-    root.append(comparison);
-    if (result.run_id) void api('/api/runs/'+encodeURIComponent(result.run_id)).then(row=>{
-      if (!ctx.signal.aborted && row.prediction?.execution_status==='completed') show(row,row.prediction);
-    }).catch(()=>{});
-  } else if (result.reason) root.append(element('p',readableRuleReferences(result.reason,{verdicts:true})));
+  if (result.run_id && !result.product_name) void api('/api/runs/'+encodeURIComponent(result.run_id)).then(row=>{
+    if (ctx.signal.aborted) return;
+    title.textContent=row.product_name || row.sku || title.textContent;
+    if (row.prediction) {
+      summary.replaceChildren();
+      highlightReason(summary,compactAuditSummary(row.prediction,row) || '审核结束');
+    }
+  }).catch(()=>{});
   const actions=element('div','','actions chat-audit-actions');
   if (!ctx.isOperator && result.run_id) {
-    const proof = button('在右侧查看原图取证',()=>window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{runId:result.run_id}})));
+    const proof = button('查看原图取证',()=>window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{runId:result.run_id}})),'chat-action chat-card-primary');
     proof.dataset.revealAgent = '';
+    proof.append(icon('right'));
     actions.append(proof);
-  } else if (result.run_id) actions.append(link('查看原图取证','#history?run='+encodeURIComponent(result.run_id)));
+  } else if (result.run_id) {
+    const proof=link('查看原图取证','#history?run='+encodeURIComponent(result.run_id));
+    proof.classList.add('chat-card-primary');
+    proof.append(icon('right'));
+    actions.append(proof);
+  }
   const materials=result.materials?.length ? result.materials : proofs;
   if (result.id && result.artifact_version && result.label!=='pass' && materials.length) {
     const open=button('发起补证',()=>{
@@ -246,11 +257,19 @@ function supplierCard(id,ctx) {
       element('p',brief.note),
       feedback];
     const actions=element('div','','actions');
-    actions.append(button(brief.language==='bilingual'?'复制中英补件函':'复制补件函',()=>void run('正在复制…',async()=>{
+    actions.append(button(brief.language==='bilingual'?'复制中英补件函':'复制补件函',event=>{
+      const control=event.currentTarget;
+      void run('正在复制…',async()=>{
       await navigator.clipboard.writeText([brief.letter,row.review_note && '请补充：'+row.review_note,
         row.review_note_en && 'Please also provide: '+row.review_note_en].filter(Boolean).join('\n\n'));
-      if (!ctx.signal.aborted) actions.querySelector('button').textContent='已复制';
-    })),link(ctx.isOperator ? '在补正管理打开' : '在补证中心打开','#supplier?id='+encodeURIComponent(id)));
+        if (!ctx.signal.aborted) control.textContent='已复制';
+      });
+    }));
+    const details=ctx.isOperator ? link('查看补证详情','#supplier?id='+encodeURIComponent(id))
+      : button('查看补证详情',()=>window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{caseId:id}})));
+    details.classList.add('chat-card-primary');
+    details.append(icon('right'));
+    actions.prepend(details);
     const change=(operation,params={})=>urlWith(path+'/'+operation,{revision:row.revision,...params});
     const target='补拍单 '+id+' · '+brief.rule+'@'+brief.version;
     if (!ctx.isOperator && row.state==='to_send') actions.append(button('标记已发出',event=>confirmAction(event.currentTarget,{
@@ -384,7 +403,7 @@ function asResult(result) {
     const source=materials.find(material=>material.material_id===proof.material_id && material.page_index===proof.page_index);
     return {...proof,role:proof.role ?? source?.role,name:proof.name ?? source?.name};
   });
-  return {id:result.audit_unit_id,run_id:result.run_id,rule:result.rule_id,version:result.rule_version,
+  return {id:result.audit_unit_id,run_id:result.run_id,rule:result.rule_id,version:result.rule_version,product_name:result.product_name,sku:result.sku,
     artifact_version:result.artifact_version,reason:result.reason,label:result.label,
     applicability:result.applicability,error:result.error_code,materials,evidence};
 }
