@@ -177,7 +177,12 @@ body[data-role=operator] .chat-layout { max-width: none; }
 }
 .chat-layout .chat-bar h1 { font-size: var(--chat-size-heading); font-weight: 680; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-runtime { margin-left: auto; white-space: nowrap; color: var(--chat-muted); font-variant-numeric: tabular-nums; font-size: var(--chat-size-small); }
-.chat-load-status { padding: 28px; color: var(--chat-muted); font-size: 14px; }
+.chat-load-status {
+  position:absolute;z-index:2;inset:48px 14px auto auto;padding:5px 10px;
+  border:1px solid var(--interface-border);border-radius:999px;background:var(--interface-panel);
+  color:var(--chat-muted);font-size:12px;pointer-events:none;
+}
+:root[data-motion=full] .chat-load-status { animation:chat-in 160ms ease-out both; }
 .chat-scroll { grid-row: 3; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .chat-empty {
   position: relative; isolation: isolate; display: grid; align-content: center; justify-items: start; gap: 14px;

@@ -10,7 +10,7 @@ import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
-import { auditEssentials, auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, materialCaptions, verdictRegistry } from './audit-result.js';
+import { auditAlignment, auditCredential, auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, materialCaptions, verdictRegistry } from './audit-result.js';
 import { agentPaneRoutes, installAgentDesk } from './agent-desk.js';
 import { icon, installIcons } from './icons.js';
 import { recoveryNotice } from './error-recovery.js';
@@ -926,7 +926,9 @@ function renderRun(target, row) {
   const heading = element('div', '', 'audit-verdict-heading');
   heading.dataset.verdict = label;
   const badge = element('strong', verdictRegistry.get(label)?.title ?? '审核结果', 'result-verdict');
-  const explanation = auditReason(reason,label,{focus:compact,evidence});
+  const caption=compact ? materialCaptions(materials,materialNames) : item=>(materialNames[roleOf(item)] || '商品材料')+' · 第 '+item.page_index+' 页';
+  const alignment = compact ? auditAlignment(row,prediction,evidence,caption) : undefined;
+  const explanation = alignment?.headline ?? auditReason(reason,label);
   heading.append(badge, explanation, primaryActions);
   if (operator) {
     primaryActions.append(ruleLink);
@@ -968,6 +970,8 @@ function renderRun(target, row) {
         requestedRerun = row.product_unit ?? unit;
         activateRoute('#audit?' + qs({ unit:requestedRerun }));
       },'result-menu-item');
+      const credential = button('核验凭证',()=>openEvidenceViewer(
+        auditCredential(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256),'核验凭证'),'result-menu-item');
       const menu = element('div','','result-action-menu');
       menu.popover = 'auto';
       menu.setAttribute('aria-label','审单操作');
@@ -977,7 +981,7 @@ function renderRun(target, row) {
       more.popoverTargetElement = menu;
       more.append(icon('more'));
       for (const action of [secondary,ruleLink,report]) action.className = 'result-menu-item';
-      menu.append(secondary,rerun,ruleLink,report);
+      menu.append(secondary,credential,rerun,ruleLink,report);
       menu.addEventListener('click',event=>{ if(event.target.closest('button,a')) menu.hidePopover(); });
       primaryActions.append(more,menu);
     } else links.append(secondary,ruleLink,report);
@@ -987,24 +991,20 @@ function renderRun(target, row) {
       }));
     }
   }
-  const hero=element('section','','result-overview');
-  const identity = auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256);
-  if (compact) {
-    const credential = element('details','','result-credential');
-    credential.append(element('summary',rule_id+' · '+rule_version+' · 核验凭证'),identity);
-    hero.append(heading,credential);
-  } else hero.append(heading,identity);
+  const hero=element('section','',compact?'result-overview proof-overview':'result-overview');
+  hero.append(heading,alignment?.grid ?? auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256));
   target.replaceChildren(hero);
-  if (evidence.length) target.append(auditEvidence(evidence, {
+  const proof = compact ? element('section','','proof-stage') : target;
+  if (evidence.length) proof.append(auditEvidence(evidence, {
     url:item=>apiPath('/api/material?'+qs({unit,id:item.material_id,page:item.page_index,...(row.run_id&&{run:row.run_id})})),
-    caption:compact ? materialCaptions(materials,materialNames) : item=>(materialNames[roleOf(item)] || '商品材料')+' · 第 '+item.page_index+' 页',
+    caption,
     compact,
-    essentials:compact && evidence.length<=2 ? auditEssentials(prediction,materials,row.verified_items) : undefined,
-    focusValues:[...explanation.querySelectorAll('mark')].map(mark=>mark.textContent.replace(/^[“「"‘]|[”」"’]$/gu,'')),
+    focusValues:alignment?.focusValues,
     onExpand:openEvidenceViewer,
   }));
   if (links.childElementCount) target.append(links);
-  if (!operator && row.run_id) target.append(auditFeedback(row.run_id,prediction,{compact}));
+  if (!operator && row.run_id) proof.append(auditFeedback(row.run_id,prediction,{compact}));
+  if (compact && proof.childElementCount) target.append(proof);
   renderManualReviewSection(target, row, materials);
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
   const meta=element('details','','inspection-disclosure audit-execution-details');
@@ -1012,7 +1012,7 @@ function renderRun(target, row) {
   meta.append(element('summary','查看审单详情'),definitionList([
     ['耗时',duration(prediction.latency_ms)],['估算成本',prediction.cost_units==null?null:Number(prediction.cost_units).toFixed(6)],
   ]));
-  target.append(meta);
+  if (!compact) target.append(meta);
   if (inspect) {
     const raw = element('details');
     raw.setAttribute('data-optional-detail','');

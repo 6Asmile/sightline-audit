@@ -55,7 +55,7 @@
 .opening-action:hover,.case-try:hover { background: var(--rim); color: #11121b; }
 :is(.opening-more,.product-login,.case-view-bar button):hover { border-color: var(--rim); }
 :is(.opening-action,.opening-more,.product-login,.case-try):active { translate: 0 1px; }
-.product-page :is(.workflow-steps,.chapter-copy,.record-document,.record-preview,.event-stage,.branch-example) a:not(.opening-more), .case-original {
+.product-page :is(.chapter-copy,.record-document,.record-preview,.event-stage,.branch-example) a:not(.opening-more), .case-original {
   color: var(--rim); text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px;
 }
 
@@ -148,12 +148,23 @@
 .workflow-image { height: clamp(220px,38svh,360px); margin: 24px 0 0; border-radius: 24px; overflow: hidden; background: var(--surface); }
 .workflow-image img,.session-photo img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .workflow-image img { animation: product-appear 280ms var(--product-ease); }
-.workflow-steps { list-style: none; padding: 0; margin: 0; counter-reset: workflow; display: grid; gap: 12px; }
-.workflow-steps li { position: relative; display: grid; justify-items: start; align-content: center; gap: 8px; min-height: clamp(190px,30svh,277px); padding: clamp(20px,2.5vw,34px); border: 1px solid var(--hairline); border-radius: 21px; background: #171721da; counter-increment: workflow; }
-.workflow-steps li::before { content: counter(workflow,decimal-leading-zero); color: var(--rim); font-size: 13px; font-variant-numeric: tabular-nums; }
+.workflow-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
+.workflow-steps li { position: relative; display: grid; justify-items: start; align-content: center; gap: 8px; min-height: clamp(190px,30svh,277px); padding: clamp(20px,2.5vw,34px); border: 1px solid var(--hairline); border-radius: 21px; background: #171721da; }
 .workflow-steps li.in-scene { background: var(--raised); border-color: color-mix(in srgb,var(--rim) 45%, transparent); }
 .workflow-steps h3 { font-size: clamp(23px,2.45vw,36px); margin: 0; }
-.workflow-steps a { margin-top: 3px; font-size: 14px; }
+.product-page .workflow-action {
+  display:inline-flex;align-items:center;gap:8px;margin-top:3px;padding:7px 11px 7px 13px;min-height:36px;
+  border:1px solid var(--hairline);border-radius:999px;background:#161b26;color:#f8fafc;
+  font-size:14px;font-weight:570;text-decoration:none;
+}
+:root[data-employee-theme=light] .product-page .workflow-action {
+  background:#f3f4f6;color:#090b14;border-color:rgb(15 23 42 / .1);
+}
+.workflow-action i[data-svg-icon] { width:14px;height:14px; }
+.product-page .workflow-action:hover { border-color:color-mix(in srgb,currentColor 28%,transparent); }
+:root[data-motion=full] .workflow-action { transition:border-color 180ms var(--product-ease); }
+:root[data-motion=full] .workflow-action i { transition:translate 220ms var(--product-ease); }
+:root[data-motion=full] .workflow-action:hover i { translate:3px 0; }
 .case-intro,.studio-heading { margin-bottom: clamp(19px,3vw,36px); }
 
 /* Case photos and reader */

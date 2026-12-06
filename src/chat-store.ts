@@ -67,11 +67,11 @@ async function lockSessionTitles(client: PoolClient, owner: string) {
   await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[owner]);
 }
 
-async function sessionTitle(client: PoolClient, owner: string, requested: string, options: { exclude?: string; fork?: boolean } = {}) {
+async function sessionTitle(client: PoolClient, owner: string, requested: string, options: { exclude?: string; fork?: boolean; archived?: boolean } = {}) {
   const { base, number } = titleParts(requested.trim());
   const { rows } = await client.query<{title:string}>(
-    'SELECT title FROM o2_chat_sessions WHERE owner=$1 AND NOT internal AND deleted_at IS NULL AND ($2::uuid IS NULL OR id<>$2)',
-    [owner,options.exclude ?? null]);
+    'SELECT title FROM o2_chat_sessions WHERE owner=$1 AND NOT internal AND deleted_at IS NULL AND ($2::uuid IS NULL OR id<>$2) AND (archived_at IS NOT NULL)=$3',
+    [owner,options.exclude ?? null,options.archived ?? false]);
   const numbered = (name: string, value: number) => {
     const suffix = ' ('+value+')';
     return name.slice(0,80-suffix.length).replace(/[\uD800-\uDBFF]$/u,'')+suffix;
@@ -81,8 +81,8 @@ async function sessionTitle(client: PoolClient, owner: string, requested: string
     return part.number ? numbered(part.base,part.number) : part.base;
   };
   const used = new Set(rows.map(({title})=>canonical(title)));
-  const desired = canonical(requested.trim());
-  if (!options.fork && !used.has(desired)) return desired;
+  const desired = options.fork ? base : canonical(requested.trim());
+  if (!used.has(desired) && (!options.fork || !rows.some(({title})=>titleParts(title).base===base))) return desired;
   const last = rows.reduce((highest,{title})=>{
     const part = titleParts(title);
     const suffixLength = String(part.number).length + 3;
@@ -432,7 +432,9 @@ export class ChatStore {
   async rename(owner: string, id: string, title: string) {
     return this.transaction(async client => {
       await lockSessionTitles(client,owner);
-      const name = await sessionTitle(client,owner,title,{exclude:id});
+      const {rows:[current]} = await client.query<ChatSession>('SELECT archived_at FROM o2_chat_sessions WHERE owner=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE',[owner,id]);
+      if (!current) throw missing();
+      const name = await sessionTitle(client,owner,title,{exclude:id,archived:Boolean(current.archived_at)});
       const { rows: [session] } = await client.query<ChatSession>(
         'UPDATE o2_chat_sessions SET title=$3,updated_at=now() WHERE owner=$1 AND id=$2 AND deleted_at IS NULL RETURNING '+fields,
         [owner,id,name]);
@@ -442,14 +444,21 @@ export class ChatStore {
   }
 
   async organize(owner: string, id: string, { pinned, archived }: { pinned?: boolean; archived?: boolean }) {
-    await this.open();
-    const { rows: [session] } = await this.pool.query<ChatSession>(`
+    return this.transaction(async client => {
+      if (archived !== undefined) await lockSessionTitles(client,owner);
+      const {rows:[current]} = await client.query<Pick<ChatSession,'title'|'archived_at'>>(
+        'SELECT title,archived_at FROM o2_chat_sessions WHERE owner=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE',[owner,id]);
+      if (!current) throw missing();
+      const name = archived !== undefined && archived !== Boolean(current.archived_at)
+        ? await sessionTitle(client,owner,current.title,{exclude:id,archived}) : current.title;
+      const { rows: [session] } = await client.query<ChatSession>(`
       UPDATE o2_chat_sessions SET
+        title = $5,
         pinned_at = CASE WHEN $3::boolean IS NULL THEN pinned_at WHEN $3 THEN COALESCE(pinned_at, now()) ELSE NULL END,
         archived_at = CASE WHEN $4::boolean IS NULL THEN archived_at WHEN $4 THEN COALESCE(archived_at, now()) ELSE NULL END
-      WHERE owner=$1 AND id=$2 AND deleted_at IS NULL RETURNING ${fields}`, [owner, id, pinned ?? null, archived ?? null]);
-    if (!session) throw missing();
-    return session;
+      WHERE owner=$1 AND id=$2 AND deleted_at IS NULL RETURNING ${fields}`, [owner, id, pinned ?? null, archived ?? null,name]);
+      return session;
+    });
   }
 
   async removeArchived(owner: string, id: string) {
@@ -635,7 +644,7 @@ export class ChatStore {
       } else {
         const draft = !prior.length && !session.fork_id && titleParts(session.title).base === '新会话';
         const firstTitle = (prompt || files[0]?.name || '').replace(/\s+/g,' ').trim().slice(0,42);
-        const title = draft && firstTitle ? await sessionTitle(client,owner,firstTitle,{exclude:id}) : session.title;
+        const title = draft && firstTitle ? await sessionTitle(client,owner,firstTitle,{exclude:id,archived:Boolean(session.archived_at)}) : session.title;
         await client.query('UPDATE o2_chat_sessions SET title=$2,mode=$3,model=$4,updated_at=now() WHERE id=$1', [id,title,mode,model]);
       }
       return { turn, prior:prior.reverse(), product:product ?? undefined, grants:mode === 'manual' ? session.read_grants : [] };

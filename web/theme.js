@@ -5,11 +5,13 @@ const modeStorage = 'o2-appearance-mode';
 export function createThemeTransition(themeKey, paint) {
   const root = document.documentElement;
   const properties = ['--palette-x', '--palette-y', '--palette-radius', '--palette-before'];
-  let transition;
+  let transition, reboundControl;
   let selection = 0;
 
   function clear() {
     delete root.dataset.paletteTransition;
+    reboundControl?.removeAttribute('data-theme-rebound');
+    reboundControl = undefined;
     for (const property of properties) root.style.removeProperty(property);
     transition = undefined;
   }
@@ -41,6 +43,10 @@ export function createThemeTransition(themeKey, paint) {
     root.style.setProperty('--palette-y', centerY + 'px');
     root.style.setProperty('--palette-radius', radius + 'px');
     root.style.setProperty('--palette-before', bodyColor === 'rgba(0, 0, 0, 0)' ? rootColor : bodyColor);
+    if (control.matches('.focus-theme')) {
+      reboundControl = control;
+      control.setAttribute('data-theme-rebound','');
+    }
     root.dataset.paletteTransition = '';
 
     const finish = () => { if (request === selection) clear(); };

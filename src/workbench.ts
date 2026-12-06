@@ -322,11 +322,28 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       {entrypoint:receipt ? 'supplier' : 'chat_audit',receipt,product,materialRevision,progress});
     return chatAuditResult(row,owner,task);
   }
+  const declarationKeys = new Set(('market category power_supply power_type power_mode declared_model model old_model '+
+    'production_date manufacture_date declared_quantity quantity package_longest_edge_mm longest_edge_mm audit_date reference_date '+
+    'net_weight_g weight gross_weight_g required_document_version declared_capacity_ml declared_component_models declared_components '+
+    'declared_height_cm declared_material_number expected_page_count image_color_mode language_mode required_faces target_field '+
+    'withdrawal_date declared_weight_g declared_net_weight_g declared_gross_weight_g declared_batch production_batch').split(' '));
+  const declarationScalar = (value: unknown): value is string|number|boolean =>
+    typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string' &&
+    Boolean(value.trim()) && !/^(?:[a-z]:[\\/]|[/\\]|file:)/i.test(value.trim());
+
   async function auditResponse(row: Awaited<ReturnType<typeof submitAudit>>, owner: string, operator: boolean) {
     const task: Task | undefined = row.chat_task?.task ?? tasks.get(row.audit_unit_id)?.[0];
     const {chat_task,actor,trace,...publicRow} = row;
     const manual_reviews = await store.runReviews(row.run_id);
-    return {...publicRow,product_unit:chat_task?.product ?? row.audit_unit_id,
+    const declared = Object.fromEntries(Object.entries(task?.metadata ?? {}).filter(([key])=>declarationKeys.has(key))
+      .flatMap<[string,unknown]>(([key,value])=>{
+        if (declarationScalar(value)) return [[key,value]];
+        if (Array.isArray(value)) return [[key,value.filter(declarationScalar)]];
+        if (value && typeof value === 'object')
+          return [[key,Object.fromEntries(Object.entries(value).filter(([name,entry])=>/^[\p{L}\p{N} ._/-]{1,60}$/u.test(name)&&declarationScalar(entry)))]];
+        return [];
+      }));
+    return {...publicRow,declared,product_unit:chat_task?.product ?? row.audit_unit_id,
       can_retry:!operator && row.state==='error' && Boolean(chat_task && !chat_task.receipt),
       can_correct:operator && Boolean(releases && task),
       manual_review:manual_reviews[0] ?? null, manual_reviews,

@@ -224,7 +224,14 @@ main {
 }
 :root[data-palette-transition] :is(.topbar,.auth-story,.auth-panel) { view-transition-name: none; }
 :root[data-palette-transition] body,
-:root[data-palette-transition] body * { transition: none !important; }
+:root[data-palette-transition] body :not(.focus-theme) { transition: none !important; }
+:root[data-palette-transition] .focus-theme[data-theme-rebound] { view-transition-name:o2-theme-button; }
+:root[data-palette-transition]::view-transition-group(o2-theme-button) { animation:none;z-index:2; }
+:root[data-palette-transition]::view-transition-old(o2-theme-button) { visibility:hidden;animation:none; }
+:root[data-palette-transition]::view-transition-new(o2-theme-button) {
+  animation:o2-theme-rebound 360ms cubic-bezier(.22,1.42,.36,1) both;
+}
+@keyframes o2-theme-rebound { from { scale:.85; } to { scale:1; } }
 :root[data-palette-transition]::view-transition-group(root) { animation-duration: var(--palette-duration); }
 :root[data-palette-transition]::view-transition-image-pair(root) { isolation: isolate; }
 :root[data-palette-transition]::view-transition-old(root),

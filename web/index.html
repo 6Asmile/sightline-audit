@@ -98,7 +98,7 @@
       <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="sun" aria-hidden="true"></i></button></div>
       <button id="employee-new-audit" class="button primary employee-create" type="button" data-employee hidden><span aria-hidden="true" data-glyph="plus"></span> 新建审单</button>
       <button id="employee-inbox-toggle" class="icon-button employee-inbox-toggle" type="button" popovertarget="employee-inbox" aria-label="待办通知" data-employee hidden><i class="chat-icon" data-glyph="bell" aria-hidden="true"></i><span id="employee-inbox-dot" hidden></span></button>
-      <a class="workbench-product-link" href="/product" data-product-link>产品介绍</a><a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a><button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单"><span id="avatar-initial" aria-hidden="true"></span><span id="profile-short-name"></span></button></div>
+      <a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a><button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单"><span id="avatar-initial" aria-hidden="true"></span><span id="profile-short-name"></span></button></div>
   </header>
   <section id="employee-account" popover aria-label="账号菜单">
     <header><strong id="employee-menu-name"></strong><span id="employee-menu-username"></span></header>
@@ -148,7 +148,7 @@
                 <button type="button" class="chat-action" id="chat-archive-toggle" aria-label="已归档会话" title="已归档会话" aria-pressed="false"><i class="chat-icon" data-glyph="archive" aria-hidden="true"></i></button>
               </div>
             </div>
-            <div class="chat-thread-search" id="chat-thread-search"><label class="sr-only" for="chat-search">搜索会话标题</label><input id="chat-search" type="search" placeholder="搜索会话标题" autocomplete="off" maxlength="80"></div>
+            <div class="chat-thread-search" id="chat-thread-search" inert><div><label class="sr-only" for="chat-search">搜索会话标题</label><input id="chat-search" type="search" placeholder="搜索会话标题" autocomplete="off" maxlength="80"></div></div>
             <div class="chat-library-tabs" role="group" aria-label="会话分组"><button type="button" id="chat-recent" aria-pressed="true">进行中</button><button type="button" id="chat-archived" aria-pressed="false">已归档</button></div>
           </div>
         </div>
@@ -175,8 +175,8 @@
           <span id="chat-runtime" class="chat-runtime" hidden></span>
         </header>
         <div id="chat-connection" class="chat-connection" role="status" hidden></div>
+        <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
         <div class="chat-scroll" id="chat-scroll">
-          <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
           <div class="chat-empty" id="chat-empty" hidden>
             <i class="chat-icon chat-empty-mark" data-glyph="audit" aria-hidden="true"></i>
             <h2 id="chat-empty-title">今天要审核哪件商品？</h2>

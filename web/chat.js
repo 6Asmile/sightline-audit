@@ -1162,7 +1162,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   }
 
   async function poll() {
-    if (!shown || !selected) return;
+    if (!shown || !selected || composer.inert) return;
     const id = selected.id;
     const same = ticket;
     clearTimeout(refresh);
@@ -1189,10 +1189,31 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (!next) return;
     const focusedRow = document.activeElement?.matches('.chat-thread');
     const expected = ++ticket;
-    loadStatus.hidden = false;
     clearTimeout(refresh);
+    loadStatus.hidden = true;
+    composer.inert = true;
+    if (mobile.matches) closeNavigation();
+    const loading = setTimeout(()=>{
+      if (shown && expected === ticket) loadStatus.hidden = false;
+    },220);
+    let detail;
+    try {
+      detail = await api(endpoint(id));
+    } catch(error) {
+      if (!shown || expected !== ticket) return;
+      message(error.message,'error');
+      if (running()) refresh=setTimeout(poll,650);
+      return;
+    } finally {
+      clearTimeout(loading);
+      if (expected === ticket) {
+        loadStatus.hidden = true;
+        composer.inert = false;
+      }
+    }
+    if (!shown || expected !== ticket) return;
     closeEditor();
-    selected = next;
+    selected = detail.session;
     sessionStorage.setItem(sessionKey(), id);
     if (location.hash.startsWith('#chat?')) {
       const params = new URLSearchParams(location.hash.split('?')[1]);
@@ -1201,16 +1222,15 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
         history.replaceState(history.state,'','#chat?'+params);
       }
     }
-    turns = [];
-    approvals = [];
+    turns = detail.turns;
+    approvals = detail.approvals;
     clearCards();
     turnNodes.clear();
     $('chat-messages').replaceChildren();
-    mode.value = next.mode;
-    setConversationModel(next.model);
+    mode.value = selected.mode;
+    setConversationModel(selected.model);
     prompt.value = draft().text;
     message();
-    if (mobile.matches) closeNavigation();
     composerFiles();
     const nextRow = document.getElementById('chat-row-' + id);
     if (nextRow) {
@@ -1222,13 +1242,17 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       nextRow.dataset.active = 'true';
       nextRow.querySelector('.chat-thread').setAttribute('aria-current', 'true');
     } else renderRail();
+    connection(detail.waiting_for_reconnect ? '这条授权等待已中断，可以停止本轮并重新发送。'
+      : running() ? '正在审单…' : '');
     render();
+    const messages=$('chat-messages');
+    if (turns.length) animateDamped(messages,[{opacity:.35,translate:'0 5px'},{opacity:1,translate:'0 0'}],240,'cubic-bezier(.22,1,.36,1)');
     if (focusedRow) {
       const focusTarget = mobile.matches ? navToggle : rail.querySelector('.chat-thread[aria-current]');
       focusTarget?.focus({ preventScroll: true });
     }
-    await poll();
-    if (expected === ticket) scroll.scrollTop = scroll.scrollHeight;
+    if (running()) refresh=setTimeout(poll,650);
+    scroll.scrollTop = scroll.scrollHeight;
   }
 
   async function ensure() {
@@ -1403,7 +1427,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   function showSessionSearch(open) {
     searchToggle.setAttribute('aria-expanded', String(open));
     searchToggle.closest('.chat-library').toggleAttribute('data-searching', open);
-    if (open) search.focus();
+    $('chat-thread-search').inert=!open;
+    if (open) search.focus({preventScroll:true});
     else {
       search.value = '';
       renderRail();
@@ -1523,7 +1548,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     delete composer.dataset.drag;
     void addFiles([...event.dataTransfer.files]);
   });
-  composer.addEventListener('submit', (event) => { event.preventDefault(); void send(); });
+  composer.addEventListener('submit', (event) => { event.preventDefault(); if (!composer.inert) void send(); });
   prompt.addEventListener('input', () => { draft().text = prompt.value; controls(); });
   prompt.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
@@ -1723,6 +1748,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       clearCards();
       visit += 1;
       ticket += 1;
+      composer.inert=false;
+      loadStatus.hidden=true;
       connection('');
       clearTimeout(refresh);
       clearInterval(clock);
