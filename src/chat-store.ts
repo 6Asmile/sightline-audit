@@ -54,6 +54,47 @@ const fields = 'id,title,mode,model,fork_id,updated_at,pinned_at,archived_at';
 const turnFields = 'id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at';
 const missing = () => new AuditError('chat_missing', '此会话已不存在。');
 
+const titleSuffix = /(?: \([1-9]\d*\)| · 分支(?: [1-9]\d*)?)+$/u;
+
+function titleParts(title: string) {
+  const suffix = title.match(titleSuffix)?.[0] ?? '';
+  const number = [...suffix.matchAll(/ \(([1-9]\d*)\)| · 分支(?: ([1-9]\d*))?/gu)]
+    .reduce((last, part) => Math.max(last + 1, Number(part[1] ?? part[2] ?? 1)), 0);
+  return Number.isSafeInteger(number+1) ? {base:title.slice(0,title.length-suffix.length),number} : {base:title,number:0};
+}
+
+async function lockSessionTitles(client: PoolClient, owner: string) {
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))',[owner]);
+}
+
+async function sessionTitle(client: PoolClient, owner: string, requested: string, options: { exclude?: string; fork?: boolean; archived?: boolean } = {}) {
+  const { base, number } = titleParts(requested.trim());
+  const { rows } = await client.query<{title:string}>(
+    'SELECT title FROM o2_chat_sessions WHERE owner=$1 AND NOT internal AND deleted_at IS NULL AND ($2::uuid IS NULL OR id<>$2) AND (archived_at IS NOT NULL)=$3',
+    [owner,options.exclude ?? null,options.archived ?? false]);
+  const numbered = (name: string, value: number) => {
+    const suffix = ' ('+value+')';
+    return name.slice(0,80-suffix.length).replace(/[\uD800-\uDBFF]$/u,'')+suffix;
+  };
+  const canonical = (title: string) => {
+    const part = titleParts(title);
+    return part.number ? numbered(part.base,part.number) : part.base;
+  };
+  const used = new Set(rows.map(({title})=>canonical(title)));
+  const desired = options.fork ? base : canonical(requested.trim());
+  if (!used.has(desired) && (!options.fork || !rows.some(({title})=>titleParts(title).base===base))) return desired;
+  const last = rows.reduce((highest,{title})=>{
+    const part = titleParts(title);
+    const suffixLength = String(part.number).length + 3;
+    return part.base === base || part.number && part.base === base.slice(0,80-suffixLength)
+      ? Math.max(highest,part.number) : highest;
+  },number);
+  for (let next=last+1; ; next++) {
+    const candidate = numbered(base,next);
+    if (!used.has(candidate)) return candidate;
+  }
+}
+
 export class ChatStore {
   private pool:Pool;
   private ready?: Promise<unknown>;
@@ -90,6 +131,7 @@ export class ChatStore {
       ALTER TABLE o2_chat_sessions ADD COLUMN IF NOT EXISTS pinned_at timestamptz;
       ALTER TABLE o2_chat_sessions ADD COLUMN IF NOT EXISTS internal boolean NOT NULL DEFAULT false;
       ALTER TABLE o2_chat_sessions ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+      ALTER TABLE o2_chat_sessions ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
       CREATE INDEX IF NOT EXISTS o2_chat_sessions_owner_idx ON o2_chat_sessions(owner,updated_at DESC);
       CREATE TABLE IF NOT EXISTS o2_supplier_cases (
         id uuid PRIMARY KEY REFERENCES o2_chat_sessions(id), owner text NOT NULL, request_key text NOT NULL,
@@ -144,15 +186,18 @@ export class ChatStore {
 
   async list(owner: string) {
     await this.open();
-    return (await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND NOT internal ORDER BY updated_at DESC,id`, [owner])).rows;
+    return (await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND NOT internal AND deleted_at IS NULL ORDER BY updated_at DESC,id`, [owner])).rows;
   }
 
   async create(owner: string, title: string, mode: ChatMode, model: string) {
-    await this.open();
-    const { rows: [session] } = await this.pool.query<ChatSession>(
-      `INSERT INTO o2_chat_sessions(id,owner,title,mode,model) VALUES ($1,$2,$3,$4,$5) RETURNING ${fields}`,
-      [randomUUID(), owner, title, mode, model]);
-    return session;
+    return this.transaction(async client => {
+      await lockSessionTitles(client,owner);
+      const name = await sessionTitle(client,owner,title);
+      const { rows: [session] } = await client.query<ChatSession>(
+        'INSERT INTO o2_chat_sessions(id,owner,title,mode,model) VALUES ($1,$2,$3,$4,$5) RETURNING '+fields,
+        [randomUUID(),owner,name,mode,model]);
+      return session;
+    });
   }
 
   async fileNames(owner: string, ids: string[]) {
@@ -272,8 +317,10 @@ export class ChatStore {
         return updated;
       }
       const id = randomUUID();
+      await lockSessionTitles(client,owner);
+      const title = await sessionTitle(client,owner,('补证 · '+brief.rule+' · '+brief.note).slice(0,80));
       await client.query("INSERT INTO o2_chat_sessions(id,owner,title,mode,model) VALUES ($1,$2,$3,'llm','vision')",
-        [id,owner,('补证 · ' + brief.rule + ' · ' + brief.note).slice(0,80)]);
+        [id,owner,title]);
       const row = (await client.query<SupplierCase>(`INSERT INTO o2_supplier_cases(id,owner,request_key,brief,state) VALUES ($1,$2,$3,$4,'to_send') RETURNING ${caseFields}`,
         [id,owner,key,JSON.stringify(brief)])).rows[0];
       await logCaseTurn(client,id,'根据选定原页起草供应商补件要求',brief.letter,'open_supplier_case');
@@ -383,22 +430,51 @@ export class ChatStore {
   }
 
   async rename(owner: string, id: string, title: string) {
-    await this.open();
-    const { rows: [session] } = await this.pool.query<ChatSession>(
-      `UPDATE o2_chat_sessions SET title=$3,updated_at=now() WHERE owner=$1 AND id=$2 RETURNING ${fields}`, [owner, id, title]);
-    if (!session) throw missing();
-    return session;
+    return this.transaction(async client => {
+      await lockSessionTitles(client,owner);
+      const {rows:[current]} = await client.query<ChatSession>('SELECT archived_at FROM o2_chat_sessions WHERE owner=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE',[owner,id]);
+      if (!current) throw missing();
+      const name = await sessionTitle(client,owner,title,{exclude:id,archived:Boolean(current.archived_at)});
+      const { rows: [session] } = await client.query<ChatSession>(
+        'UPDATE o2_chat_sessions SET title=$3,updated_at=now() WHERE owner=$1 AND id=$2 AND deleted_at IS NULL RETURNING '+fields,
+        [owner,id,name]);
+      if (!session) throw missing();
+      return session;
+    });
   }
 
   async organize(owner: string, id: string, { pinned, archived }: { pinned?: boolean; archived?: boolean }) {
-    await this.open();
-    const { rows: [session] } = await this.pool.query<ChatSession>(`
+    return this.transaction(async client => {
+      if (archived !== undefined) await lockSessionTitles(client,owner);
+      const {rows:[current]} = await client.query<Pick<ChatSession,'title'|'archived_at'>>(
+        'SELECT title,archived_at FROM o2_chat_sessions WHERE owner=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE',[owner,id]);
+      if (!current) throw missing();
+      const name = archived !== undefined && archived !== Boolean(current.archived_at)
+        ? await sessionTitle(client,owner,current.title,{exclude:id,archived}) : current.title;
+      const { rows: [session] } = await client.query<ChatSession>(`
       UPDATE o2_chat_sessions SET
+        title = $5,
         pinned_at = CASE WHEN $3::boolean IS NULL THEN pinned_at WHEN $3 THEN COALESCE(pinned_at, now()) ELSE NULL END,
         archived_at = CASE WHEN $4::boolean IS NULL THEN archived_at WHEN $4 THEN COALESCE(archived_at, now()) ELSE NULL END
-      WHERE owner=$1 AND id=$2 RETURNING ${fields}`, [owner, id, pinned ?? null, archived ?? null]);
-    if (!session) throw missing();
-    return session;
+      WHERE owner=$1 AND id=$2 AND deleted_at IS NULL RETURNING ${fields}`, [owner, id, pinned ?? null, archived ?? null,name]);
+      return session;
+    });
+  }
+
+  async removeArchived(owner: string, id: string) {
+    return this.transaction(async client => {
+      const {rows:[session]} = await client.query<{archived_at: Date|null; deleted_at: Date|null}>(
+        'SELECT archived_at,deleted_at FROM o2_chat_sessions WHERE owner=$1 AND id=$2 AND NOT internal FOR UPDATE',[owner,id]);
+      if (!session) throw missing();
+      if (session.deleted_at) return { id };
+      if (!session.archived_at) throw new AuditError('chat_busy','请先归档会话。');
+      await this.reconcile(client,id);
+      const state = await client.query(`SELECT 1 FROM o2_chat_turns WHERE session_id=$1 AND state='running'
+        UNION ALL SELECT 1 FROM o2_supplier_cases WHERE id=$1 AND state<>'closed'`,[id]);
+      if (state.rowCount) throw new AuditError('chat_busy','请等本轮任务和供应商补拍结束后再删除。');
+      await client.query('UPDATE o2_chat_sessions SET deleted_at=now() WHERE id=$1',[id]);
+      return { id };
+    });
   }
 
   private async reconcile(query: Pick<PoolClient, 'query'>, id: string) {
@@ -411,12 +487,12 @@ export class ChatStore {
 
   async assertSession(owner: string, id: string) {
     await this.open();
-    if (!(await this.pool.query('SELECT 1 FROM o2_chat_sessions WHERE id=$1 AND owner=$2', [id, owner])).rowCount) throw missing();
+    if (!(await this.pool.query('SELECT 1 FROM o2_chat_sessions WHERE id=$1 AND owner=$2 AND deleted_at IS NULL', [id, owner])).rowCount) throw missing();
   }
 
   async detail(owner: string, id: string) {
     await this.open();
-    const { rows: [session] } = await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2`, [owner, id]);
+    const { rows: [session] } = await this.pool.query<ChatSession>(`SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2 AND deleted_at IS NULL`, [owner, id]);
     if (!session) throw missing();
     await this.reconcile(this.pool, id);
     const { rows: turns } = await this.pool.query<ChatTurn>(`SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL ORDER BY seq`, [id]);
@@ -428,17 +504,19 @@ export class ChatStore {
 
   async branch(owner: string, id: string, through?: string, before = false) {
     return this.transaction(async (client) => {
+      await lockSessionTitles(client,owner);
       const { rows: [parent] } = await client.query<ChatSession>(
-        `SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2 FOR UPDATE`, [owner, id]);
+        `SELECT ${fields} FROM o2_chat_sessions WHERE owner=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE`, [owner, id]);
       if (!parent) throw missing();
       await this.reconcile(client, id);
       const { rows } = await client.query<{ id: string; state: ChatTurn['state'] }>('SELECT id,state FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL ORDER BY seq', [id]);
       if (rows.some((row) => row.state === 'running')) throw new AuditError('chat_busy', '请等待当前回复结束再创建分支。');
       const index = through ? rows.findIndex((row) => row.id === through) : rows.length - 1;
       if (through && index < 0) throw missing();
+      const title = await sessionTitle(client,owner,parent.title,{fork:true});
       const { rows: [session] } = await client.query<ChatSession>(
         `INSERT INTO o2_chat_sessions(id,owner,title,mode,model,fork_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${fields}`,
-        [randomUUID(), owner, parent.title.replace(/(?: · 分支)+$/u, '').slice(0, 75) + ' · 分支', parent.mode, parent.model, id]);
+        [randomUUID(), owner, title, parent.mode, parent.model, id]);
       const selected = rows.slice(0, Math.max(0, index + (before ? 0 : 1))).map((row) => row.id);
       await client.query(`INSERT INTO o2_chat_turns(id,session_id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline,product_ref)
         SELECT new_id,$1,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline,product_ref FROM o2_chat_turns
@@ -465,7 +543,7 @@ export class ChatStore {
 
   async uploadBatch(owner: string, id: string, files: IntakeFile[], temporary = true) {
     return this.transaction(async (client) => {
-      const lock = await client.query('SELECT id FROM o2_chat_sessions WHERE id=$1 AND owner=$2 FOR UPDATE', [id, owner]);
+      const lock = await client.query('SELECT id FROM o2_chat_sessions WHERE id=$1 AND owner=$2 AND deleted_at IS NULL FOR UPDATE', [id, owner]);
       if (!lock.rowCount) throw missing();
       const saved: ChatFile[] = [];
       for (const file of files) saved.push(await this.insertFile(client, owner, id, file.name, file.type, file.bytes, temporary));
@@ -505,8 +583,9 @@ export class ChatStore {
 
   async start(owner: string, id: string, turnId: string, submission: ChatSubmission, lease: number) {
     return this.transaction(async (client) => {
+      if (submission.kind !== 'replace') await lockSessionTitles(client,owner);
       const { rows: [session] } = await client.query<ChatSession & { read_grants: string[] }>(
-        `SELECT ${fields},read_grants FROM o2_chat_sessions WHERE owner=$1 AND id=$2 FOR UPDATE`, [owner, id]);
+        `SELECT ${fields},read_grants FROM o2_chat_sessions WHERE owner=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE`, [owner, id]);
       if (!session) throw missing();
       await this.reconcile(client, id);
       const { prompt } = submission;
@@ -563,7 +642,9 @@ export class ChatStore {
         await client.query('UPDATE o2_chat_turns SET replaced_by=$1 WHERE session_id=$2 AND id=$3', [turnId,id,submission.target]);
         await client.query('UPDATE o2_chat_sessions SET updated_at=now() WHERE id=$1', [id]);
       } else {
-        const title = !prior.length && session.title === '新会话' ? (prompt || files[0]?.name || session.title).replace(/\s+/g, ' ').slice(0,42) : session.title;
+        const draft = !prior.length && !session.fork_id && titleParts(session.title).base === '新会话';
+        const firstTitle = (prompt || files[0]?.name || '').replace(/\s+/g,' ').trim().slice(0,42);
+        const title = draft && firstTitle ? await sessionTitle(client,owner,firstTitle,{exclude:id,archived:Boolean(session.archived_at)}) : session.title;
         await client.query('UPDATE o2_chat_sessions SET title=$2,mode=$3,model=$4,updated_at=now() WHERE id=$1', [id,title,mode,model]);
       }
       return { turn, prior:prior.reverse(), product:product ?? undefined, grants:mode === 'manual' ? session.read_grants : [] };
@@ -632,8 +713,10 @@ export class ChatStore {
 
   async finish(id: string, state: ChatTurn['state'], answer: string, steps: ChatStep[], error: string | null) {
     await this.open();
-    await this.pool.query(`UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
-      WHERE id=$1 AND state='running'`, [id, state, answer, JSON.stringify(steps), error]);
+    const { rows: [turn] } = await this.pool.query<ChatTurn>(
+      `UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
+       WHERE id=$1 AND state='running' RETURNING ${turnFields}`, [id, state, answer, JSON.stringify(steps), error]);
+    return turn;
   }
 
   async close() { await Promise.all([this.pool.end(),...this.retiring]); }

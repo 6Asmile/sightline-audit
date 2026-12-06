@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
-import { resolve } from 'node:path';
-import { AuditError, config } from './config.ts';
+import { join, resolve } from 'node:path';
+import { AuditError, config, projectDir } from './config.ts';
 import { atomicWrite } from './protocol.ts';
 
 const command = process.argv[2];
@@ -32,7 +32,11 @@ async function main() {
   const arg = (name: string) => values[name] as string;
   const file = (name: string) => resolve(arg(name));
   for (const name of required) if (!arg(name)) throw new AuditError('argument_missing', `缺少 --${name}`);
-  const cfg = config();
+  let cfg = config();
+  if (!cfg.model.key && ['build', 'infer', 'annotate', 'iterate', 'evaluate'].includes(command)) {
+    const { WorkbenchSettings } = await import('./settings.ts');
+    cfg = new WorkbenchSettings(join(projectDir, '.env')).loadModels(cfg);
+  }
   const stop = new AbortController();
   const onInterrupt = () => stop.abort();
   process.once('SIGINT', onInterrupt);
@@ -41,7 +45,7 @@ async function main() {
     switch (command) {
       case 'build': {
         const { build } = await import('./artifacts.ts');
-        return await build(cfg, file('rules'), file('config'), file('out'), {previous: arg('previous') ? file('previous') : undefined});
+        return await build(cfg, file('rules'), file('config'), file('out'), {previous: arg('previous') ? file('previous') : undefined, signal: stop.signal});
       }
       case 'infer': {
         const { infer } = await import('./operations.ts');

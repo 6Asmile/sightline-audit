@@ -1,5 +1,10 @@
 import { element } from './states.js';
 import { animateDamped, motionReduced } from './motion.js';
+const modelKinds = new Map([
+  ['视觉','vision'],['视觉模型','vision'],['图文','vision'],['图文模型','vision'],['图片与文件','vision'],
+  ['文本','text'],['文本模型','text'],['规则','text'],['规则解读','text'],
+]);
+const modelKindLabels = new Map([['vision','视觉'],['text','文本']]);
 
 // The original form control owns the value, validation and change events.
 export function installSelects() {
@@ -25,7 +30,7 @@ export function installSelects() {
   empty.setAttribute('role', 'status');
   menu.append(search, list, empty);
   layer.append(menu);
-  let active, index = -1, options = [], typed = '', typeTimer, generation = 0, exit;
+  let active, index = -1, options = [], typed = '', typeTimer, generation = 0, exit, entrance;
   const normalize = text => text.normalize('NFKC').toLocaleLowerCase();
 
   function place() {
@@ -95,7 +100,12 @@ export function installSelects() {
         const label = element('span',option.label,'select-label');
         label.title = option.label;
         item.append(label);
-        if (option.dataset.subtitle) item.append(element('span',option.dataset.subtitle,'select-model-kind'));
+        if (option.dataset.subtitle) {
+          const kind=modelKinds.get(option.dataset.subtitle);
+          const badge=element('span',modelKindLabels.get(kind) ?? option.dataset.subtitle,'select-model-kind');
+          if (kind) badge.dataset.kind=kind;
+          item.append(badge);
+        }
       } else appendOption(item, option);
       item.addEventListener('click', () => choose(i));
       return header ? [header,item] : [item];
@@ -138,12 +148,15 @@ export function installSelects() {
       if (focus && trigger.isConnected) trigger.focus({ preventScroll: true });
     };
     if (transition && !motionReduced()) {
+      const pose = getComputedStyle(menu);
+      const from = {opacity:pose.opacity,transform:pose.transform};
+      entrance?.cancel();
       menu.inert = true;
       // The dismissal click has already been handled by the shield.
       layer.style.pointerEvents = 'none';
-      exit = animateDamped(menu,[{opacity:1},{opacity:0}],130);
+      exit = animateDamped(menu,[from,{opacity:0,transform:'translateY('+(menu.dataset.side==='top'?4:-4)+'px) scale(.97)'}],200,'cubic-bezier(.32,0,.67,0)');
       exit?.finished.then(finish,finish);
-    } else finish();
+    } else { entrance?.cancel();finish(); }
   }
 
   function choose(i) {
@@ -184,7 +197,8 @@ export function installSelects() {
     render();
     (search.hidden && !options.length ? menu : search.hidden ? list : search).focus({ preventScroll:true });
     highlight(index, true);
-    animateDamped(menu,[{opacity:.35,translate:menu.dataset.side === 'top'?'0 5px':'0 -5px'},{opacity:1,translate:'0 0'}],170);
+    const offset = menu.dataset.side === 'top' ? 6 : -6;
+    entrance = animateDamped(menu,[{opacity:0,transform:'translateY('+offset+'px) scale(.95)'},{opacity:1,transform:'none'}],280,'cubic-bezier(.16,1,.3,1.06)');
   }
 
   layer.addEventListener('pointerdown', event => {
@@ -376,7 +390,10 @@ export function installTooltips() {
   document.addEventListener('focusin',event => {
     hide();
     const control=find(event.target);
-    if (control?.matches(':focus-visible') && !matchMedia('(pointer: coarse)').matches) show(control);
+    if (control?.matches(':focus-visible') && !matchMedia('(pointer: coarse)').matches) {
+      // Let a popover finish restoring focus before opening its trigger's tooltip.
+      pending=setTimeout(()=>{ if (document.activeElement===control && find(control)) show(control); },0);
+    }
   });
   document.addEventListener('focusout',hide);
   document.addEventListener('pointerdown',hide,true);

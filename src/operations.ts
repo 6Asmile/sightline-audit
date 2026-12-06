@@ -5,7 +5,7 @@ import type { ImageContent } from '@earendil-works/pi-ai';
 import { retryModel } from './model-retry.ts';
 import { AuditError, type Config } from './config.ts';
 import { auditUnit, mapConcurrent, parseModelJson, readImage } from './audit.ts';
-import { loadArtifacts, refreshBuildLedger, usesAuditAgent } from './artifacts.ts';
+import { frozenClauses, loadArtifacts, refreshBuildLedger, usesAuditAgent, writeBuildTrace } from './artifacts.ts';
 import { extractionFields, type RuleClarification } from './rule-plan.ts';
 import { reviewChecks, supportedReviewCheck, type ReviewCheck } from './review-checks.ts';
 import { atomicWrite, bboxOk, checkSchema, jsonl, official, sha256, type Material, type Task } from './protocol.ts';
@@ -122,6 +122,22 @@ export type IterationReport = {
 export type GovernanceOptions = {
   onEvent?:(event:RunEvent)=>void; image?:(task:Task,material:Material)=>Promise<ImageContent>;
 };
+
+function unsupportedThreshold(proposal: string, text: string, frozenLimit?: number) {
+  const normalized = proposal.normalize('NFKC');
+  const editsPolicy = /(?:设为|改为|改用|修改|放宽|收紧|设定|重新定义|定义为|写入规则|自动采用|判定界线|采用.{0,25}阈值)/u.test(normalized);
+  const changesLimit = /(?:阈值|界线|界限|门槛|尺寸|最长边|[大小]于|不超过|定义为)/u.test(normalized);
+  if (!editsPolicy || !changesLimit) return;
+  const values = [...normalized.matchAll(/(\d+(?:\.\d+)?)\s*(毫米|厘米|mm|cm)(?![a-z])/giu)];
+  if (!values.length) return;
+  const clauses = Object.values(frozenClauses([text]));
+  const gap = clauses.find(clause => reviewChecks.threshold_gap.source.test(clause) && /尺寸|判别方法|阈值/u.test(clause));
+  if (gap && /尺寸|较小|大小|最长边|阈值|界线|界限/u.test(normalized)) return gap;
+  if (frozenLimit !== undefined && /包装|最长边|附签|标签|载体|尺寸/u.test(normalized) &&
+      values.some(([, value, unit]) => Number(value) * (/^(?:cm|厘米)$/iu.test(unit) ? 10 : 1) !== frozenLimit))
+    return clauses.find(clause => /包装最长边不小于\s*\d+\s*毫米/u.test(clause));
+}
+
 export async function iterate(cfg: Config, baseline: string, feedbackFile: string, input: string, output: string, signal?: AbortSignal,
   options:GovernanceOptions={}) {
   const feedback = official<Feedback>(cfg, 'json', [feedbackFile]);
@@ -143,7 +159,11 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
   });
   const decisions = await mapConcurrent(entries, cfg.modelConcurrency, async ({ item, task, policy, plan }): Promise<IterationReport['decisions'][number]> => {
     const text = policy.rule.rule_text;
+    const documents = [text, policy.general, policy.supplement];
     const defer = (reason: string) => ({ ...item, decision: 'defer' as const, reason, rule_citations: [text.split('。')[0]] });
+    const reject = (reason: string, quote: string) => ({ ...item, decision: 'reject' as const, reason: `${reason} 冻结原文：“${quote}”`, rule_citations: [quote] });
+    const contradiction = unsupportedThreshold(item.teacher_proposal, text, plan?.structured_checks?.carrier.min_outer_mm);
+    if (contradiction) return reject('建议引入或更改了冻结规则未授权的尺寸界线。', contradiction);
     const literal = /^(?:请)?(?:引用原规则|复核原文)[：:]\s*(.{6,160})$/u.exec(item.teacher_proposal.trim())?.[1];
     const accept = (key: ReviewCheck, quote: string, reason: string) =>
       ({ ...item, decision: 'accept' as const, reason, rule_citations: [quote],
@@ -164,7 +184,7 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
     const result = await requestModel(cfg, {
       role:'rule',maxTurns:6,skills:['rule-governance'],subagent:'rule_governance',signal,onEvent:options.onEvent,
       system:RULE_GOVERNANCE_SYSTEM,
-      prompt:buildRuleGovernancePrompt({general:policy.general,original:text,proposal:item.teacher_proposal,
+      prompt:buildRuleGovernancePrompt({general:policy.general,supplement:policy.supplement,original:text,proposal:item.teacher_proposal,
         allow_clause_patch:canClarify,observation:plan?.observation,checks:capabilities.checks}),
       tools:[defineTool({
         name:'inspect_feedback_task',label:'读取纠偏对应商品',description:'返回反馈对应的申报字段和原始材料引用。',parameters:emptyParameters,
@@ -197,8 +217,9 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
     const review = parseModelJson(result.text) as { decision?: string; reason?: string; quote?: string; check?: string; action?: string; fields?:unknown };
     const quote = review.quote;
     const reason = typeof review.reason === 'string' ? review.reason.trim().slice(0, 500) : '';
+    if (review.decision === 'reject' && reason && typeof quote === 'string' && quote.length >= 6 && documents.some(doc => doc.includes(quote)))
+      return reject(reason, quote);
     if (reason && typeof quote === 'string' && quote.length >= 6 && text.includes(quote)) {
-      if (review.decision === 'reject') return { ...item, decision: 'reject', reason, rule_citations: [quote] };
       if (review.decision === 'accept' && supportedReviewCheck(review.check, quote, text)) return accept(review.check, quote, reason);
       if (review.decision==='accept' && review.action==='extract') {
         const fields=extractionFields(plan,quote,review.fields);
@@ -238,6 +259,7 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
     for (const entry of artifacts.entries) {
       const additions = accepted.get(entry.path);
       if (!additions) { manifest.push(entry); continue; }
+      const started = performance.now();
       const { policy } = artifacts.resolve(entry.rule_id, entry.rule_version);
       const review = [...new Set([...(policy.review ?? []), ...additions.checks])].sort();
       const clarifications = [...new Map([...(policy.clarifications ?? []), ...additions.clauses]
@@ -250,7 +272,9 @@ export async function iterate(cfg: Config, baseline: string, feedbackFile: strin
       const body = `${JSON.stringify(updated, null, 2)}\n`;
       const digest = sha256(body);
       await atomicWrite(join(snapshot, entry.path), body);
-      manifest.push({ ...entry, sha256: digest, artifact_version: `pi-${digest.slice(0, 20)}` });
+      const changed = { ...entry, sha256: digest, artifact_version: `pi-${digest.slice(0, 20)}` };
+      await writeBuildTrace(snapshot, changed, updated, (performance.now() - started) / 1000);
+      manifest.push(changed);
       changes.push({ rule_id: entry.rule_id, rule_version: entry.rule_version, before_sha256: entry.sha256, after_sha256: digest, checks: review, ...(clarifications.length ? { clarifications } : {}) });
     }
     if (changes.length) {

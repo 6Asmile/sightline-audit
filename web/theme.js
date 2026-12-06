@@ -1,27 +1,17 @@
+import { icon, installIcons } from './icons.js';
 import { motionReduced } from './motion.js';
-import { adminPortal } from './states.js';
-
-const paletteNames = { sky: '天蓝 · 白 · 热粉', midnight: '午夜黑 · 电蓝 · 橙', cobalt: '深蓝 · 白 · 粉',
-  cloud: '天蓝 · 云白 · 琥珀红', ember: '橙红 · 雪白 · 荧光黄', sapphire: '宝石蓝 · 海蓝 · 绿' };
-const storageKey = adminPortal ? 'o2-admin-palette' : 'o2-employee-palette';
-
-export function storedPalette() {
-  let remembered;
-  try {
-    remembered = localStorage.getItem(storageKey) ?? (adminPortal ? null : localStorage.getItem('o2-chat-palette'))
-      ?? localStorage.getItem('o2-workbench-palette');
-  } catch { /* optional preference */ }
-  return Object.hasOwn(paletteNames, remembered) ? remembered : 'cobalt';
-}
+const modeStorage = 'o2-appearance-mode';
 
 export function createThemeTransition(themeKey, paint) {
   const root = document.documentElement;
   const properties = ['--palette-x', '--palette-y', '--palette-radius', '--palette-before'];
-  let transition;
+  let transition, reboundControl;
   let selection = 0;
 
   function clear() {
     delete root.dataset.paletteTransition;
+    reboundControl?.removeAttribute('data-theme-rebound');
+    reboundControl = undefined;
     for (const property of properties) root.style.removeProperty(property);
     transition = undefined;
   }
@@ -53,6 +43,10 @@ export function createThemeTransition(themeKey, paint) {
     root.style.setProperty('--palette-y', centerY + 'px');
     root.style.setProperty('--palette-radius', radius + 'px');
     root.style.setProperty('--palette-before', bodyColor === 'rgba(0, 0, 0, 0)' ? rootColor : bodyColor);
+    if (control.matches('.focus-theme')) {
+      reboundControl = control;
+      control.setAttribute('data-theme-rebound','');
+    }
     root.dataset.paletteTransition = '';
 
     const finish = () => { if (request === selection) clear(); };
@@ -72,34 +66,43 @@ export function createThemeTransition(themeKey, paint) {
   };
 }
 
-export function installThemes(afterChange) {
-  const picker = document.querySelector('#theme-picker');
-  const toggles = [...document.querySelectorAll('[popovertarget="theme-picker"]')];
-  const choices = [...picker.querySelectorAll('input[type=radio]')];
+export function installThemes(afterChange = () => {}) {
+  installIcons();
   const root = document.documentElement;
-  const apply = (value) => {
-    root.dataset.theme = value;
-    for (const choice of choices) choice.checked = choice.value === value;
-    for (const toggle of toggles) toggle.title = `当前主题：${paletteNames[value]}`;
+  const choices = [...document.querySelectorAll('[data-employee-theme-choice]')];
+  const toggles = [...document.querySelectorAll('[data-focus-theme]')];
+  let selected = root.dataset.employeeTheme === 'dark' ? 'dark' : 'light';
+
+  const apply = mode => {
+    root.dataset.theme = 'midnight';
+    root.dataset.employeeTheme = mode;
+    root.dataset.appearance = 'midnight-' + mode;
+    for (const button of choices) button.setAttribute('aria-pressed',String(button.dataset.employeeThemeChoice === mode));
+    for (const button of toggles) {
+      button.replaceChildren(icon(mode === 'dark' ? 'moon' : 'sun'));
+      button.setAttribute('aria-label',mode === 'dark' ? '切换到浅色' : '切换到深色');
+    }
     afterChange();
+    dispatchEvent(new Event('workbench:theme'));
   };
-  const reveal = createThemeTransition('theme', apply);
-  apply(storedPalette());
-  picker.addEventListener('toggle', () => {
-    const expanded = String(picker.matches(':popover-open'));
-    for (const toggle of toggles) toggle.setAttribute('aria-expanded', expanded);
-  });
-  let click;
-  picker.addEventListener('click', event => {
-    if (event.detail <= 0 || !event.target.closest('label')) return;
-    click = event;
-    setTimeout(() => { if (click === event) click = undefined; }, 0);
-  });
-  picker.addEventListener('change', (event) => {
-    const value = event.target.value;
-    if (!Object.hasOwn(paletteNames, value)) return;
-    try { localStorage.setItem(storageKey, value); } catch { /* preference applies for this page */ }
-    const label = event.target.closest('label');
-    reveal(label, value, click?.target.closest('label') === label ? click : undefined);
-  });
+
+  const reveal = createThemeTransition('employeeTheme',apply);
+  function choose(mode, control, event) {
+    if (mode === selected) return;
+    selected = mode;
+    let saved = false;
+    try { localStorage.setItem(modeStorage,mode); saved = true; } catch { /* Keep the mode on this page. */ }
+    if (control) reveal(control,mode,event);
+    else apply(mode);
+    const status = document.getElementById('appearance-save-status');
+    if (status && control?.matches('[data-employee-theme-choice]')) {
+      status.dataset.saved = String(saved);
+      status.replaceChildren(icon(saved?'check':'info'), saved ? '已保存' : '已应用到当前页面');
+    }
+  }
+
+  apply(selected);
+  for (const button of choices) button.addEventListener('click',event=>choose(button.dataset.employeeThemeChoice,button,event));
+  for (const button of toggles) button.addEventListener('click',event=>choose(selected === 'dark' ? 'light' : 'dark',button,event));
+  window.o2Desktop?.onTheme?.(mode=>{ if (mode === 'light' || mode === 'dark') choose(mode); });
 }

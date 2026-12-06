@@ -18,9 +18,48 @@ import { workerHost } from '../src/worker-owner.ts';
 import { startWorkbench } from '../src/workbench.ts';
 import { authPayload, testCaptcha } from './auth-fixture.ts';
 
+type FixtureMessage = { role: string; content: string | { type: string; text?: string }[] };
+
+function messageTexts(message?: FixtureMessage) {
+  return typeof message?.content === 'string' ? [message.content] :
+    message?.content.flatMap(part => part.type === 'text' && part.text ? [part.text] : []) ?? [];
+}
+
+function fixtureJson<T>(text: string): T | undefined {
+  try { return JSON.parse(text) as T; } catch { return undefined; }
+}
+
+function fixtureTool(name: string, args: object) {
+  return { tool_calls: [{ index: 0, id: 'call_' + randomUUID(), type: 'function',
+    function: { name, arguments: JSON.stringify(args) } }] };
+}
+
+const imageFact = '包装主面四个边界都可见。';
+
+async function* chatEvents(response: Response) {
+  assert.ok(response.body);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true });
+      let end;
+      while ((end = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const match = /^event: (\w+)\ndata: (.+)$/.exec(frame);
+        if (match) yield { event: match[1], value: JSON.parse(match[2]) };
+      }
+    }
+  } finally { await reader.cancel(); }
+}
+
 test('employee conversations preserve history, branches, private uploads, and enforce every tool mode', {
   skip: process.env.AUDIT_CHAT_ACCEPTANCE !== '1', timeout: 60000,
-}, async () => {
+}, async t => {
   const cfg = config();
   const root = await mkdtemp(join(tmpdir(), 'o2-chat-test-'));
   const schema = 'o2_chat_' + randomUUID().replaceAll('-', '');
@@ -34,6 +73,9 @@ test('employee conversations preserve history, branches, private uploads, and en
   let requested: { name: string; arguments: Record<string, unknown> } | undefined;
   let longRead: string | undefined;
   let holdVisual = false;
+  const openStream = Promise.withResolvers<void>();
+  const nextChunk = Promise.withResolvers<void>();
+  const streamTool = Promise.withResolvers<void>();
   const fixture = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -44,17 +86,24 @@ test('employee conversations preserve history, branches, private uploads, and en
       return;
     }
     calls.push(payload);
-    const last = payload.messages.at(-1);
+    const messages: FixtureMessage[] = payload.messages;
+    const last = messages.at(-1);
     const foundTool = last?.role === 'tool';
     const local = JSON.stringify(last?.content).includes('查找夹具');
     const openCase = JSON.stringify(last?.content).includes('开补证夹具');
     const readCase = JSON.stringify(last?.content).includes('回查补证夹具');
     const scripted = requested && JSON.stringify(last?.content).includes("业务链夹具") ? requested : undefined;
     const needsTool = scripted || openCase || readCase || local || JSON.stringify(last?.content).includes('读取夹具');
-    const visualText = Array.isArray(last?.content) ? last.content.find((part: {type:string;text?:string}) => part.type === 'text' && part.text?.includes('任务数据：'))?.text : undefined;
+    const react = payload.tools?.some((tool: { function: { name: string } }) => tool.function.name === 'submit_verdict');
+    const imageRequest = Array.isArray(last?.content) && last.content.some(part => part.type === 'image_url');
+    const imageInput = imageRequest ? messageTexts(last).map(text => fixtureJson<unknown>(text)) : [];
+    const claims = imageInput.find(Array.isArray);
+    const observation = imageInput.find((item): item is { fact: string } =>
+      !!item && typeof item === 'object' && 'fact' in item && item.fact === imageFact);
+    const visualText = imageRequest && messageTexts(last).find(text => text.includes('任务数据：'));
     const sourceId = visualText && (receiptEvidenceId && visualText.includes(receiptEvidenceId)
       ? receiptEvidenceId : /"material_id":"([^"]+)"/.exec(visualText)?.[1]);
-    if (visualText && holdVisual) await Promise.race([delay(6000),once(response,'close')]);
+    if ((visualText || observation) && holdVisual) await Promise.race([delay(6000),once(response,'close')]);
     if (response.destroyed) return;
     const verdict = sourceId ? JSON.stringify({label:'pass',applicability:'applicable',reason_code:'verified',reason:'测试网关确认包装主视图。',
       evidence:[{material_id:sourceId,page_index:1,fact:'测试图可定位'}]}) : undefined;
@@ -62,18 +111,61 @@ test('employee conversations preserve history, branches, private uploads, and en
     const readOffset = longRead && (longContent.includes('连续读取夹具') ? 0 : foundTool && longContent.includes('next_offset') && longContent.includes('6000') ? 6000 : undefined);
     const translating = payload.messages.some((message:{role:string;content:unknown}) =>
       message.role==='system' && String(message.content).includes('将补拍要求准确翻成英文'));
-    const delta = translating ? {content:'Please include the product declaration fields.'}
+    let reactDelta;
+    if (react) {
+      const input = messages.filter(message => message.role === 'user').flatMap(messageTexts)
+        .map(text => fixtureJson<{ task: Task; quotes: Record<string,string>; rule_text: string }>(text))
+        .find(value => value?.task?.materials && value.quotes);
+      assert.ok(input, 'ReAct fixture needs structured task and frozen quotes');
+      const quotes = Object.entries(input.quotes);
+      const quote = (quotes.find(([,text]) => input.rule_text.includes(text)) ?? quotes[0])?.[0];
+      assert.ok(quote, 'ReAct fixture needs a frozen quote ID');
+      const results = messages.filter(message => message.role === 'tool').flatMap(messageTexts)
+        .map(text => fixtureJson<{ applicability?: 'applicable' | 'not_applicable' | 'unknown'; facts?: { id: string }[] }>(text));
+      const applicability = results.find(result => result?.applicability)?.applicability;
+      const facts = results.flatMap(result => result?.facts ?? []);
+      const material = input.task.materials.find(page => page.material_id === receiptEvidenceId) ?? input.task.materials[0];
+      if (!applicability) reactDelta = fixtureTool('check_applicability', { quote_id: quote, conditions: [] });
+      else if (applicability === 'applicable' && !facts.length && material) {
+        reactDelta = fixtureTool('inspect_image_region', { material_id: material.material_id, page_index: material.page_index,
+          question: JSON.stringify({ fact: imageFact }) });
+      } else {
+        reactDelta = fixtureTool('submit_verdict', {
+          label: applicability === 'unknown' ? 'ambiguous' : 'pass', applicability,
+          reason_code: applicability === 'unknown' ? 'applicability_unknown' : applicability === 'not_applicable' ? 'rule_not_applicable' : 'verified',
+          reason: applicability === 'applicable' ? imageFact : '本次未进入材料核验。',
+          evidence_refs: facts.map(fact => ({ source_id: fact.id, quote_id: quote })),
+        });
+      }
+    }
+    const delta = reactDelta ?? (observation ? {content:JSON.stringify({
+      facts: [{ fact: observation.fact, state: 'readable', bbox_2d: [100, 100, 900, 900] }],
+    })} : claims ? {content:JSON.stringify({ supported: claims.map(() => true) })}
+      : translating ? {content:'Please include the product declaration fields.'}
       : readOffset!==undefined && longRead ? {tool_calls:[{index:0,id:'read_'+readOffset,type:'function',
       function:{name:'read_chat_attachment',arguments:JSON.stringify({id:longRead,offset:readOffset})}}]} : needsTool && !foundTool
       ? { tool_calls: [{ index: 0, id: 'tool_fixture', type: 'function', function: {
         name: scripted ? scripted.name : openCase ? 'open_supplier_case' : readCase ? 'read_supplier_case' : local ? 'find_audit_units' : 'read_chat_attachment',
         arguments: JSON.stringify(scripted ? scripted.arguments : openCase ? supplierArgs : readCase ? {id:supplierId} : local ? { query: '' } : { id: fileId }),
       } }] }
-      : { content: verdict ?? (foundTool && JSON.stringify(last?.content).includes('fixture private material') ? '已读取夹具材料' : '对话夹具回复') };
+      : { content: verdict ?? (foundTool && JSON.stringify(last?.content).includes('fixture private material') ? '已读取夹具材料' : '对话夹具回复') });
     const common = { id: 'chat-fixture', object: 'chat.completion.chunk', created: 1, model: payload.model };
     response.writeHead(200, { 'content-type': 'text/event-stream' });
-    response.end(`data: ${JSON.stringify({ ...common, choices: [{ index: 0, delta: { role: 'assistant', ...delta },
-      finish_reason: 'tool_calls' in delta ? 'tool_calls' : 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    const frame = (part: object, finish_reason: string | null = null) =>
+      `data: ${JSON.stringify({ ...common, choices: [{ index: 0, delta: part, finish_reason }] })}\n\n`;
+    if (JSON.stringify(last?.content).includes('流式查找夹具')) {
+      response.flushHeaders();
+      const closed = once(response, 'close');
+      await Promise.race([openStream.promise, closed]);
+      if (response.destroyed) return;
+      response.write(frame({ role: 'assistant', content: '先核对' }));
+      await Promise.race([nextChunk.promise, closed]);
+      if (response.destroyed) return;
+      response.write(frame({ content: '商品清单。' }));
+      await Promise.race([streamTool.promise, closed]);
+      if (response.destroyed) return;
+    }
+    response.end(frame({ role: 'assistant', ...delta }, 'tool_calls' in delta ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
   });
   let app: Awaited<ReturnType<typeof startWorkbench>> | undefined;
   const identity = { username: 'chat-reviewer', password: 'temporary-local-chat-password' };
@@ -224,7 +316,8 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal(await (await call('/api/chat/files/' + fileId)).text(), 'fixture private material');
     const textPreview = await call('/api/chat/files/' + fileId + '?preview=1');
     assert.match(textPreview.headers.get('content-disposition') ?? '', /^attachment/);
-    const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=', 'base64');
+    // A valid 32 × 32 grayscale PNG with four visible edges, accepted by Pi's image decoder.
+    const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAAAAABWESUoAAAAJElEQVR4nGP4SgAw0EmBCA6AUIBd86iCUQVDWQGhZI8P0EEBAOsCg1KRiCfnAAAAAElFTkSuQmCC', 'base64');
     const imageUpload = await fetch(app.url + route + '/upload?name=fixture.png', { method: 'POST', headers: { cookie }, body: pixel });
     assert.equal(imageUpload.status, 201);
     const imageFile = await imageUpload.json();
@@ -239,6 +332,54 @@ test('employee conversations preserve history, branches, private uploads, and en
     const send = (prompt: string, mode: string, model = 'vision', files: string[] = []) =>
       value(route + '/send', { turn_id: randomUUID(), prompt, mode, model, files });
     const done = () => wait(route, (result) => result.turns.at(-1)?.state !== 'running');
+    await t.test('chat SSE pushes deltas, steps, approvals and persisted completion with ownership checks', async () => {
+      const chat = await value('/api/chat', { mode:'manual', model:'vision' });
+      const path = '/api/chat/' + chat.id;
+      const started = await value(path+'/send', { turn_id:randomUUID(), prompt:'流式查找夹具', mode:'manual', model:'vision', files:[] });
+      assert.equal((await call(path+'/stream',undefined,{cookie:''})).status,401);
+      assert.equal((await call(path+'/stream',undefined,{cookie:other})).status,404);
+      const operatorChat = await (await call('/api/admin/chat',{mode:'llm',model:'vision'},{cookie:admin})).json();
+      const operatorStream = await call('/api/admin/chat/'+operatorChat.id+'/stream',undefined,{cookie:admin});
+      assert.match(operatorStream.headers.get('content-type') ?? '', /^text\/event-stream/u);
+      for await (const frame of chatEvents(operatorStream)) {
+        assert.equal(frame.event,'snapshot');
+        assert.equal(frame.value.session.id,operatorChat.id);
+        assert.equal(frame.value.live,false);
+      }
+      const stream = await call(path+'/stream');
+      assert.equal(stream.status,200);
+      assert.equal(stream.headers.get('content-type'),'text/event-stream; charset=utf-8');
+      assert.equal(stream.headers.get('cache-control'),'private, no-store, no-transform');
+      assert.equal(stream.headers.get('x-accel-buffering'),'no');
+      const reader = chatEvents(stream);
+      try {
+        const snapshot = (await reader.next()).value;
+        assert.equal(snapshot?.event,'snapshot');
+        assert.equal(snapshot?.value.turn.id,started.id);
+        assert.equal(snapshot?.value.turn.state,'running');
+        openStream.resolve();
+        assert.deepEqual((await reader.next()).value?.value,{turn_id:started.id,delta:'先核对'});
+        nextChunk.resolve();
+        assert.deepEqual((await reader.next()).value?.value,{turn_id:started.id,delta:'商品清单。'});
+      } finally { await reader.return(undefined); }
+      const reconnected = chatEvents(await call(path+'/stream'));
+      try {
+        assert.equal((await reconnected.next()).value?.value.turn.answer,'先核对商品清单。');
+        streamTool.resolve();
+        const events = [];
+        for await (const frame of reconnected) {
+          events.push(frame.event);
+          if (frame.event==='approval' && frame.value.approvals.length)
+            await value(path+'/approval',{id:frame.value.approvals[0].id,allow:true});
+          if (frame.event==='done') {
+            assert.equal(frame.value.turn.state,'completed');
+            assert.deepEqual((await value(path)).turns.at(-1),frame.value.turn);
+          }
+        }
+        assert.ok(events.includes('step') && events.includes('approval') && events.includes('delta'));
+        assert.equal(events.at(-1),'done');
+      } finally { await reconnected.return(undefined); }
+    });
     await send('读取夹具', 'full', 'vision', [fileId, imageFile.id]);
     const first = (await done()).turns[0];
     assert.equal(first.answer, '已读取夹具材料');
@@ -540,7 +681,12 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal((await call('/api/task?unit='+conversationProduct,undefined,{cookie:other})).status,404);
     const catalogAudit=await invoke('run_product_audit',{id:conversationProduct});
     const catalogProof=resultOf(catalogAudit);
-    assert.equal(catalogProof.label,'pass');
+    const {rows:[catalogRecord]}=await db.query(`SELECT trace FROM ${schema}.audit_runs WHERE run_id=$1`,[catalogProof.run_id]);
+    const diagnosis=JSON.stringify({prediction:catalogProof,fallback_reason:catalogRecord?.trace?.fallback_reason,
+      recent_events:catalogRecord?.trace?.events?.slice(-5)});
+    assert.equal(catalogProof.label,'pass',diagnosis);
+    assert.equal(catalogRecord?.trace?.fallback_used,false,diagnosis);
+    assert.ok(catalogRecord?.trace?.grounding?.some((item: {supported: boolean}) => item.supported),diagnosis);
     const cardInput={unit:catalogProof.id,artifact_version:catalogProof.artifact_version,
       material:imageFile.id,page:1,issue:'blurred',note:'请补齐完整的商品型号。',
       conversation_id:route.split('/').at(-1),turn_id:catalogAudit.id,request_id:randomUUID()};

@@ -1,0 +1,320 @@
+/* Shared workbench and sign-in surfaces. Color and elevation are independent of layout. */
+:root[data-employee-theme] {
+  --neu-chassis: #e9eef6;
+  --neu-ambient: radial-gradient(ellipse at top right, #029fdc13, transparent 54%),
+    radial-gradient(ellipse at bottom left, #fc73400b, transparent 48%);
+  --neu-rail: #edf2fa;
+  --neu-stage: #f4f7fc;
+  --neu-inset: #e2e8f2;
+  --neu-inset-edge: #ffffffb8;
+  --neu-inset-shadow: inset 3px 3px 6px #0f1c3816, inset -3px -3px 6px #ffffffeb;
+  --neu-panel: linear-gradient(160deg,#fafcff,#f2f6fc);
+  --neu-panel-edge: #fffffff0;
+  --neu-panel-shadow: -5px -5px 12px #ffffffeb, 6px 8px 20px #0f1c3813, inset 0 1px #fff;
+  --neu-card: linear-gradient(145deg,#fff,#f7faff);
+  --neu-card-edge: #fffffff5;
+  --neu-card-shadow: -4px -4px 9px #fffffff5, 4px 5px 13px #0f1c3816, inset 0 1px #fff;
+  --neu-key-shadow: -2px -2px 5px #fff, 2px 3px 6px #0f1c381a, inset 0 1px #fff;
+  --neu-button: linear-gradient(145deg,#182034,#090b14);
+  --neu-button-edge: #34435e;
+  --neu-button-shadow: inset 0 1px #ffffff38, 0 6px 16px -4px #090b1452;
+  --neu-focus: 0 0 0 2px var(--interface-panel), 0 0 0 4px #029fdc7a;
+  --neu-popover-shadow: var(--neu-panel-shadow), 0 14px 32px #0f1c3829;
+  --interface-canvas: var(--neu-chassis);
+  --interface-slot: #e7edf6;
+  --surface-subtle: #edf2fa;
+  --noir-menu-hover: #e8f0fa;
+}
+
+:root[data-employee-theme=dark] {
+  --neu-chassis: #0a0f1a;
+  --neu-ambient: radial-gradient(ellipse at top right, #029fdc1a, transparent 58%);
+  --neu-rail: #0c121f;
+  --neu-stage: #090e18;
+  --neu-inset: #060911;
+  --neu-inset-edge: #ffffff0b;
+  --neu-inset-shadow: inset 3px 3px 7px #000b, inset -2px -2px 5px #ffffff09;
+  --neu-panel: linear-gradient(160deg,#131b2c,#0e1422);
+  --neu-panel-edge: #ffffff14;
+  --neu-panel-shadow: -3px -3px 8px #ffffff06, 8px 10px 24px #0008, inset 0 1px #ffffff14;
+  --neu-card: linear-gradient(145deg,#1a2337,#131b2b);
+  --neu-card-edge: #ffffff17;
+  --neu-card-shadow: -3px -3px 7px #ffffff08, 5px 7px 16px #0009, inset 0 1px #ffffff17;
+  --neu-key-shadow: -2px -2px 5px #ffffff09, 2px 3px 6px #0007, inset 0 1px #ffffff14;
+  --neu-button-shadow: inset 0 1px #ffffff32, 0 6px 16px -4px #000b;
+  --neu-popover-shadow: var(--neu-panel-shadow), 0 15px 34px #0009;
+  --interface-panel: #141d2d;
+  --interface-slot: #182235;
+  --surface-subtle: #101827;
+  --noir-menu-hover: #202e45;
+}
+
+:root[data-employee-theme] :is(body[data-role=employee],body[data-role=operator]) {
+  --header: 54px;
+  background: var(--neu-ambient), var(--neu-chassis);
+}
+:root[data-employee-theme] :is(body[data-role] > #main,.auth-screen) {
+  background: var(--neu-ambient), var(--neu-chassis);
+}
+:root[data-employee-theme] body[data-role=employee] #main[data-agent] {
+  background: var(--neu-ambient), var(--neu-stage);
+}
+:root[data-employee-theme] body[data-role] .topbar {
+  background: var(--neu-panel);
+  border: 0;
+  border-block-end: 1px solid var(--neu-panel-edge);
+  box-shadow: 0 1px var(--interface-border), 0 5px 14px #0f1c381f, inset 0 -1px #fff;
+}
+body[data-role] .topbar::after { display: none; }
+:root[data-employee-theme] body[data-role] #navigation {
+  background: var(--neu-ambient), var(--neu-rail);
+  border-inline-end: 1px solid var(--neu-panel-edge);
+  box-shadow: 4px 0 12px #0f1c3814, inset 0 1px var(--neu-panel-edge);
+}
+:root[data-employee-theme=dark] body[data-role] :is(.topbar,#navigation) {
+  box-shadow: 0 4px 14px #0007, inset 0 1px #ffffff0c;
+}
+:root[data-employee-theme] body[data-role] .chat-conversation { background: var(--neu-ambient), var(--neu-stage); }
+:root[data-employee-theme] body[data-role] .chat-bar { background: var(--neu-panel); }
+
+:root[data-employee-theme] :is(body[data-role] .surface,body[data-role] .profile-sidebar,
+  body[data-role] .release-card,body[data-role] .ops-intro,body[data-role] .ops-rule-path,
+  body[data-role] .employee-rule-panel,body[data-role] .agent-desk,.auth-panel) {
+  background: var(--neu-panel);
+  border-color: var(--neu-panel-edge);
+  box-shadow: var(--neu-panel-shadow);
+}
+body[data-role] .agent-desk { box-shadow: -6px 0 16px #0f1c3815, inset 1px 0 var(--neu-panel-edge); }
+:root[data-employee-theme=dark] body[data-role] .agent-desk { box-shadow: -6px 0 16px #0006, inset 1px 0 var(--neu-panel-edge); }
+body[data-role] .floating-card { --floating-surface: var(--interface-panel); }
+:root[data-employee-theme] body[data-role] .floating-card {
+  background: var(--neu-panel);
+  border-color: var(--neu-panel-edge);
+  box-shadow: var(--neu-popover-shadow);
+}
+
+:root[data-employee-theme] :is(body[data-role] .segmented,body[data-role] .chat-library-tabs,
+  body[data-role] .settings-tabs,body[data-role] .result-page-nav,body[data-role] .history-verdicts,
+  body[data-role] .trace-presets,body[data-role] .agent-lane,body[data-role] .result-image-scroll,
+  body[data-role] .agent-board-search,body[data-role] .chat-thread-search input,body[data-role] .filters input,
+  body[data-role] .memory-toolbar input,body[data-role] .model-editor input:not([type=checkbox]),.auth-form input) {
+  background: var(--neu-inset);
+  border: 1px solid var(--neu-inset-edge);
+  box-shadow: var(--neu-inset-shadow);
+}
+:root[data-employee-theme] :is(body[data-role] .agent-board-search:focus-within,
+  body[data-role] .chat-thread-search input:focus,body[data-role] .filters input:focus,
+  body[data-role] .memory-toolbar input:focus,body[data-role] .model-editor input:not([type=checkbox]):focus,.auth-form input:focus) {
+  background: var(--interface-panel);
+  border-color: var(--interface-accent);
+  box-shadow: var(--neu-focus);
+}
+:root[data-employee-theme] body[data-role] .agent-board-search input { background: transparent; border: 0; box-shadow: none; }
+:root[data-employee-theme] body[data-role] .ops-segment-marker,
+:root[data-employee-theme] body[data-role] .chat-library-tabs::before {
+  background: var(--neu-card);
+  box-shadow: var(--neu-key-shadow);
+}
+:root[data-employee-theme] body[data-role] .result-page-nav:not(.ops-segment-group) button[aria-pressed=true] {
+  background: var(--neu-card);
+  box-shadow: var(--neu-key-shadow);
+}
+
+:root[data-employee-theme] body[data-role] :is(.agent-lane-card,.proof-alignment-cell,.proof-stage,
+  .result-claim,.quick-audit-feedback,.chat-composer,.chat-starters > button,.chat-tool-card,.chat-approval,
+  .chat-thread-line[data-active=true]) {
+  background: var(--neu-card);
+  border-color: var(--neu-card-edge);
+  box-shadow: var(--neu-card-shadow);
+}
+:root[data-employee-theme] body[data-role] .chat-tool-card[data-card=audit_result] {
+  border-inline-start-color: var(--chat-card-tone,#029fdc);
+}
+:root[data-employee-theme] body[data-role] .chat-input-shell:focus-within .chat-composer {
+  border-color: var(--interface-accent);
+  box-shadow: var(--neu-focus), var(--neu-card-shadow);
+}
+:root[data-employee-theme] body[data-role] :is(.audit-activity,.chat-approval-record,.employee-rule-versions) > summary[data-disclosure] {
+  background: var(--neu-card);
+  border-color: var(--neu-card-edge);
+  box-shadow: var(--neu-key-shadow);
+}
+body[data-role] :is(.chat-approval-record,.employee-rule-versions) > summary[data-disclosure] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 31px;
+  padding: 5px 12px;
+  border: 1px solid var(--neu-card-edge);
+  border-radius: 999px;
+  cursor: pointer;
+}
+body[data-role] .chat-approval-record > summary[data-disclosure] { padding-block: 4px; }
+:is(.chat-approval-record,.employee-rule-versions) > summary[data-disclosure] > .disclosure-icon {
+  flex: none;
+  margin-inline-end: 0;
+}
+:root[data-employee-theme=dark] .chat-user .chat-bubble { background: #182338; }
+:root[data-employee-theme] body[data-role] :is(.agent-lane-card:hover,.result-claim[aria-pressed=true]) {
+  border-color: color-mix(in srgb,var(--proof-mark,var(--interface-accent)) 36%,var(--neu-card-edge));
+}
+:root[data-employee-theme] body[data-role] .result-claim[aria-pressed=true] {
+  background: linear-gradient(color-mix(in srgb,var(--proof-mark) 8%,transparent),color-mix(in srgb,var(--proof-mark) 8%,transparent)), var(--neu-card);
+}
+
+:root[data-employee-theme] body[data-role=operator] #metrics {
+  gap: 14px;
+  overflow: visible;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+:root[data-employee-theme] body[data-role=operator] #metrics > div {
+  border: 1px solid var(--neu-card-edge);
+  border-radius: 14px;
+  background: var(--neu-card);
+  box-shadow: var(--neu-card-shadow);
+}
+
+:root[data-employee-theme] :is(body[data-role] .button:not(.primary):where(:not(.segmented button,.result-page-nav button,
+  .history-verdicts button,.trace-presets button,.review-accurate,.review-wrong)),body[data-role] .topbar .icon-button,
+  body[data-role] .topbar .focus-theme,body[data-role] #profile-link,.auth-appearance .focus-theme,#auth-portal.button) {
+  background: var(--neu-card);
+  border-color: var(--neu-card-edge);
+  box-shadow: var(--neu-key-shadow);
+}
+:root[data-employee-theme] body[data-role] .topbar :is(.icon-button,.focus-theme,#profile-link) {
+  min-height: 36px;
+  height: 36px;
+}
+:root[data-employee-theme] body[data-role] .topbar :is(.icon-button,.focus-theme) { inline-size: 36px; padding: 0; }
+:root[data-employee-theme] :is(body[data-role] .button.primary,body[data-role] #chat-new,
+  body[data-role] #chat-send:not(:disabled),.auth-panel .auth-submit) {
+  background: var(--neu-button);
+  color: #fff;
+  border: 1px solid var(--neu-button-edge);
+  box-shadow: var(--neu-button-shadow);
+}
+:root[data-employee-theme] :is(body[data-role] .button.primary,body[data-role] #chat-new,
+  body[data-role] #chat-send:not(:disabled),.auth-panel .auth-submit):hover:not(:disabled) {
+  background: linear-gradient(145deg,#293851,#10192a);
+}
+:root[data-employee-theme] :is(body[data-role] .button,body[data-role] .topbar .icon-button,
+  body[data-role] .topbar .focus-theme,body[data-role] #profile-link,.auth-appearance .focus-theme,.auth-submit):focus-visible {
+  box-shadow: var(--neu-focus);
+}
+@media (prefers-reduced-motion:no-preference) {
+  :root[data-motion=full] :is(body[data-role] .button:not(.primary),body[data-role] .topbar .icon-button,
+    body[data-role] #profile-link):hover:not(:active,:disabled) { translate: 0 -1.5px; }
+  :root[data-motion=full] :is(body[data-role] .button:not(.primary),body[data-role] .topbar .icon-button,
+    body[data-role] #profile-link):active:not(:disabled) {
+    scale: .96;
+    translate: 0 0;
+    box-shadow: var(--neu-inset-shadow);
+  }
+}
+
+:root[data-employee-theme] body[data-role] #profile-link {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: auto;
+  max-width: min(172px,30vw);
+  padding: 3px 9px 3px 3px;
+  border: 1px solid var(--neu-card-edge);
+  border-radius: 999px;
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 590;
+}
+:root[data-employee-theme] body[data-role] #profile-short-name { display: block; min-width: 0; }
+:is(#profile-link,#employee-account,#profile-avatar) svg { stroke-width: 1.6; }
+.account-chevron { display: inline-flex; flex: none; color: var(--interface-muted); }
+.account-chevron svg,.account-external svg { width: 13px; height: 13px; }
+:root[data-employee-theme] :is(#avatar-initial,#profile-avatar,.account-avatar) {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: 1px solid #485a75;
+  border-radius: 50%;
+  background: var(--neu-button);
+  box-shadow: var(--neu-button-shadow);
+  color: #e8f5ff;
+  font-size: 13px;
+  font-weight: 690;
+}
+.account-avatar svg,#profile-avatar svg { width: 17px; height: 17px; color: #45bcf0; }
+:root[data-employee-theme] :is(#employee-menu-avatar,#profile-avatar) { width: 38px; height: 38px; font-size: 16px; }
+:is(#employee-menu-avatar,#profile-avatar) svg { width: 22px; height: 22px; }
+#employee-account {
+  position: fixed;
+  inset: calc(var(--header) + 8px) 12px auto auto;
+  margin: 0;
+  width: min(264px,calc(100vw - 24px));
+  padding: 10px;
+  border: 1px solid var(--neu-card-edge);
+  border-radius: 18px;
+  background: var(--neu-panel);
+  box-shadow: var(--neu-popover-shadow);
+  color: var(--interface-ink);
+  transform-origin: top right;
+}
+#employee-account:popover-open { display: grid; gap: 6px; }
+#employee-account .account-menu-header {
+  display: grid;
+  grid-template-columns: 38px minmax(0,1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--neu-inset);
+  box-shadow: var(--neu-inset-shadow);
+}
+.account-menu-identity { display: grid; justify-items: start; gap: 2px; min-width: 0; }
+.account-menu-identity strong { font-size: 14px; overflow-wrap: anywhere; }
+#employee-menu-username { color: var(--interface-muted); font-size: 12px; overflow-wrap: anywhere; }
+.account-menu-role {
+  padding: 1px 8px;
+  color: var(--interface-hover);
+  border-radius: 999px;
+  background: color-mix(in srgb,var(--interface-accent) 9%,var(--interface-panel));
+  font-size: 11px;
+}
+.account-menu-links { display: grid; gap: 2px; }
+#employee-account :is(a,button) {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 35px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 999px;
+  color: inherit;
+  font-size: 13px;
+  text-align: start;
+}
+#employee-account :is(a,button) span[data-glyph] { display: inline-flex; }
+#employee-account :is(a,button) svg { width: 16px; height: 16px; }
+#employee-account .account-external { margin-inline-start: auto; color: var(--interface-muted); }
+.account-menu-footer { padding-block-start: 6px; border-block-start: 1px solid var(--interface-border); }
+#employee-account #employee-sign-out { color: var(--o2-reject); cursor: pointer; }
+#employee-account #employee-sign-out:hover { background: var(--o2-reject-bg) !important; }
+@media (min-width: 821px) and (max-height: 940px) {
+  #agent-proof .proof-stage .result-image img { max-height: min(30dvh,280px); }
+}
+@media (max-width: 760px) {
+  :root[data-employee-theme] body[data-role] #profile-link {
+    inline-size: 36px;
+    max-width: none;
+    padding: 0;
+    justify-content: center;
+  }
+  :root[data-employee-theme] body[data-role] #profile-link :is(#profile-short-name,.account-chevron) { display: none; }
+}

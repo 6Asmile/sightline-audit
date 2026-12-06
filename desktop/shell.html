@@ -18,9 +18,9 @@
     </div>
     <button id="command-trigger" class="command-trigger" aria-haspopup="dialog"><i class="search-icon" aria-hidden="true"></i><span>搜索命令</span><kbd class="shortcut"></kbd></button>
     <div class="title-end">
-      <button id="theme-toggle" class="top-action" title="切换外观" aria-label="切换外观"><span id="theme-icon" aria-hidden="true">☼</span></button>
-      <button id="reload" class="top-action" title="刷新页面" aria-label="刷新页面"><span aria-hidden="true">↻</span></button>
-      <button id="settings" class="top-action" title="连接设置" aria-label="连接设置"><span aria-hidden="true">⚙</span></button>
+      <button id="theme-toggle" class="top-action" title="切换外观" aria-label="切换外观"><span id="theme-icon" aria-hidden="true" data-shell-icon="sun"></span></button>
+      <button id="reload" class="top-action" title="刷新页面" aria-label="刷新页面"><span aria-hidden="true" data-shell-icon="refresh"></span></button>
+      <button id="settings" class="top-action" title="连接设置" aria-label="连接设置"><span aria-hidden="true" data-shell-icon="settings"></span></button>
     </div>
   </header>
   <main id="workspace" aria-label="审核 Agent">
@@ -48,7 +48,7 @@
 
   <dialog id="connections" class="connections" aria-labelledby="connection-title">
     <header class="panel-heading"><div><h2 id="connection-title">服务器连接</h2><p id="connection-message" role="status"></p></div>
-      <button class="dismiss" type="button" data-close aria-label="关闭连接面板">×</button>
+      <button class="dismiss" type="button" data-close aria-label="关闭连接面板"><span data-shell-icon="close" aria-hidden="true"></span></button>
     </header>
     <section class="server-section" aria-labelledby="servers-title">
       <h3 id="servers-title">可用地址与历史记录</h3>

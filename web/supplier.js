@@ -1,5 +1,6 @@
+import { icon as uiIcon } from './icons.js';
 import { materialPageInput } from './material-input.js';
-import { updateMetricValue } from './motion.js';
+import { installFileDrop, updateMetricValue } from './motion.js';
 import { api, apiPath, element, errorView, readableRuleReferences, refreshSession, ruleVersionLabel, stateView } from './states.js';
 
 const $ = (id) => document.getElementById(id);
@@ -367,7 +368,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
       element('p', [op && row.employee ? '负责员工 · ' + row.employee : '', ruleVersionLabel(b.rule, b.version), (roles[b.role] || '商品材料') + ' · 第 ' + b.page + ' 页', problem].filter(Boolean).join(' · ')),
     );
     const letter = element('details', '', 'supplier-rule');
-    letter.open = row.state === 'to_send' || row.state === 'waiting';
+    letter.open = op && (row.state === 'to_send' || row.state === 'waiting');
     letter.append(element('summary',b.language==='zh'?'中文补拍话术':'中英补拍话术'), element('pre', instructions));
     const original = element('details', '', 'supplier-rule');
     original.append(
@@ -447,7 +448,9 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     if (expected!==visit || !location.hash.startsWith('#supplier')) return;
     if (row.state === 'closed' || row.state === 'cancelled') return;
     if (row.rechecking) {
-      content.append(element('p','新材料已保存，正在复核。你可以先处理其他商品。','response'));
+      const status=element('p','复核中','response');
+      status.setAttribute('role','status');
+      content.append(status);
       recheckTimer = setTimeout(async()=>{
         if (expected!==visit || !location.hash.startsWith('#supplier')) return;
         try {
@@ -484,10 +487,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     }
     const form = element('form', '', 'supplier-form receipt-form');
     if (row.state === 'waiting' || row.state === 'to_send') {
-      if (op) {
-        content.append(element('p', row.state === 'to_send' ? '等待员工将补拍函发送给供应商并上传回件。' : '已发给供应商，等待员工登记回件后进入核验。', 'muted'));
-        return;
-      }
+      if (op) return;
       const input = element('input');
       input.type = 'file';
       input.required = true;
@@ -496,7 +496,30 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
       const auto = element('input');
       auto.type='checkbox';
       auto.checked=true;
-      form.append(field('选择供应商新图', input),field('收到照片后自动复核',auto),submit);
+      const picker = field('拖入或选择供应商新图', input);
+      picker.classList.add('supplier-receipt-drop');
+      input.classList.add('sr-only');
+      const fileChoice = element('span','选择图片或文件','supplier-receipt-file');
+      fileChoice.prepend(uiIcon('upload'));
+      picker.append(fileChoice);
+      input.addEventListener('change', () => {
+        fileChoice.replaceChildren(uiIcon(input.files.length ? 'receipt' : 'upload'),
+          document.createTextNode(input.files[0]?.name || '选择图片或文件'));
+      });
+      installFileDrop(picker, files => {
+        if (files.length !== 1) throw new Error('请一次上传一份供应商回件。');
+        const [file] = files;
+        const supported = input.accept.split(',').some(extension => file.name.toLowerCase().endsWith(extension));
+        if (!supported) throw new Error('这个文件无法上传，请选择图片、PDF 或文档。');
+        alert.textContent = '';
+        const transfer = new DataTransfer();
+        transfer.items.add(file);
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change', { bubbles:true }));
+      }, error => { alert.textContent = error?.message || '暂时无法读取这份材料，请重新选择。'; });
+      const automatic = field('收到照片后自动复核',auto);
+      automatic.classList.add('supplier-receipt-auto');
+      form.append(picker,automatic,submit);
       form.onsubmit = (e) => {
         e.preventDefault();
         const file = input.files[0];
@@ -575,7 +598,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
       const record = element('section','','supplier-preview');
       const labels = {pass:'通过',reject:'驳回',ambiguous:'待确认'};
       record.append(element('h3','回件审核结论 · '+(labels[result.label] || '审单未完成')),
-        element('p',result.reason),link('查看审单记录','#history?run='+encodeURIComponent(row.recheck_run_id)));
+        element('p',readableRuleReferences(result.reason,{verdicts:true})),link('查看审单记录','#history?run='+encodeURIComponent(row.recheck_run_id)));
       const evidence = result.evidence.filter(item=>item.material_id===row.receipt.id);
       for (const item of evidence) record.append(sourceImage(result.audit_unit_id,item.material_id,
         (roles[row.brief.role] || '商品材料')+' · '+row.receipt.name+' · 第 '+item.page_index+' 页',item.bbox,true,item.page_index));
@@ -590,6 +613,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     clearTimeout(recheckTimer);
     const expected = ++visit;
     const op = isOperator();
+    if (!op) window.dispatchEvent(new Event('o2:agent-refresh'));
     const root = baseRoot();
     const params = new URLSearchParams(location.hash.split('?')[1]);
     if (op) {
@@ -629,7 +653,9 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
         list.replaceChildren();
         const selected = !op && params.has('new') ? null : params.get('id') || rows[0]?.id;
         $('supplier-new').hidden = op || !selected;
-        for (const row of rows) {
+        clientPage(list,rows,[op,$('supplier-state-filter').value,$('supplier-search').value],visible=>{
+          list.replaceChildren();
+        for (const row of visible) {
           const a = link('', '#supplier?id=' + row.id, 'case-row');
           a.append(
             statusBadge(row.state),
@@ -639,6 +665,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
           if (row.id === selected) a.setAttribute('aria-current', 'page');
           list.append(a);
         }
+        });
         if (!rows.length) {
           stateView(list, 'empty', {
             title: op ? '暂无符合条件的补证单' : '还没有补拍记录',
@@ -750,7 +777,8 @@ export async function profileWork({ operator, panel, runDetail, button, time, re
         action = primary(operator ? '选择待审商品' : '新建审单', operator ? '#audit?area=operations' : '#chat?new=1');
       }
       const arrow = () => {
-        const icon = element('span', '↗', 'work-arrow');
+        const icon = uiIcon('external');
+        icon.classList.add('work-arrow');
         icon.setAttribute('aria-hidden', 'true');
         return icon;
       };
@@ -800,3 +828,4 @@ export async function profileWork({ operator, panel, runDetail, button, time, re
     },
   );
 }
+import { clientPage } from './pagination.js';

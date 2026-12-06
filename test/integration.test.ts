@@ -241,7 +241,8 @@ test('frozen rule version reaches Pi, OCR tool runs, and output points to origin
   const annotationOut = join(root, 'annotations.jsonl');
   await writeFile(targetFile, `${JSON.stringify({ annotation_id: 'a1', audit_unit_id: 'unit', material_id: 'photo-1', page_index: 1,
     target: '测试标注', value_type: 'string_or_null', normalization: 'unicode_nfkc_strip', bbox_format: 'normalized_xyxy' })}\n`);
-  assert.deepEqual(await annotate(cfg, tasksFile, targetFile, artifactRoot, annotationOut), { rows: 1, errors: 0 });
+  const annotated = await annotate(cfg, tasksFile, targetFile, artifactRoot, annotationOut);
+  assert.deepEqual(annotated, { rows: 1, errors: 0 }, annotated.errors ? await readFile(annotationOut + '.errors.jsonl', 'utf8') : undefined);
   assert.equal(JSON.parse(await readFile(annotationOut, 'utf8')).label, 'pass');
   const predictionFile = join(root, 'predictions.jsonl');
   await writeFile(predictionFile, `${JSON.stringify(old.prediction)}\n`);
@@ -391,7 +392,7 @@ test('local workbench serves status and denies a foreign Origin', async (t) => {
   const unit = tasks.find((task: Task) => task.rule_id === 'B001');
   const preflight = await client.fetch('/api/preflight', { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ audit_unit_id: unit.audit_unit_id }) });
-  assert.equal(preflight.status, 200);
+  assert.equal(preflight.status, 200, preflight.ok ? undefined : await preflight.clone().text());
   const result = await preflight.json();
   const events = await (await client.fetch(`/api/traces/${result.trace_id}`)).json();
   assert.deepEqual(events.map((event: { action: string }) => event.action), ['preflight.start', 'artifact.verify', 'material.verify', 'preflight.finish']);

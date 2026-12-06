@@ -309,7 +309,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
 
   async function chatAuditResult(row: Awaited<ReturnType<typeof submitAudit>>, owner: string, task: Task) {
     if (!row.prediction) throw new AuditError('chat_busy','这次审核正在运行。记录编号 '+row.run_id);
-    return {run_id:row.run_id,...row.prediction,verified_items:row.trace?.verified_items ?? [],materials:await describeSources((row.chat_task?.task ?? task).materials,owner)};
+    return {run_id:row.run_id,...row.prediction,artifact_sha256:row.trace?.artifact_sha256,verified_items:row.trace?.verified_items ?? [],materials:await describeSources((row.chat_task?.task ?? task).materials,owner)};
   }
 
   async function runPrivate(runtime: Config, owner: string, task: Task, artifact: string, signal?: AbortSignal,
@@ -322,15 +322,40 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       {entrypoint:receipt ? 'supplier' : 'chat_audit',receipt,product,materialRevision,progress});
     return chatAuditResult(row,owner,task);
   }
+  const declarationKeys = new Set(('market category power_supply power_type power_mode declared_model model old_model '+
+    'production_date manufacture_date declared_quantity quantity package_longest_edge_mm longest_edge_mm audit_date reference_date '+
+    'net_weight_g weight gross_weight_g required_document_version declared_capacity_ml declared_component_models declared_components '+
+    'declared_height_cm declared_material_number expected_page_count image_color_mode language_mode required_faces target_field '+
+    'withdrawal_date declared_weight_g declared_net_weight_g declared_gross_weight_g declared_batch production_batch').split(' '));
+  const declarationScalar = (value: unknown): value is string|number|boolean =>
+    typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string' &&
+    Boolean(value.trim()) && !/^(?:[a-z]:[\\/]|[/\\]|file:)/i.test(value.trim());
+
   async function auditResponse(row: Awaited<ReturnType<typeof submitAudit>>, owner: string, operator: boolean) {
     const task: Task | undefined = row.chat_task?.task ?? tasks.get(row.audit_unit_id)?.[0];
     const {chat_task,actor,trace,...publicRow} = row;
     const manual_reviews = await store.runReviews(row.run_id);
-    return {...publicRow,product_unit:chat_task?.product ?? row.audit_unit_id,
+    const declared = Object.fromEntries(Object.entries(task?.metadata ?? {}).filter(([key])=>declarationKeys.has(key))
+      .flatMap<[string,unknown]>(([key,value])=>{
+        if (declarationScalar(value)) return [[key,value]];
+        if (Array.isArray(value)) return [[key,value.filter(declarationScalar)]];
+        if (value && typeof value === 'object')
+          return [[key,Object.fromEntries(Object.entries(value).filter(([name,entry])=>/^[\p{L}\p{N} ._/-]{1,60}$/u.test(name)&&declarationScalar(entry)))]];
+        return [];
+      }));
+    const prediction = row.prediction;
+    const frozenRule = prediction
+      ? await activeArtifacts(prediction.artifact_version).then(snapshot=>{
+        const resolved = snapshot?.resolve(prediction.rule_id,prediction.rule_version);
+        return resolved?.entry.artifact_version === prediction.artifact_version ? resolved.policy.rule : undefined;
+      }).catch(()=>undefined) : undefined;
+    return {...publicRow,declared,rule_title:frozenRule?.title,rule_text:frozenRule?.rule_text,
+      rule_scope_text:prediction?.applicability === 'not_applicable' ? frozenRule?.rule_text : undefined,
+      product_unit:chat_task?.product ?? row.audit_unit_id,
       can_retry:!operator && row.state==='error' && Boolean(chat_task && !chat_task.receipt),
       can_correct:operator && Boolean(releases && task),
       manual_review:manual_reviews[0] ?? null, manual_reviews,
-      artifact_sha256:trace?.artifact_sha256, materials:await describeSources(task?.materials ?? [],actor ?? owner),
+      artifact_sha256:trace?.artifact_sha256, verified_items:trace?.verified_items ?? [], materials:await describeSources(task?.materials ?? [],actor ?? owner),
       ...productIdentity(task),
       ...(operator ? {trace,submitted_by:actor?.replace(/^~(?:employee|operator)~/,'')} : {approval:await store.auditApproval(owner,row.run_id)})};
   }
@@ -806,6 +831,15 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/admin/register', entry],
     ['/admin/forgot-password', entry],
     ['/workbench-entry.js', ['workbench-entry.js', 'text/javascript; charset=utf-8']],
+    ['/appearance-boot.js', ['appearance-boot.js', 'text/javascript; charset=utf-8']],
+    ['/error-recovery.js', ['error-recovery.js', 'text/javascript; charset=utf-8']],
+    ['/audit-result.js', ['audit-result.js', 'text/javascript; charset=utf-8']],
+    ['/audit-source.js', ['audit-source.js', 'text/javascript; charset=utf-8']],
+    ['/agent-redesign.css', ['agent-redesign.css', 'text/css; charset=utf-8']],
+    ['/surfaces.css', ['surfaces.css', 'text/css; charset=utf-8']],
+    ['/icons.js', ['icons.js', 'text/javascript; charset=utf-8']],
+    ['/agent-desk.js', ['agent-desk.js', 'text/javascript; charset=utf-8']],
+    ['/experience.css', ['experience.css', 'text/css; charset=utf-8']],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/pagination.js', ['pagination.js', 'text/javascript; charset=utf-8']],
     ['/audit-list.js', ['audit-list.js', 'text/javascript; charset=utf-8']],
@@ -821,6 +855,8 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/account.js', ['account.js', 'text/javascript; charset=utf-8']],
     ['/supplier.js', ['supplier.js', 'text/javascript; charset=utf-8']],
     ['/chat.js', ['chat.js', 'text/javascript; charset=utf-8']],
+    ['/chat-markdown.js', ['chat-markdown.js', 'text/javascript; charset=utf-8']],
+    ['/chat-stream.js', ['chat-stream.js', 'text/javascript; charset=utf-8']],
     ['/chat-cards.js', ['chat-cards.js', 'text/javascript; charset=utf-8']],
     ['/dissolve.js', ['dissolve.js', 'text/javascript; charset=utf-8']],
     ['/chat.css', ['chat.css', 'text/css; charset=utf-8']],
@@ -855,7 +891,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     const runtime = liveConfig;
     response.setHeader('cache-control', 'no-store');
     response.setHeader('x-content-type-options', 'nosniff');
-    response.setHeader('content-security-policy', "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    response.setHeader('content-security-policy', "default-src 'self'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     let operation = 'http.request';
     let traceId: string | undefined;
     let unitId: string | undefined;
@@ -995,6 +1031,10 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const id = catalogRoute[1];
           const product = await store.product(dataKey,id);
           if (!product) return json(response,404,{code:'task_missing',message:'找不到商品。'});
+          if (request.method==='DELETE' && !catalogRoute[2]) {
+            if (!await store.removePendingProduct(dataKey,id)) throw new AuditError('revision_conflict','商品已经添加原件，请刷新清单。');
+            return json(response,200,{id});
+          }
           if (request.method === 'POST' && catalogRoute[2]) {
             const {files,skipped} = await receiveFiles(request,address.searchParams.get('name'),true);
             const counts = await Promise.all(files.map(file=>file.type==='application/pdf' ? pdfPageCount(file.bytes).catch(()=>null) : undefined));
@@ -1079,6 +1119,32 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           return json(response, 200, { inbox: await store.readNotices(dataKey, keys) });
         }
         return json(response, 405, { code: 'method_not_allowed', message: '无法执行这个操作。' });
+      }
+      const auditFeedbackRun = /^\/api\/runs\/([a-f0-9-]+)\/feedback$/.exec(path)?.[1];
+      if (!operator && request.method === 'POST' && auditFeedbackRun && uuid.test(auditFeedbackRun)) {
+        const row = await store.get(auditFeedbackRun, dataKey);
+        const prediction = row?.prediction;
+        if (!prediction || prediction.execution_status !== 'completed') throw new AuditError('run_missing','找不到这条已完成的审单。');
+        const { id, kind, evidence_indexes, expected, note } = await requestBody(request);
+        const types = new Map([['accurate','结论准确'],['verdict','结论判错'],['evidence','证据框不准'],['rule','规则有歧义']]);
+        const type = typeof kind==='string' ? types.get(kind) : undefined;
+        const expectedLabels = new Map([['pass','通过'],['reject','驳回'],['ambiguous','待确认']]);
+        const label = typeof expected==='string' ? expectedLabels.get(expected) : undefined;
+        if (typeof id!=='string' || !uuid.test(id) || typeof kind!=='string' || !type || typeof note!=='string' || note.trim().length>400 ||
+            !Array.isArray(evidence_indexes) || evidence_indexes.some(index=>!Number.isInteger(index) || index<0 || index>=prediction.evidence.length) ||
+            kind==='verdict' && (!label || expected===prediction.label) || kind==='evidence' && !evidence_indexes.length)
+          throw new AuditError('bad_request','请检查反馈类型、结论或所选证据。');
+        const evidence = [...new Set<number>(evidence_indexes)].map(index=>({index,...prediction.evidence[index]}));
+        const snapshot = await activeArtifacts(prediction.artifact_version);
+        const title = snapshot?.resolve(prediction.rule_id,prediction.rule_version).policy.rule.title ?? prediction.rule_id;
+        const productUnit = row.chat_task?.product ?? row.audit_unit_id;
+        const {sku} = productIdentity(row.chat_task?.task ?? tasks.get(productUnit)?.[0]);
+        const summary = [type, label && `期望 ${label}`, evidence.length && evidence.map(item=>'#'+(item.index+1)).join('、'), note.trim()].filter(Boolean).join(' · ');
+        const saved=await store.recordRuleFeedback(id,dataKey,user.display_name,{ ...prediction,title },summary,
+          {kind,run_id:auditFeedbackRun,audit_unit_id:prediction.audit_unit_id,product_unit:productUnit,sku,evidence,
+            note:note.trim(),...(label && {expected:expected as string})});
+        if (!saved) throw new AuditError('revision_conflict','请重新打开审单结果再提交。');
+        return json(response,201,saved);
       }
       if (path === '/api/rule-feedback') {
         if (request.method === 'GET') {
@@ -1347,9 +1413,11 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return json(response, 200, { ...employee, runs: runs.items.slice(0, 12).map(({actor: _, ...row}) => row), feedback: feedback.items.slice(0, 12) });
       }
       if (path === '/api/benchmarks' && request.method === 'GET') return json(response,200,await benchmarks.list());
-      const benchmark = /^\/api\/benchmarks\/([a-zA-Z0-9_-]+)(?:\/(plugins|ledger|material|annotations|item))?$/.exec(path);
+      const benchmark = /^\/api\/benchmarks\/([a-zA-Z0-9_-]+)(?:\/(plugins|ledger|material|annotations|item|retry-plugin))?$/.exec(path);
       if (benchmark) {
         const [, id, view] = benchmark;
+        if (request.method === 'POST' && view === 'retry-plugin')
+          return json(response,200,await benchmarks.retryPlugin(id,(await requestBody(request)).plugin));
         if (request.method === 'POST' && view === 'annotations') {
           const {targets}=await requestBody(request,1024*1024);
           if (targets!==undefined && !releases) throw new AuditError('input_not_configured','请先载入验证材料。');
@@ -1434,6 +1502,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (request.method === 'DELETE' && !candidate[2]) return json(response, 200, await releases.updateCandidate(candidate[1], undefined, true));
         }
         const inspection=/^\/report\/([0-9a-f-]+)\/(material|item)$/.exec(action);
+        const pluginRetry=/^\/report\/([0-9a-f-]+)\/retry-plugin$/.exec(action);
+        if (pluginRetry && uuid.test(pluginRetry[1]) && request.method==='POST')
+          return json(response,200,await releases.retryPlugin(runtime,pluginRetry[1],(await requestBody(request)).plugin));
         if (inspection && uuid.test(inspection[1]) && request.method==='GET') {
           const unit=address.searchParams.get('unit') ?? '';
           if (inspection[2]==='item') return json(response,200,await releases.reportItem(inspection[1],unit));
@@ -1445,7 +1516,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         const specific = /^\/(report|feedback|corrections)\/([0-9a-f-]+)$/.exec(action);
         if (request.method === 'GET' && specific && uuid.test(specific[2])) {
           if (specific[1] === 'corrections') return json(response, 200, await releases.correctionDetails(specific[2]));
-          const result = specific[1] === 'report' ? await releases.report(specific[2]) : await releases.feedback(specific[2]);
+          const result = specific[1] === 'report'
+            ? await (address.searchParams.get('view') === 'plugins' ? releases.reportWithPluginRetries(specific[2]) : releases.report(specific[2]))
+            : await releases.feedback(specific[2]);
           if (address.searchParams.has('download')) response.setHeader('content-disposition', `attachment; filename="o2-${specific[1]}-${specific[2]}.json"`);
           const paging = page();
           if (specific[1] === 'report' && address.searchParams.get('view') === 'plugins') {
@@ -1665,7 +1738,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (exporting) {
             response.writeHead(200, { 'content-type': (format === 'csv' ? 'text/csv' : 'application/x-ndjson') + '; charset=utf-8',
               'content-disposition': `attachment; filename="o2-audit-runs.${format}"` });
-            if (format === 'jsonl') return response.end(jsonl(items));
+            if (format === 'jsonl') return response.end(jsonl(items.map(({applicability: _applicability,...item})=>item)));
             const fields = ['created_at','product_name','sku','rule_id','rule_version','state','label','manual_decision','manual_reviewer','submitted_by','latency_ms','run_id'];
             const quote = (value: unknown) => {
               const text = String(value ?? '');

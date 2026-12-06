@@ -304,6 +304,7 @@ export class Releases {
       const defaults = inherited ? inherited.policy : JSON.parse(await readFile(packagePath(runtime,'04_最小对接样例','config.json'),'utf8'));
       const settings = { general: defaults.general, supplement: defaults.supplement,
         executor:draft.executor ?? (original ? (original.policy.executor===candidateExecutor ? candidateExecutor : usesAuditAgent(original.policy.executor) ? agentExecutor : currentExecutor) : agentExecutor),
+        ...(inherited?.dependencies.length && { capability_versions: Object.fromEntries(inherited.dependencies.map(dep => [dep.capability, dep.version])) }),
         ...(original && { model: original.policy.models.vision }) };
       const model = original ? { ...runtime.model, ...original.policy.models } : runtime.model;
       const source = join(pending, 'rule.jsonl');
@@ -340,6 +341,8 @@ export class Releases {
       await rm(join(target, 'iteration_report.json'), { force:true });
       await copyRuleDependencies(root, target, policy);
       await atomicWrite(join(target, entry.path), readContained(root, entry.path, 1024 * 1024).toString('utf8'));
+      const trace = `build-traces/${entry.rule_id}-${entry.rule_version}.json`;
+      if (policy.artifact_schema) await atomicWrite(join(target, trace), readContained(root, trace, 1024 * 1024).toString('utf8'));
       const entries = [...parent.snapshot.entries.filter(r => ruleKey(r) !== ruleKey(entry)), entry];
       entries.sort((a,b) => a.path.localeCompare(b.path, 'en'));
       await atomicWrite(join(target, 'artifact_manifest.json'), JSON.stringify({ entries }, null, 2) + '\n');
@@ -554,7 +557,7 @@ export class Releases {
   private async reportSelection(id: string) {
     await this.report(id);
     const folder=this.evaluation(id);
-    const selection=await readFile(join(folder,'selection.json'),'utf8').then(text=>JSON.parse(text) as Pick<Selection,'tasks'|'materialRoot'>,
+    const selection=await readFile(join(folder,'selection.json'),'utf8').then(text=>JSON.parse(text) as Pick<Selection,'tasks'|'materialRoot'> & { materialRoots?: Record<string,string> },
       (error:NodeJS.ErrnoException)=>{if(error.code==='ENOENT') return undefined; throw error;});
     return selection ?? {tasks:this.units,materialRoot:dirname(this.input)};
   }
@@ -583,25 +586,66 @@ export class Releases {
     const material=scope.tasks.find(([task])=>task.audit_unit_id===unit)?.[0].materials
       .find(row=>row.material_id===materialId && String(row.page_index)===page);
     if (!material) throw new AuditError('material_missing','找不到验证材料原页。');
-    return readImage(scope.materialRoot,material);
+    return readImage(scope.materialRoots?.[unit] ?? scope.materialRoot,material);
   }
 
   async compareFiles(baseline: unknown, candidate: unknown) {
     if (typeof baseline!=='string' || typeof candidate!=='string' || !baseline.trim() || !candidate.trim())
       throw new AuditError('bad_request','请选择当前版本和待发布版本的两份结果文件。');
     const data=await this.dataset();
-    if (!data.labels) throw new AuditError('validation_labels_missing','请添加这批商品的验证标注。');
     const id=randomUUID();
     const folder=this.evaluation(id);
     const a=join(folder,'baseline.jsonl'), b=join(folder,'candidate.jsonl');
-    await Promise.all([atomicWrite(a,baseline),atomicWrite(b,candidate),
-      atomicWrite(join(folder,'selection.json'),JSON.stringify({tasks:data.units, materialRoot:dirname(data.input)}))]);
-    const comparison=await officialAsync<Comparison>(this.cfg,'compare',[data.input,a,b,data.labels]);
+    const selected=join(folder,'inputs.jsonl'), labels=join(folder,'labels.jsonl');
+    let comparison: Comparison;
+    try {
+      await Promise.all([atomicWrite(a,baseline),atomicWrite(b,candidate)]);
+      const files = await Promise.all([a,b].map(path=>officialAsync<Partial<Prediction>[]>(this.cfg,'rows',[path])));
+      const ids = new Set(files.flatMap(rows=>rows.flatMap(row=>typeof row?.audit_unit_id==='string' ? [row.audit_unit_id] : [])));
+      if (!ids.size) throw new AuditError('bad_request','结果文件中没有商品编号。');
+      const selectedTasks = new Map<string, { unit: Batch[number]; label: Prediction; root: string }>();
+      async function add(source: Dataset, cfg: Config) {
+        if (!source.labels) return;
+        const units = new Map(source.units.map(unit=>[unit[0].audit_unit_id,unit]));
+        for (const label of await officialAsync<Prediction[]>(cfg,'rows',[source.labels])) {
+          const unit = units.get(label.audit_unit_id);
+          if (unit && ids.has(label.audit_unit_id) && !selectedTasks.has(label.audit_unit_id) && ruleKey(unit[0])===ruleKey(label))
+            selectedTasks.set(label.audit_unit_id,{unit,label,root:dirname(source.input)});
+        }
+      }
+      await add(data,this.cfg);
+      if (selectedTasks.size < ids.size) {
+        const dev = packagePath(this.cfg,'03_公开开发集');
+        const input = join(dev,'inputs','audit_inputs.jsonl'), refs = join(dev,'references','audit_gold.jsonl');
+        if (await realpath(refs).catch(()=>undefined))
+          await add({input,labels:refs,units:await officialAsync<Batch>(this.cfg,'tasks',[input])},this.cfg);
+      }
+      const missing = [...ids].filter(unit=>!selectedTasks.has(unit));
+      if (missing.length) throw new AuditError('validation_labels_missing',`${missing.length} 件商品缺少匹配标注，例如 ${missing.slice(0,3).join('、')}。`);
+      const cohort = [...selectedTasks.values()];
+      await Promise.all([atomicWrite(selected,jsonl(cohort.map(row=>row.unit[0]))),atomicWrite(labels,jsonl(cohort.map(row=>row.label))),
+        atomicWrite(join(folder,'selection.json'),JSON.stringify({tasks:cohort.map(row=>row.unit),materialRoot:dirname(data.input),
+          materialRoots:Object.fromEntries(cohort.map(row=>[row.unit[0].audit_unit_id,row.root]))}))]);
+      comparison=await officialAsync<Comparison>(this.cfg,'compare',[selected,a,b,labels]);
+    } catch (error) { await rm(folder,{recursive:true,force:true}); throw error; }
     const report={id,source:'public_files',comparison};
     await atomicWrite(join(folder,'report.json'),JSON.stringify(report));
     const current=await this.state();
     current.state.last_comparison=id;
     await this.save(current);
+    return report;
+  }
+
+  async retryPlugin(runtime: Config, reportId: string, plugin: unknown, signal?: AbortSignal) {
+    if (typeof plugin !== 'string' || !pluginIds.includes(plugin as PluginId)) throw new AuditError('bad_request','请选择要重新运行的评估。');
+    const original = await this.report(reportId);
+    if (!original.plugins?.some((item: { id: string; enabled: boolean })=>item.enabled && item.id===plugin))
+      throw new AuditError('task_missing','这项评估没有可重试的记录。');
+    const scope = await this.reportSelection(reportId);
+    const folder = this.evaluation(reportId);
+    const report = await runPlugin(runtime,plugin,join(folder,'inputs.jsonl'),join(folder,'candidate.jsonl'),join(folder,'labels.jsonl'),
+      signal,{materialRoot:scope.materialRoot,scoped:true});
+    await atomicWrite(join(folder,`plugin-retry-${plugin}.json`),JSON.stringify(report));
     return report;
   }
 
@@ -803,6 +847,19 @@ export class Releases {
 
   async report(id: string) {
     return JSON.parse(await this.reportBody(id));
+  }
+
+  async reportWithPluginRetries(id: string) {
+    const report = await this.report(id);
+    for (const entry of report.plugins ?? []) {
+      if (!entry.enabled || !pluginIds.includes(entry.id)) continue;
+      try {
+        entry.report = JSON.parse(await readFile(join(this.evaluation(id),`plugin-retry-${entry.id}.json`),'utf8'));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    return report;
   }
 
   private async reportBody(id: string) {

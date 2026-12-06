@@ -282,25 +282,108 @@ export function updateMetricValue(target, value) {
 
 export function installSegmentIndicators(groups) {
   for (const group of groups) {
-    const marker = document.createElement('i');
+    if (group.classList.contains('ops-segment-group')) continue;
+    const marker = document.createElement('span');
     marker.className = 'ops-segment-marker';
     marker.setAttribute('aria-hidden', 'true');
     group.classList.add('ops-segment-group');
     group.prepend(marker);
-    const paint = () => {
-      const selected = group.querySelector('button[aria-pressed=true]');
+    let last, animation;
+    const paint = (animate = false) => {
+      const selected = group.querySelector('button:is([aria-pressed=true],[aria-selected=true]),a[aria-current=page]');
+      const wasVisible = !marker.hidden && Boolean(last);
+      const from = wasVisible ? marker.getBoundingClientRect() : null;
       marker.hidden = !selected?.offsetWidth;
-      if (marker.hidden) return;
-      marker.style.width = selected.offsetWidth + 'px';
-      marker.style.height = selected.offsetHeight + 'px';
-      marker.style.transform = `translate(${selected.offsetLeft}px,${selected.offsetTop}px)`;
+      if (marker.hidden) { animation?.cancel(); last = undefined; return; }
+      const [x,y,w,h] = [selected.offsetLeft,selected.offsetTop,selected.offsetWidth,selected.offsetHeight];
+      const next = [x,y,w,h].join(':');
+      if (next === last) return;
+      last = next;
+      animation?.cancel();
+      Object.assign(marker.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px'});
+      if (!animate || !from || motionReduced()) return;
+      const to = marker.getBoundingClientRect();
+      const dx = from.left - to.left, dy = from.top - to.top;
+      const stretch = Math.abs(dx) > 1 && Math.abs(dy) < 3 ? 1 + Math.min(.12,Math.abs(dx)/w*.12) : 1;
+      const verticalStretch = Math.abs(dy) > 1 && Math.abs(dx) < 3 ? 1 + Math.min(.12,Math.abs(dy)/h*.12) : 1;
+      const leadX = dx < 0 ? 0 : -w * (stretch-1);
+      const leadY = dy < 0 ? 0 : -h * (verticalStretch-1);
+      animation = animateDamped(marker,[
+        {offset:0,transform:'translate('+dx+'px,'+dy+'px) scale('+(from.width/w)+','+(from.height/h)+')',easing:'cubic-bezier(.2,.73,.4,1)'},
+        {offset:.45,transform:'translate('+leadX+'px,'+leadY+'px) scale('+stretch+','+verticalStretch+')',easing:'cubic-bezier(.22,1.15,.36,1)'},
+        {offset:1,transform:'none'},
+      ],300,'linear');
     };
-    const resize = new ResizeObserver(paint);
+    const resize = new ResizeObserver(() => paint());
     resize.observe(group);
-    const attributes = new MutationObserver(paint);
-    attributes.observe(group, { subtree: true, attributes: true, attributeFilter: ['aria-pressed'] });
+    for (const control of group.querySelectorAll('button,a')) resize.observe(control);
+    new MutationObserver(() => paint(true)).observe(group, {
+      subtree:true, attributes:true, attributeFilter:['aria-pressed','aria-selected','aria-current'],
+    });
     paint();
   }
+}
+
+export function installPaneResizer({ container, host = container, pane, label, key, variable, direction = 1, min, max, initial }) {
+  const handle = document.createElement('div');
+  handle.className = 'pane-sash';
+  handle.dataset.sash = key;
+  handle.tabIndex = 0;
+  handle.setAttribute('role','separator');
+  handle.setAttribute('aria-orientation','vertical');
+  handle.setAttribute('aria-label',label);
+  handle.setAttribute('aria-controls',pane.id);
+  host.append(handle);
+  const storage = 'o2-pane-width:' + key;
+  let preferred = Number(localStorage.getItem(storage)) || initial;
+  const clamp = width => Math.round(Math.max(min, Math.min(max(), width)));
+  function paint() {
+    const value = clamp(preferred);
+    container.style.setProperty(variable,value+'px');
+    handle.setAttribute('aria-valuemin',String(min));
+    handle.setAttribute('aria-valuemax',String(Math.max(min,Math.floor(max()))));
+    handle.setAttribute('aria-valuenow',String(value));
+  }
+  function save(width) {
+    preferred = width;
+    localStorage.setItem(storage,String(width));
+    paint();
+  }
+  let drag;
+  handle.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || drag) return;
+    event.preventDefault();
+    handle.focus({preventScroll:true});
+    handle.setPointerCapture(event.pointerId);
+    drag = { pointer:event.pointerId, x:event.clientX, width:pane.getBoundingClientRect().width, previous:preferred };
+    document.body.dataset.resizing = key;
+  });
+  handle.addEventListener('pointermove', event => {
+    if (event.pointerId !== drag?.pointer) return;
+    preferred = clamp(drag.width + (event.clientX-drag.x)*direction);
+    paint();
+  });
+  function end(event) {
+    if (event.pointerId !== drag?.pointer) return;
+    save(event.type === 'pointercancel' ? drag.previous : preferred);
+    drag = undefined;
+    delete document.body.dataset.resizing;
+  }
+  for (const type of ['pointerup','pointercancel','lostpointercapture']) handle.addEventListener(type,end);
+  handle.addEventListener('dblclick', () => {
+    container.dataset.sashReset = '';
+    save(initial);
+    setTimeout(() => { delete container.dataset.sashReset; },260);
+  });
+  handle.addEventListener('keydown', event => {
+    const steps = new Map([['ArrowLeft',-12*direction],['ArrowRight',12*direction],['Home',min-preferred],['End',max()-preferred]]);
+    if (!steps.has(event.key)) return;
+    event.preventDefault();
+    save(clamp(preferred+steps.get(event.key)));
+  });
+  window.addEventListener('resize',paint);
+  if (container !== document.body && container !== document.getElementById('main')) new ResizeObserver(paint).observe(container);
+  paint();
 }
 
 export function dismissDialog(dialog, exitAnimation) {
@@ -310,12 +393,19 @@ export function dismissDialog(dialog, exitAnimation) {
     const transform = getComputedStyle(dialog).transform;
     if (transform !== 'none') dialog.style.setProperty('--drawer-exit-from', new DOMMatrixReadOnly(transform).m41 + 'px');
   }
+  if (exitAnimation === 'floating-out') {
+    const style=getComputedStyle(dialog);
+    dialog.style.setProperty('--floating-from-opacity',style.opacity);
+    dialog.style.setProperty('--floating-from-transform',style.transform);
+  }
   const reset = () => {
     dialog.removeEventListener('animationend', animationEnd);
     dialog.removeEventListener('animationcancel', animationEnd);
     dialog.removeEventListener('close', reset);
     clearTimeout(timer);
     dialog.style.removeProperty('--drawer-exit-from');
+    dialog.style.removeProperty('--floating-from-opacity');
+    dialog.style.removeProperty('--floating-from-transform');
     dialog.classList.remove('closing');
   };
   const finish = () => {
@@ -407,10 +497,13 @@ export function auditActivity(compact = false) {
   const region = document.createElement('details');
   region.className = 'audit-activity';
   const summary = document.createElement('summary');
+  const dot = document.createElement('span');
+  dot.className = 'activity-indicator';
+  dot.setAttribute('aria-hidden', 'true');
   const status = document.createElement('strong');
   const clock = document.createElement('time');
   clock.className = 'activity-clock';
-  summary.append(status, clock);
+  summary.append(dot, status, clock);
   const body = document.createElement('div');
   body.className = 'activity-body';
   const detail = compact ? null : document.createElement('p');

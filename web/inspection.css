@@ -38,7 +38,7 @@
 .audit-execution-details { margin-block:12px; }
 .inspection-claims { font-size:.875rem; margin:8px 0 0; padding-inline-start:20px; }
 .inspection-claims .text-link { white-space:normal; text-align:start; }
-.inspection-claims button[aria-pressed=true] { text-decoration:underline; font-weight:680; }
+.inspection-claims button[aria-pressed=true] { background:var(--interface-slot); border-radius:999px; text-decoration:none; font-weight:680; }
 .evidence-box[data-selected=false] { opacity:.3; }
 .evidence-box[data-selected=true] { outline-width:3px; z-index:1; }
 .build-artifact { display:grid; gap:2px; }

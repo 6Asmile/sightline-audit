@@ -1,5 +1,6 @@
 """Adapter for the published O2 validation and scoring functions."""
 import json
+import re
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -103,6 +104,17 @@ def compare(inputs, baseline, candidate, references, plan=None):
 def main(command, *paths):
     if command == 'rows':
         return read_rows(paths[0], missing_ok=False)
+    if command == 'build_rule_rows':
+        rows = []
+        for number, line in enumerate(regular_bytes(paths[0]).splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                rows.append({'line': number, 'rule': strict_loads(line.decode('utf-8-sig' if number == 1 else 'utf-8'))})
+            except (ValueError, RecursionError):
+                identifier = re.search(rb'"rule_id"\s*:\s*"([A-Z][A-Z0-9-]{0,31})"', line)
+                rows.append({'line': number, 'rule_id': identifier[1].decode('ascii') if identifier else None, 'code': 'invalid_json'})
+        return rows
     if command == 'json':
         return strict_loads(regular_bytes(paths[0]).decode('utf-8'))
     if command == 'tasks':

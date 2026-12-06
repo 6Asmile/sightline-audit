@@ -1,3 +1,6 @@
+import { paintIcon } from './shell.icons.js';
+
+for (const host of document.querySelectorAll('[data-shell-icon]')) paintIcon(host, host.dataset.shellIcon);
 import { dissolveElement } from './dissolve.js';
 
 const $ = id=>document.getElementById(id);
@@ -71,7 +74,7 @@ function paint(next) {
   const { connected, starting, message, theme, platform } = next;
   document.documentElement.dataset.theme = theme;
   document.documentElement.dataset.platform = platform;
-  const shortcut = platform==='darwin' ? '⌘ K' : 'Ctrl K';
+  const shortcut = platform==='darwin' ? 'Command K' : 'Ctrl K';
   for (const node of document.querySelectorAll('.shortcut')) node.textContent = shortcut;
   const phase = starting ? 'checking' : connected?.state || 'offline';
   const suffix = connected?.latencyMs;
@@ -84,7 +87,7 @@ function paint(next) {
   $('status-time').textContent = latency(suffix);
   $('reload').disabled = !connected;
   $('reconnect').disabled = starting;
-  $('theme-icon').textContent = theme==='dark' ? '☼' : '☾';
+  paintIcon($('theme-icon'),theme==='dark' ? 'sun' : 'moon');
   const appearance = theme==='dark' ? '切换浅色' : '切换深色';
   $('theme-toggle').title = appearance;
   $('theme-toggle').setAttribute('aria-label',appearance);

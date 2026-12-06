@@ -1,5 +1,6 @@
 import { adminPortal, isAdminPath, api, apiPath, errorView, refreshSession, stateView } from './states.js';
 import { animateDamped, settleBlockSize } from './motion.js';
+import { icon } from './icons.js';
 
 export function installAccount(loadWorkbench, onPortalChange) {
   const $ = (id) => document.getElementById(id);
@@ -78,11 +79,17 @@ export function installAccount(loadWorkbench, onPortalChange) {
   function showProfile(user) {
     $('profile-username').value = user.username;
     $('profile-name').value = user.display_name;
-    const initial = Array.from(user.display_name)[0]?.toUpperCase() ?? 'O';
-    $('avatar-initial').textContent = initial;
+    const name = user.display_name.trim();
+    const first = Array.from(name)[0] ?? '';
+    const initial = /^[\p{Script=Han}\p{Script=Latin}]$/u.test(first) ? first.toUpperCase() : '';
+    for (const id of ['avatar-initial','employee-menu-avatar','profile-avatar']) {
+      $(id).replaceChildren(initial || icon('user'));
+    }
     $('employee-menu-name').textContent = user.display_name;
-    $('employee-menu-username').textContent = user.username;
-    $('profile-avatar').textContent = initial;
+    const menuUsername = $('employee-menu-username');
+    menuUsername.hidden = user.username === name;
+    menuUsername.textContent = menuUsername.hidden ? '' : user.username;
+    $('employee-menu-role').textContent = user.role === 'operator' ? '运营管理' : '审核专员';
     $('profile-display').textContent = user.display_name;
     $('profile-short-name').textContent = user.display_name;
     $('profile-role').textContent = user.role === 'operator' ? '运营账号' : '员工账号';
@@ -546,10 +553,12 @@ export function installAccount(loadWorkbench, onPortalChange) {
     button.setAttribute('aria-busy', 'true');
     button.textContent = '正在保存…';
     profileFeedback.replaceChildren();
+    delete profileFeedback.dataset.saved;
     try {
       const updated = await api('/api/auth/profile', { display_name: $('profile-name').value }, 'PATCH');
       showProfile(updated);
-      profileFeedback.textContent = '资料已保存';
+      profileFeedback.dataset.saved = 'true';
+      profileFeedback.replaceChildren(icon('check'),'已保存');
     } catch (error) { errorView(profileFeedback, error, { compact: true }); }
     finally {
       button.textContent = '保存资料';

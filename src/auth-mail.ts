@@ -32,7 +32,7 @@ export function smtpMailer(env: NodeJS.ProcessEnv): AuthMailer | undefined {
   });
   return async (recipient, purpose, code) => {
     if (purpose==='test') {
-      await client.sendMail({from,to:recipient,subject:'O2 审核工作台 · 邮件服务测试',text:'O2 审核工作台已连接邮件服务。'});
+      await client.sendMail({from,to:recipient,subject:'O2 审核 Agent · 邮件服务测试',text:'O2 审核 Agent已连接邮件服务。'});
       return;
     }
     const action = purpose === 'bind' ? '绑定恢复邮箱' : '重置密码';
@@ -56,7 +56,7 @@ export class RecoveryCodes {
   get configured() { return Boolean(this.mail); }
 
   async issue(claim: Claim | undefined, purpose: Purpose) {
-    if (!this.mail) throw new AuditError('mail_unconfigured', '请联系工作台维护人员协助重置密码。');
+    if (!this.mail) throw new AuditError('mail_unconfigured', '请联系管理员协助重置密码。');
     const now = Date.now();
     for (const [id, code] of this.codes) if (code.expires <= now) this.codes.delete(id);
     for (const [key, recent] of this.recent) if (recent.until + lifetime <= now) this.recent.delete(key);

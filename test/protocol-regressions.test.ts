@@ -96,7 +96,9 @@ test('build ledger links to a construction trace and iteration exposes model fai
   const trace = JSON.parse(await readFile(join(baseline,ledger[5]),'utf8'));
   assert.equal(trace.artifact_sha256,ledger[4]);
   assert.equal(trace.executor, 'pi-agent-2');
-  assert.equal(trace.plan, undefined);
+  assert.equal(trace.plan.path, 'sop/R049-3.0.json');
+  assert.ok(trace.build_seconds > 0);
+  assert.deepEqual(ledger[6].split('|'), ['applicability', 'text_exact']);
   assert.ok(Object.keys(trace.rule_clauses).length > 0);
   assert.equal((await build(cfg,rules,settings,baseline)).reused,true);
   const input = join(root,'tasks.jsonl'), feedback = join(root,'feedback.json'), candidate = join(root,'candidate');

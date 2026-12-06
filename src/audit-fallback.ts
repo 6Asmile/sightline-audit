@@ -35,16 +35,22 @@ export const auditSystem = AUDIT_SUBAGENT_SYSTEM;
 export function fallbackAllowed(code: string) {
   return new Set(['agent_turn_limit', 'session_timeout', 'model_failed', 'model_access_denied', 'model_not_found', 'model_rate_limited', 'model_connection_failed']).has(code);
 }
+
+type MaterialTracking = {
+  image?: (material: Material) => Promise<ImageContent>;
+  ocr?: Map<number, ReturnType<typeof recognizeImage>>;
+};
+
 /** The sole final-failure boundary. Never exposed as an Agent tool. */
 export async function runAuditFallback(cfg: Config, task: Task, visualRequired: boolean, inputRoot: string,
   artifact: { entry: ReturnType<typeof loadArtifacts>['entries'][number]; policy: RulePolicy }, signal?: AbortSignal,
-  onEvent?: (event: RunEvent) => void) {
+  onEvent?: (event: RunEvent) => void, tracking?: MaterialTracking) {
   const source = artifact.policy;
   const policy: RulePolicy = { ...source, executor: currentExecutor, audit_contract: undefined,
     verification: compileVerification(source.rule.rule_text, true, true, true), guidance: reviewGuidance(source.rule.rule_text, true),
     sop: compileB001(source.rule.version, source.rule.rule_text) };
   const isolated = { entries: [artifact.entry], resolve: () => ({ entry: artifact.entry, policy, plan: undefined, dependencies: [] }) };
-  return legacyAuditUnit(cfg, task, visualRequired, inputRoot, isolated, signal, { onEvent });
+  return legacyAuditUnit(cfg, task, visualRequired, inputRoot, isolated, signal, { onEvent, image: tracking?.image, ocr: tracking?.ocr });
 }
 
 export async function readImage(root: string, material: Material): Promise<ImageContent> {
@@ -94,8 +100,7 @@ function checkApplicability(task: Task, conditions?:typeof b001Applicability): V
 }
 
 export async function legacyAuditUnit(cfg: Config, task: Task, visualRequired: boolean, inputRoot: string, artifacts: ReturnType<typeof loadArtifacts>, signal?: AbortSignal,
-  tracking?: { traceId?: string; onEvent?: (event: RunEvent) => void; image?: (material: Material) => Promise<ImageContent>;
-    ocr?: Map<number, ReturnType<typeof recognizeImage>> }) {
+  tracking?: MaterialTracking & { traceId?: string; onEvent?: (event: RunEvent) => void }) {
   const traceId = tracking?.traceId ?? randomUUID();
   const started = performance.now();
   const events: RunEvent[] = [];

@@ -4,21 +4,26 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>O2 审核 Agent</title>
+  <script src="/appearance-boot.js"></script>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/workbench.css">
   <link rel="stylesheet" href="/inspection.css">
   <link rel="stylesheet" href="/admin.css">
+  <link rel="stylesheet" href="/experience.css">
+  <link rel="stylesheet" href="/agent-redesign.css">
+  <link rel="stylesheet" href="/surfaces.css">
   <script src="/workbench-entry.js" type="module"></script>
 </head>
 <body class="locked">
   <section class="auth-screen" id="auth-screen" aria-labelledby="auth-title">
-    <button class="focus-theme auth-focus-theme" type="button" data-focus-theme hidden></button>
+    <div class="auth-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="sun" aria-hidden="true"></i></button></div>
     <div class="auth-stage">
-      <aside class="auth-story" aria-labelledby="story-title">
+      <aside class="auth-story" aria-labelledby="story-title" data-tilt>
+        <div class="auth-photo-marker" aria-hidden="true"><i></i></div>
         <div class="auth-brand"><span class="auth-emblem" aria-hidden="true">O<span>2</span></span><span id="auth-brand-name">O2 审核 Agent</span></div>
         <div class="auth-story-copy"><h2 id="story-title">从商品原件，<br>看到审单结论。</h2></div>
-        <a class="auth-product-link" href="/product" data-product-link>了解产品 <span aria-hidden="true">↗</span></a>
+        <a class="auth-product-link" href="/product" data-product-link>了解产品 <span aria-hidden="true" data-glyph="external"></span></a>
         <a class="photo-credit" href="https://www.pexels.com/photo/a-clothing-in-a-box-packaging-9594425/" target="_blank" rel="noopener noreferrer">服装包装实拍 · Ron Lach / Pexels</a>
       </aside>
       <div class="auth-panel">
@@ -63,7 +68,7 @@
             <div class="auth-captcha">
               <input id="auth-code" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required autocomplete="off" placeholder="5 位数字">
               <button id="auth-reload" type="button" aria-label="刷新验证码" title="刷新验证码">
-                <img id="auth-image" width="111" height="34" alt="五位数字验证码"><span aria-hidden="true">↻</span>
+                <img id="auth-image" width="111" height="34" alt="五位数字验证码"><span aria-hidden="true" data-glyph="refresh"></span>
               </button>
             </div>
           </div>
@@ -88,19 +93,36 @@
     </div>
   </section>
   <header class="topbar">
-    <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><span></span><span></span></button>
+    <button id="menu" class="icon-button menu-button" type="button" aria-label="切换导航" aria-controls="navigation" aria-expanded="true"><i data-glyph="menu" aria-hidden="true"></i></button>
     <a href="#chat" class="brand"><span class="brand-mark" aria-hidden="true">O<span>2</span></span><span>O2 审核 Agent</span></a><span class="workspace-role" id="workspace-role"></span><span id="employee-page-title" class="employee-crumb" data-employee hidden></span>
     <div class="top-right">
-      <button id="employee-new-audit" class="button primary employee-create" type="button" data-employee hidden><span aria-hidden="true">＋</span> 新建审单</button>
+      <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="sun" aria-hidden="true"></i></button></div>
+      <button id="employee-new-audit" class="button primary employee-create" type="button" data-employee hidden><span aria-hidden="true" data-glyph="plus"></span> 新建审单</button>
       <button id="employee-inbox-toggle" class="icon-button employee-inbox-toggle" type="button" popovertarget="employee-inbox" aria-label="待办通知" data-employee hidden><i class="chat-icon" data-glyph="bell" aria-hidden="true"></i><span id="employee-inbox-dot" hidden></span></button>
-      <a class="workbench-product-link" href="/product" data-product-link>产品介绍</a><a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a><button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单"><span id="avatar-initial" aria-hidden="true"></span><span id="profile-short-name"></span></button></div>
+      <a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a>
+      <button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单">
+        <span id="avatar-initial" class="account-avatar" aria-hidden="true"></span>
+        <span id="profile-short-name"></span><span class="account-chevron" data-glyph="down" aria-hidden="true"></span>
+      </button>
+    </div>
   </header>
   <section id="employee-account" popover aria-label="账号菜单">
-    <header><strong id="employee-menu-name"></strong><span id="employee-menu-username"></span></header>
-    <a href="#settings">设置</a>
-    <a href="#settings?tab=settings" data-operator hidden>服务配置</a>
-    <a href="/product" data-product-link>产品介绍 <span aria-hidden="true">↗</span></a>
-    <button id="employee-sign-out" type="button">退出登录</button>
+    <header class="account-menu-header">
+      <span id="employee-menu-avatar" class="account-avatar" aria-hidden="true"></span>
+      <div class="account-menu-identity">
+        <strong id="employee-menu-name"></strong>
+        <span id="employee-menu-username" hidden></span>
+        <span id="employee-menu-role" class="account-menu-role"></span>
+      </div>
+    </header>
+    <div class="account-menu-links">
+      <a href="#settings"><span data-glyph="settings" aria-hidden="true"></span>设置</a>
+      <a href="#settings?tab=settings" data-operator hidden><span data-glyph="sliders" aria-hidden="true"></span>服务配置</a>
+      <a href="/product" data-product-link><span data-glyph="compass" aria-hidden="true"></span>产品介绍 <span class="account-external" data-glyph="external" aria-hidden="true"></span></a>
+    </div>
+    <div class="account-menu-footer">
+      <button id="employee-sign-out" type="button"><span data-glyph="logout" aria-hidden="true"></span>退出登录</button>
+    </div>
   </section>
   <section id="employee-inbox" popover aria-labelledby="employee-inbox-title">
     <header><h2 id="employee-inbox-title">待办通知</h2><button id="employee-inbox-read" class="text-link" type="button" disabled>全部已读</button></header>
@@ -108,11 +130,6 @@
   </section>
   <button type="button" id="nav-scrim" aria-label="关闭导航" hidden></button>
   <aside id="navigation" class="sidebar">
-    <nav class="employee-nav" aria-label="员工导航" data-employee hidden>
-      <div class="employee-nav-items">
-        <a href="#chat"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span>审单助手</span><small id="background-reply" role="status" hidden></small></a>
-      </div>
-    </nav>
     <nav id="operator-navigation" aria-label="运营导航" hidden>
       <div class="nav-items operator-home">
         <a href="#overview" title="运营总览"><b aria-hidden="true" data-icon="overview"></b><span>运营总览</span></a>
@@ -137,17 +154,18 @@
     </nav>
     <section class="chat-rail" id="chat-rail" aria-label="会话列表" hidden>
         <div class="chat-rail-heading">
-          <button type="button" class="chat-action chat-new" id="chat-new" aria-label="新会话" title="新会话"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i><span>新会话</span></button>
+          <button type="button" class="chat-action chat-new" id="chat-new" aria-label="新建审单会话" title="新建审单会话"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i><span>新建审单会话</span></button>
+          <small id="background-reply" role="status" hidden></small>
           <div class="chat-library">
             <div class="chat-library-heading">
-              <h2><span class="chat-library-full">我的会话</span><span class="chat-library-short">会话</span></h2>
+              <h2><span class="chat-library-full">我的会话</span><span class="chat-library-short">最近会话</span></h2>
               <span id="chat-thread-count" class="chat-thread-count"></span>
               <div class="chat-library-tools">
                 <button type="button" class="chat-action" id="chat-search-toggle" aria-label="搜索会话" title="搜索会话" aria-expanded="false" aria-controls="chat-thread-search"><i class="chat-icon" data-glyph="search" aria-hidden="true"></i></button>
                 <button type="button" class="chat-action" id="chat-archive-toggle" aria-label="已归档会话" title="已归档会话" aria-pressed="false"><i class="chat-icon" data-glyph="archive" aria-hidden="true"></i></button>
               </div>
             </div>
-            <div class="chat-thread-search" id="chat-thread-search"><label class="sr-only" for="chat-search">搜索会话标题</label><input id="chat-search" type="search" placeholder="搜索会话标题" autocomplete="off" maxlength="80"></div>
+            <div class="chat-thread-search" id="chat-thread-search" inert><div><label class="sr-only" for="chat-search">搜索会话标题</label><input id="chat-search" type="search" placeholder="搜索会话标题" autocomplete="off" maxlength="80"></div></div>
             <div class="chat-library-tabs" role="group" aria-label="会话分组"><button type="button" id="chat-recent" aria-pressed="true">进行中</button><button type="button" id="chat-archived" aria-pressed="false">已归档</button></div>
           </div>
         </div>
@@ -157,20 +175,9 @@
         </div>
       <div id="chat-thread-menu" class="chat-thread-menu" popover role="dialog" aria-label="会话操作"></div>
     </section>
-    <nav class="employee-archive" aria-label="业务档案" data-employee hidden>
-      <details id="employee-archive-nav">
-        <summary title="业务档案"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>业务档案</span><b aria-hidden="true"></b></summary>
-        <div class="employee-nav-items">
-        <a href="#audit"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span>商品清单</span></a>
-        <a href="#supplier"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>供应商补拍</span></a>
-        <a href="#memory"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span>合规规则库</span></a>
-        <a href="#history"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span>审单记录</span></a>
-        </div>
-      </details>
-    </nav>
     <nav class="employee-footer-nav" aria-label="系统设置" data-employee hidden>
-      <a href="#settings"><i aria-hidden="true">⚙</i><span>设置</span></a>
-      <a class="employee-product" href="/product" data-product-link><i class="chat-icon" data-glyph="external" aria-hidden="true"></i><span>产品介绍</span></a>
+      <a href="#memory"><i data-glyph="rule" aria-hidden="true"></i><span>规则库</span></a>
+      <a href="#settings"><i data-glyph="settings" aria-hidden="true"></i><span>设置</span></a>
     </nav>
   </aside>
 
@@ -179,36 +186,38 @@
       <div class="chat-conversation">
         <header class="chat-bar">
           <h1 id="chat-title">新会话</h1>
-          <button type="button" class="chat-action chat-parent-action" id="chat-parent" title="返回原会话" aria-label="返回原会话" hidden>↰</button>
+          <button class="button small" id="agent-show-pane" type="button" data-employee hidden><i data-glyph="layout" aria-hidden="true"></i>审单看板</button>
+          <button type="button" class="chat-action chat-parent-action" id="chat-parent" title="返回原会话" aria-label="返回原会话" hidden><i data-glyph="return" aria-hidden="true"></i></button>
           <button type="button" class="chat-action chat-restore" id="chat-restore" title="恢复到当前会话" hidden>恢复归档</button>
           <span id="chat-runtime" class="chat-runtime" hidden></span>
         </header>
         <div id="chat-connection" class="chat-connection" role="status" hidden></div>
+        <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
         <div class="chat-scroll" id="chat-scroll">
-          <p class="chat-load-status" id="chat-load-status" role="status" hidden>正在读取会话…</p>
           <div class="chat-empty" id="chat-empty" hidden>
             <i class="chat-icon chat-empty-mark" data-glyph="audit" aria-hidden="true"></i>
             <h2 id="chat-empty-title">今天要审核哪件商品？</h2>
+            <p class="chat-model-empty" id="chat-model-empty" role="status" hidden>暂未接入会话模型，请联系管理员配置。</p>
 
             <div class="chat-starters" id="chat-starters" aria-label="审核入口">
-              <button type="button" data-intake data-chat-start="请核对这件商品的材料，告诉我还缺什么。"><i class="chat-icon" data-glyph="audit" aria-hidden="true"></i><span><strong>审一件新商品</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="请查我的今日待办、补拍进度和今日审单统计。"><i class="chat-icon" data-glyph="history" aria-hidden="true"></i><span><strong>今日待办</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="请查询对应的合规规则及需要准备的材料。"><i class="chat-icon" data-glyph="rule" aria-hidden="true"></i><span><strong>查合规规则</strong></span><b aria-hidden="true">↗</b></button>
-              <button type="button" data-chat-start="请查看我的规则反馈进度。"><i class="chat-icon" data-glyph="analysis" aria-hidden="true"></i><span><strong>规则反馈进度</strong></span><b aria-hidden="true">↗</b></button>
+              <button type="button" data-intake data-chat-start="请核对这件商品的材料，告诉我还缺什么。"><i data-glyph="audit" aria-hidden="true"></i><strong>审一件新商品</strong></button>
+              <button type="button" data-agent-action="import"><i data-glyph="upload" aria-hidden="true"></i><strong>批量导入初审</strong></button>
+              <button type="button" data-agent-action="supplier"><i data-glyph="receipt" aria-hidden="true"></i><strong>待跟进补证</strong></button>
+              <button type="button" data-agent-action="rules"><i data-glyph="rule" aria-hidden="true"></i><strong>查询合规规则</strong></button>
             </div>
           </div>
           <div id="chat-messages" class="chat-messages" aria-label="消息列表"></div>
         </div>
         <div class="chat-compose-area">
-          <button class="chat-action chat-jump" id="chat-jump" type="button" aria-label="回到最新消息" title="回到最新消息" hidden>↓</button>
+          <button class="chat-action chat-jump" id="chat-jump" type="button" aria-label="回到最新消息" title="回到最新消息" hidden><i data-glyph="jump" aria-hidden="true"></i></button>
           <div id="chat-feedback" class="chat-feedback" role="status" hidden></div>
-          <div id="chat-upload-alert" class="chat-upload-alert" hidden><p id="chat-upload-details" role="alert"></p><button type="button" id="chat-upload-dismiss" aria-label="关闭附件提示">×</button></div>
+          <div id="chat-upload-alert" class="chat-upload-alert" hidden><p id="chat-upload-details" role="alert"></p><button type="button" id="chat-upload-dismiss" aria-label="关闭附件提示"><i data-glyph="close" aria-hidden="true"></i></button></div>
           <div class="chat-input-shell">
             <form id="chat-compose" class="chat-composer">
               <input id="chat-file" type="file" multiple accept=".png,.webp,.bmp,.jpg,.jpeg,.pdf,.docx,.xlsx,.txt,.md,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.tbz2,.xz,.txz" hidden>
               <input id="chat-folder" type="file" multiple webkitdirectory hidden>
               <div id="chat-add-menu" class="chat-picker" popover aria-label="添加到会话">
-                <button type="button" data-pick="chat-file"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>导入材料</span></button>
+                <button type="button" data-pick="chat-file"><i class="chat-icon" data-glyph="upload" aria-hidden="true"></i><span>上传材料</span></button>
                 <button type="button" data-pick="chat-folder"><i class="chat-icon" data-glyph="folder" aria-hidden="true"></i><span>整目录导入</span></button>
                 <button type="button" id="chat-paste"><i class="chat-icon" data-glyph="clipboard" aria-hidden="true"></i><span>粘贴图片</span></button>
               </div>
@@ -217,7 +226,7 @@
               <textarea id="chat-prompt" rows="1" maxlength="12000" placeholder="描述商品和审核要求，或拖入材料包…"></textarea>
               <div class="chat-compose-bar">
                 <button type="button" id="chat-attach" popovertarget="chat-add-menu" class="chat-action" aria-label="添加附件" title="添加附件"><i class="chat-icon" data-glyph="plus" aria-hidden="true"></i></button>
-                <select id="chat-model" aria-label="会话模型"><option value="vision">视觉模型</option><option value="rule">文本模型</option></select>
+                <select id="chat-model" aria-label="会话模型" disabled><option value="" disabled selected>未选择模型</option></select>
                 <select id="chat-mode" aria-label="工具授权"><option value="llm">关键操作先确认</option><option value="manual">每一步都确认</option><option value="full">全自动审单</option><option value="dialogue">只讨论，不审单</option></select>
                 <button type="button" id="chat-cancel" class="chat-action chat-stop" aria-label="停止" title="停止" hidden><span>停止</span></button>
                 <button type="submit" id="chat-send" class="chat-action chat-send" aria-label="发送消息" title="发送消息" disabled><i class="chat-icon" data-glyph="up" aria-hidden="true"></i></button>
@@ -239,41 +248,65 @@
         <div id="chat-proof-body"></div>
       </dialog>
     </section>
+    <aside id="agent-desk" class="agent-desk" aria-label="审单与补证" hidden>
+      <header class="agent-desk-header">
+        <div class="agent-desk-heading"><h2>审单与补证</h2><div class="agent-desk-controls">
+          <button type="button" id="agent-width" class="button small" aria-label="切换栏宽" title="切换栏宽" aria-pressed="false"><i data-glyph="layout" aria-hidden="true"></i></button>
+          <button type="button" id="agent-pin-pane" class="button small" aria-label="固定看板" title="固定看板" aria-pressed="false"><i data-glyph="pin" aria-hidden="true"></i></button>
+          <button type="button" id="agent-close-pane" class="button small" aria-label="收起侧栏" title="收起侧栏"><i data-glyph="close" aria-hidden="true"></i></button>
+        </div></div>
+        <div class="agent-desk-tabs segmented" role="group" aria-label="审单侧栏视图">
+          <button type="button" id="agent-board-tab" data-agent-pane="board" aria-pressed="true">多栏看板</button>
+          <button type="button" id="agent-proof-tab" data-agent-pane="proof" aria-pressed="false">单件取证</button>
+          <button type="button" id="agent-history-tab" data-agent-pane="history" aria-pressed="false">审单记录</button>
+        </div>
+      </header>
+      <div class="agent-desk-scroll">
+        <section id="agent-board" aria-label="审单看板">
+          <div class="agent-board-tools">
+            <label class="agent-board-search"><i data-glyph="search" aria-hidden="true"></i><input id="agent-board-search" type="search" placeholder="搜索商品或规则" aria-label="搜索商品或规则"></label>
+            <button class="button small" type="button" data-agent-action="import">批量导入</button>
+            <button class="button small" type="button" data-agent-action="batch">批量初审</button>
+          </div>
+          <div id="agent-lane-tabs" class="agent-lane-tabs" role="group" aria-label="筛选审单状态"></div>
+          <div id="agent-board-error" role="status" hidden>暂时无法读取审单记录。<button type="button" class="text-link" id="agent-board-retry">重新读取</button></div>
+          <div id="agent-lanes" class="agent-lanes"></div>
+        </section>
+        <section id="agent-proof-pane" aria-label="单件取证" hidden>
+          <div id="agent-proof"></div>
+          <div id="agent-inline-supplier"></div>
+        </section>
+        <div id="agent-legacy"></div>
+      </div>
+    </aside>
     <section id="view-overview" class="view" aria-label="运行概览" hidden>
       <div class="ops-opening">
         <div class="ops-intro" data-reactive>
           <div class="ops-intro-copy">
             <h1>运营总览</h1>
+            <h2 class="ops-queue-title">待处理事项</h2>
             <div id="ops-queue" class="ops-queue" aria-label="待处理事项"></div>
           </div>
         </div>
-        <section class="ops-rule-path" aria-labelledby="ops-release-heading">
-          <h2 id="ops-release-heading">规则上线流程</h2>
-          <ol>
-            <li><a href="#memory"><span>修改规则</span><b aria-hidden="true">↗</b></a></li>
-            <li><a href="#workflow"><span>批量导入与解析</span><b aria-hidden="true">↗</b></a></li>
-            <li><a href="#releases"><span>版本发布</span><b aria-hidden="true">↗</b></a></li>
-          </ol>
+        <section class="surface status-surface">
+          <div class="surface-heading"><h2>服务状态</h2><a id="configure-model" class="button small" href="#settings?tab=settings" hidden>配置模型</a></div>
+          <dl class="status-list"><div><dt>数据存储</dt><dd id="database-status" class="signal">检查中</dd></div><div><dt>审核模型</dt><dd id="model-status" class="signal">检查中</dd></div><div><dt>待审商品</dt><dd id="task-count">—</dd></div><div><dt>规则版本</dt><dd id="rule-count">—</dd></div><div><dt>正在处理</dt><dd id="active-count">—</dd></div></dl>
         </section>
       </div>
       <div class="section-heading"><h2>运行指标</h2><label class="sr-only" for="range">时间范围</label><select id="range"><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option></select></div>
       <div class="metric-strip" id="metrics" aria-live="polite" data-reveal>
         <div data-tone="cool"><span>运行任务</span><strong id="metric-total">—</strong></div>
-        <div data-tone="warm"><a class="metric-action" href="#traces?state=error"><span>审单异常率 <i aria-hidden="true">↗</i></span><strong id="metric-errors">—</strong></a></div>
+        <div data-tone="warm"><span>审单异常率</span><strong id="metric-errors">—</strong></div>
         <div data-tone="neutral"><span>95% 审单完成时间</span><strong id="metric-p95">—</strong></div>
-        <div data-tone="cool" data-optional-detail><span>模型与文字识别次数</span><strong id="metric-models">—</strong></div>
+        <div data-tone="cool"><span>模型与文字识别次数</span><strong id="metric-models">—</strong></div>
       </div>
       <div class="overview-content" data-reveal>
         <section class="surface trend">
           <div class="surface-heading"><div><h2>审核趋势</h2><p id="trend-note" hidden></p></div><div class="legend"><span><i></i>完成</span><span><i></i>异常</span></div></div>
           <div class="chart-frame"><canvas id="trend" role="img" aria-label="审核运行趋势"></canvas><div id="chart-empty" hidden></div></div>
         </section>
-        <section class="surface status-surface">
-          <div class="surface-heading"><h2>服务状态</h2><a id="configure-model" class="button small" href="#settings?tab=settings" hidden>配置模型</a></div>
-          <dl class="status-list"><div><dt>数据存储</dt><dd id="database-status" class="signal">检查中</dd></div><div><dt>审核模型</dt><dd id="model-status" class="signal">检查中</dd></div><div><dt>待审商品</dt><dd id="task-count">—</dd></div><div><dt>规则版本</dt><dd id="rule-count">—</dd></div><div><dt>正在处理</dt><dd id="active-count">—</dd></div></dl>
-        </section>
       </div>
-      <section class="surface recent" data-reveal><div class="surface-heading"><h2>最近链路</h2><a class="text-link" href="#traces">全部运行链路 <span aria-hidden="true">↗</span></a></div><div id="recent-traces"></div></section>
+      <section class="surface recent" data-reveal><div class="surface-heading"><h2>最近链路</h2></div><div id="recent-traces"></div></section>
     </section>
 
     <section id="view-workflow" class="view" hidden>
@@ -340,9 +373,9 @@
         <div><h1>商品审核</h1></div>
         <button id="operator-audit-rule" type="button" class="button" disabled>查看适用规则</button>
       </div>
-      <header class="page-heading employee-audit-heading" data-employee hidden><h1>商品清单</h1></header>
+      <header class="page-heading employee-audit-heading" data-employee hidden><h1>待审商品</h1></header>
       <div class="audit-grid">
-        <section class="surface" data-reveal>
+        <section class="surface audit-picker" data-reveal>
           <div class="surface-heading"><h2 id="audit-pick-title">商品与材料</h2></div>
           <div class="section-body">
             <form id="audit" class="form-stack"><label for="task-filter" id="audit-pick-label">查找商品</label><input id="task-filter" type="search" placeholder="搜索商品名称、编号或规则" aria-label="搜索待审商品">
@@ -352,7 +385,7 @@
                 <button class="button small primary" type="button" id="employee-batch">批量初审</button>
               </div>
               <select id="employee-status-filter" data-employee aria-label="按商品进度筛选"><option value="">全部进度</option><option value="pending">待审</option><option value="running">审单中</option><option value="supplier">补拍中</option><option value="pass">已通过</option><option value="reject">已驳回</option><option value="ambiguous">待确认</option><option value="error">审单中断</option></select>
-              <div id="employee-task-list" class="employee-task-list" role="group" aria-label="商品清单"></div>
+              <div class="audit-list-pane"><div id="employee-task-list" class="employee-task-list" role="group" aria-label="商品清单"></div></div>
               <div id="employee-import-pending" class="employee-import-pending" hidden></div>
               <div class="actions"><button id="run" class="button primary" type="submit" disabled>开始审核</button><label class="ops-switch" data-operator hidden><input id="operator-test-run" type="checkbox">验证审单</label><a id="audit-supplier" hidden class="button" href="#supplier?new=1">发起供应商补拍</a><details class="candidate-options" data-operator hidden><summary>更多操作</summary><button class="button small" id="preflight" type="button" disabled>核对规则和材料</button></details></div>
             </form>
@@ -375,7 +408,7 @@
             <div class="surface-heading"><h2>适用规则与原件</h2></div>
             <div class="section-body" id="employee-audit-materials"></div>
           </section>
-          <section class="surface" data-reveal><div class="surface-heading"><h2 id="audit-result-heading">审核结果</h2></div><div class="section-body" id="audit-result"></div></section>
+          <section class="surface audit-result-panel" data-reveal><div class="surface-heading"><h2 id="audit-result-heading">审核结果</h2></div><div class="section-body" id="audit-result"></div></section>
           <section class="surface" id="employee-audit-approvals" hidden>
             <div class="surface-heading"><h2>审批记录</h2></div>
             <div class="section-body" id="employee-audit-approval-list"></div>
@@ -476,7 +509,7 @@
         </aside>
         <section class="surface trace-thread" aria-label="执行详情">
           <header class="trace-thread-head">
-            <div class="trace-thread-title"><a class="button small trace-back" href="#traces">‹ 列表</a><h2 id="trace-title">执行详情</h2></div>
+            <div class="trace-thread-title"><a class="button small trace-back" href="#traces"><i data-glyph="left" aria-hidden="true"></i> 列表</a><h2 id="trace-title">执行详情</h2></div>
             <div id="trace-tools" class="actions" hidden><button id="trace-id-copy" class="button small" type="button">复制编号</button><button id="trace-export" class="button small" type="button">导出链路</button><button id="trace-copy" class="button small" type="button">复制链接</button><button id="trace-expand" class="button small" type="button">展开步骤</button></div>
           </header>
           <div id="trace-detail" class="trace-detail"></div>
@@ -516,12 +549,12 @@
           </div>
           <nav id="profile-tabs" class="profile-tabs" aria-label="设置分类">
             <div class="profile-nav-group">
-              <a href="#settings?tab=info" id="profile-info-tab">账号资料</a>
-              <a href="#settings?tab=security" id="profile-security-tab">账号安全</a>
-              <a href="#settings?tab=appearance" id="profile-appearance-tab">外观与动效</a>
+              <a href="#settings?tab=info" id="profile-info-tab">账号与安全</a>
+              <a href="#settings?tab=security" id="profile-security-tab" hidden>账号安全</a>
+              <a href="#settings?tab=appearance" id="profile-appearance-tab">外观与偏好</a>
               <a href="#settings?tab=preferences" id="profile-preferences-tab" data-employee hidden>审单偏好</a>
               <a href="#settings?tab=settings" id="profile-settings-tab" data-operator hidden>服务配置</a>
-              <a href="#settings?tab=activity" id="profile-activity-tab" data-optional-detail>工作记录</a>
+              <a href="#settings?tab=activity" id="profile-activity-tab">工作记录</a>
             </div>
           </nav>
           <div class="profile-side-summary" hidden>
@@ -529,9 +562,9 @@
           </div>
         </aside>
         <div class="profile-content">
-          <a id="settings-back" class="button small settings-back" href="#settings">‹ 返回设置</a>
+          <a id="settings-back" class="button small settings-back" href="#settings"><i data-glyph="left" aria-hidden="true"></i> 返回设置</a>
           <section class="surface profile-surface" id="profile-appearance" hidden>
-            <div class="surface-heading"><h2>外观与动效</h2></div>
+            <div class="surface-heading"><h2>外观与动效</h2><output class="settings-save-status" id="appearance-save-status" aria-live="polite"></output></div>
             <div class="section-body settings-preferences">
               <div class="employee-theme-choices" role="group" aria-label="界面外观">
                 <button type="button" data-employee-theme-choice="light" aria-pressed="false"><i aria-hidden="true"></i><strong>浅色</strong></button>
@@ -565,7 +598,7 @@
             </section>
             <div id="profile-work-data"></div>
             <section id="employee-templates" class="surface" data-employee hidden>
-              <div class="surface-heading"><h2>常用审单指令</h2><button class="button small" type="button" id="employee-template-add">＋ 收藏指令</button></div>
+              <div class="surface-heading"><h2>常用审单指令</h2><button class="button small" type="button" id="employee-template-add"><i data-glyph="plus" aria-hidden="true"></i> 收藏指令</button></div>
               <div class="section-body" id="employee-template-list"></div>
             </section>
           </section>
@@ -576,8 +609,7 @@
                 <label>登录账号<input id="profile-username" autocomplete="username" readonly></label>
                 <label>显示名称<input id="profile-name" autocomplete="nickname" maxlength="40" required></label>
               </div>
-              <div class="actions"><button id="save-profile" class="button primary" type="submit">保存资料</button></div>
-              <div id="profile-feedback" role="status"></div>
+              <div class="actions"><button id="save-profile" class="button primary" type="submit">保存资料</button><div class="settings-save-status" id="profile-feedback" role="status"></div></div>
             </form></div>
             <div class="profile-preference">
               <div><h3>恢复邮箱</h3><p id="profile-recovery-state">未绑定</p></div>
@@ -615,7 +647,7 @@
             </details>
           </section>
           <form id="service-settings" class="surface settings-shell" autocomplete="off" hidden>
-            <div class="surface-heading settings-heading"><div class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="配置分类" data-index="0">
+            <div class="surface-heading settings-heading"><div class="settings-tabs" role="tablist" aria-orientation="horizontal" aria-label="配置分类" data-index="0">
               <button id="settings-tab-model" type="button" role="tab" aria-selected="true" aria-controls="settings-model">模型接入</button>
               <button id="settings-tab-database" type="button" role="tab" aria-selected="false" aria-controls="settings-database" tabindex="-1">数据库</button>
               <button id="settings-tab-mail" role="tab" aria-selected="false" aria-controls="settings-mail" tabindex="-1" type="button">邮件</button><button id="settings-tab-runtime" type="button" role="tab" aria-selected="false" aria-controls="settings-runtime" tabindex="-1">执行参数</button>
@@ -632,7 +664,7 @@
                         <label class="model-check"><input type="checkbox" id="model-fixed">沿用规则自带模型</label>
                       </div>
                     </details>
-                    <button class="button primary" id="add-model-profile" type="button">＋ 添加供应商</button>
+                    <button class="button primary" id="add-model-profile" type="button"><i data-glyph="plus" aria-hidden="true"></i> 添加供应商</button>
                   </div>
                 </header>
                 <p class="model-status" id="model-settings-status" role="status" hidden></p>
@@ -679,9 +711,9 @@
   <dialog id="model-profile-editor" class="drawer model-editor" aria-labelledby="model-editor-title">
     <form id="model-editor-form" autocomplete="off">
       <header class="drawer-head">
-        <button class="button small" type="button" data-model-close>← 返回供应商列表</button>
+        <button class="button small" type="button" data-model-close><i data-glyph="back" aria-hidden="true"></i> 返回供应商列表</button>
         <h2 id="model-editor-title">添加新供应商</h2>
-        <button class="icon-button" type="button" aria-label="关闭供应商编辑" data-model-close>×</button>
+        <button class="icon-button" type="button" aria-label="关闭供应商编辑" data-model-close><i data-glyph="close" aria-hidden="true"></i></button>
       </header>
       <div class="model-editor-body">
         <details class="model-section" id="model-presets">
@@ -718,7 +750,7 @@
             </div>
             <div class="model-field-wide model-website">
               <label class="setting-field">官网链接<input type="url" name="website" maxlength="2048" spellcheck="false" placeholder="可选"></label>
-              <a id="model-website-link" class="model-icon-action" target="_blank" rel="noopener noreferrer" aria-label="打开官网" title="打开官网" hidden>↗</a>
+              <a id="model-website-link" class="model-icon-action" target="_blank" rel="noopener noreferrer" aria-label="打开官网" title="打开官网" hidden><i data-glyph="external" aria-hidden="true"></i></a>
             </div>
           </div>
         </section>
@@ -743,7 +775,7 @@
             <h4>会话可用模型</h4>
             <div class="model-chip-controls">
               <input id="model-chip-id" list="supplier-model-list" maxlength="170" spellcheck="false" placeholder="模型名称" aria-label="待添加的模型名称">
-              <button id="model-add-chip" class="model-icon-action" type="button" aria-label="添加模型" title="添加模型">＋</button>
+              <button id="model-add-chip" class="model-icon-action" type="button" aria-label="添加模型" title="添加模型"><i data-glyph="plus" aria-hidden="true"></i></button>
             </div>
           </div>
           <div id="model-chips" class="model-chips"></div>
@@ -772,16 +804,16 @@
       </footer>
     </form>
   </dialog>
-  <dialog id="employee-rule-feedback" class="drawer rule-feedback" aria-labelledby="employee-feedback-title">
-    <header class="drawer-head"><button class="button small drawer-back" type="button" data-drawer-back>返回</button><h2 id="employee-feedback-title">反馈这条规则的问题</h2><button class="icon-button" type="button" aria-label="关闭反馈" data-drawer-close>×</button></header>
+  <dialog id="employee-rule-feedback" class="floating-card rule-feedback" aria-labelledby="employee-feedback-title">
+    <header class="drawer-head"><h2 id="employee-feedback-title">反馈这条规则的问题</h2><button class="icon-button" type="button" aria-label="关闭反馈" data-drawer-close><i data-glyph="close" aria-hidden="true"></i></button></header>
     <div id="employee-feedback-body" class="drawer-body"></div>
   </dialog>
-  <dialog id="inspector" class="drawer" aria-labelledby="drawer-title"><header class="drawer-head"><button class="button small drawer-back" type="button" data-drawer-back>返回</button><h2 id="drawer-title"></h2><button id="close-drawer" class="icon-button" type="button" aria-label="关闭详情" data-drawer-close>×</button></header><div id="drawer-body" class="drawer-body"></div></dialog>
-  <dialog id="rule-reader" class="drawer" aria-labelledby="rule-reader-title">
-    <header class="drawer-head"><button id="rule-reader-back" class="button small drawer-back" type="button" data-drawer-back>返回</button><h2 id="rule-reader-title">完整规则</h2><button class="icon-button" type="button" aria-label="关闭规则" data-drawer-close>×</button></header>
+  <dialog id="inspector" class="drawer" aria-labelledby="drawer-title"><header class="drawer-head"><button class="button small drawer-back" type="button" data-drawer-back><i data-glyph="back" aria-hidden="true"></i>返回</button><h2 id="drawer-title"></h2><button id="close-drawer" class="icon-button" type="button" aria-label="关闭详情" data-drawer-close><i data-glyph="close" aria-hidden="true"></i></button></header><div id="drawer-body" class="drawer-body"></div></dialog>
+  <dialog id="rule-reader" class="floating-card" aria-labelledby="rule-reader-title">
+    <header class="drawer-head"><div class="floating-rule-head"><span id="rule-reader-version" class="proof-rule-version" hidden></span><h2 id="rule-reader-title">完整规则</h2></div><button class="icon-button" type="button" aria-label="关闭规则" data-drawer-close><i data-glyph="close" aria-hidden="true"></i></button></header>
     <div id="rule-reader-body" class="drawer-body rule-reading"></div>
   </dialog>
-  <dialog id="evidence-viewer" class="image-viewer" aria-labelledby="viewer-title"><header><h2 id="viewer-title">源材料</h2><button class="icon-button" id="viewer-close" type="button" aria-label="关闭图片">×</button></header><div id="viewer-body"></div></dialog>
+  <dialog id="evidence-viewer" class="image-viewer floating-card" aria-labelledby="viewer-title"><header><h2 id="viewer-title">源材料</h2><button class="icon-button" id="viewer-close" type="button" aria-label="关闭图片"><i data-glyph="close" aria-hidden="true"></i></button></header><div id="viewer-body"></div></dialog>
   <dialog id="release-confirm" class="release-confirm" aria-labelledby="confirm-title">
     <form method="dialog">
       <h2 id="confirm-title">确认切换版本</h2>

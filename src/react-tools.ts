@@ -2,7 +2,9 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { AuditError, projectDir, type Config } from './config.ts';
-import type { RulePolicy } from './artifacts.ts';
+import type { FrozenRulePlan, RulePolicy } from './artifacts.ts';
+import { capabilityParameters, type FrozenCapability, type LoadedCapability } from './react-capabilities.ts';
+import type { Capability } from './rule-plan.ts';
 import { AuditEvidenceRegistry, type EvidenceRef, type ImageSource } from './audit-evidence-registry.ts';
 import { parseModelJson, checkCompletedPrediction } from './audit-output.ts';
 import { confirmPageEvidence } from './audit-grounding.ts';
@@ -25,6 +27,7 @@ export interface ReactToolState {
 }
 export interface ReactToolDependencies {
   cfg: Config; task: Task; policy: RulePolicy; visualRequired: boolean;
+  frozenPlan?: FrozenRulePlan; dependencies?: readonly LoadedCapability[];
   base: () => Omit<Prediction, keyof Verdict | 'execution_status'>;
   image: (material: Material) => Promise<ImageContent>;
   onEvent?: (event: RunEvent) => void;
@@ -59,6 +62,11 @@ async function python(script: string, input: string | Buffer, args: string[], si
 }
 export function createReactTools(deps: ReactToolDependencies, registry = new ToolRegistry(deps.onEvent)) {
   const { task, policy, cfg } = deps;
+  const plan = deps.frozenPlan;
+  const bindings = new Map(deps.dependencies?.map(asset => [asset.capability, asset]));
+  function parameters<K extends Capability>(id: K) {
+    return ((bindings.get(id) as FrozenCapability<K> | undefined)?.parameters ?? capabilityParameters[id]) as (typeof capabilityParameters)[K];
+  }
   const frozenText = [policy.rule.rule_text, policy.general, policy.supplement].join('\n').normalize('NFKC');
   const state: ReactToolState = { evidence: new AuditEvidenceRegistry(task, [policy.rule.rule_text, policy.general, policy.supplement]),
     plan: [], ocrFailures: new Map(), grounding: [], checks: [] };
@@ -128,7 +136,11 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
   register('inspect_task_context', 'Read metadata, review_date, source page list and frozen Q* clauses. No decision is made.', { metadata_field: str }, [], async args => ({ ok: true,
     metadata: args.metadata_field ? field(task.metadata, String(args.metadata_field)) : task.metadata, review_date: task.review_date,
     ...(args.metadata_field ? { metadata_field: args.metadata_field } : {
-      materials: task.materials, rule: { rule_id: task.rule_id, rule_version: task.rule_version, title: policy.rule.title }, quotes: state.evidence.context().quotes }) }));
+      materials: task.materials, rule: { rule_id: task.rule_id, rule_version: task.rule_version, title: policy.rule.title }, quotes: state.evidence.context().quotes,
+      ...(plan && { sop: { applicability: plan.applicability, metadata_fields: plan.metadata_fields, evidence_requirements: plan.evidence_requirements,
+        normalization: plan.normalization, priorities: plan.priorities, clarifications: plan.clarifications,
+        ...(plan.structured_checks && { structured_checks: plan.structured_checks }) },
+        capabilities: [...bindings.values()].map(({ capability, version, sha256, parameters }) => ({ capability, version, sha256, parameters })) }) }) }));
   register('ocr_material', 'Read one original page. Return registered O* text lines with normalized page coordinates.', page, ['material_id', 'page_index'], async (args, signal) => {
     const { material, index } = getPage(args);
     try {
@@ -174,13 +186,15 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       relation: enumString(['left_of', 'upper_half', 'height_ratio', 'crosses_cut_line']), point_source_ids: strings, vertex_source_ids: strings,
       axis: enumString(['x', 'y']), line_source_id: str, quote_id: str }, ['source_ids', 'mode'], async (args, signal) => {
       const sources = (args.source_ids as string[]).map(id => state.evidence.image(id));
-      if (sources.some(source => !source.bbox)) throw new AuditError('bbox_missing', 'Geometry requires registered source coordinates.');
+      const geometry = parameters('visual_matrix');
+      if (sources.some(source => !source.bbox || source.bbox.some(n => n < geometry.min || n > geometry.max)))
+        throw new AuditError('bbox_missing', 'Geometry requires registered normalized source coordinates.');
       const boxes = sources.map(source => source.bbox!);
       if (args.mode === 'polygon_containment') {
         const centers = (ids: string[]) => ids.map(id => { const b = state.evidence.image(id).bbox; if (!b) throw new AuditError('bbox_missing', id); return [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]; });
         const vertices = centers(args.vertex_source_ids as string[] ?? []), points = centers(args.point_source_ids as string[] ?? []);
         if (vertices.length < 3 || !points.length) throw new AuditError('geometry_arguments', 'Provide at least three ordered vertex source IDs and point source IDs.');
-        const locations = points.map(point => insidePolygon(point, vertices));
+        const locations = points.map(point => insidePolygon(point, vertices, geometry.boundary_epsilon));
         return { ok: true, locations, inside_count: locations.filter(location => location === 'inside').length, boundary_count: locations.filter(location => location === 'boundary').length };
       }
       if (args.mode === 'spatial_relation') {
@@ -205,35 +219,39 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
   register('check_applicability', 'Evaluate metadata conditions: a false condition means not applicable; otherwise missing means unknown; all true means applicable.',
     { quote_id: str, conditions: { type: 'array', items: obj({ field: str, op: enumString(['equals', 'integer_above']), value: {} }, ['field', 'op', 'value']) } }, ['quote_id', 'conditions'], async args => {
       quote(args);
-      const conditions = args.conditions as { field: string; op: string; value: unknown }[];
+      const supplied = args.conditions as { field: string; op: string; value: unknown }[];
+      const conditions = plan?.applicability.length ? plan.applicability.map(({ field, operator, expected }) =>
+        ({ field, op: operator === 'integerAbove' ? 'integer_above' : operator, value: expected })) : supplied;
       const mismatch: string[] = [], missing: string[] = [];
       for (const condition of conditions) {
-        if (typeof condition.value !== 'boolean' && condition.op !== 'integer_above') requireLiteral(args, condition.value);
+        if (conditions === supplied && typeof condition.value !== 'boolean' && condition.op !== 'integer_above') requireLiteral(args, condition.value);
         const actual = field(task.metadata, condition.field);
         if (actual === undefined || actual === null || actual === '') missing.push(condition.field);
         else if (condition.op === 'equals' ? actual !== condition.value : !Number.isSafeInteger(actual) || Number(actual) <= Number(condition.value)) mismatch.push(condition.field);
       }
-      return { ok: true, applicability: mismatch.length ? 'not_applicable' : missing.length ? 'unknown' : 'applicable', mismatch, missing };
+      return { ok: true, applicability: mismatch.length ? 'not_applicable' : missing.length ? parameters('applicability').missing : 'applicable', mismatch, missing,
+        ...(conditions !== supplied && { frozen_conditions: conditions }) };
     });
   register('check_text_and_id', 'Compare sourced text/IDs, normalized models, formats, mapped components, uniqueness or coverage. Use selectors to extract literal substrings from source facts.',
     { ...calculation, operation: enumString(['exact_equals', 'contains', 'model_norm_equals', 'model_set_contains', 'model_prefix', 'identifier_prefix_digits', 'positive_integer_unit', 'https_url', 'mapping_pairs_match', 'unique_values', 'covered_set', 'ordered_sequence']),
       case_sensitive: { type: 'boolean' }, nfkc: { type: 'boolean' }, digits: { type: 'integer', minimum: 1, maximum: 128 }, key_field: str, value_field: str }, ['operation', 'source_ids', 'quote_id'], async args => {
       quote(args); if (args.digits !== undefined) requireLiteral(args, args.digits);
-      return textOperator(String(args.operation), sourceValues(args), expected(args), args);
+      return textOperator(String(args.operation), sourceValues(args), expected(args), args,
+        { text: parameters('text_exact'), model: parameters('model_norm'), identifier: parameters('identifier_format') });
     });
   register('check_date_calendar', 'Compute Gregorian dates, date order, inclusive validity and elapsed days. Clock is exclusively task.review_date.',
     { ...calculation, operation: enumString(['valid_gregorian', 'batch_code_date', 'date_order', 'in_closed_interval', 'elapsed_days', 'cutoff_date_compare']), use_review_date: { type: 'boolean' }, cutoff: str, inclusive: { type: 'boolean' } }, ['operation', 'quote_id'], async args => {
       quote(args); requireLiteral(args, args.threshold); requireLiteral(args, args.cutoff);
       const values = args.source_ids ? sourceValues(args) : typeof args.metadata_field === 'string' ? [String(expected(args))] : args.use_review_date ? [task.review_date] : [];
       if (!values.length) throw new AuditError('source_required', 'Select source_ids, metadata_field or use_review_date.');
-      return dateOperator(String(args.operation), values, task.review_date, args);
+      return dateOperator(String(args.operation), values, task[parameters('date_calendar').date_source], args, parameters('date_calendar'));
     });
   register('check_unit_math', 'Exact BigInt rational arithmetic on sourced numbers: weight tolerance, capacity units, net/gross, ranges, percentage sum.',
     { ...calculation, operation: enumString(['relative_tolerance', 'capacity_equal', 'net_le_gross', 'value_in_range', 'percent_sum_100']) }, ['operation', 'source_ids', 'quote_id'], async args => {
       quote(args); for (const value of [args.threshold, args.minimum, args.maximum]) requireLiteral(args, value);
       const values = sourceValues(args), target = expected(args);
       if (target !== undefined) values.push(String(target));
-      return unitOperator(String(args.operation), values, args);
+      return unitOperator(String(args.operation), values, args, parameters('unit_math'));
     });
   register('check_carrier_and_conflict', 'Compute carrier size threshold and conflicts across registered sources; discard explicitly void sources before comparing.',
     { ...calculation, operation: enumString(['carrier_size_threshold', 'cross_page_consistency', 'void_and_conflict_resolution']), carrier_source_id: str,
@@ -241,15 +259,22 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       quote(args);
       const sources = (args.source_ids as string[]).map(id => state.evidence.image(id));
       if (args.operation === 'carrier_size_threshold') {
-        requireLiteral(args, args.threshold);
+        const carrierPolicy = parameters('carrier_threshold');
+        const limit = plan?.structured_checks?.carrier;
+        if (limit && args.threshold !== undefined && Number(args.threshold) !== limit.min_outer_mm)
+          throw new AuditError('rule_parameter_unbound', 'Apply the frozen carrier threshold: ' + limit.min_outer_mm);
+        if (!limit) requireLiteral(args, args.threshold);
         const carrier = state.evidence.image(String(args.carrier_source_id));
         if (!carrier.carrier) throw new AuditError('carrier_unknown', 'Inspect carrier type first.');
-        const size = expected(args);
+        const size = limit ? field(task[carrierPolicy.measurement_source], limit.size_field) : expected(args);
+        const thresholdValue = limit?.min_outer_mm ?? args.threshold;
+        if (thresholdValue === undefined || limit && (size === undefined || size === null || size === ''))
+          return { ok: true, passed: null, reason: thresholdValue === undefined ? 'threshold_undefined' : 'size_unknown', policy_outcome: carrierPolicy.undefined_threshold };
         const raw = size === undefined ? sourceValues(args)[0] : String(size);
-        if (args.threshold === undefined) return { ok: true, passed: null, reason: 'threshold_undefined' };
-        const measured = Number(raw), threshold = Number(args.threshold);
+        const measured = Number(raw), threshold = Number(thresholdValue);
         if (!Number.isFinite(measured) || measured <= 0 || !Number.isFinite(threshold)) throw new AuditError('invalid_quantity', 'Select a readable numeric size.');
-        return { ok: true, passed: carrier.carrier === 'outer' || measured < threshold, size: measured, threshold, carrier: carrier.carrier };
+        return { ok: true, passed: carrier.carrier === carrierPolicy.outer_carrier || carrierPolicy.permitted_below && measured < threshold,
+          size: measured, threshold, carrier: carrier.carrier, carrier_source_id: carrier.id };
       }
       const values = sourceValues(args);
       if (Array.isArray(args.records)) {
@@ -296,12 +321,30 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         args.applicability === 'unknown' && (args.label !== 'ambiguous' || args.reason_code !== 'applicability_unknown'))
         throw new AuditError('applicability_mismatch', 'not_applicable requires pass/rule_not_applicable; unknown requires ambiguous/applicability_unknown.');
       const applicability = [...state.checks].reverse().find(check => check.active && check.name === 'check_applicability');
-      if (!applicability && args.applicability !== 'applicable' || applicability && applicability.result.applicability !== args.applicability)
+      if (!applicability && (args.applicability !== 'applicable' || Boolean(plan?.applicability.length)) || applicability && applicability.result.applicability !== args.applicability)
         throw new AuditError('applicability_unchecked', 'Run check_applicability for not_applicable/unknown and use the active result when present.');
       const refs = args.evidence_refs as EvidenceRef[];
       if (args.label === 'pass' && args.applicability === 'applicable' && state.checks.some(check => check.active && check.result.passed === false))
         throw new AuditError('check_conflict', 'Active failed checks: ' + state.checks.filter(check => check.active && check.result.passed === false).map(check => check.id).join(',') + '. Re-run with corrected sources and replaces_check_id, or submit the supported failure.');
       const resolved = refs.map(ref => state.evidence.resolve(ref));
+      const limit = plan?.structured_checks?.carrier;
+      if (limit && args.applicability === 'applicable' && args.label !== 'reject' && Number(field(task.metadata, limit.size_field)) >= limit.min_outer_mm) {
+        const samePage = (a: ImageSource, b: ImageSource) => a.material_id === b.material_id && a.page_index === b.page_index;
+        const citedTags = resolved.map(row => row.source).filter(source => source.carrier === 'attached_tag' && source.void_mark !== true &&
+          source.state === 'readable' && ['package_photos', 'tag_photos'].includes(source.role));
+        const checks = state.checks.filter(check => check.active && check.name === 'check_carrier_and_conflict' && check.result.ok);
+        const carrierChecks = checks.filter(check => typeof check.result.carrier_source_id === 'string');
+        const unchecked = citedTags.find(tag => !carrierChecks.some(check => check.result.carrier === 'attached_tag' &&
+          samePage(tag, state.evidence.image(String(check.result.carrier_source_id)))));
+        if (unchecked) throw new AuditError('carrier_check_required', `Run check_carrier_and_conflict / carrier_size_threshold with carrier_source_id ${unchecked.id} before submitting.`);
+        const violation = carrierChecks.find(check => check.result.carrier === 'attached_tag' && check.result.passed === false &&
+          citedTags.some(tag => samePage(tag, state.evidence.image(String(check.result.carrier_source_id)))));
+        const permittedOuter = carrierChecks.some(check => check.result.carrier === 'outer' && check.result.passed === true &&
+          resolved.some(row => row.source.id === check.result.carrier_source_id));
+        const priorityConflict = checks.some(check => Array.isArray(check.result.conflicts) && check.result.conflicts.length > 0);
+        if (violation && !permittedOuter && !priorityConflict)
+          throw new AuditError('carrier_verdict_conflict', `${violation.id} confirms the cited attached tag fails the frozen carrier threshold. Resolve disputed evidence or the rule's priority conflict before submitting this label.`);
+      }
       const pages = new Map<string, typeof resolved>();
       for (const row of resolved) {
         if (!row.evidence.rule_quote) throw new AuditError('evidence_invalid', 'Every cited source needs a Q* quote.');
