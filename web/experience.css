@@ -165,7 +165,6 @@ body[data-role=employee] .audit-result-panel:has(.result-overview) {order:-1;}
 .result-claim-number {display:inline-grid;place-items:center;min-width:23px;height:21px;padding:1px 4px;
   border-radius:999px;background:var(--proof-muted-mark);color:#fff;font-size:11px;font-weight:650;}
 .result-claim[aria-pressed=true] .result-claim-number {background:var(--proof-mark);color:var(--proof-mark-ink);}
-.result-quote {display:block;padding:6px 7px;border-radius:5px;background:var(--surface-subtle);color:var(--interface-muted);font-size:12px;line-height:1.5;}
 .quick-audit-feedback {display:grid;gap:6px;border-block-start:1px solid var(--interface-border);padding-block:12px;}
 .quick-feedback-status {font-size:13px;margin:0;color:var(--interface-muted);}
 .quick-feedback-status:empty {display:none;}

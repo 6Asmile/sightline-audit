@@ -292,9 +292,15 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       return { unit: unit.audit_unit_id, source_regions: expectEvidence };
     });
     await step('P-TASK-08', '原文与历史版本摘要可回查', async () => {
+      const sourceModule = await fetch(app!.url + '/audit-source.js');
+      assert.equal(sourceModule.status,200);
+      assert.match(sourceModule.headers.get('content-type') ?? '',/javascript/);
       const detail = await get('/api/rule?' + new URLSearchParams({ id: unit.rule_id, version: unit.rule_version, artifact: original.prediction.artifact_version }));
       assert.equal(detail.sha256, original.trace.artifact_sha256);
       assert.equal(detail.body, loadArtifacts(artifacts).resolve(unit.rule_id, unit.rule_version).policy.rule.rule_text);
+      const saved = await get('/api/runs/' + original.run_id);
+      assert.deepEqual([saved.rule_title, saved.rule_text], [detail.title, detail.body]);
+      assert.equal(Object.hasOwn(saved.prediction, 'rule_text'), false);
       return { rule: unit.rule_id, version: unit.rule_version, digest: detail.sha256 };
     });
     await step('P-TASK-09', '64 条版本对比与官方正确集合一致', async () => {
@@ -367,6 +373,8 @@ test('P-TASK-01–16 on public kit and isolated gateway', { skip: process.env.AU
       assert.equal(promoted.prediction.label,outcomes.get(unit.audit_unit_id)?.label);
       assert.equal(promoted.prediction.artifact_version,updated[0].artifact_version);
       assert.equal(promoted.trace.artifact_sha256, candidate.changes[0].after_sha256);
+      const historical = await get('/api/runs/' + original.run_id);
+      assert.equal(historical.rule_text, loadArtifacts(artifacts).resolve(unit.rule_id, unit.rule_version).policy.rule.rule_text);
       return { candidate: candidate.id, rule_sha: promoted.trace.artifact_sha256, report: report.id };
     });
     await step('P-TASK-12', '导出行数、版本、ID、指标一致', async () => {

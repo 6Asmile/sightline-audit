@@ -745,14 +745,6 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     dialog.showModal();
   }
 
-  function showAuditEvidence(figure) {
-    const dialog=$('chat-proof-dialog');
-    $('chat-proof-title').textContent='原图证据';
-    $('chat-proof-download').hidden=true;
-    $('chat-proof-body').replaceChildren(figure);
-    if(!dialog.open) dialog.showModal();
-  }
-
   function connection(text, retry = false) {
     const target = $('chat-connection');
     if (target.dataset.message === text) return;
@@ -1032,7 +1024,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       if (nodes.cards.has(key)) return;
       const controller=new AbortController();
       const card=conversationCard(step,{
-        signal:controller.signal,session:selected?.id,turn:nodes.turn.id,proofPage,showProof,showAuditEvidence,showFile:showImage,
+        signal:controller.signal,session:selected?.id,turn:nodes.turn.id,proofPage,showProof,showFile:showImage,
         isOperator:isOperator(),
         addCase:id=>add({kind:'supplier_case',detail:id}),
         prefill:text=>{

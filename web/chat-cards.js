@@ -1,9 +1,8 @@
 import { api, apiPath, element, readableRuleReferences, refreshSession, ruleVersionLabel } from './states.js';
-import { auditAlignment, auditEvidence, auditFeedback, auditMeta, auditPresentation, displayVerdict, materialCaptions } from './audit-result.js';
+import { auditAlignment, auditPresentation, displayVerdict, materialCaptions } from './audit-result.js';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const verdicts = { pass:'通过', reject:'驳回', ambiguous:'待确认' };
-const applicability = { applicable:'适用', not_applicable:'不适用', unknown:'待确认' };
 const supplierStates = { to_send:'待发送', waiting:'待回件', review:'待复核', closed:'已结单', cancelled:'已取消' };
 const batchStates = { queued:'排队中', running:'审单中', completed:'已完成', error:'执行失败', cancelled:'已取消' };
 const caseRoot = '/api/chat/supplier';
@@ -105,29 +104,6 @@ export function annotateImage(frame, proof, index) {
   frame.append(box);
 }
 
-function ruleExcerpt(result, ctx) {
-  const detail=element('details','','chat-card-details');
-  const source=element('div');
-  detail.append(element('summary','查看规则原文'),source);
-  let loading=false;
-  detail.addEventListener('toggle',async()=>{
-    if (!detail.open || loading || source.dataset.loaded) return;
-    loading=true;
-    source.textContent='正在读取规则…';
-    try {
-      const task=await api(urlWith('/api/task',{unit:result.id}));
-      if (ctx.signal.aborted) return;
-      if (result.artifact_version && task.version!==result.artifact_version) {
-        const quotes=[...new Set((result.evidence ?? []).map(proof=>proof.rule_quote).filter(Boolean))];
-        source.textContent=quotes.length ? quotes.join('\n\n') : '这次审单使用的规则原文暂不可读取。';
-      } else source.textContent=task.rule;
-      source.dataset.loaded='1';
-    } catch (error) { if (!ctx.signal.aborted) source.textContent=error.message; }
-    finally { loading=false; }
-  });
-  return detail;
-}
-
 function openSupplierForm(result, materials, ctx) {
   const form=element('form','','chat-card-form');
   const page=element('select');
@@ -189,11 +165,6 @@ function auditCard(result, ctx) {
   const status=displayVerdict(result);
   const head=heading('审核结果',auditPresentation.get(status)?.title ?? (result.error ? '执行失败' : '审核结束'),status ?? 'error');
   root.append(head);
-  const reference=[
-    result.applicability && applicability[result.applicability],
-    result.rule && result.version && ruleVersionLabel(result.rule,result.version),
-  ].filter(Boolean).join(' · ');
-  if (reference) root.append(element('p',reference,'chat-card-meta'));
   const proofs=result.evidence ?? [];
   if (auditPresentation.has(status)) {
     const comparison=element('div','','chat-audit-comparison');
@@ -208,35 +179,23 @@ function auditCard(result, ctx) {
       if (!ctx.signal.aborted && row.prediction?.execution_status==='completed') show(row,row.prediction);
     }).catch(()=>{});
   } else if (result.reason) root.append(element('p',readableRuleReferences(result.reason,{verdicts:true})));
-  if (result.rule && result.version && result.artifact_version) root.append(auditMeta({rule_id:result.rule,rule_version:result.version,
-    artifact_version:result.artifact_version,applicability:result.applicability},result.artifact_sha256));
-  if (result.verified_items?.length) root.append(element('p',readableRuleReferences(result.verified_items.join(' · '),{verdicts:true}),'chat-card-meta'));
-  if (result.id) root.append(ruleExcerpt(result,ctx));
-  if (result.run_id) {
-    const record=element('details','','chat-card-details');
-    record.append(element('summary','审核记录编号'),element('code',result.run_id));
-    root.append(record);
-  }
-  if (proofs.length) root.append(auditEvidence(proofs,{url:item=>proofSource(result.id,item,result.run_id),caption:ctx.proofPage,
-    tone:status,onExpand:figure=>ctx.showAuditEvidence(figure)}));
-  if (!ctx.isOperator && result.run_id && verdicts[result.label]) root.append(auditFeedback(result.run_id,{...result,evidence:proofs}));
-  const actions=element('div','','actions');
+  const actions=element('div','','actions chat-audit-actions');
   if (!ctx.isOperator && result.run_id) {
-    const proof = button('在右侧查看取证对比',()=>window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{runId:result.run_id}})));
+    const proof = button('在右侧查看原图取证',()=>window.dispatchEvent(new CustomEvent('o2:agent-result',{detail:{runId:result.run_id}})));
     proof.dataset.revealAgent = '';
     actions.append(proof);
-  }
-  if (result.id) actions.append(button('重新审单',()=>ctx.prefill('请重新审单，商品引用为 '+result.id+'。')));
+  } else if (result.run_id) actions.append(link('查看原图取证','#history?run='+encodeURIComponent(result.run_id)));
   const materials=result.materials?.length ? result.materials : proofs;
   if (result.id && result.artifact_version && result.label!=='pass' && materials.length) {
-    const open=button('发起补拍',()=>{
+    const open=button('发起补证',()=>{
       open.remove();
       root.append(openSupplierForm(result,materials,ctx));
       root.querySelector('.chat-card-form select')?.focus();
     });
     actions.append(open);
   }
-  root.append(actions);
+  if (result.id) actions.append(button('重新审单',()=>ctx.prefill('请重新审单，商品引用为 '+result.id+'。')));
+  if (actions.childElementCount) root.append(actions);
   return root;
 }
 

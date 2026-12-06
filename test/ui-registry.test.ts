@@ -33,6 +33,17 @@ test('workbench registries cover review actions, recovery, deletion and paged wo
       {rule_quote:'本条要求所有练习盒正面展示空心圆；'},
       {rule_quote:'两项为同级要求，未指定例外或优先级。'},
     ]}),'「所有练习盒正面展示空心圆」与「蓝色练习盒正面不得出现空心圆」是同级规定，相互冲突，无法裁定。');
+    const {ruleSource, ruleActions, ruleQuoteKey} = await ui('audit-source');
+    const primary='包装正面须有“内含物”清单；';
+    const opposing='蓝色版本正面不得出现“内含物”清单。';
+    const explanation='两项为同级要求，未指定优先级。';
+    const source=ruleSource(primary+opposing+explanation,[primary,opposing,explanation,'未见于原文']);
+    assert.equal(source.entries.get(ruleQuoteKey(primary)).reference,'原文第 1 句 · 前半');
+    assert.equal(source.entries.get(ruleQuoteKey(opposing)).reference,'原文第 1 句 · 后半');
+    assert.equal(source.entries.get(ruleQuoteKey(explanation)).note,'priority');
+    assert.equal(source.entries.get('未见于原文').reference,'');
+    assert.equal(ruleSource(primary+primary,[primary]).entries.get(ruleQuoteKey(primary)).reference,'');
+    assert.deepEqual(ruleActions(opposing).map(({kind,value}:{kind:string;value:string})=>[kind,value]),[['prohibit','不得出现“内含物”清单']]);
     const labels=positionEvidenceLabels([
       {index:0,bbox:[0,.01,.24,.08]}, {index:1,bbox:[0,.01,.24,.08]}, {index:2,bbox:[.9,.6,.98,.8]},
     ],300,200);

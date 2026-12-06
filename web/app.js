@@ -11,6 +11,7 @@ import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
 import { auditAlignment, auditCredential, auditEvidence, auditFeedback, auditMaterialNames as materialNames, auditMeta, auditPresentation, displayVerdict, feedbackActionRegistry, materialCaptions } from './audit-result.js';
+import { auditSourceContent } from './audit-source.js';
 import { agentPaneRoutes, installAgentDesk } from './agent-desk.js';
 import { icon, installIcons } from './icons.js';
 import { recoveryNotice } from './error-recovery.js';
@@ -927,7 +928,10 @@ function renderRun(target, row) {
   heading.dataset.verdict = status;
   const badge = element('strong', auditPresentation.get(status)?.title ?? '审核结果', 'result-verdict');
   const caption=materialCaptions(materials,materialNames);
-  const alignment=auditAlignment(row,prediction,evidence,caption);
+  let locateEvidence;
+  const alignment=auditAlignment(row,prediction,evidence,caption,{
+    onOpenRule:openAuditRuleSource,onEvidence:(index,focus)=>locateEvidence?.(index,focus),
+  });
   heading.append(badge,alignment.headline,primaryActions);
   if (operator) {
     primaryActions.append(ruleLink);
@@ -995,14 +999,14 @@ function renderRun(target, row) {
   if (!compact) hero.append(auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256));
   target.replaceChildren(hero);
   const proof=element('section','','proof-stage');
-  if (evidence.length) proof.append(auditEvidence(evidence, {
-    url:item=>apiPath('/api/material?'+qs({unit,id:item.material_id,page:item.page_index,...(row.run_id&&{run:row.run_id})})),
-    caption,
-    compact:true,
-    focusValues:alignment.focusValues,
-    skipRule:status==='not_applicable',shownRules:alignment.shownRules,tone:status,
-    onExpand:openEvidenceViewer,
-  }));
+  if (alignment.proofs.length) {
+    const {stage,select}=auditEvidence(alignment.proofs,{
+      url:item=>apiPath('/api/material?'+qs({unit,id:item.material_id,page:item.page_index,...(row.run_id&&{run:row.run_id})})),
+      caption,focusValues:alignment.focusValues,tone:status,onExpand:openEvidenceViewer,onSelect:alignment.markSelected,
+    });
+    locateEvidence=select;
+    proof.append(stage);
+  }
   if (!operator && row.run_id) proof.append(auditFeedback(row.run_id,prediction,{compact:true,grouped:true}));
   if (proof.childElementCount) target.append(proof);
   if (links.childElementCount) target.append(links);
@@ -1683,6 +1687,17 @@ function readRuleDrawer(opener) {
     target.setAttribute('aria-busy','false');
     render(target);
   };
+}
+function openAuditRuleSource(row,prediction,source,highlighted,selected,opener) {
+  readRuleDrawer(opener)(target=>{
+    const title=element('h3',row.rule_title || '审核规则');
+    const version=element('p',ruleVersionLabel(prediction.rule_id,prediction.rule_version),'proof-rule-version');
+    const body=auditSourceContent(source,highlighted,selected);
+    target.replaceChildren(title,version,body);
+    requestAnimationFrame(()=>body.querySelector('[data-rule-focus]')?.scrollIntoView({
+      block:'center',inline:'nearest',behavior:'instant',container:'nearest',
+    }));
+  });
 }
 const traceStateButtons = [...document.querySelectorAll('[data-trace-state]')];
 const traceHref = (id) => `#traces?${qs({ trace: id })}`;

@@ -344,12 +344,14 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         return [];
       }));
     const prediction = row.prediction;
-    const ruleScopeText = prediction?.applicability === 'not_applicable'
+    const frozenRule = prediction
       ? await activeArtifacts(prediction.artifact_version).then(snapshot=>{
         const resolved = snapshot?.resolve(prediction.rule_id,prediction.rule_version);
-        return resolved?.entry.artifact_version === prediction.artifact_version ? resolved.policy.rule.rule_text : undefined;
+        return resolved?.entry.artifact_version === prediction.artifact_version ? resolved.policy.rule : undefined;
       }).catch(()=>undefined) : undefined;
-    return {...publicRow,declared,rule_scope_text:ruleScopeText,product_unit:chat_task?.product ?? row.audit_unit_id,
+    return {...publicRow,declared,rule_title:frozenRule?.title,rule_text:frozenRule?.rule_text,
+      rule_scope_text:prediction?.applicability === 'not_applicable' ? frozenRule?.rule_text : undefined,
+      product_unit:chat_task?.product ?? row.audit_unit_id,
       can_retry:!operator && row.state==='error' && Boolean(chat_task && !chat_task.receipt),
       can_correct:operator && Boolean(releases && task),
       manual_review:manual_reviews[0] ?? null, manual_reviews,
@@ -832,6 +834,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/appearance-boot.js', ['appearance-boot.js', 'text/javascript; charset=utf-8']],
     ['/error-recovery.js', ['error-recovery.js', 'text/javascript; charset=utf-8']],
     ['/audit-result.js', ['audit-result.js', 'text/javascript; charset=utf-8']],
+    ['/audit-source.js', ['audit-source.js', 'text/javascript; charset=utf-8']],
     ['/agent-redesign.css', ['agent-redesign.css', 'text/css; charset=utf-8']],
     ['/icons.js', ['icons.js', 'text/javascript; charset=utf-8']],
     ['/agent-desk.js', ['agent-desk.js', 'text/javascript; charset=utf-8']],
