@@ -79,11 +79,17 @@ export function installAccount(loadWorkbench, onPortalChange) {
   function showProfile(user) {
     $('profile-username').value = user.username;
     $('profile-name').value = user.display_name;
-    const initial = Array.from(user.display_name)[0]?.toUpperCase() ?? 'O';
-    $('avatar-initial').textContent = initial;
+    const name = user.display_name.trim();
+    const first = Array.from(name)[0] ?? '';
+    const initial = /^[\p{Script=Han}\p{Script=Latin}]$/u.test(first) ? first.toUpperCase() : '';
+    for (const id of ['avatar-initial','employee-menu-avatar','profile-avatar']) {
+      $(id).replaceChildren(initial || icon('user'));
+    }
     $('employee-menu-name').textContent = user.display_name;
-    $('employee-menu-username').textContent = user.username;
-    $('profile-avatar').textContent = initial;
+    const menuUsername = $('employee-menu-username');
+    menuUsername.hidden = user.username === name;
+    menuUsername.textContent = menuUsername.hidden ? '' : user.username;
+    $('employee-menu-role').textContent = user.role === 'operator' ? '运营管理' : '审核专员';
     $('profile-display').textContent = user.display_name;
     $('profile-short-name').textContent = user.display_name;
     $('profile-role').textContent = user.role === 'operator' ? '运营账号' : '员工账号';

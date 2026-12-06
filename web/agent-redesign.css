@@ -167,7 +167,6 @@ body[data-role=operator] .ops-queue > div {
 @media(max-width:900px) { body[data-role=operator] .ops-opening { grid-template-columns:minmax(0,1fr); } }
 body[data-role=operator] .ops-intro { padding:16px; }
 body[data-role=operator] #view-overview #metrics { grid-template-columns:repeat(4,minmax(0,1fr)); }
-body[data-role=operator] .metric-strip>div { box-shadow:var(--studio-elevation); }
 body[data-role=operator] .sidebar .o2-icon { color:currentColor; }
 @media(max-width:900px) { body[data-role=operator] #view-overview #metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 
@@ -497,7 +496,7 @@ body[data-role] #agent-proof .button.result-more:hover { background:color-mix(in
   padding:6px 9px;border-radius:6px;min-height:30px;color:inherit;font-size:12px;text-decoration:none;
 }
 .result-action-menu :is(button,a):hover { background:var(--interface-slot); }
-:is(.result-action-menu,.chat-thread-menu,#employee-account,.chat-picker) {
+:is(.result-action-menu,.chat-thread-menu,.chat-picker) {
   border:1px solid var(--interface-border);border-radius:12px;box-shadow:0 12px 32px rgb(0 0 0 / .15);
   transform-origin:top center;
 }

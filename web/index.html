@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/admin.css">
   <link rel="stylesheet" href="/experience.css">
   <link rel="stylesheet" href="/agent-redesign.css">
+  <link rel="stylesheet" href="/surfaces.css">
   <script src="/workbench-entry.js" type="module"></script>
 </head>
 <body class="locked">
@@ -98,14 +99,30 @@
       <div class="top-appearance"><button class="focus-theme" type="button" data-focus-theme aria-label="切换明暗"><i data-glyph="sun" aria-hidden="true"></i></button></div>
       <button id="employee-new-audit" class="button primary employee-create" type="button" data-employee hidden><span aria-hidden="true" data-glyph="plus"></span> 新建审单</button>
       <button id="employee-inbox-toggle" class="icon-button employee-inbox-toggle" type="button" popovertarget="employee-inbox" aria-label="待办通知" data-employee hidden><i class="chat-icon" data-glyph="bell" aria-hidden="true"></i><span id="employee-inbox-dot" hidden></span></button>
-      <a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a><button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单"><span id="avatar-initial" aria-hidden="true"></span><span id="profile-short-name"></span></button></div>
+      <a id="overall-status" class="signal" data-tone="quiet" href="#settings?tab=settings">服务状态</a>
+      <button id="profile-link" class="profile-link" type="button" popovertarget="employee-account" aria-label="账号菜单">
+        <span id="avatar-initial" class="account-avatar" aria-hidden="true"></span>
+        <span id="profile-short-name"></span><span class="account-chevron" data-glyph="down" aria-hidden="true"></span>
+      </button>
+    </div>
   </header>
   <section id="employee-account" popover aria-label="账号菜单">
-    <header><strong id="employee-menu-name"></strong><span id="employee-menu-username"></span></header>
-    <a href="#settings">设置</a>
-    <a href="#settings?tab=settings" data-operator hidden>服务配置</a>
-    <a href="/product" data-product-link>产品介绍 <span aria-hidden="true" data-glyph="external"></span></a>
-    <button id="employee-sign-out" type="button">退出登录</button>
+    <header class="account-menu-header">
+      <span id="employee-menu-avatar" class="account-avatar" aria-hidden="true"></span>
+      <div class="account-menu-identity">
+        <strong id="employee-menu-name"></strong>
+        <span id="employee-menu-username" hidden></span>
+        <span id="employee-menu-role" class="account-menu-role"></span>
+      </div>
+    </header>
+    <div class="account-menu-links">
+      <a href="#settings"><span data-glyph="settings" aria-hidden="true"></span>设置</a>
+      <a href="#settings?tab=settings" data-operator hidden><span data-glyph="sliders" aria-hidden="true"></span>服务配置</a>
+      <a href="/product" data-product-link><span data-glyph="compass" aria-hidden="true"></span>产品介绍 <span class="account-external" data-glyph="external" aria-hidden="true"></span></a>
+    </div>
+    <div class="account-menu-footer">
+      <button id="employee-sign-out" type="button"><span data-glyph="logout" aria-hidden="true"></span>退出登录</button>
+    </div>
   </section>
   <section id="employee-inbox" popover aria-labelledby="employee-inbox-title">
     <header><h2 id="employee-inbox-title">待办通知</h2><button id="employee-inbox-read" class="text-link" type="button" disabled>全部已读</button></header>

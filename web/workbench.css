@@ -217,15 +217,6 @@ body[data-role=employee] .topbar .employee-create {
   border-radius: 999px; white-space: nowrap; min-height: 36px; padding-inline: 14px;
   color: var(--desk-on-blue); background: var(--blue); border-color: transparent; box-shadow: none;
 }
-body #profile-link {
-  display: flex; gap: 7px; width: auto; height: 36px; padding: 4px 12px 4px 4px; border-radius: 999px; cursor: pointer;
-  color: var(--ink); background: var(--surface-subtle); border: 1px solid var(--desk-edge);
-  font-size: 13px; box-shadow: none;
-}
-body[data-role=employee] #avatar-initial {
-  display: grid; place-items: center; width: 26px; height: 26px;
-  border-radius: 50%; background: var(--desk-tint); color: var(--blue); font-weight: 700;
-}
 #profile-short-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
 .focus-theme {
   display: inline-flex; min-height: 36px; align-items: center; justify-content: center; gap: 6px;
@@ -652,8 +643,7 @@ body[data-role=employee] #rules-data .memory-list { max-height: none; overflow: 
   body[data-role=employee],body[data-role=employee].nav-collapsed { --nav: 0px; }
   body[data-role=employee] .topbar { padding-inline: 10px; gap: 8px; }
   body[data-role=employee] .top-right { gap: 5px; }
-  body[data-role=employee] :is(.topbar .brand > span:last-child,.employee-focus-theme > span), body #profile-short-name { display: none; }
-  body #profile-link { width: 36px; padding: 0; justify-content: center; }
+  body[data-role=employee] :is(.topbar .brand > span:last-child,.employee-focus-theme > span) { display: none; }
   body[data-role=employee] .employee-focus-theme { min-width: 35px; padding: 0; }
   body[data-role=employee] .employee-crumb { padding-inline-start: 0; border: 0; }
   body[data-role=employee] .topbar .employee-create { padding-inline: 9px; font-size: 12px; }
@@ -686,21 +676,6 @@ body[data-role=employee] #rules-data .memory-list { max-height: none; overflow: 
 :root[data-motion=reduced][data-employee-theme] :is(button,a):active { scale: none !important; }
 
 /* Employee account, catalogue and review surfaces. */
-#employee-account {
-  position: fixed; inset: 63px 20px auto auto; margin: 0;
-  width: min(252px,calc(100vw - 22px)); padding: 7px;
-  border: 1px solid var(--desk-edge); border-radius: 16px;
-  color: var(--ink); background: var(--desk-panel); box-shadow: 0 14px 38px #0b122526;
-}
-#employee-account header { display: grid; gap: 3px; padding: 8px 10px 10px; border-bottom: 1px solid var(--desk-edge); margin-bottom: 4px; }
-#employee-account header span { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-#employee-account :is(a,button) {
-  display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: 100%; text-align: start;
-  min-height: 36px; padding: 6px 10px; border: 1px solid transparent; border-radius: 9px; color: var(--ink); background: transparent;
-}
-#employee-account :is(a,button):hover { background: var(--desk-tint); }
-#employee-account button { cursor: pointer; }
-#employee-account #employee-sign-out { color: var(--desk-error-text); }
 body[data-role=employee] #view-profile > .profile-heading p { display: none; }
 .employee-profile-header { display: grid; gap: 12px; margin-bottom: 16px; }
 body[data-role=employee] .employee-profile-header .profile-identity { background: var(--desk-panel); padding: 12px; }
@@ -874,7 +849,6 @@ body[data-role=employee] .table-wrap th { white-space: nowrap; }
   .supplier-letter-group { grid-template-columns: minmax(0,1fr); }
 }
 @media (max-width: 510px) {
-  #employee-account { inset-inline-end: 9px; }
   .history-verdicts { margin-inline: 8px; }
   .history-verdicts button { padding-inline: 9px; }
   .receipt-compare-item { padding: 6px; }
@@ -1236,14 +1210,11 @@ body[data-role=employee] .chat-thread-line[data-active=true] { box-shadow:none; 
 @media (min-width:821px) {
   body[data-role=employee]:not(.nav-collapsed) { --nav:248px; }
 }
-body[data-role=employee] .topbar { gap:9px; padding-inline:12px; box-shadow:none; border:0; background:var(--desk-canvas); }
+body[data-role=employee] .topbar { gap:9px; padding-inline:12px; }
 body[data-role=employee] .topbar :is(.brand-mark,.icon-button) { width:30px; height:30px; min-height:0; }
 body[data-role=employee] .topbar .brand { font-size:13px; }
 body[data-role=employee] .topbar .brand-mark { font-size:14px; border-radius:8px; }
-body[data-role=employee] .topbar .icon-button { border:0; background:transparent; }
-body[data-role=employee] .topbar .icon-button:hover { background:var(--chat-hover); }
-body[data-role=employee] #profile-link { width:32px; height:32px; padding:2px; justify-content:center; background:transparent; border:0; }
-body[data-role=employee] :is(#profile-short-name,#employee-page-title,#employee-new-audit,.employee-product) { display:none; }
+body[data-role=employee] :is(#employee-page-title,#employee-new-audit,.employee-product) { display:none; }
 :root[data-employee-theme] body[data-role=employee] .sidebar {
   gap:5px; padding:8px 10px 10px;
   background:var(--desk-nav); border:0;

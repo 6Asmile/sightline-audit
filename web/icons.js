@@ -1,6 +1,10 @@
 import { animateDamped, motionReduced, settleBlockSize } from './motion.js';
 
 const paths = new Map([
+  ['user','M13 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM4.5 16v-1a4 4 0 0 1 4-4h3a4 4 0 0 1 4 4v1'],
+  ['sliders','M3 5h3m4 0h7M3 10h8m4 0h2M3 15h4m4 0h6M6 3v4h4V3Zm5 5v4h4V8Zm-4 5v4h4v-4Z'],
+  ['compass','M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-4-3-1.7 4.3L7 13l1.7-4.3L13 7Z'],
+  ['logout','M9 4H4v12h5m-2-6h10m-4-4 4 4-4 4'],
   ['right', 'M8 4.5 13.5 10 8 15.5'], ['left', 'M12 4.5 6.5 10l5.5 5.5'],
   ['down','m4.5 8 5.5 5.5L15.5 8'], ['back','M8 5 3 10l5 5m-5-5h14'],
   ['return','M8 4.5 3 9l5 4.5M3 9h8a5 5 0 0 1 5 5v2'],

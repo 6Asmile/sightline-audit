@@ -93,11 +93,8 @@ body[data-role=operator] .view:not(.chat-layout) > .page-heading { padding-block
 body[data-role=operator] .view:not(.chat-layout) > .page-heading h1,
 body[data-role=operator] .photo-heading h1,
 body[data-role=operator] .ops-intro h1 { font-size: clamp(24px,3vw,34px); letter-spacing: -.026em; color: var(--ink); }
-body[data-role=operator] :is(.view:not(.chat-layout),main) :is(.surface,.metric-strip,.profile-sidebar,.release-card) {
-  border-radius: 15px; background: var(--ops-panel); border: 1px solid var(--ops-line); box-shadow: none;
-}
+body[data-role=operator] :is(.surface,.profile-sidebar,.release-card) { border-radius: 15px; }
 body[data-role=operator] :is(.surface-heading,.metric-strip > div,.section-body,.release-card-head) { border-color: var(--ops-line); }
-body[data-role=operator] .metric-strip > div { background: var(--ops-panel); box-shadow: none; }
 body[data-role=operator] .photo-heading {
   min-height: auto; background: var(--ops-panel); color: var(--ink); border: 1px solid var(--ops-line); border-radius: 15px; padding: 18px 21px;
 }

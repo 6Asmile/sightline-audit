@@ -836,6 +836,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/audit-result.js', ['audit-result.js', 'text/javascript; charset=utf-8']],
     ['/audit-source.js', ['audit-source.js', 'text/javascript; charset=utf-8']],
     ['/agent-redesign.css', ['agent-redesign.css', 'text/css; charset=utf-8']],
+    ['/surfaces.css', ['surfaces.css', 'text/css; charset=utf-8']],
     ['/icons.js', ['icons.js', 'text/javascript; charset=utf-8']],
     ['/agent-desk.js', ['agent-desk.js', 'text/javascript; charset=utf-8']],
     ['/experience.css', ['experience.css', 'text/css; charset=utf-8']],
