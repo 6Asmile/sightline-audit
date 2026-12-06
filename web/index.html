@@ -788,16 +788,16 @@
       </footer>
     </form>
   </dialog>
-  <dialog id="employee-rule-feedback" class="drawer rule-feedback" aria-labelledby="employee-feedback-title">
-    <header class="drawer-head"><button class="button small drawer-back" type="button" data-drawer-back><i data-glyph="back" aria-hidden="true"></i>返回</button><h2 id="employee-feedback-title">反馈这条规则的问题</h2><button class="icon-button" type="button" aria-label="关闭反馈" data-drawer-close><i data-glyph="close" aria-hidden="true"></i></button></header>
+  <dialog id="employee-rule-feedback" class="floating-card rule-feedback" aria-labelledby="employee-feedback-title">
+    <header class="drawer-head"><h2 id="employee-feedback-title">反馈这条规则的问题</h2><button class="icon-button" type="button" aria-label="关闭反馈" data-drawer-close><i data-glyph="close" aria-hidden="true"></i></button></header>
     <div id="employee-feedback-body" class="drawer-body"></div>
   </dialog>
   <dialog id="inspector" class="drawer" aria-labelledby="drawer-title"><header class="drawer-head"><button class="button small drawer-back" type="button" data-drawer-back><i data-glyph="back" aria-hidden="true"></i>返回</button><h2 id="drawer-title"></h2><button id="close-drawer" class="icon-button" type="button" aria-label="关闭详情" data-drawer-close><i data-glyph="close" aria-hidden="true"></i></button></header><div id="drawer-body" class="drawer-body"></div></dialog>
-  <dialog id="rule-reader" class="drawer" aria-labelledby="rule-reader-title">
-    <header class="drawer-head"><button id="rule-reader-back" class="button small drawer-back" type="button" data-drawer-back><i data-glyph="back" aria-hidden="true"></i>返回</button><h2 id="rule-reader-title">完整规则</h2><button class="icon-button" type="button" aria-label="关闭规则" data-drawer-close><i data-glyph="close" aria-hidden="true"></i></button></header>
+  <dialog id="rule-reader" class="floating-card" aria-labelledby="rule-reader-title">
+    <header class="drawer-head"><div class="floating-rule-head"><span id="rule-reader-version" class="proof-rule-version" hidden></span><h2 id="rule-reader-title">完整规则</h2></div><button class="icon-button" type="button" aria-label="关闭规则" data-drawer-close><i data-glyph="close" aria-hidden="true"></i></button></header>
     <div id="rule-reader-body" class="drawer-body rule-reading"></div>
   </dialog>
-  <dialog id="evidence-viewer" class="image-viewer" aria-labelledby="viewer-title"><header><h2 id="viewer-title">源材料</h2><button class="icon-button" id="viewer-close" type="button" aria-label="关闭图片"><i data-glyph="close" aria-hidden="true"></i></button></header><div id="viewer-body"></div></dialog>
+  <dialog id="evidence-viewer" class="image-viewer floating-card" aria-labelledby="viewer-title"><header><h2 id="viewer-title">源材料</h2><button class="icon-button" id="viewer-close" type="button" aria-label="关闭图片"><i data-glyph="close" aria-hidden="true"></i></button></header><div id="viewer-body"></div></dialog>
   <dialog id="release-confirm" class="release-confirm" aria-labelledby="confirm-title">
     <form method="dialog">
       <h2 id="confirm-title">确认切换版本</h2>

@@ -1,9 +1,11 @@
+import { readableRuleReferences } from './states.js';
+
 const locateText = text => String(text ?? '').normalize('NFKC').replace(/\s+/gu,'');
 export const ruleQuoteKey = text => locateText(text).replace(/[。！？!?；;]+$/u,'');
 
 const actionPatterns = new Map([
   ['prohibit',/(?:不得|禁止|严禁|不可|不自行)[^，。；;、（(]{1,32}/gu],
-  ['require',/(?:须有|应当?|必须|要求(?=\s*[A-Z0-9])|展示|须(?!知))[^，。；;、（(]{1,36}/gu],
+  ['require',/(?:须有|(?<![对相响反适供])应当?|必须|要求(?=\s*[A-Z0-9])|展示|须(?!知))[^，。；;、（(]{1,36}/gu],
 ]);
 const notePatterns = new Map([
   ['priority',/同级要求|未指定例外|未指定优先|未规定优先|未定义阈值|形成澄清项/u],
@@ -23,19 +25,21 @@ export function ruleActions(text) {
 }
 
 function sourceParts(text) {
-  let sentence=1;
-  const parts=String(text ?? '').split(/(?<=[。！？；;!?])|(?<=[\r\n])|(?<=\.(?=\s|$))/u)
-    .filter(Boolean).map((text,index)=>{
-      const part={text,index,sentence};
-      if (/[。！？!?.]\s*$/u.test(text) || /[\r\n]$/u.test(text) && text.trim()) sentence++;
-      return part;
-    });
-  for (const group of Map.groupBy(parts.filter(part=>part.text.trim()),part=>part.sentence).values()) {
-    group.forEach((part,index)=>{
-      const fragment=group.length===2 ? ['前半','后半'][index] : '第 '+(index+1)+' 分句';
-      part.reference='原文第 '+part.sentence+' 句'+(group.length>1?' · '+fragment:'');
-    });
+  const body=String(text ?? '');
+  const parts=[];
+  let depth=0, start=0, number=0;
+  const append=end=>{
+    const text=body.slice(start,end);
+    if (text) parts.push({text,index:parts.length,reference:text.trim()?'原文第 '+(++number)+' 句':''});
+    start=end;
+  };
+  for (let i=0;i<body.length;i++) {
+    const char=body[i];
+    if ('（(['.includes(char)) depth++;
+    if ('）)]'.includes(char)) depth=Math.max(0,depth-1);
+    if (depth===0 && (/[。！？；!?;\n]/u.test(char) || char==='.' && (i===body.length-1 || /\s/u.test(body[i+1])))) append(i+1);
   }
+  append(body.length);
   return parts;
 }
 
@@ -66,11 +70,12 @@ export function auditSourceContent(source, highlighted, selected) {
   const active=new Set(highlighted);
   if(selected!=null) active.add(selected);
   for (const part of source.parts) {
-    if (!active.has(part.index)) {content.append(part.text);continue;}
+    const text=readableRuleReferences(part.text,{verdicts:true});
+    if (!active.has(part.index)) {content.append(text);continue;}
     const mark=document.createElement('mark');
     mark.dataset.rulePart=String(part.index);
     if (part.index===selected) mark.dataset.ruleFocus='';
-    mark.textContent=part.text;
+    mark.textContent=text;
     content.append(mark);
   }
   return content;

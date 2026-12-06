@@ -393,12 +393,19 @@ export function dismissDialog(dialog, exitAnimation) {
     const transform = getComputedStyle(dialog).transform;
     if (transform !== 'none') dialog.style.setProperty('--drawer-exit-from', new DOMMatrixReadOnly(transform).m41 + 'px');
   }
+  if (exitAnimation === 'floating-out') {
+    const style=getComputedStyle(dialog);
+    dialog.style.setProperty('--floating-from-opacity',style.opacity);
+    dialog.style.setProperty('--floating-from-transform',style.transform);
+  }
   const reset = () => {
     dialog.removeEventListener('animationend', animationEnd);
     dialog.removeEventListener('animationcancel', animationEnd);
     dialog.removeEventListener('close', reset);
     clearTimeout(timer);
     dialog.style.removeProperty('--drawer-exit-from');
+    dialog.style.removeProperty('--floating-from-opacity');
+    dialog.style.removeProperty('--floating-from-transform');
     dialog.classList.remove('closing');
   };
   const finish = () => {

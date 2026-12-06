@@ -99,7 +99,7 @@ export function annotateImage(frame, proof, index) {
   if (!Array.isArray(proof.bbox) || proof.bbox.length!==4) return;
   const [x1,y1,x2,y2]=proof.bbox;
   const box=element('i','','chat-proof-box');
-  if (index!==undefined) box.append(element('span','#'+(index+1),'chat-proof-number'));
+  if (index!==undefined) box.append(element('span',String(index+1),'chat-proof-number'));
   Object.assign(box.style,{left:(x1*100)+'%',top:(y1*100)+'%',width:((x2-x1)*100)+'%',height:((y2-y1)*100)+'%'});
   frame.append(box);
 }

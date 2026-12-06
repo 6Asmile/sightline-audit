@@ -189,7 +189,7 @@ main {
 .button[aria-busy=true]::before { content: ""; width: 9px; height: 9px; border: 1.7px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
 @keyframes spin { to { rotate: 1turn; } }
 .text-link { color: var(--blue); font-size: 13px; font-weight: 620; cursor: pointer; background: transparent; border: 0; padding: 0; text-align: start; }
-.text-link:hover { text-decoration: underline; }
+.text-link:hover { text-decoration: none; }
 .section-heading, .page-heading, .surface-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 .section-heading { margin: 25px 0 12px; }
 .page-heading { margin: 8px 0 25px; }
@@ -863,7 +863,7 @@ body.locked {
 }
 
 .workbench-product-link { color: var(--rail-muted); font-size: 13px; white-space: nowrap; }
-.workbench-product-link:hover { color: #fff; text-decoration: underline; text-underline-offset: 4px; }
+.workbench-product-link:hover { color: #fff; text-decoration: none; }
 .profile-content.is-visible { animation-delay: 55ms; }
 @media (max-width: 760px) { .workbench-product-link { display: none; } }
 @media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
