@@ -1,7 +1,7 @@
 import { installSelects, installTextSizing, installTooltips, formatTools } from './controls.js';
 import { markOpeningLines, materialPageInput } from './material-input.js';
 import { auditActivity, dismissDialog, installBackdropDismiss, installFileDrop, installPaneResizer, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
-import { api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
+import { api, apiPath, element, errorView, readableRuleReferences, refreshSession, ruleVersionLabel, stateView } from './states.js';
 import { dissolveFor } from './dissolve.js';
 import { beginPageLoad, clientPage, pageControls, pageQuery } from './pagination.js';
 import { installSupplier, profileWork } from './supplier.js';
@@ -10,7 +10,7 @@ import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
-import { auditAlignment, auditCredential, auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, materialCaptions, verdictRegistry } from './audit-result.js';
+import { auditAlignment, auditCredential, auditEvidence, auditFeedback, auditMeta, auditPresentation, auditReason, auditScope, displayVerdict, feedbackActionRegistry, materialCaptions } from './audit-result.js';
 import { agentPaneRoutes, installAgentDesk } from './agent-desk.js';
 import { icon, installIcons } from './icons.js';
 import { recoveryNotice } from './error-recovery.js';
@@ -736,7 +736,7 @@ async function selectedTask() {
     if (request !== taskRead) return;
     selectedAudit = { ...detail, task: auditCatalog().find(task => task.audit_unit_id === unit) };
     set('task-rule-summary', detail.title + ' · ' + ruleVersionLabel(selectedAudit.task.rule_id, selectedAudit.task.rule_version));
-    const excerpt = detail.rule.trim().replace(/\s+/g, ' ');
+    const excerpt = readableRuleReferences(detail.rule,{verdicts:true}).trim().replace(/\s+/g, ' ');
     const letters = Array.from(excerpt);
     set('task-rule-excerpt', letters.length <= 120 ? excerpt : letters.slice(0, 120).join('') + '…');
     $('operator-audit-rule').disabled = false;
@@ -924,10 +924,12 @@ function renderRun(target, row) {
   const inspect = inOperations();
   const ruleLink = completeRuleLink(prediction);
   const heading = element('div', '', 'audit-verdict-heading');
-  heading.dataset.verdict = label;
-  const badge = element('strong', verdictRegistry.get(label)?.title ?? '审核结果', 'result-verdict');
+  const status=displayVerdict(prediction);
+  heading.dataset.verdict = status;
+  const badge = element('strong', auditPresentation.get(status)?.title ?? '审核结果', 'result-verdict');
   const caption=compact ? materialCaptions(materials,materialNames) : item=>(materialNames[roleOf(item)] || '商品材料')+' · 第 '+item.page_index+' 页';
-  const alignment = compact ? auditAlignment(row,prediction,evidence,caption) : undefined;
+  const scope = status==='not_applicable' ? auditScope(row,prediction) : undefined;
+  const alignment = scope ?? (compact ? auditAlignment(row,prediction,evidence,caption) : undefined);
   const explanation = alignment?.headline ?? auditReason(reason,label);
   heading.append(badge, explanation, primaryActions);
   if (operator) {
@@ -957,7 +959,7 @@ function renderRun(target, row) {
       /unreadable|blur/.test(prediction.reason_code) ? 'blurred' : '';
     const first = (conflict && evidence.find(item=>roleOf(item)==='certificate_pages')) || evidence[0];
     supplement.href = '#supplier?' + qs({ new: '1', unit, issue, note:label === 'pass' ? '' : reason.slice(0,500), ...(first ? { material: first.material_id, page: first.page_index } : {}) });
-    const action = verdictRegistry.get(label)?.action;
+    const action = auditPresentation.get(status)?.action;
     const actions = new Map([['supplier',supplement],['conversation',follow]]);
     const primary = actions.get(action) ?? follow;
     const secondary = [...actions.values()].find(link=>link!==primary);
@@ -1000,6 +1002,7 @@ function renderRun(target, row) {
     caption,
     compact,
     focusValues:alignment?.focusValues,
+    skipRule:Boolean(scope), ruleInSummary:alignment?.ruleInSummary,
     onExpand:openEvidenceViewer,
   }));
   if (links.childElementCount) target.append(links);
@@ -1428,8 +1431,8 @@ function downloadAuditReport(row) {
   });
   const report = [
     '# 商品审单报告', '', '- 商品：' + literal(title), '- 规则：' + literal(ruleVersionLabel(prediction.rule_id, prediction.rule_version)),
-    '- 结论：' + literal(labels[prediction.label] || '待确认'), ...(row.created_at ? ['- 审核时间：' + time(row.created_at)] : []),
-    '', '## 审核依据', '', literal(prediction.reason), '', '## 原页证据', '', ...(evidence.length ? evidence : ['暂无原页引用。']), '',
+    '- 结论：' + literal(auditPresentation.get(displayVerdict(prediction))?.title || '待确认'), ...(row.created_at ? ['- 审核时间：' + time(row.created_at)] : []),
+    '', '## 审核依据', '', literal(readableRuleReferences(prediction.reason,{verdicts:true})), '', '## 原页证据', '', ...(evidence.length ? evidence : ['暂无原页引用。']), '',
   ].join('\n');
   const url = URL.createObjectURL(new Blob([report], { type: 'text/markdown;charset=utf-8' }));
   const link = element('a');
@@ -2048,7 +2051,8 @@ async function history() {
           pill(row.state, { running: '进行中', completed: '已完成', error: '执行失败' }[row.state] || '—'),
           (() => {
             const box = element('span');
-            if (row.label) box.append(operator ? labels[row.label] : pill(row.label));
+            const status=displayVerdict(row);
+            if (status) box.append(pill(status,auditPresentation.get(status)?.title ?? labels[status]));
             else box.textContent = '—';
             if (row.manual_decision) {
               const tone = row.manual_decision === 'return_for_supplement' ? 'review' : row.manual_decision;
@@ -2457,10 +2461,7 @@ async function draftHistory(entry) {
   } catch (error) { show(target => errorView(target, error, { retry: () => draftHistory(entry) })); }
 }
 
-const ruleOutcomes = { pass: '通过', reject: '驳回', ambiguous: '待确认' };
-const readableRuleText = text => text.replace(/\b(pass|reject|ambiguous)\b/g, outcome => ruleOutcomes[outcome])
-  .replace(/(?<=\p{Script=Han}) +(?=通过|驳回|待确认)/gu, '')
-  .replace(/(通过|驳回|待确认) +(?=[\p{Script=Han}，。；、：])/gu, '$1');
+const readableRuleText = text => readableRuleReferences(text,{verdicts:true});
 
 function ruleBody(body) {
   const section = element('section', '', 'employee-rule-body');
@@ -2719,7 +2720,7 @@ function operatorFeedbackDetail(target, item) {
     if (evidenceList.childElementCount) main.append(evidenceList);
     main.append(tools);
     void api('/api/runs/'+encodeURIComponent(run_id)).then(({prediction})=>{
-      verdict.textContent=verdictRegistry.get(prediction?.label)?.title ?? '暂无结论';
+      verdict.textContent=auditPresentation.get(displayVerdict(prediction))?.title ?? '暂无结论';
     }).catch(()=>{verdict.textContent='暂未读取到结论';});
   } else main.append(element('p',time(item.created_at),'muted'),element('p',item.note,'operator-feedback-note'));
   if (item.resolution) main.append(element('p', item.resolution));

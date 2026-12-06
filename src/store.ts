@@ -342,7 +342,7 @@ export class PgRuns {
     await this.reconcileRuns();
     const sql = `SELECT r.run_id, r.audit_unit_id, r.rule_id, r.rule_version, r.state, r.created_at, r.finished_at, r.actor, r.test_run,
       r.chat_task#>>'{task,metadata,product_name}' AS product_name, r.chat_task#>>'{task,metadata,sku}' AS sku,
-      r.prediction->>'label' AS label, r.prediction->>'latency_ms' AS latency_ms,
+      r.prediction->>'label' AS label, r.prediction->>'applicability' AS applicability, r.prediction->>'latency_ms' AS latency_ms,
       mr.decision AS manual_decision, mr.reviewer_name AS manual_reviewer, mr.supplier_case_id AS manual_supplier_case_id
       FROM audit_runs r
       LEFT JOIN LATERAL (

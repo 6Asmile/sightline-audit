@@ -7,6 +7,13 @@ export const verdictRegistry = new Map([
   ['reject', { title:'驳回', action:'supplier' }],
   ['ambiguous', { title:'待确认', action:'supplier' }],
 ]);
+export const auditPresentation = new Map([
+  ...verdictRegistry,
+  ['not_applicable', { title:'无需核验', action:'conversation' }],
+]);
+export function displayVerdict(result) {
+  return result?.applicability==='not_applicable' ? 'not_applicable' : result?.label;
+}
 const applicabilityLabels = new Map([['applicable','适用'],['not_applicable','不适用'],['unknown','待确认']]);
 const applicabilityPrefix = /^(?:经核对[，,、]\s*)?(?:(?:本|该|当前)?规则(?:对(?:该|本)商品)?(?:适用|不适用)|适用性(?:为|[:：])\s*(?:适用|不适用|待确认))[。！？；：，,;.!?]\s*/u;
 const reasonCues = new Map([
@@ -127,6 +134,27 @@ function declarationText(value) {
   return declarationValues.get(String(value)) ?? visibleText(value);
 }
 
+export function auditScope(row, prediction) {
+  const category=declarationText(row.declared?.category);
+  const current=[category,row.declared?.power_supply ?? row.declared?.power_type ?? row.declared?.power_mode,row.declared?.market].filter(Boolean).map(declarationText);
+  const scope=visibleText(row.rule_scope_text).match(/(?:仅当|只有)([^。；]+?)时[，,]/u)?.[1]
+    ?? visibleText(prediction.reason).match(/(?:仅适用于|只适用于|仅在|只在)([^。；，、]+)/u)?.[1];
+  const headline=element('p',category
+    ? '这件商品申报为「'+category+'」，不在本条规则的检查范围内。'
+    : '这件商品不在本条规则的检查范围内。','response');
+  const grid=element('section','','proof-scope');
+  grid.append(element('h3','范围核对'),element('p','非本规则适用范围','proof-scope-note'));
+  const cells=element('dl');
+  for (const [label,text] of [
+    ['当前商品信息',current.join(' · ') || row.product_name || row.sku || '本次申报商品'],
+    ['本条规则适用对象',scope ? '仅限'+scope : visibleText(prediction.reason) || '见本条规则的适用条件'],
+  ]) {
+    const cell=element('div'); cell.append(element('dt',label),element('dd',text)); cells.append(cell);
+  }
+  grid.append(cells);
+  return {grid,headline};
+}
+
 export function auditAlignment(row, prediction, evidence, caption) {
   const factGroups = new Map();
   for (const item of evidence) {
@@ -149,7 +177,7 @@ export function auditAlignment(row, prediction, evidence, caption) {
   const headline=element('p','','response');
   highlightReason(headline,conflict ? field+'在多份材料中不一致。' : coreAuditReason(prediction.reason,prediction.label));
   const grid=element('div','','proof-alignment');
-  const columns=new Map(['商品申报','材料实拍','规则标准'].map(title=>{
+  const columns=new Map(['商家填写的信息','图里实际看到的','按规定应该怎样'].map(title=>{
     const section=element('section','','proof-alignment-cell');
     section.append(element('h3',title));
     grid.append(section);
@@ -170,8 +198,8 @@ export function auditAlignment(row, prediction, evidence, caption) {
   for (const [label,text] of declarations) {
     const item=element('div');item.append(element('dt',label),element('dd',text));declared.append(item);
   }
-  columns.get('商品申报').append(declared);
-  const actual=columns.get('材料实拍');
+  columns.get('商家填写的信息').append(declared);
+  const actual=columns.get('图里实际看到的');
   if (seen?.length) {
     const observed=element('ul','','proof-observed');
     for (const item of seen.slice(0,4)) {
@@ -188,9 +216,9 @@ export function auditAlignment(row, prediction, evidence, caption) {
   }
   const matching=field ? evidence.filter(item=>visibleText(item.fact).includes(field)) : evidence;
   const quotes=[...new Set((matching.length?matching:evidence).map(item=>visibleText(item.rule_quote)).filter(Boolean))];
-  const standard=columns.get('规则标准');
+  const standard=columns.get('按规定应该怎样');
   standard.append(element('p',quotes[0] || '在完整规则中查看本条要求'));
-  return {grid,headline,focusValues};
+  return {grid,headline,focusValues,ruleInSummary:quotes[0]};
 }
 
 export function auditCredential(prediction, sha) {
@@ -231,12 +259,22 @@ function sumEvidenceOverlap(spot, bounds) {
   return bounds.reduce((sum,box)=>sum+overlap(spot,box),0);
 }
 
-export function auditEvidence(items, { url, caption, onExpand, compact = false, focusValues = [] } = {}) {
+const evidenceFields = new Map([['型号','图中型号'],['包装型号','图中型号'],['联系方','文件联系方'],
+  ['材料编号','文件材料编号'],['数量','图中数量'],['净重','图中净重'],['有效期','图中有效期']]);
+function evidenceStatement(fact) {
+  const parts=fact.trim().match(/^([^：:\s]+)(?:[：:]\s*|\s+)(.+)$/u);
+  if (parts && evidenceFields.has(parts[1])) return evidenceFields.get(parts[1])+'：'+visibleText(parts[2]);
+  const text=visibleText(fact);
+  return text.length<=20 && !/[。；，：]/u.test(text) ? '图中文字：'+text : text;
+}
+const quoteKey = quote => visibleText(quote).replace(/[\s。；;]+/gu,'');
+
+export function auditEvidence(items, { url, caption, onExpand, compact = false, focusValues = [], skipRule = false, ruleInSummary } = {}) {
   if (compact) {
     const byFact=Map.groupBy(items,item=>JSON.stringify([item.material_id,item.page_index,visibleText(item.fact).normalize('NFKC').replace(/\s+/g,'')]));
     items=[...byFact.values()].map(group=>({...group[0],
       boxes:[...new Map(group.filter(item=>item.bbox).map(item=>[JSON.stringify(item.bbox),item.bbox])).values()],
-      rule_quote:[...new Set(group.map(item=>visibleText(item.rule_quote)).filter(Boolean))].join(' '),
+      quotes:[...new Set(group.map(item=>visibleText(item.rule_quote)).filter(Boolean))],
     }));
   }
   const stage=element('section','','result-evidence'); stage.setAttribute('aria-label','原图与证据');
@@ -324,9 +362,12 @@ export function auditEvidence(items, { url, caption, onExpand, compact = false, 
   items.forEach((item,index)=>{
     const row=element('li');
     const choice=button('',()=>select(index),'result-claim');
-    choice.append(element('span',`#${index+1} · ${caption(item)}`,'result-claim-page'),element('strong',visibleText(item.fact)));
-    if (item.rule_quote) {
-      const quote = element('span',visibleText(item.rule_quote),'result-quote');
+    const source=element('span','','result-claim-page');
+    source.append(element('span','#'+(index+1),'result-claim-number'),element('span',caption(item)));
+    choice.append(source,element('strong',compact ? evidenceStatement(item.fact) : visibleText(item.fact)));
+    const quotes=(item.quotes ?? [visibleText(item.rule_quote)]).filter(text=>text && quoteKey(text)!==quoteKey(ruleInSummary));
+    if (!skipRule && quotes.length) {
+      const quote = element('span',compact?'核对点：'+quotes.join(' '):quotes.join(' '),'result-quote');
       if (compact) {
         const fold = element('span','','result-quote-fold');
         fold.append(quote);

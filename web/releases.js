@@ -1,4 +1,4 @@
-import { api, apiPath, element, errorView, ruleVersionLabel, stateView } from './states.js';
+import { api, apiPath, element, errorView, readableRuleReferences, ruleVersionLabel, stateView } from './states.js';
 import { beginPageLoad, pageControls, pageQuery } from './pagination.js';
 import { installBackdropDismiss, installFileDrop, installSwipeDismiss } from './motion.js';
 import { dissolveFor } from './dissolve.js';
@@ -348,7 +348,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
           section.append(outcomePill(prediction.label ?? prediction.execution_status),
             definitionList([['规则适用性',({ applicable:'适用',not_applicable:'不适用',unknown:'待确认' })[prediction.applicability]],
               ['产物版本',prediction.artifact_version],['耗时',Number.isFinite(prediction.latency_ms)?Math.round(prediction.latency_ms)+' ms':null]]),
-            element('p',prediction.reason));
+            element('p',readableRuleReferences(prediction.reason,{verdicts:true})));
           for (const proof of prediction.evidence??[]) section.append(imageEvidence(materialURL('/api/releases/report/'+report,
             {...proof,audit_unit_id:row.id}),proof,'第 '+proof.page_index+' 页 · '+proof.fact));
         }
@@ -363,7 +363,7 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     const show = drawer('商品结论与证据');
     return api(base+'/item?'+new URLSearchParams({unit})).then(prediction=>show(target=>{
       if (!prediction) return stateView(target,'empty',{title:'暂无审核结论'});
-      target.replaceChildren(outcomePill(prediction.label ?? prediction.execution_status),element('p',prediction.reason));
+      target.replaceChildren(outcomePill(prediction.label ?? prediction.execution_status),element('p',readableRuleReferences(prediction.reason,{verdicts:true})));
       for (const proof of prediction.evidence ?? []) target.append(imageEvidence(
         materialURL(base,{...proof,audit_unit_id:unit}),proof,'第 '+proof.page_index+' 页 · '+proof.fact),
         element('blockquote',proof.rule_quote));

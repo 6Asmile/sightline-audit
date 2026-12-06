@@ -1,5 +1,10 @@
 import { element } from './states.js';
 import { animateDamped, motionReduced } from './motion.js';
+const modelKinds = new Map([
+  ['视觉','vision'],['视觉模型','vision'],['图文','vision'],['图文模型','vision'],['图片与文件','vision'],
+  ['文本','text'],['文本模型','text'],['规则','text'],['规则解读','text'],
+]);
+const modelKindLabels = new Map([['vision','视觉'],['text','文本']]);
 
 // The original form control owns the value, validation and change events.
 export function installSelects() {
@@ -95,7 +100,12 @@ export function installSelects() {
         const label = element('span',option.label,'select-label');
         label.title = option.label;
         item.append(label);
-        if (option.dataset.subtitle) item.append(element('span',option.dataset.subtitle,'select-model-kind'));
+        if (option.dataset.subtitle) {
+          const kind=modelKinds.get(option.dataset.subtitle);
+          const badge=element('span',modelKindLabels.get(kind) ?? option.dataset.subtitle,'select-model-kind');
+          if (kind) badge.dataset.kind=kind;
+          item.append(badge);
+        }
       } else appendOption(item, option);
       item.addEventListener('click', () => choose(i));
       return header ? [header,item] : [item];

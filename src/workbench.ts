@@ -343,7 +343,13 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           return [[key,Object.fromEntries(Object.entries(value).filter(([name,entry])=>/^[\p{L}\p{N} ._/-]{1,60}$/u.test(name)&&declarationScalar(entry)))]];
         return [];
       }));
-    return {...publicRow,declared,product_unit:chat_task?.product ?? row.audit_unit_id,
+    const prediction = row.prediction;
+    const ruleScopeText = prediction?.applicability === 'not_applicable'
+      ? await activeArtifacts(prediction.artifact_version).then(snapshot=>{
+        const resolved = snapshot?.resolve(prediction.rule_id,prediction.rule_version);
+        return resolved?.entry.artifact_version === prediction.artifact_version ? resolved.policy.rule.rule_text : undefined;
+      }).catch(()=>undefined) : undefined;
+    return {...publicRow,declared,rule_scope_text:ruleScopeText,product_unit:chat_task?.product ?? row.audit_unit_id,
       can_retry:!operator && row.state==='error' && Boolean(chat_task && !chat_task.receipt),
       can_correct:operator && Boolean(releases && task),
       manual_review:manual_reviews[0] ?? null, manual_reviews,
@@ -1726,7 +1732,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           if (exporting) {
             response.writeHead(200, { 'content-type': (format === 'csv' ? 'text/csv' : 'application/x-ndjson') + '; charset=utf-8',
               'content-disposition': `attachment; filename="o2-audit-runs.${format}"` });
-            if (format === 'jsonl') return response.end(jsonl(items));
+            if (format === 'jsonl') return response.end(jsonl(items.map(({applicability: _applicability,...item})=>item)));
             const fields = ['created_at','product_name','sku','rule_id','rule_version','state','label','manual_decision','manual_reviewer','submitted_by','latency_ms','run_id'];
             const quote = (value: unknown) => {
               const text = String(value ?? '');

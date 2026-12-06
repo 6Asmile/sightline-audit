@@ -1696,7 +1696,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
             draft().product = unit;
             const product = [rule?.product_name,rule?.sku].filter(Boolean).join(' · ') || '当前所选商品';
             const context = ['商品：' + product, rule?.title && '适用规则《' + rule.title + '》',
-              previous?.reason && '上次结论：' + previous.reason].filter(Boolean).join('\n');
+              previous?.reason && '上次结论：' + readableRuleReferences(previous.reason,{verdicts:true})].filter(Boolean).join('\n');
             prompt.value = context + '\n\n想继续核对：' + prompt.value;
             prompt.dispatchEvent(new Event('input'));
             message(previous ? '已带入商品和上次结论。' : '已带入所选商品。');

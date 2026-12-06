@@ -852,6 +852,10 @@ function showCase(row) {
     original.href = img.src;
     original.className = 'case-original';
     original.textContent = '查看原图';
+    const arrow = document.createElement('i');
+    arrow.dataset.glyph = 'right';
+    arrow.setAttribute('aria-hidden','true');
+    original.append(arrow);
     original.target = '_blank';
     original.rel = 'noopener';
     figure.append(original);

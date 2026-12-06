@@ -5,9 +5,16 @@ test('workbench registries cover review actions, recovery, deletion and paged wo
   Object.assign(globalThis,{location:{pathname:'/'}, matchMedia:()=>({matches:false})});
   try {
     const ui = (name:string) => import(new URL('../web/'+name+'.js',import.meta.url).href);
-    const [{verdictRegistry,feedbackActionRegistry,coreAuditReason,positionEvidenceLabels},{errorRecoveryRegistry},{dissolveRegistry},{paginationRegistry,pageWindow}] =
-      await Promise.all(['audit-result','error-recovery','dissolve','pagination'].map(ui));
+    const [{verdictRegistry,auditPresentation,displayVerdict,feedbackActionRegistry,coreAuditReason,positionEvidenceLabels},
+      {errorRecoveryRegistry},{dissolveRegistry},{paginationRegistry,pageWindow},{readableRuleReferences}] =
+      await Promise.all(['audit-result','error-recovery','dissolve','pagination','states'].map(ui));
     assert.deepEqual([...verdictRegistry.keys()],['pass','reject','ambiguous']);
+    const outsideScope={label:'pass',applicability:'not_applicable'};
+    assert.equal(auditPresentation.get(displayVerdict(outsideScope)).title,'无需核验');
+    assert.equal(outsideScope.label,'pass');
+    assert.equal(displayVerdict({label:'pass',applicability:'applicable'}),'pass');
+    assert.equal(readableRuleReferences('category=“台扇”，其他类别不适用（label=pass，applicability=not_applicable）。',{verdicts:true}),
+      '商品类别为“台扇”，其他类别不适用。');
     assert.deepEqual([...feedbackActionRegistry.keys()],['verdict','evidence','rule']);
     assert.deepEqual([...errorRecoveryRegistry.keys()],['import','build','plugin']);
     assert.deepEqual([...dissolveRegistry.keys()],['session','template','pending','draft','candidate','verification','build','employee','provider']);

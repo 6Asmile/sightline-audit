@@ -43,18 +43,33 @@ export const declarationLabels = new Map([
   ['withdrawal_date','撤销日期'],['declared_batch','申报批次'],['production_batch','生产批次'],
 ]);
 const verdictWords = new Map([['ambiguous','待确认'],['reject','驳回'],['pass','通过'],['not_applicable','不适用'],['applicable','适用']]);
+const technicalAssignments = new Set(['label','applicability','passed','execution_status','reason_code','error_code']);
+const assignment = /\b([a-z][a-z0-9_]*)\s*=\s*(“[^”]*”|「[^」]*」|"[^"]*"|'[^']*'|[^\s，,。；;）)]+)/gu;
+
+function readableAssignments(text) {
+  return text.replace(/[(（]([^()（）]*)[)）]/gu,(all,content)=>{
+    const fields=[...content.matchAll(assignment)];
+    if (!fields.length || content.replace(assignment,'').replace(/[\s、，,；;]+/gu,'').length) return all;
+    const readable=fields.filter(([,key])=>declarationLabels.has(key))
+      .map(([,key,value])=>declarationLabels.get(key)+'为'+value).join('，');
+    return readable ? '，'+readable : '';
+  }).replace(assignment,(all,key,value)=>technicalAssignments.has(key) ? ''
+    : (declarationLabels.get(key) ?? '该项')+'为'+value);
+}
 
 export function readableRuleReferences(text, { verdicts = false } = {}) {
   const readable = text.replace(/\b([A-Z][A-Z0-9-]{0,31})\s*@\s*(\d+(?:\.\d+)*)\b/g, (_, code, version) => ruleVersionLabel(code, version));
   if (!verdicts) return readable;
-  return readable
+  return readableAssignments(readable)
     .replace(/[(（]\s*[QOVC]\d+(?:[\s、，,/]+[QOVC]\d+)*\s*[)）]/gu,'')
     .replace(/(?:根据|依据|按照|按|依)\s*\bQ\d+\b(?:\s*的(?:明确)?(?:约定|规定|要求))?\s*[、,，]?/gu,'按规则要求，')
     .replace(/\bQ\d+\b\s*(?:规定|要求|指出|明确)/gu,'规则要求')
     .replace(/\bC\d+\b\s*(?:确认|核对|校验|检查|复核)?\s*/gu,'核对后')
     .replace(/(?:\b[QOV]\d+\b|\bB001\b(?!\s*·))\s*/gu,'')
     .replace(/\b[a-z][a-z0-9_]*\b/g,value=>verdictWords.get(value) ?? declarationLabels.get(value) ??
+      (value==='applicability' ? '适用范围' : value==='label' ? '结论' : undefined) ??
       (value.includes('_') ? '相关字段' : value))
+    .replace(/[，、][ \t]*(?=[，。；、])/gu,'')
     .replace(/(?<=\p{Script=Han})[ \t]+(?=\p{Script=Han})/gu,'');
 }
 

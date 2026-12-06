@@ -599,7 +599,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
       const record = element('section','','supplier-preview');
       const labels = {pass:'通过',reject:'驳回',ambiguous:'待确认'};
       record.append(element('h3','回件审核结论 · '+(labels[result.label] || '审单未完成')),
-        element('p',result.reason),link('查看审单记录','#history?run='+encodeURIComponent(row.recheck_run_id)));
+        element('p',readableRuleReferences(result.reason,{verdicts:true})),link('查看审单记录','#history?run='+encodeURIComponent(row.recheck_run_id)));
       const evidence = result.evidence.filter(item=>item.material_id===row.receipt.id);
       for (const item of evidence) record.append(sourceImage(result.audit_unit_id,item.material_id,
         (roles[row.brief.role] || '商品材料')+' · '+row.receipt.name+' · 第 '+item.page_index+' 页',item.bbox,true,item.page_index));

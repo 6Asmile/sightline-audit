@@ -1,12 +1,12 @@
-import { api, element, errorView, stateView } from './states.js';
-import { coreAuditReason } from './audit-result.js';
+import { api, element, errorView, readableRuleReferences, stateView } from './states.js';
+import { auditPresentation, coreAuditReason, displayVerdict } from './audit-result.js';
 import { icon } from './icons.js';
 import { animateDamped, installSegmentIndicators, motionReduced } from './motion.js';
 
 const lanes = new Map([
   ['reject', { title: '驳回', icon: 'close' }],
   ['ambiguous', { title: '待确认', icon: 'search' }],
-  ['pass', { title: '通过', icon: 'check' }],
+  ['pass', { title: '已放行', icon: 'check' }],
   ['supplier', { title: '补证跟进', icon: 'upload' }],
 ]);
 const supplierStates = new Map([['to_send', '等待发出补件要求'], ['waiting', '等待补件'], ['review', '回件待核验']]);
@@ -142,11 +142,16 @@ export function installAgentDesk({ renderProof, openAudit, activate }) {
     action.removeAttribute('aria-label');
     const stamp = Date.parse(row.created_at ?? row.updated_at ?? '');
     const metadata = [row.rule_id, row.rule_version, Number.isFinite(stamp) ? time.format(stamp) : ''].filter(Boolean).join(' · ');
-    const reason = element('span', row.reason || (key === 'supplier' ? supplierStates.get(row.state) : ''), 'agent-lane-reason');
-    action.append(element('strong', title(row)), element('small', metadata), reason);
-    if (row.run_id && !row.reason) {
+    const state=displayVerdict(row);
+    const reason = element('span', readableRuleReferences(row.reason || (key === 'supplier' ? supplierStates.get(row.state) : '') || '',{verdicts:true}), 'agent-lane-reason');
+    action.append(element('strong', title(row)), element('small', metadata));
+    if (state==='not_applicable') {
+      action.append(element('span',auditPresentation.get(state).title,'pill not_applicable'));
+      reason.textContent='非本规则适用范围';
+    } else if (row.run_id && !row.reason) {
       void details(row.run_id).then(detail => { reason.textContent = coreAuditReason(detail.prediction?.reason, row.label); }).catch(() => {});
     }
+    action.append(reason);
     return action;
   }
 
