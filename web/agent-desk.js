@@ -120,7 +120,7 @@ export function installAgentDesk({ renderProof, openAudit, activate }) {
     show('proof');
     const expected = ++selection;
     if (!id) {
-      stateView(proof, 'empty', { title:'还未选择审单', description:'从看板打开一件商品查看原图与证据。', compact:true });
+      stateView(proof, 'empty', { title:'还未选择审单', compact:true });
       return;
     }
     stateView(proof, 'loading', { title:'正在读取审单证据', compact:true });

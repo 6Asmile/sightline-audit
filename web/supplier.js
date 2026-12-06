@@ -448,7 +448,9 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     if (expected!==visit || !location.hash.startsWith('#supplier')) return;
     if (row.state === 'closed' || row.state === 'cancelled') return;
     if (row.rechecking) {
-      content.append(element('p','新材料已保存，正在复核。你可以先处理其他商品。','response'));
+      const status=element('p','复核中','response');
+      status.setAttribute('role','status');
+      content.append(status);
       recheckTimer = setTimeout(async()=>{
         if (expected!==visit || !location.hash.startsWith('#supplier')) return;
         try {
@@ -485,10 +487,7 @@ export function installSupplier({ sourceImage, openEvidenceViewer, completeRuleL
     }
     const form = element('form', '', 'supplier-form receipt-form');
     if (row.state === 'waiting' || row.state === 'to_send') {
-      if (op) {
-        content.append(element('p', row.state === 'to_send' ? '等待员工将补拍函发送给供应商并上传回件。' : '已发给供应商，等待员工登记回件后进入核验。', 'muted'));
-        return;
-      }
+      if (op) return;
       const input = element('input');
       input.type = 'file';
       input.required = true;

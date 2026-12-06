@@ -214,10 +214,6 @@ function renderEmployeeTemplates() {
   const items = employeeStorage('templates', []);
   const target = $('employee-template-list');
   target.replaceChildren();
-  if (!items.length) {
-    target.append(element('p', '收藏常用的核对要求，开启会话时直接带入。', 'muted'));
-    return;
-  }
   for (const item of items) {
     const row = element('div', '', 'employee-template');
     const use = element('a', item.title, 'text-link');
@@ -3847,15 +3843,6 @@ export async function startWorkbench(user, scope) {
   $('operator-navigation').hidden = !operator;
   document.querySelectorAll('[data-employee]').forEach(control => { control.hidden = operator; });
   employeeScope = scope ?? user.username;
-  if (!operator) {
-    const guide = $('audit-start-guide');
-    const key = 'o2:' + employeeScope + ':audit-guide-dismissed';
-    guide.hidden = localStorage.getItem(key) === 'true';
-    $('close-audit-guide').addEventListener('click', () => {
-      guide.hidden = true;
-      localStorage.setItem(key, 'true');
-    });
-  }
   paintDetails();
   employeeSidebarOpen=localStorage.getItem('o2-nav-rail:'+operator)!=='closed';
   menuState(!mobile.matches && employeeSidebarOpen);

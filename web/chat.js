@@ -367,7 +367,6 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (!matching.length) {
       const state = element('div', '', 'chat-thread-empty');
       state.append(element('strong', term ? '没有匹配的会话' : archiveView ? '暂无归档' : '还没有会话'));
-      if (isOperator()) state.append(element('p', term ? '换个关键词或清除筛选。' : archiveView ? '归档的会话可以随时恢复。' : '从新会话开始核对商品。'));
       if (term) state.append(button('清除搜索', () => { search.value = ''; renderRail(); search.focus(); }));
       list.replaceChildren(state);
       return;
@@ -1342,7 +1341,6 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
         localUrl: imageTypes.has(media) && file.size <= 8 * 1048576 ? URL.createObjectURL(file) : undefined } };
     });
     if (!problems.length) { delete currentDraft.uploadNotice; renderUploadNotice(currentDraft); }
-    let added = 0;
     currentDraft.files.push(...staged.map(({ card }) => card));
     uploads += 1;
     composerFiles();
@@ -1356,7 +1354,6 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
           if (card.localUrl) URL.revokeObjectURL(card.localUrl);
           const index = currentDraft.files.indexOf(card);
           if (index >= 0) currentDraft.files.splice(index, 1, ...(saved.members ?? [saved]));
-          added += saved.members?.length ?? 1;
           if (saved.skipped?.length) problems.push(file.name + '：已跳过不支持的文件 ' + saved.skipped.slice(0,4).join('、'));
         } catch (error) {
           card.state = 'error';
@@ -1375,7 +1372,6 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     }
     finally {
       if (problems.length) uploadNotice(currentDraft, problems.slice(0,3).join('  ') + (problems.length > 3 ? ' 等 ' + problems.length + ' 条提示' : ''));
-      else if (added) uploadNotice(currentDraft, '已添加 ' + added + ' 份材料。', 'ok');
       uploads -= 1;
       controls();
     }
@@ -1691,7 +1687,6 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
               previous?.reason && '上次结论：' + readableRuleReferences(previous.reason,{verdicts:true})].filter(Boolean).join('\n');
             prompt.value = context + '\n\n想继续核对：' + prompt.value;
             prompt.dispatchEvent(new Event('input'));
-            message(previous ? '已带入商品和上次结论。' : '已带入所选商品。');
           }
           const template = getTemplate(params.get('template'));
           if (template) {
