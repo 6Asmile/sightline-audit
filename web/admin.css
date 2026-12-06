@@ -266,9 +266,9 @@ body[data-role=operator] .release-card[data-active] { background: var(--ops-sele
 .ops-connection,.inline-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 11px; background: var(--ops-selected); border: 1px solid var(--ops-line); border-radius: 10px; }
 .ops-connection { margin-block: 0 11px; justify-content: space-between; }
 .ops-related { margin: 0 0 10px; }
-body[data-role=operator] .ops-segment-group { position: relative; isolation: isolate; }
-body[data-role=operator] .ops-segment-group button { position: relative; z-index: 1; }
-body[data-role=operator] .ops-segment-group button[aria-pressed=true] { background: transparent; box-shadow: none; }
+.ops-segment-group { position: relative; isolation: isolate; }
+.ops-segment-group button { position: relative; z-index: 1; }
+.ops-segment-group button[aria-pressed=true] { background: transparent; box-shadow: none; }
 body[data-role=operator] .release-tabs {
   position:sticky;top:calc(var(--header) + 8px);z-index:2;max-width:100%;
   flex-wrap:wrap;background:var(--desk-slot);

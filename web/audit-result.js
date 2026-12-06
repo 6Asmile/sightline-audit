@@ -72,11 +72,48 @@ export function coreAuditReason(reason, verdict) {
   return clause!==selected && !/[。！？]$/u.test(readable) ? readable+'。' : readable;
 }
 
-export function auditReason(reason, verdict) {
+const quotedValues = () => /“([^”]+)”|「([^」]+)」|"([^"]+)"|‘([^’]+)’/gu;
+
+function highlightReason(target,text) {
+  const marks = /“[^”]+”|「[^」]+」|"[^"]+"|‘[^’]+’|(?:[0-9]+(?:\.[0-9]+)?)[ ]?(?:毫米|厘米|千克|毫升|mm|cm|kg|mL|%|％)|(?:缺少|未找到)[ ]*[^，。；、： ]{2,12}/gu;
+  let from = 0;
+  for (const match of text.matchAll(marks)) {
+    target.append(text.slice(from,match.index),element('mark',match[0],'reason-focus'));
+    from = match.index + match[0].length;
+  }
+  target.append(text.slice(from));
+}
+
+export function materialCaptions(materials, roleNames) {
+  const byRole = new Map(), byId = new Map();
+  for (const item of materials) {
+    if (!byRole.has(item.role)) byRole.set(item.role,new Map());
+    const files = byRole.get(item.role);
+    if (!files.has(item.material_id)) files.set(item.material_id,new Set());
+    files.get(item.material_id).add(item.page_index);
+    byId.set(item.material_id,item.role);
+  }
+  const badges = ['①','②','③','④','⑤','⑥','⑦','⑧','⑨','⑩'];
+  return item => {
+    const role = byId.get(item.material_id), files = byRole.get(role);
+    const index = files ? [...files.keys()].indexOf(item.material_id) : -1;
+    const distinct = files?.size > 1 ? ' ' + (badges[index] ?? (index+1)) : '';
+    const page = files?.get(item.material_id)?.size > 1 || item.page_index > 1 ? ' · 第 ' + item.page_index + ' 页' : '';
+    return (roleNames[role] || '商品材料') + distinct + page;
+  };
+}
+
+export function auditReason(reason, verdict, { focus = false } = {}) {
   const text=String(reason ?? '').trim();
-  const short=coreAuditReason(text,verdict);
+  const comparison = focus && text.match(/[^。！？]+[。！？]?/gu)?.find(sentence =>
+    /分别|不一致|不同|冲突|不符/u.test(sentence) && [...sentence.matchAll(quotedValues())].length > 1);
+  const short = comparison ? coreAuditReason(comparison.includes('但') ? comparison.slice(comparison.indexOf('但')+1) : comparison)
+    : coreAuditReason(text,verdict);
   const body=element('div','','result-reason');
-  body.append(element('p',short,'response'));
+  const headline = element('p','','response');
+  if (focus) highlightReason(headline,short);
+  else headline.textContent = short;
+  body.append(headline);
   if (short!==text) {
     const details=element('details','','result-reason-details');
     details.append(element('summary','完整判定说明'),element('p',text)); body.append(details);
@@ -115,8 +152,9 @@ function sumEvidenceOverlap(spot, bounds) {
   return bounds.reduce((sum,box)=>sum+overlap(spot,box),0);
 }
 
-export function auditEvidence(items, { url, caption, onExpand } = {}) {
+export function auditEvidence(items, { url, caption, onExpand, compact = false, focusValues = [] } = {}) {
   const stage=element('section','','result-evidence'); stage.setAttribute('aria-label','原图与证据');
+  stage.toggleAttribute('data-compact-evidence',compact);
   const groups=Map.groupBy(items.map((item,index)=>({item,index})),({item})=>`${item.material_id}@${item.page_index}`);
   const left=element('div','','result-evidence-visual'), cards=element('ol','','result-claims'), selectors=element('div','','result-page-nav');
   const canvas=element('div');
@@ -181,6 +219,7 @@ export function auditEvidence(items, { url, caption, onExpand } = {}) {
   }
   for(const [key,rows] of groups) {
     const control=button(caption(rows[0].item),()=>select(rows[0].index),'button page-proof');
+    if (focusValues.some(value => rows.some(({item}) => item.fact.includes(value)))) control.dataset.issuePage = '';
     const frame=preview(rows); buttons.set(key,control); frames.set(key,frame);
     selectors.append(control); canvas.append(frame);
   }
@@ -188,7 +227,14 @@ export function auditEvidence(items, { url, caption, onExpand } = {}) {
     const row=element('li');
     const choice=button('',()=>select(index),'result-claim');
     choice.append(element('span',`#${index+1} · ${caption(item)}`,'result-claim-page'),element('strong',item.fact));
-    if(item.rule_quote) choice.append(element('span',item.rule_quote,'result-quote'));
+    if (item.rule_quote) {
+      const quote = element('span',item.rule_quote,'result-quote');
+      if (compact) {
+        const fold = element('span','','result-quote-fold');
+        fold.append(quote);
+        choice.append(fold);
+      } else choice.append(quote);
+    }
     choice.addEventListener('pointerenter',()=>select(index)); choice.addEventListener('focus',()=>select(index));
     row.append(choice); cards.append(row); claims.set(index,choice);
   });

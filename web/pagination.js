@@ -1,9 +1,13 @@
 import { icon } from './icons.js';
 import { element } from './states.js';
-import { animateDamped, motionReduced, settleBlockSize } from './motion.js';
 
 const pages = new Map();
 const pageLoads = new WeakMap();
+const pageSizes = new Map([
+  ['rules-data',new Map([['employee',8],['operator',12]])],
+  ['history-data',new Map([['employee',10],['operator',20]])],
+]);
+const defaultSize = id => pageSizes.get(id)?.get(document.body.dataset.role) ?? 20;
 export const paginationRegistry = new Map([
   ...[['rules-data',1],['history-data',6],['traces-data',1],['workflow-data',5],['logs-data',6],['employees-data',5],
     ['candidate-data',3],['comparison-results',5]].map(([id,columns])=>[id,{ columns,adapter:'remote' }]),
@@ -21,58 +25,24 @@ export function beginPageLoad(target) {
   const before = target.getBoundingClientRect().height;
   let placeholder;
   const timer = setTimeout(() => {
-    if (!target.getClientRects().length) return;
-    const bounds = target.getBoundingClientRect();
-    const scrollTop = target.scrollTop;
-    const scrollLeft = target.scrollLeft;
-    const candidates = target.querySelectorAll('th, td, .memory-list > li, .trace-card, .release-card');
-    const cells = [...candidates].map(cell => cell.getBoundingClientRect())
-      .filter(cell => cell.bottom > bounds.top && cell.top < bounds.bottom && cell.right > bounds.left && cell.left < bounds.right);
-    placeholder = element('div', '', 'page-skeleton');
+    if (!target.getClientRects().length || target.firstElementChild) return;
+    placeholder = element('div', '', 'page-skeleton page-skeleton-grid');
     placeholder.setAttribute('aria-hidden', 'true');
-    placeholder.style.translate = scrollLeft + 'px ' + scrollTop + 'px';
-    if (cells.length) {
-      for (const cell of cells) {
-        const part = element('span', '', 'page-skeleton-cell');
-        part.style.insetInlineStart = Math.max(cell.left - bounds.left, 0) + 'px';
-        part.style.insetBlockStart = Math.max(cell.top - bounds.top, 0) + 'px';
-        part.style.inlineSize = Math.min(cell.right, bounds.right) - Math.max(cell.left, bounds.left) + 'px';
-        part.style.blockSize = Math.min(cell.bottom, bounds.bottom) - Math.max(cell.top, bounds.top) + 'px';
-        placeholder.append(part);
-      }
-    } else {
-      placeholder.classList.add('page-skeleton-grid');
-      placeholder.style.setProperty('--skeleton-columns', columns);
-      for (let i = 0; i < columns * 4; i++) placeholder.append(element('span'));
-    }
-    target.style.minBlockSize = Math.max(before, cells.length ? 0 : 168) + 'px';
+    placeholder.style.setProperty('--skeleton-columns', columns);
+    for (let i = 0; i < columns * 4; i++) placeholder.append(element('span'));
+    target.style.minBlockSize = Math.max(before,168) + 'px';
     target.toggleAttribute('data-page-masked', true);
     target.append(placeholder);
-  }, 125);
+  }, 120);
 
   function finish(changed = false) {
     if (pageLoads.get(target) !== finish) return;
-    const from = Math.max(before, parseFloat(target.style.minBlockSize) || 0);
     clearTimeout(timer);
     pageLoads.delete(target);
     target.removeAttribute('data-page-masked');
     target.style.removeProperty('min-block-size');
-    if (changed && target.scrollTop) target.scrollTop = 0;
-    if (!changed || motionReduced() || !target.getClientRects().length) {
-      placeholder?.remove();
-      return;
-    }
-    if (from) settleBlockSize(target, from);
-    for (const content of target.children) {
-      if (content !== placeholder) animateDamped(content, [{ opacity: .6 }, { opacity: 1 }], 200);
-    }
-    if (placeholder) {
-      placeholder.style.translate = '';
-      target.append(placeholder);
-      const fade = animateDamped(placeholder, [{ opacity: 1 }, { opacity: 0 }], 200);
-      if (fade) fade.finished.then(() => placeholder.remove(), () => placeholder.remove());
-      else placeholder.remove();
-    }
+    placeholder?.remove();
+    if (changed) target.scrollTop = 0;
   }
   pageLoads.set(target, finish);
   return finish;
@@ -80,7 +50,7 @@ export function beginPageLoad(target) {
 
 export function pageQuery(id, filters = {}) {
   const signature = JSON.stringify(filters);
-  const state = pages.get(id) ?? { page: 1, pageSize: 20 };
+  const state = pages.get(id) ?? { page: 1, pageSize: defaultSize(id) };
   if (state.signature !== signature) {
     state.page = 1;
     state.signature = signature;
@@ -90,7 +60,7 @@ export function pageQuery(id, filters = {}) {
 }
 
 export function pageControls(target, result, reload) {
-  const state = pages.get(target.id) ?? { page:1,pageSize:20 };
+  const state = pages.get(target.id) ?? { page:1,pageSize:defaultSize(target.id) };
   pages.set(target.id,state);
   const count = Math.max(1, Math.ceil(result.total / result.pageSize));
   state.page = result.page;
@@ -126,7 +96,7 @@ export function pageControls(target, result, reload) {
   const size = element('select');
   size.setAttribute('aria-label', '每页条数');
   size.dataset.pageControl = 'size';
-  for (const limit of [20, 50]) {
+  for (const limit of [...new Set([defaultSize(target.id),20,50])]) {
     const option = element('option', `每页 ${limit} 条`);
     option.value = limit;
     size.append(option);
@@ -174,14 +144,9 @@ export function clientPage(target, rows, signature, render) {
     const query=pageQuery(target.id,{signature});
     const result=pageWindow(rows,Number(query.get('page')),Number(query.get('pageSize')));
     render(result.items);
-    pageControls(target,result,async()=>{
-      const finish=beginPageLoad(target);
-      target.setAttribute('aria-busy','true');
-      if(!motionReduced()) await new Promise(resolve=>setTimeout(resolve,140));
-      target.setAttribute('aria-busy','false');
+    pageControls(target,result,()=>{
       draw();
       target.scrollTop=0;
-      finish?.(true);
     });
   };
   draw();

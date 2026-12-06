@@ -146,7 +146,6 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   const drafts = new Map();
   const turnNodes = new Map();
   const tracePositions = new Map();
-  const folded = new Set();
   const draft = (key = selected?.id ?? '') => {
     if (!drafts.has(key)) drafts.set(key, { text: '', files: [] });
     return drafts.get(key);
@@ -196,10 +195,15 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       editing.save.disabled = active || sending;
       editing.cancel.disabled = editing.input.readOnly = sending;
     }
-    $('chat-parent').hidden = !selected?.fork_id;
+    const relation = parentLabel(selected);
+    const parent = $('chat-parent');
+    parent.hidden = !relation;
+    parent.textContent = relation;
+    parent.title = relation;
+    parent.setAttribute('aria-label',relation || '返回原会话');
     $('chat-restore').hidden = !selected?.archived_at;
     $('chat-restore').disabled = organizing.has(selected?.id);
-    $('chat-title').textContent = selected?.title ?? '新会话';
+    $('chat-title').textContent = selected ? readableSessionTitle(selected.title) : '新会话';
 
   }
 
@@ -298,7 +302,20 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     })));
   }
 
-  function renderRail(opening) {
+  function readableSessionTitle(title) {
+    const suffix = title.match(/(?: · 分支(?: [1-9]\d*)?)+$/u)?.[0];
+    if (!suffix) return title;
+    const sequence = [...suffix.matchAll(/ · 分支(?: ([1-9]\d*))?/gu)]
+      .reduce((last, match) => Math.max(last + 1, Number(match[1] ?? 1)), 0);
+    return title.slice(0, -suffix.length) + ' · 分支' + (sequence > 1 ? ' ' + sequence : '');
+  }
+
+  function parentLabel(session) {
+    const parent = sessions.find(({ id }) => id === session?.fork_id);
+    return parent ? '分支自「' + readableSessionTitle(parent.title) + '」' : '';
+  }
+
+  function renderRail() {
     if (departing.size) return;
     const list = $('chat-threads');
     const today = new Date().toDateString();
@@ -309,67 +326,41 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       .sort((a, b) => b.pinned_at.localeCompare(a.pinned_at)) : [];
     const pinnedIds = new Set(pinned.map(({ id }) => id));
     const ordered = matching.filter(({ id }) => !pinnedIds.has(id));
-    const ids = new Set(matching.map(({ id }) => id));
-    const groups = new Map([[null, []]]);
-    for (const session of ordered) {
-      const parent = !term && ids.has(session.fork_id) ? session.fork_id : null;
-      if (!groups.has(parent)) groups.set(parent, []);
-      groups.get(parent).push(session);
-    }
     $('chat-thread-count').textContent = term ? `${matching.length} / ${inGroup.length}` : String(inGroup.length);
     $('chat-recent').setAttribute('aria-pressed', String(!archiveView));
     $('chat-archived').setAttribute('aria-pressed', String(archiveView));
     $('chat-archive-toggle').setAttribute('aria-pressed', String(archiveView));
-    function thread(session, depth = 0) {
+    function thread(session) {
       const item = element('li', '', 'chat-thread-item');
       const line = element('div', '', 'chat-thread-line');
       line.id = 'chat-row-' + session.id;
-      const children = groups.get(session.id) ?? [];
-      line.style.setProperty('--depth', Math.min(depth, 4));
       line.dataset.active = String(session.id === selected?.id);
       line.dataset.pinned = String(Boolean(session.pinned_at));
-      const open = !folded.has(session.id);
-      if (children.length) {
-        const toggle = button('', () => {
-          if (open) folded.add(session.id);
-          else folded.delete(session.id);
-          renderRail(open ? undefined : session.id);
-          document.getElementById('chat-fold-' + session.id)?.focus({ preventScroll: true });
-        }, 'chat-action chat-thread-fold');
-        toggle.append(icon(open ? 'down' : 'right'));
-        toggle.id = 'chat-fold-' + session.id;
-        toggle.setAttribute('aria-label', (open ? '收起 ' : '展开 ') + session.title + ' 的分支');
-        toggle.setAttribute('aria-expanded', String(open));
-        toggle.setAttribute('aria-controls', 'chat-children-' + session.id);
-        line.append(toggle);
-      } else {
-        const stem = element('span', session.pinned_at && !archiveView ? '◆' : session.fork_id ? '↳' : '', 'chat-thread-stem');
-        if (!stem.textContent) stem.classList.add('chat-thread-icon');
-        stem.setAttribute('aria-hidden', 'true');
-        line.append(stem);
-      }
+      const glyph = element('span', '', 'chat-thread-stem');
+      glyph.append(icon(session.pinned_at && !archiveView ? 'archive' : 'analysis'));
+      line.append(glyph);
       const row = button('', () => void select(session.id), 'chat-thread');
-      row.title = session.title + ' · ' + stamp(session.updated_at, day);
+      row.title = readableSessionTitle(session.title) + ' · ' + stamp(session.updated_at, day);
       const updated = new Date(session.updated_at);
       const when = element('time', (updated.toDateString() === today ? '今天' : day.format(updated)) + ' ' + time.format(updated));
       when.dateTime = session.updated_at;
-      row.append(element('strong', session.title), when);
+      row.append(element('strong', readableSessionTitle(session.title)));
+      const metadata = element('div', '', 'chat-thread-meta');
+      metadata.append(when);
+      const relation = parentLabel(session);
+      const parent = relation && button(relation, () => void select(session.fork_id), 'chat-thread-parent');
+      if (parent) { parent.title = relation; parent.dataset.chatRelation = ''; }
       if (line.dataset.active === 'true') row.setAttribute('aria-current', 'true');
-      const actions = button('⋯', () => openThreadMenu(session, actions), 'chat-action chat-thread-more');
+      const actions = button('', () => openThreadMenu(session, actions), 'chat-action chat-thread-more');
+      actions.append(icon('more'));
       actions.setAttribute('aria-haspopup', 'dialog');
       actions.setAttribute('aria-label', session.title + ' 的会话操作');
       actions.setAttribute('aria-controls', menu.id);
       line.addEventListener('contextmenu', (event) => { event.preventDefault(); openThreadMenu(session, actions); });
       line.append(row, actions);
+      if (parent) metadata.append(parent);
+      line.append(metadata);
       item.append(line);
-      if (children.length) {
-        const nested = element('ul', '', 'chat-thread-children');
-        nested.id = 'chat-children-' + session.id;
-        nested.hidden = !open;
-        if (opening === session.id) nested.dataset.motion = 'enter';
-        if (open) nested.append(...children.map((child) => thread(child, depth + 1)));
-        item.append(nested);
-      }
       return item;
     }
     if (menu.matches(':popover-open')) menu.hidePopover();
@@ -382,7 +373,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       return;
     }
     const roots = element('ul', '', 'chat-thread-tree');
-    roots.append(...groups.get(null).map((session) => thread(session)));
+    roots.append(...ordered.map(thread));
     if (pinned.length) {
       const pinList = element('ul', '', 'chat-thread-tree');
       pinList.append(...pinned.map((session) => thread(session)));
@@ -1203,14 +1194,18 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     closeEditor();
     selected = next;
     sessionStorage.setItem(sessionKey(), id);
-    if (location.hash.startsWith('#chat?session=') && new URLSearchParams(location.hash.split('?')[1]).get('session') !== id)
-      history.replaceState(history.state,'','#chat?session='+id);
+    if (location.hash.startsWith('#chat?')) {
+      const params = new URLSearchParams(location.hash.split('?')[1]);
+      if (params.has('session') || params.has('pane')) {
+        params.set('session',id);
+        history.replaceState(history.state,'','#chat?'+params);
+      }
+    }
     turns = [];
     approvals = [];
     clearCards();
     turnNodes.clear();
     $('chat-messages').replaceChildren();
-    for (let parent = next.fork_id; parent; parent = sessions.find((item) => item.id === parent)?.fork_id) folded.delete(parent);
     mode.value = next.mode;
     setConversationModel(next.model);
     prompt.value = draft().text;

@@ -746,7 +746,12 @@ export function installReleases({ table, button, drawer, notify, busy, openEvide
     if (params.has('candidate') && params.get('candidate') !== lastCandidateLink) $('candidate-filter').value = '';
     return load();
   }
-  for (const item of document.querySelectorAll('[data-release-tab]')) item.addEventListener('click', () => { feedback.replaceChildren(); location.hash = `releases?tab=${item.dataset.releaseTab}`; });
+  const tabButtons = [...document.querySelectorAll('[data-release-tab]')];
+  for (const item of tabButtons) item.addEventListener('click', () => {
+    for (const tab of tabButtons) tab.setAttribute('aria-pressed',String(tab===item));
+    feedback.replaceChildren();
+    location.hash = 'releases?tab=' + item.dataset.releaseTab;
+  });
   const importSet = $('validation-set-form');
   $('toggle-validation-set').addEventListener('click', event => {
     importSet.hidden = !importSet.hidden;

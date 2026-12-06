@@ -453,9 +453,16 @@ export class ChatStore {
       if (rows.some((row) => row.state === 'running')) throw new AuditError('chat_busy', '请等待当前回复结束再创建分支。');
       const index = through ? rows.findIndex((row) => row.id === through) : rows.length - 1;
       if (through && index < 0) throw missing();
+      const suffix = /(?: · 分支(?: [1-9]\d*)?)+$/u;
+      const previous = parent.title.match(suffix)?.[0];
+      const sequence = [...(previous ?? '').matchAll(/ · 分支(?: ([1-9]\d*))?/gu)]
+        .reduce((last, match) => Math.max(last + 1, Number(match[1] ?? 1)), 0) + 1;
+      const base = parent.title.replace(suffix, '');
+      const ending = sequence === 1 ? ' · 分支' : ' · 分支 ' + sequence;
+      const title = base.slice(0, 80 - ending.length) + ending;
       const { rows: [session] } = await client.query<ChatSession>(
         `INSERT INTO o2_chat_sessions(id,owner,title,mode,model,fork_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${fields}`,
-        [randomUUID(), owner, parent.title.replace(/(?: · 分支)+$/u, '').slice(0, 75) + ' · 分支', parent.mode, parent.model, id]);
+        [randomUUID(), owner, title, parent.mode, parent.model, id]);
       const selected = rows.slice(0, Math.max(0, index + (before ? 0 : 1))).map((row) => row.id);
       await client.query(`INSERT INTO o2_chat_turns(id,session_id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline,product_ref)
         SELECT new_id,$1,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at,deadline,product_ref FROM o2_chat_turns

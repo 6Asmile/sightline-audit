@@ -35,12 +35,13 @@ const paths = new Map([
   ['layout','M3 4h14v12H3Zm8 0v12'],
   ['info','M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-7 0v3m0-6h.01'],
   ['menu','M3 5h14M3 10h14M3 15h14'],
+  ['pin','M8 3h4m-3 0v5l-3 3v1h8v-1l-3-3V3m-1 9v5'],
   ['grip','M8 7h.01M12 7h.01M8 10h.01m4 0h.01M8 13h.01m4 0h.01'],
 ]);
 const aliases = new Map([['rules','rule'],['rules-group','rule'],['review-group','audit'],['observability-group','trace'],
   ['attach','plus'],['arrow','external'],['document','receipt'],['fork','workflow'],['branch','workflow'],['send','up'],
   ['lock','shield'],['manual','shield'],['mode','shield'],['auto','bolt'],['message','analysis'],['chat','analysis'],
-  ['checkmark','check'],['off','stop'],['trash','close'],['file','receipt'],['pin','archive']]);
+  ['checkmark','check'],['off','stop'],['trash','close'],['file','receipt']]);
 const namespace = 'http://www.w3.org/2000/svg';
 const placeholders = '[data-glyph],b[data-icon],i[data-icon],span[data-icon]';
 let installed = false;

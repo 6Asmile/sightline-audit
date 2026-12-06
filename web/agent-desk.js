@@ -25,9 +25,11 @@ function control(name, action, glyph) {
   return button;
 }
 
-export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
+export function installAgentDesk({ renderProof, openAudit, activate }) {
   const lookup = id => document.getElementById(id);
   const desk = lookup('agent-desk');
+  const main = lookup('main');
+  let exitMotion;
   const board = lookup('agent-board');
   const cards = lookup('agent-lanes');
   const scroll = desk.querySelector('.agent-desk-scroll');
@@ -46,7 +48,7 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
     const tab = control(lane.title, () => {
       filteredLane = key;
       cards.dataset.laneFilter = key;
-      for (const item of filter.children) item.setAttribute('aria-pressed', String(item === tab));
+      for (const item of filter.querySelectorAll('button')) item.setAttribute('aria-pressed', String(item === tab));
     });
     tab.dataset.lane = key;
     tab.setAttribute('aria-pressed', String(!key));
@@ -54,7 +56,7 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
   }
 
   function mount() {
-    installSegmentIndicators([desk.querySelector('.agent-desk-tabs')]);
+    installSegmentIndicators([desk.querySelector('.agent-desk-tabs'), filter]);
     for (const key of ['intake', 'history', 'rules']) lookup('agent-legacy').append(surfaces.get(key));
     lookup('agent-inline-supplier').append(lookup('view-supplier'));
   }
@@ -62,12 +64,18 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
   function show(mode, { supplier = false } = {}) {
     const pane = surfaces.get(mode);
     if (!pane) return;
-    const changed = current !== mode || desk.hidden;
+    const changed = current !== mode;
+    const opening = main.dataset.agentPanel === 'closed' || desk.hidden;
+    exitMotion?.cancel();
+    exitMotion = undefined;
+    desk.inert = false;
+    desk.hidden = false;
+    if (opening) { desk.getBoundingClientRect(); }
     if (mode !== 'proof') selection++;
     current = mode;
     desk.dataset.pane = mode;
-    desk.hidden = false;
-    lookup('main').dataset.agentPanel = mode;
+    main.dataset.agentPanel = mode;
+    if (opening) animateDamped(desk, [{ opacity:0, translate:'16px 0' }, { opacity:1, translate:'0 0' }], 340, 'cubic-bezier(.2,.92,.26,1.03)');
     for (const [key, surface] of surfaces) surface.hidden = key !== mode;
     lookup('view-supplier').hidden = !supplier;
     if (supplier && !currentRun) proof.hidden = true;
@@ -75,13 +83,17 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
     for (const tab of desk.querySelectorAll('[data-agent-pane]')) tab.setAttribute('aria-pressed', String(tab.dataset.agentPane === mode));
     if (supplier) lookup('agent-inline-supplier').scrollIntoView({behavior:motionReduced()?'auto':'smooth',block:'start',container:'nearest'});
     else if (changed) scroll.scrollTop = 0;
-    if (changed) animateDamped(pane, [{ opacity:0, translate:'0 5px' }, { opacity:1, translate:'0 0' }], 160, 'ease-out');
   }
 
   function collapse() {
+    if (desk.hidden || exitMotion) return;
     selection++;
-    desk.hidden = true;
-    lookup('main').dataset.agentPanel = 'closed';
+    main.dataset.agentPanel = 'closed';
+    const finish = () => { desk.hidden = true; desk.inert = true; exitMotion = undefined; };
+    if (!main.hasAttribute('data-agent') || motionReduced()) { finish(); return; }
+    exitMotion = animateDamped(desk, [{ opacity:1, translate:'0 0' }, { opacity:0, translate:'24px 0' }],
+      240, 'cubic-bezier(.32,0,.67,0)');
+    exitMotion?.finished.then(finish, () => {});
   }
 
   function details(id) {
@@ -94,7 +106,16 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
     return results.get(id);
   }
 
-  async function inspect(id) {
+  function inspect(id) {
+    const params = new URLSearchParams(location.hash.startsWith('#chat?') ? location.hash.split('?')[1] : '');
+    params.set('pane','proof');
+    params.delete('lane');
+    if (id) params.set('run',id);
+    else params.delete('run');
+    activate('#chat?' + params, {replace:true,paneOnly:true});
+  }
+
+  async function loadProof(id) {
     currentRun = id;
     show('proof');
     const expected = ++selection;
@@ -200,11 +221,11 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
   }
 
   function route(page, params) {
-    const mode = agentPaneRoutes.get(page);
+    const mode = page === 'chat' && params.get('pane') === 'proof' ? 'proof' : agentPaneRoutes.get(page);
     if (!mode) return;
     show(mode, { supplier:page === 'supplier' });
     if (!loaded || mode === 'board') void refresh();
-    if (page === 'history' && params.get('run')) void inspect(params.get('run'));
+    if (mode === 'proof' && page !== 'supplier') void loadProof(params.get('run') || currentRun);
     if (mode === 'board') {
       const lane = params.get('lane');
       if (lanes.has(lane)) {
@@ -215,18 +236,37 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
   }
 
   function boardHome() {
-    show('board');
-    if (location.hash && !location.hash.startsWith('#chat')) location.hash = '#chat';
-    void refresh();
+    const params = new URLSearchParams(location.hash.startsWith('#chat?') ? location.hash.split('?')[1] : '');
+    params.delete('pane'); params.delete('run');
+    activate('#chat' + (params.size ? '?' + params : ''), {replace:true,paneOnly:true});
   }
 
-  lookup('agent-board-tab').addEventListener('click', boardHome);
-  lookup('agent-proof-tab').addEventListener('click', () => inspect(currentRun));
+  const tabRoutes = new Map([['board',boardHome],['proof',()=>inspect(currentRun)],['history',()=>activate('#history')]]);
+  for (const tab of desk.querySelectorAll('[data-agent-pane]')) tab.addEventListener('click',tabRoutes.get(tab.dataset.agentPane));
   lookup('agent-close-pane').addEventListener('click', () => { collapse(); lookup('agent-show-pane').focus(); });
   lookup('agent-show-pane').addEventListener('click', () => { boardHome(); lookup('agent-board-tab').focus(); });
+  const pin = lookup('agent-pin-pane');
+  pin.addEventListener('click', () => {
+    const pinned = pin.getAttribute('aria-pressed') !== 'true';
+    pin.setAttribute('aria-pressed',String(pinned));
+    pin.title = pinned ? '取消固定看板' : '固定看板';
+  });
+  const dismissible = () => main.hasAttribute('data-agent') && !desk.hidden && !exitMotion &&
+    pin.getAttribute('aria-pressed') !== 'true' && !document.querySelector('dialog[open], :popover-open');
+  document.addEventListener('click', event => {
+    if (event.button !== 0 || !dismissible() || !event.target.closest('#navigation,#view-chat')) return;
+    if (event.target.closest('a[href^="#"],#agent-show-pane,[data-agent-action],[data-chat-start],[data-reveal-agent],[popovertarget],.pane-sash')) return;
+    collapse();
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.defaultPrevented || !dismissible()) return;
+    const restore = desk.contains(document.activeElement);
+    collapse();
+    if (restore) lookup('agent-show-pane').focus();
+  });
   lookup('agent-width').addEventListener('click', event => {
     const expanded = !desk.toggleAttribute('data-compact');
-    lookup('main').toggleAttribute('data-agent-compact', !expanded);
+    main.toggleAttribute('data-agent-compact', !expanded);
     event.currentTarget.setAttribute('aria-pressed', String(!expanded));
   });
   lookup('agent-board-retry').addEventListener('click', refresh);
@@ -235,8 +275,8 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
     const actions = new Map([
       ['import', () => lookup('employee-import').click()],
       ['batch', () => openAudit('batch')],
-      ['rules', () => { location.hash = '#memory'; }],
-      ['supplier', () => { location.hash = '#supplier'; }],
+      ['rules', () => activate('#memory')],
+      ['supplier', () => activate('#supplier')],
     ]);
     button.addEventListener('click', () => actions.get(button.dataset.agentAction)?.());
   });
@@ -246,8 +286,7 @@ export function installAgentDesk({ renderProof, supplierPage, openAudit }) {
     const caseId = detail?.caseId;
     if (caseId) {
       const href = caseHref({id:caseId});
-      if (location.hash === href) void supplierPage();
-      else location.hash = href;
+      activate(href);
     } else if (detail?.runId) void inspect(detail.runId);
   });
   window.addEventListener('o2:agent-refresh', () => { if (!desk.hidden) void refresh(); });

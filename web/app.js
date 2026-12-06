@@ -1,6 +1,6 @@
 import { installSelects, installTextSizing, installTooltips, formatTools } from './controls.js';
 import { markOpeningLines, materialPageInput } from './material-input.js';
-import { auditActivity, dismissDialog, installBackdropDismiss, installFileDrop, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
+import { auditActivity, dismissDialog, installBackdropDismiss, installFileDrop, installPaneResizer, installSegmentIndicators, animateDamped, motionReduced, updateMetricValue } from './motion.js';
 import { api, apiPath, element, errorView, refreshSession, ruleVersionLabel, stateView } from './states.js';
 import { dissolveFor } from './dissolve.js';
 import { beginPageLoad, clientPage, pageControls, pageQuery } from './pagination.js';
@@ -10,19 +10,18 @@ import { installModelSettings } from './model-settings.js';
 import { installReleases } from './releases.js';
 import { capabilities, definitionList, entryNames, inspectWorkflow, ruleExecution } from './inspection.js';
 import { matchAuditItem, parseAuditList } from './audit-list.js';
-import { auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, verdictRegistry } from './audit-result.js';
+import { auditEvidence, auditFeedback, auditMeta, auditReason, feedbackActionRegistry, materialCaptions, verdictRegistry } from './audit-result.js';
 import { agentPaneRoutes, installAgentDesk } from './agent-desk.js';
-import { installIcons } from './icons.js';
+import { icon, installIcons } from './icons.js';
 import { recoveryNotice } from './error-recovery.js';
 
 const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'profile', 'not-found']);
 const chat = installChat({ preferences: employeePreferences, getTemplate: employeeTemplate, onReply: playReplySound, isOperator: () => operator });
 const supplierPage = installSupplier({ sourceImage, openEvidenceViewer, completeRuleLink, button, panel, notify, isOperator: () => operator });
-const agentDesk = installAgentDesk({ renderProof:renderRun, supplierPage, openAudit(action) {
+const agentDesk = installAgentDesk({ renderProof:renderRun, activate:activateRoute, openAudit(action) {
   const target = '#audit?' + qs({ action });
-  if (location.hash !== target) { location.hash = target; return; }
-  $('employee-batch').click();
+  activateRoute(target);
 } });
 const labels = { running: '进行中', completed: '已完成', error: '执行失败', info: '信息', warn: '告警', pass: '通过', reject: '驳回', ambiguous: '待确认', draft: '草稿', review: '待审' };
 const actionNames = { 'audit.start': '商品审核', 'audit.finish': '审核结果', 'preflight.start': '核对规则和材料', 'preflight.finish': '材料核对结果', 'analysis.start': '规则分析', 'analysis.finish': '分析结果', 'model.start': '开始调用模型', 'model.end': '模型调用结束', 'ocr.start': '启动 OCR', 'ocr.end': 'OCR 完成', 'artifact.verify': '校验规则', 'material.verify': '读取源材料' };
@@ -330,11 +329,22 @@ async function panel(id, load, render) {
   }
 }
 function table(target, headings, rows, empty) {
-  if (!rows.length) { stateView(target, 'empty', typeof empty === 'string' ? { detail: empty } : empty); return; }
-  const grid = element('table');
-  const header = grid.createTHead().insertRow();
-  for (const title of headings) { const heading = element('th', title); heading.scope = 'col'; header.append(heading); }
-  const body = grid.createTBody();
+  const previous = target.querySelector(':scope > .table-wrap > table');
+  const stable = previous && [...previous.tHead.rows[0].cells].every((cell,index)=>cell.textContent===headings[index]) &&
+    previous.tHead.rows[0].cells.length===headings.length;
+  if (!rows.length && !stable) { stateView(target, 'empty', typeof empty === 'string' ? { detail: empty } : empty); return; }
+  const grid = stable ? previous : element('table');
+  if (!stable) {
+    const header = grid.createTHead().insertRow();
+    for (const title of headings) { const heading = element('th', title); heading.scope = 'col'; header.append(heading); }
+  }
+  const body = document.createElement('tbody');
+  if (!rows.length) {
+    const row = body.insertRow();
+    const cell = row.insertCell();
+    cell.colSpan=headings.length;
+    stateView(cell,'empty',typeof empty==='string'?{detail:empty}:empty);
+  }
   for (const values of rows) {
     const row = body.insertRow();
     for (const [index, value] of values.entries()) {
@@ -344,9 +354,13 @@ function table(target, headings, rows, empty) {
       else cell.textContent = value ?? '—';
     }
   }
-  const wrap = element('div', '', 'table-wrap');
-  wrap.append(grid);
-  target.replaceChildren(wrap);
+  if (stable) previous.tBodies[0].replaceWith(body);
+  else {
+    const wrap = element('div', '', 'table-wrap');
+    grid.append(body);
+    wrap.append(grid);
+    target.replaceChildren(wrap);
+  }
 }
 
 function indicator(id, text, tone) { $(id).dataset.tone = tone; set(id, text); }
@@ -899,6 +913,7 @@ function renderRun(target, row) {
   target.setAttribute('aria-busy', 'false');
   const materials = row.materials ?? (selectedAudit?.task?.audit_unit_id === unit ? selectedAudit.materials : []) ?? [];
   const roleOf = proof => materials.find(m => m.material_id === proof.material_id && m.page_index === proof.page_index)?.role;
+  const compact = target.id === 'agent-proof';
   const links = element('div', '', 'actions audit-result-actions');
   const primaryActions = element('div', '', 'actions audit-result-primary');
   const inspect = inOperations();
@@ -906,7 +921,8 @@ function renderRun(target, row) {
   const heading = element('div', '', 'audit-verdict-heading');
   heading.dataset.verdict = label;
   const badge = element('strong', verdictRegistry.get(label)?.title ?? '审核结果', 'result-verdict');
-  heading.append(badge, auditReason(reason,label), primaryActions);
+  const explanation = auditReason(reason,label,{focus:compact});
+  heading.append(badge, explanation, primaryActions);
   if (operator) {
     primaryActions.append(ruleLink);
     links.append(button('导出审单报告', () => downloadAuditReport(row), 'button small'));
@@ -941,14 +957,24 @@ function renderRun(target, row) {
     primary.className = 'button primary';
     secondary.className = 'text-link';
     primaryActions.append(primary);
-    if (target.id === 'agent-proof') primaryActions.append(secondary);
-    links.append(...(target.id === 'agent-proof' ? [] : [secondary]), ruleLink, button('下载审单报告', () => downloadAuditReport(row), 'button small'));
-    if (target.id === 'agent-proof') primaryActions.append(button('重审', () => {
-      requestedRerun = row.product_unit ?? unit;
-      const next = '#audit?' + qs({ unit:requestedRerun });
-      if (location.hash === next) navigate();
-      else location.hash = next;
-    }));
+    const report = button('下载审单报告', () => downloadAuditReport(row), 'button small');
+    if (compact) {
+      const rerun = button('重新审单', () => {
+        requestedRerun = row.product_unit ?? unit;
+        activateRoute('#audit?' + qs({ unit:requestedRerun }));
+      });
+      const menu = element('div','','result-action-menu');
+      menu.popover = 'auto';
+      menu.setAttribute('aria-label','审单操作');
+      const more = button('', () => {});
+      more.className = 'button small result-more';
+      more.setAttribute('aria-label','更多操作');
+      more.popoverTargetElement = menu;
+      more.append(icon('more'));
+      menu.append(secondary,rerun,ruleLink,report);
+      menu.addEventListener('click',event=>{ if(event.target.closest('button,a')) menu.hidePopover(); });
+      primaryActions.append(more,menu);
+    } else links.append(secondary,ruleLink,report);
     if (target.id === 'audit-result') {
       links.append(button('重新审单', () => {
         if (activeTaskId === (row.product_unit ?? unit)) $('audit').requestSubmit();
@@ -956,14 +982,21 @@ function renderRun(target, row) {
     }
   }
   const hero=element('section','','result-overview');
-  hero.append(heading,auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256));
+  const identity = auditMeta(prediction,row.artifact_sha256 ?? row.trace?.artifact_sha256);
+  if (compact) {
+    const credential = element('details','','result-credential');
+    credential.append(element('summary',rule_id+' · '+rule_version+' · 核验凭证'),identity);
+    hero.append(heading,credential);
+  } else hero.append(heading,identity);
   target.replaceChildren(hero);
   if (evidence.length) target.append(auditEvidence(evidence, {
     url:item=>apiPath('/api/material?'+qs({unit,id:item.material_id,page:item.page_index,...(row.run_id&&{run:row.run_id})})),
-    caption:item=>`${materialNames[roleOf(item)] || '商品材料'} · 第 ${item.page_index} 页`,
+    caption:compact ? materialCaptions(materials,materialNames) : item=>(materialNames[roleOf(item)] || '商品材料')+' · 第 '+item.page_index+' 页',
+    compact,
+    focusValues:[...explanation.querySelectorAll('mark')].map(mark=>mark.textContent.replace(/^[“「"‘]|[”」"’]$/gu,'')),
     onExpand:openEvidenceViewer,
   }));
-  target.append(links);
+  if (links.childElementCount) target.append(links);
   if (!operator && row.run_id) target.append(auditFeedback(row.run_id,prediction));
   renderManualReviewSection(target, row, materials);
   if (!operator && row.approval && target.id !== 'audit-result') target.append(auditApprovalEntry(row.approval));
@@ -2036,7 +2069,7 @@ async function history() {
         });
       } }] } : { title: '暂无审单记录', actions: [{ label: '去待审商品', href: '#audit' }] });
     pageControls(target, result, history);
-    if (!operator) [...target.querySelectorAll('tbody tr')].forEach((line, index) => {
+    if (!operator && rows.length) [...target.querySelectorAll('tbody tr')].forEach((line, index) => {
       line.classList.add('history-row');
       line.addEventListener('click', event => {
         if (!event.target.closest('button,a') && !window.getSelection()?.toString()) {
@@ -2457,6 +2490,21 @@ function ruleBody(body) {
     addText(clause,numbered?.[2] ?? unordered[1]);
     list.append(clause);
   }
+  const bodyText = element('div','','rule-clauses');
+  bodyText.append(...Array.from(section.children).slice(1));
+  const toggle = button('展开完整细则', () => {
+    const open = section.toggleAttribute('data-expanded');
+    toggle.setAttribute('aria-expanded',String(open));
+    toggle.textContent = open ? '收起细则' : '展开完整细则';
+  },'button small rule-clause-toggle');
+  toggle.hidden = true;
+  toggle.setAttribute('aria-expanded','false');
+  section.append(bodyText,toggle);
+  const resize = new ResizeObserver(() => {
+    if (!section.isConnected) { resize.disconnect(); return; }
+    toggle.hidden = !section.hasAttribute('data-expanded') && bodyText.scrollHeight <= Math.round(bodyText.clientHeight)+1;
+  });
+  resize.observe(bodyText);
   return section;
 }
 
@@ -2801,7 +2849,7 @@ async function operatorRulesPage() {
       const item = element('li');
       const control = button('', () => {
         operatorRuleSelection = key(row);
-        for (const choice of list.querySelectorAll('button')) choice.setAttribute('aria-pressed', String(choice === control));
+        for (const choice of control.closest('.memory-list').querySelectorAll('button')) choice.setAttribute('aria-pressed', String(choice === control));
         show(row);
         if (matchMedia('(max-width: 820px)').matches) $('employee-rule-panel').scrollIntoView({ block: 'start' });
       }, 'memory-rule');
@@ -2816,13 +2864,26 @@ async function operatorRulesPage() {
       list.append(item);
     }
     set('memory-count', result.total + ' 条');
-    if (rows.length) $('rules-data').replaceChildren(...(operator && tab === 'draft' ? [batchDraftControls(rows,list),list] : [list]));
+    if (rows.length) drawRuleList($('rules-data'),list,operator && tab==='draft' ? batchDraftControls(rows,list) : null);
     else stateView($('rules-data'), 'empty', { title: q ? '没有匹配的内容' : '暂无记录', compact: true });
     pageControls($('rules-data'), result, operatorRulesPage);
     if (editNew) draftForm(view);
     else if (first) { operatorRuleSelection = key(first); show(first); }
     else stateView(view, 'empty', { title: tab === 'feedback' ? '暂无符合条件的反馈' : '选择一条规则', compact: true });
   });
+}
+
+function drawRuleList(target,list,toolbar) {
+  // The surrounding catalog and pagination stay mounted while filters change.
+  const old = target.querySelector(':scope > .memory-list');
+  if (old && !toolbar && target.children.length === 1) {
+    const entries = [...list.children];
+    old.replaceChildren(...entries);
+    // Selection handlers use the same mounted list.
+    return old;
+  }
+  target.replaceChildren(...(toolbar ? [toolbar,list] : [list]));
+  return list;
 }
 
 async function rulesPage() {
@@ -2854,7 +2915,7 @@ async function rulesPage() {
       const item = element('li');
       const control = button('', () => {
         selectedRule = ruleKey(rule);
-        for (const choice of list.querySelectorAll('button')) choice.setAttribute('aria-pressed', String(choice === control));
+        for (const choice of control.closest('.memory-list').querySelectorAll('button')) choice.setAttribute('aria-pressed', String(choice === control));
         void ruleDetail(rule,true);
         if (matchMedia('(max-width: 820px)').matches) $('employee-rule-panel').scrollIntoView({ block: 'start' });
       }, 'memory-rule');
@@ -2865,7 +2926,7 @@ async function rulesPage() {
       item.append(control);
       list.append(item);
     }
-    target.replaceChildren(list);
+    drawRuleList(target,list);
     pageControls(target, result, rulesPage);
     if (page === 'rules') { selectedRule = ruleKey(first); void ruleDetail(first,true); }
   });
@@ -3373,7 +3434,7 @@ $('menu').addEventListener('click', () => {
   menuState(open);
   if (!mobile.matches) {
     sidebarAnimation?.cancel();
-    sidebarAnimation = animateDamped($('navigation'), [{ translate: open ? '-5px' : '-3px' }, { translate: '0px' }], 170);
+    sidebarAnimation = animateDamped($('navigation'), [{ translate: open ? '-5px' : '-3px' }, { translate: '0px' }], 300);
   }
   if (open && mobile.matches) $('navigation').querySelector('#chat-rail:not([hidden]) button, nav:not([hidden]) a')?.focus();
 });
@@ -3394,8 +3455,7 @@ for (const link of document.querySelectorAll('.sidebar nav a')) {
   link.setAttribute('aria-label', link.textContent.trim());
   link.title = link.textContent.trim();
   link.addEventListener('click', (event) => {
-    if (!mobile.matches || link.hash !== location.hash || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    closeNavigation();
+    if (mobile.matches && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) closeNavigation();
   });
 }
 for (const group of document.querySelectorAll('[data-nav-group]')) {
@@ -3420,14 +3480,33 @@ async function refresh() {
   else await handlers[page]();
   return connected;
 }
+function activateRoute(hash, { replace = false, paneOnly = false } = {}) {
+  if (hash !== location.hash && !replace) { location.hash = hash; return; }
+  if (hash !== location.hash) window.history.replaceState(window.history.state, '', hash);
+  navigate({ paneOnly });
+}
+
+document.addEventListener('click', event => {
+  const link = event.target.closest?.('a[href^="#"]');
+  if (!link || !link.hash || link.hash !== location.hash || event.defaultPrevented || event.button !== 0 ||
+      event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || link.hasAttribute('download')) return;
+  event.preventDefault();
+  activateRoute(link.hash);
+});
+
 function navigate(event) {
   if (document.body.classList.contains('locked')) return;
   const [route, query] = location.hash.slice(1).split('?');
-  const requested = route === 'analysis' ? 'chat' : route === 'memory' ? 'rules' : route;
+  let requested = route === 'analysis' ? 'chat' : route === 'memory' ? 'rules' : route;
   const params = new URLSearchParams(query);
   if (route === 'analysis') {
     params.set('mode', 'rule');
     window.history.replaceState(window.history.state, '', '#' + requested + (params.size ? '?' + params : ''));
+  }
+  if (!operator && requested === 'history' && /^[0-9a-f-]{36}$/i.test(params.get('run') ?? '')) {
+    requested = 'chat';
+    params.set('pane','proof');
+    window.history.replaceState(window.history.state, '', '#chat?'+params);
   }
   const previousPage = page;
   const previousArea = area;
@@ -3464,10 +3543,10 @@ function navigate(event) {
   $('preflight').hidden = !inOperations();
   $('overall-status').hidden = !inOperations();
   if (previousArea !== area && page === 'audit' && lastAuditRun) renderRun($('audit-result'), lastAuditRun);
-  if (event && ruleReader.open && !ruleReader.classList.contains('closing')) ruleReader.close();
-  if (event && drawerPanel.open) drawerPanel.close();
-  if (viewer.open) viewer.close();
-  if (event && feedbackDrawer.open) feedbackDrawer.close();
+  if (event) for (const dialog of [ruleReader,drawerPanel,feedbackDrawer,$('model-profile-editor')]) {
+    if (dialog.open) dismissDialog(dialog,'drawer-out');
+  }
+  if (viewer.open) dismissDialog(viewer,'viewer-out');
   if (page !== 'releases' && $('release-confirm').open) $('release-confirm').close('cancel');
   if (previousPage === 'traces' && page !== 'traces') {
     clearTimeout(tracePoll);
@@ -3526,7 +3605,9 @@ function navigate(event) {
     else if (previousPage !== page) $('history-state').value = '';
   }
   if (operator && page === 'traces' && params.get('state') === 'error') setTraceState('error');
-  void Promise.resolve(page === 'traces' ? traces(previousPage !== 'traces') : handlers[page]()).catch((error) => {
+  const keepConversation = embedded && page === 'chat' && wasEmbedded && event?.paneOnly;
+  const loadRoute = () => page === 'traces' ? traces(previousPage !== 'traces') : handlers[page]();
+  void Promise.resolve(keepConversation ? undefined : loadRoute()).catch((error) => {
     if (page === 'audit') set('audit-status', error.message);
   }).then(() => {
     if (!embedded || page !== 'audit' || location.hash.slice(1).split('?')[1] !== query) return;
@@ -3685,6 +3766,27 @@ $('employee-new-audit').addEventListener('click', () => {
   else location.hash = '#chat?new=1';
 });
 
+function mountPaneResizers() {
+  const main = $('main'), desk = $('agent-desk'), navigation = $('navigation');
+  const configs = new Map([
+    ['employee',[
+      {container:document.body,pane:navigation,label:'调整会话栏宽度',key:'agent-left',variable:'--agent-left',min:180,max:()=>360,initial:232},
+      {container:main,pane:desk,label:'调整审单侧栏宽度',key:'agent-right',variable:'--agent-right',direction:-1,min:420,max:()=>Math.min(innerWidth*.62,main.clientWidth-420),initial:560},
+    ]],
+    ['operator',[
+      ['#view-rules .rules-workspace','rules','规则列表',360,240],
+      ['#view-traces .trace-layout','traces','运行记录',310,220],
+      ['#view-supplier .supplier-grid','supplier','补拍记录',250,200],
+    ].map(([selector,key,label,initial,min])=>{
+      const container = document.querySelector(selector), pane = container.firstElementChild;
+      if (!pane.id) pane.id = 'operator-' + key + '-list';
+      return {container,pane,key: 'operator-'+key,variable:'--split-width',label:'调整'+label+'栏宽度',
+        initial,min,max:()=>Math.min(620,container.clientWidth*.62)};
+    })],
+  ]);
+  for (const config of configs.get(document.body.dataset.role) ?? []) installPaneResizer(config);
+}
+
 export async function startWorkbench(user, scope) {
   addEventListener('workbench:theme',drawTrend);
   installIcons();
@@ -3735,8 +3837,13 @@ export async function startWorkbench(user, scope) {
     set('audit-result-heading', '审核结果');
     $('employee-task-list').setAttribute('aria-label', '审核商品');
     set('rules-title', '规则管理');
-    installSegmentIndicators(document.querySelectorAll('#rule-status-tabs,#employee-states,.release-tabs,#history-verdicts'));
+
   }
+  installSegmentIndicators(document.querySelectorAll([
+    '#history-verdicts','.memory-toolbar .segmented','.chat-library-tabs','#employee-states',
+    '.release-tabs','.trace-presets','.settings-tabs',
+  ].join(',')));
+  mountPaneResizers();
   const brand = document.querySelector('.topbar .brand');
   brand.href = operator ? '#overview' : '#chat';
   brand.lastElementChild.textContent = operator ? 'O2 Agent 管理' : 'O2 审核 Agent';
