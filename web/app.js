@@ -2338,17 +2338,17 @@ function draftForm(target, entry = {}) {
   const body = field(form, '规则正文', 'body', 'textarea', entry.body || '', 20000);
   if (submitted) title.readOnly = body.readOnly = true;
   else body.before(formatTools(body,ruleBody));
-  const executorLabel = element('label', '审核执行器');
+  const executorLabel = element('label', '审核引擎');
   executorLabel.htmlFor = 'draft-executor';
   const executor = element('select');
   executor.id = 'draft-executor';
   executor.disabled = submitted;
-  for (const [value,label] of [['','按规则版本默认选择'],['pi-agent-1','通用 Agent（pi-agent-1）'],['pi-agent-2','通用 Agent 候选（pi-agent-2）'],['pi-visual-18','历史执行器（pi-visual-18）']]) {
+  for (const [value,label] of new Map([['','沿用规则设置'],['pi-agent-1','通用核验'],['pi-agent-2','自主核验'],['pi-visual-18','经典图文审核']])) {
     const option = element('option',label);
     option.value = value;
     executor.append(option);
   }
-  executor.value = entry.executor ?? (entry.id || entry.source ? '' : 'pi-agent-1');
+  executor.value = entry.executor ?? (entry.id || entry.source ? '' : 'pi-agent-2');
   form.append(executorLabel,executor);
   const feedback = element('p', '', 'response'); feedback.setAttribute('role', 'status');
   const actions = element('div', '', 'actions');
