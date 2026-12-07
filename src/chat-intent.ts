@@ -26,7 +26,7 @@ const inquiry = /(?:只想|先)?(?:看看|查看|查询|了解|解释|说明|告
 const veto = /(?:不要|别|无需|不必|暂不|暂缓|先不|禁止|不用)(?:先|再|继续|替我|直接|去|给我|把|执行)*/g;
 const imperative = /(?:^|[，,。；;]\s*)(?:请|帮我|直接|现在|开|开始|执行|继续|重新|用|对|把|登记|录入|接纳|结单|退回|创建|新建|建立|取消|撤销|重试|导入|标记|反馈|复核|审单|审核|核验|督办|催办|终审|采纳|忽略|纠偏|发起|触发|提交|改判)/;
 
-export function toolIntent(prompt: string, tool: string, accepts?: boolean): 'read' | 'denied' | 'requested' | 'confirm' {
+export function toolIntent(prompt: string, tool: string, accepts?: boolean, hasAttachments = false): 'read' | 'denied' | 'requested' | 'confirm' {
   const match = (tool === 'review_supplier_receipt' || tool === 'operator_review_supplier_case') && accepts !== undefined
     ? accepts ? /接纳|结单|确认收件|通过回件|复核通过/ : /退回|重拍|重补|驳回回件/
     : tool === 'manage_audit_batch' && accepts !== undefined
@@ -43,7 +43,10 @@ export function toolIntent(prompt: string, tool: string, accepts?: boolean): 're
       if (match.test(clause.slice(stop.index! + stop[0].length))) return 'denied';
     }
   }
+  const asksToAct = /(?:能否|是否可以|可以|能不能|可否|能帮我|要不要)(?:帮我|直接|马上|立即|先|重新|发起|开始|执行)*/;
+  const actionQuestion = clauses.some(clause => asksToAct.test(clause) && match.test(clause));
+  if (/[？?]/.test(message) && (hasAttachments || actionQuestion || match.test(message) && !inquiry.test(message))) return 'confirm';
   if (clauses.some(clause => !inquiry.test(clause) && match.test(clause) && imperative.test(clause))) return 'requested';
-  if (inquiry.test(message) || /[？?]\s*$/.test(message)) return 'denied';
+  if (inquiry.test(message) || /[？?]/.test(message)) return hasAttachments || actionQuestion ? 'confirm' : 'denied';
   return 'confirm';
 }

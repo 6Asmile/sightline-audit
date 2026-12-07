@@ -10,6 +10,7 @@ import { NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedSta
 import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpisode } from './memory/provider.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { resilientStream } from './runtime-transport.ts';
+import { abortFailure } from './run-deadline.ts';
 
 export type RunEvent = {
   type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback';
@@ -48,6 +49,8 @@ export type RunOptions = {
   sessionManager?: SessionManager;
   perRequestTimeoutMs?: number;
   sessionTimeoutMs?: number;
+  deadline?: AbortSignal;
+  retryInitialTransport?: boolean;
   onTurnBeforeModel?: (turn: number) => string | undefined;
   terminalTool?: { name: string; accepted: () => boolean; onAttempt?: () => void };
   skill?: 'rule-analysis';
@@ -61,6 +64,7 @@ export type RunOptions = {
 };
 
 function modelFailure(message: string) {
+  if (message.startsWith('request_timeout:')) return new AuditError('model_timeout', '模型运行超时。');
   if (/^404\b|model_not_found|model\s+(?:does not exist|not found)/i.test(message)) {
     return new AuditError('model_not_found', '当前接入点无法调用该模型。请核对模型 ID、地域与权限。');
   }
@@ -74,7 +78,7 @@ function modelFailure(message: string) {
 }
 
 export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'data'>, options: RunOptions) {
-  if (options.signal?.aborted) throw new AuditError('cancelled', '运行已取消');
+  if (options.signal?.aborted) throw abortFailure(options.signal);
   const agentDir = join(cfg.data, 'pi');
   await mkdir(agentDir, { recursive: true, mode: 0o700 });
   const { runtime, model } = await openChatModel(cfg, options.role, options.modelId, {
@@ -112,8 +116,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
 
   const emit = (event: Omit<RunEvent, 'time'>) => options.onEvent?.({ ...event, time: new Date().toISOString(),
     ...(options.subagent && {subagent:options.subagent}) });
-  const deadline = AbortSignal.timeout(options.sessionTimeoutMs ?? cfg.modelTimeout);
+  const deadline = options.deadline ?? AbortSignal.timeout(options.sessionTimeoutMs ?? cfg.modelTimeout);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  const interrupted = () => abortFailure(signal, deadline.aborted && options.sessionTimeoutMs ? 'session_timeout' : 'model_timeout');
   const abort = () => { void session.abort().catch(() => undefined); };
   let turns = 0;
   let modelStarted=0;
@@ -126,7 +131,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const nativeTransform = session.agent.transformContext?.bind(session.agent);
   let contextCompacted = false;
   session.agent.transformContext = async (messages, activeSignal) => {
-    if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
+    if (signal.aborted) throw interrupted();
+    if (activeSignal?.aborted) throw abortFailure(activeSignal);
     const pinned = options.pinned?.();
     let result = messages;
     if (pinned) {
@@ -163,6 +169,12 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     session.agent.finishTurn = () => terminalTool?.accepted() ? { action: 'end' } : { action: 'continue' };
     session.agent.streamFunction = resilientStream(session.agent.streamFunction, options.perRequestTimeoutMs ?? 90000,
       (code, attempt) => emit({ type: 'model_retry', code, summary: String(attempt) }));
+  }
+  if (options.retryInitialTransport && !options.toolRegistry) {
+    const streaming = session.agent.streamFunction;
+    const retryFirst = resilientStream(streaming, options.perRequestTimeoutMs ?? cfg.modelTimeout,
+      (code, attempt) => emit({ type: 'model_retry', code, summary: String(attempt) }), 'before-output');
+    session.agent.streamFunction = (...args) => (turns <= 1 ? retryFirst : streaming)(...args);
   }
   if (terminalTool) {
     const before = session.agent.beforeToolCall;
@@ -238,7 +250,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       throw new AuditError('session_model_mismatch', '会话原模型与运行配置不一致');
     }
     emit({ type: 'start' });
-    if (signal.aborted) throw new AuditError('cancelled', '运行已取消');
+    if (signal.aborted) throw interrupted();
     let memoryText = '';
     if (memory && options.memoryScope) {
       const items = await memory.recall({ scope: options.memoryScope, query: options.prompt, limit: 4 }, signal);
@@ -247,8 +259,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     }
     await session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false });
     if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
+    if (signal.aborted) throw interrupted();
     if (providerError) throw providerError;
-    if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
+    if (lastStop === 'aborted' || lastStop === 'length') {
       throw new AuditError('agent_incomplete', lastStop === 'length' ? '模型输出截断（finish_reason=length）。' : '模型运行未完成');
     }
     if (terminalTool?.accepted()) {
@@ -264,8 +277,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     emit({ type: 'finish' });
     return { sessionId: manager.getSessionId(), modelId: model.id, text, turns };
   } catch (error) {
-    const failure = options.signal?.aborted ? new AuditError('cancelled', '运行已取消')
-      : deadline.aborted ? new AuditError(options.sessionTimeoutMs ? 'session_timeout' : 'model_timeout', '模型运行超时')
+    const failure = signal.aborted ? interrupted()
         : turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
           : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败');
     emit({ type: 'failure', code: failure.code });

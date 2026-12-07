@@ -589,6 +589,41 @@ test('employee conversations preserve history, branches, private uploads, and en
       artifact:taskDetails.version,metadata:{},files:[{id:label.id,role:'package_photos'}]}, [label.id]);
     const resultOf = (turn: any) => JSON.parse(turn.steps.find((s: {kind:string}) => s.kind==='audit_result').detail);
     const original = resultOf(firstRun);
+    await t.test('uploaded audits use the frozen rule and the stated date with or without an artifact ID', async () => {
+      const material = { id:label.id, role:'package_photos' };
+      const before = calls.length;
+      requested = { name:'audit_uploaded_product', arguments:{ rule:unit.rule_id, version:unit.rule_version,
+        review_date:'2029-07-12', metadata:{}, files:[material] } };
+      await send(`按 ${unit.rule_id} ${unit.rule_version} 审核已上传的原件可以吗？业务链夹具`, 'llm', 'vision', [label.id]);
+      const detail = await wait(route, row => row.approvals.length || row.turns.at(-1)?.state!=='running');
+      assert.equal(detail.approvals[0]?.tool,'audit_uploaded_product');
+      assert.match(detail.approvals[0]?.detail ?? '', /基准日 2029-07-12/);
+      const promptParts = JSON.stringify(calls[before].messages);
+      assert.ok(promptParts.includes(`artifact=${taskDetails.version}`));
+      assert.match(promptParts, /后端查到的冻结规则/);
+      await value(route+'/approval',{id:detail.approvals[0].id,allow:true});
+      const dated = resultOf((await done()).turns.at(-1));
+      const versionOnly = resultOf(await invoke('audit_uploaded_product',{ rule:unit.rule_id, version:unit.rule_version,
+        artifact:unit.rule_version, review_date:'2029-07-13', metadata:{}, files:[material] },[label.id]));
+      const { rows } = await db.query(`SELECT run_id,chat_task#>>'{task,review_date}' AS review_date FROM ${schema}.audit_runs
+        WHERE run_id=ANY($1::uuid[])`, [[dated.run_id,versionOnly.run_id]]);
+      assert.deepEqual(Object.fromEntries(rows.map(row=>[row.run_id,row.review_date])), {
+        [dated.run_id]:'2029-07-12', [versionOnly.run_id]:'2029-07-13',
+      });
+      assert.equal(dated.artifact_version,taskDetails.version);
+      assert.equal(versionOnly.artifact_version,taskDetails.version);
+
+      for (const [override,message] of [
+        [{review_date:'2029-02-29'},'审核基准日须为有效的 YYYY-MM-DD 日期'],
+        [{artifact:'pi-00000000000000000000'},'规则产物已更新'],
+      ] as const) {
+        const initialCalls = calls.length;
+        const turn = await invoke('audit_uploaded_product',{ rule:unit.rule_id, version:unit.rule_version,
+          metadata:{}, files:[material], ...override },[label.id]);
+        assert.ok(!turn.steps.some((step:{kind:string})=>step.kind==='audit_result'));
+        assert.ok(JSON.stringify(calls.slice(initialCalls)).includes(message));
+      }
+    });
     const writeTools = new Set(['create_audit_batch','manage_audit_batch','cancel_audit_run','save_catalog_product','retry_audit_run']);
     async function invokeNew(name: string, args: Record<string,unknown>, attachments: string[] = [], allow = true) {
       requested={ name, arguments:args };

@@ -651,10 +651,13 @@ export class ChatStore {
     });
   }
 
-  async waitApproval(turnId:string,approval:ChatApproval,rememberable:boolean) {
+  async waitApproval(turnId:string,approval:ChatApproval,rememberable:boolean,timeout:number) {
     await this.open();
-    await this.pool.query(`INSERT INTO o2_chat_approvals(turn_id,request_id,tool,detail,rememberable,preview,expires_at)
-      VALUES($1,$2,$3,$4,$5,$6,now()+interval '2 minutes')`,[turnId,approval.id,approval.tool,approval.detail,rememberable,approval.preview ?? null]);
+    await this.pool.query(`WITH extended AS (
+      UPDATE o2_chat_turns SET deadline=deadline+$7*interval '1 millisecond' WHERE id=$1 AND state='running' RETURNING id
+    ) INSERT INTO o2_chat_approvals(turn_id,request_id,tool,detail,rememberable,preview,expires_at)
+      SELECT id,$2,$3,$4,$5,$6,now()+$7*interval '1 millisecond' FROM extended`,
+    [turnId,approval.id,approval.tool,approval.detail,rememberable,approval.preview ?? null,timeout]);
   }
 
   async decideApproval(turnId:string,id:string,state:'allowed'|'skipped'|'expired') {

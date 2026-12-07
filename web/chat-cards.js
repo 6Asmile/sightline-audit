@@ -143,7 +143,14 @@ function openSupplierForm(result, materials, ctx) {
       const noteText=note.value.trim();
       if (!noteText) throw new Error('请说明需要拍清的内容。');
       const bilingual=language.value==='bilingual';
-      const note_en=bilingual ? (english.value.trim() || (await api(caseRoot+'/translate',{note:noteText})).note_en) : undefined;
+      let note_en = bilingual ? english.value.trim() : undefined;
+      if (bilingual && !note_en) {
+        try { note_en = (await api(caseRoot+'/translate',{note:noteText,model:ctx.model})).note_en; }
+        catch (error) {
+          translation.open = true;
+          throw error;
+        }
+      }
       if (ctx.signal.aborted) return;
       const row=await api(caseRoot,{
         unit:result.id, artifact_version:result.artifact_version, material:material.material_id,
