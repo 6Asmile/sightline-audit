@@ -282,7 +282,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           progress?.(event);
         },
       });
-      if (deadline.aborted && result.prediction.error_code === 'cancelled') {
+      if (deadline.aborted && ['cancelled','model_timeout','session_timeout'].includes(result.prediction.error_code ?? '')) {
         result.prediction.error_code = 'audit_timeout';
         result.prediction.reason = '本次审单超时。';
       }
@@ -343,6 +343,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           return [[key,Object.fromEntries(Object.entries(value).filter(([name,entry])=>/^[\p{L}\p{N} ._/-]{1,60}$/u.test(name)&&declarationScalar(entry)))]];
         return [];
       }));
+    if (task && auditDate(task.review_date)) declared.audit_date = task.review_date;
     const prediction = row.prediction;
     const frozenRule = prediction
       ? await activeArtifacts(prediction.artifact_version).then(snapshot=>{
@@ -584,14 +585,21 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         } : {}),
       }));
     },
-    async uploaded(runtime: Config, owner: string, rule: string, version: string, artifact: string, metadata: Record<string, unknown>,
-      selections: Selection[], signal?: AbortSignal, runId?:string, progress?:(event:RunEvent)=>void) {
+    async uploaded(runtime: Config, owner: string, rule: string, version: string, artifact: string | undefined, requestedDate: unknown,
+      metadata: Record<string, unknown>, selections: Selection[], turnId: string, signal?: AbortSignal, progress?:(event:RunEvent)=>void) {
+      const date = requestedDate === undefined ? chatReviewDate.format(new Date()) : requestedDate;
+      if (!auditDate(date)) throw new AuditError('bad_request','审核基准日须为有效的 YYYY-MM-DD 日期。');
       const snapshot = await activeArtifacts();
-      if (!snapshot || snapshot.resolve(rule, version).entry.artifact_version !== artifact)
-        throw new AuditError('revision_conflict', '规则版本已更新，请重新选择生效规则。');
+      const matching = snapshot?.entries.filter(entry => entry.rule_id===rule && entry.rule_version===version) ?? [];
+      if (matching.length!==1) throw new AuditError('bad_request', `当前规则库中无法唯一匹配 ${rule} ${version}，请核对规则编号和版本。`);
+      const entry = matching[0];
+      if (artifact && /^(?:pi-)?(?:[a-f0-9]{20}|[a-f0-9]{64})$/i.test(artifact) && artifact !== entry.artifact_version && artifact !== entry.sha256)
+        throw new AuditError('revision_conflict', `${rule} ${version} 的规则产物已更新，请重新查询该版本后审单。`);
       const materials = await chatMaterials(selections, id => chat.file(owner, id));
+      const {review_date: _duplicateDate, ...declaration} = metadata;
+      const runId = actionId('uploaded audit',turnId,rule,version,entry.artifact_version,date,declaration,selections);
       return runPrivate(runtime, owner, { audit_unit_id: '', sample_id: randomUUID(), rule_id: rule,
-        rule_version: version, review_date: chatReviewDate.format(new Date()), metadata, materials }, artifact, signal, undefined, undefined, runId,undefined,progress);
+        rule_version: version, review_date: date, metadata: declaration, materials }, entry.artifact_version, signal, undefined, undefined, runId,undefined,progress);
     },
     async recheck(runtime: Config, owner: string, row: SupplierCase, page?: number, declaration?: Record<string, unknown>, signal?: AbortSignal, progress?:(event:RunEvent)=>void) {
       if (row.state !== 'review' || !row.receipt) throw new AuditError('revision_conflict', '请先登记待复核的回件。');
@@ -841,6 +849,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     ['/agent-desk.js', ['agent-desk.js', 'text/javascript; charset=utf-8']],
     ['/experience.css', ['experience.css', 'text/css; charset=utf-8']],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+    ['/rule-versions.js', ['rule-versions.js', 'text/javascript; charset=utf-8']],
     ['/pagination.js', ['pagination.js', 'text/javascript; charset=utf-8']],
     ['/audit-list.js', ['audit-list.js', 'text/javascript; charset=utf-8']],
     ['/model-settings.js', ['model-settings.js', 'text/javascript; charset=utf-8']],

@@ -1032,7 +1032,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       if (nodes.cards.has(key)) return;
       const controller=new AbortController();
       const card=conversationCard(step,{
-        signal:controller.signal,session:selected?.id,turn:nodes.turn.id,proofPage,showFile:showImage,
+        signal:controller.signal,session:selected?.id,turn:nodes.turn.id,model:nodes.turn.model,proofPage,showFile:showImage,
         isOperator:isOperator(),
         addCase:id=>add({kind:'supplier_case',detail:id}),
         prefill:text=>{

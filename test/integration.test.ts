@@ -328,8 +328,13 @@ test('analysis resumes a Pi transcript and runtime can cancel an in-flight reque
   assert.equal(first.sessionId, second.sessionId);
   assert.equal(first.piSessionId, second.piSessionId);
   assert.ok(JSON.stringify(mock.chats[1].messages).includes('保存首轮内容'));
-  const signal = AbortSignal.timeout(350);
-  await assert.rejects(runAgent(cfg, { role: 'rule', system: 'testing', prompt: 'hang-please', signal }), { code: 'cancelled' });
+  const run = { role:'rule' as const, system:'testing', prompt:'hang-please' };
+  const controller = new AbortController();
+  const cancel = setTimeout(() => controller.abort(),350);
+  try {
+    await assert.rejects(runAgent(cfg,{...run,signal:controller.signal}),{code:'cancelled'});
+  } finally { clearTimeout(cancel); }
+  await assert.rejects(runAgent(cfg,{...run,signal:AbortSignal.timeout(350)}),{code:'model_timeout'});
   await assert.rejects(runAgent(cfg, { role: 'rule', system: 'testing', prompt: '检查不存在的模型', modelId: 'missing-fixture-model' }), { code: 'model_not_found' });
 });
 

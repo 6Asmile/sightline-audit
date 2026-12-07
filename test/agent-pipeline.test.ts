@@ -482,11 +482,22 @@ test('员工在原会话实时看到审单进度与证据卡', {skip:process.env
     if (main) {
       const steps=replies(packet);
       if (!steps.length) return call('run_product_audit',{id:task.audit_unit_id});
-      assert.match(JSON.stringify(steps),/verified_items/);
+      assert.match(JSON.stringify(steps),/展陈标牌货签印有 OR-C12/);
       return content('审核通过，货签型号与申报一致。');
     }
-    if (replies(packet).length===3) await gate.promise;
-    return planReview(packet);
+    if (packet.messages.some(msg=>msg.role==='system' && String(msg.content).includes('只描述当前图像的可见事实')))
+      return content({facts:[{fact:'展陈标牌货签印有 OR-C12。',state:'readable',bbox_2d:[100,200,400,500]}]});
+    const steps=replies(packet);
+    if (!steps.length) return call('write_audit_plan',{items:[{id:'model',description:'核对货签型号',status:'pending'}]});
+    if (steps.length===1) {
+      await gate.promise;
+      return call('inspect_image_region',{material_id:'exhibit-front',page_index:7,question:'货签印了什么型号？'});
+    }
+    if (steps.length===2) return call('check_text_and_id',{operation:'model_norm_equals',source_ids:['V1'],quote_id:'Q1',
+      metadata_field:'declared_model',selectors:[{source_id:'V1',pattern:'印有 ([A-Z0-9-]+)',group:1}]});
+    assert.equal(JSON.parse(String(steps.at(-1)?.content)).passed,true);
+    return call('submit_verdict',{label:'pass',applicability:'applicable',reason_code:'exhibit_matches_declaration',
+      reason:'展陈标牌清晰，货签型号与申报值一致。',evidence_refs:[{source_id:'V1',quote_id:'Q1'}]});
   });
   const db=new Pool();
   const schema='o2_agent_'+randomUUID().replaceAll('-','');
@@ -523,7 +534,7 @@ test('员工在原会话实时看到审单进度与证据卡', {skip:process.env
       }
       assert.fail('missing progress');
     };
-    const running=await waitFor(turn=>turn.steps.some((step:any)=>step.kind==='audit_progress' && step.detail.includes('已制定')));
+    const running=await waitFor(turn=>turn.steps.some((step:any)=>step.kind==='audit_progress' && step.detail.includes('制定核查计划')));
     assert.equal(running.state,'running',running.error);
     gate.resolve();
     const finished=await waitFor(turn=>turn.state!=='running');
@@ -532,8 +543,10 @@ test('员工在原会话实时看到审单进度与证据卡', {skip:process.env
     assert.ok(progress.length>=3);
     assert.ok(progress.every((step:any)=>!/[a-z_]{5}/.test(step.detail)));
     const card=JSON.parse(finished.steps.find((step:any)=>step.kind==='audit_result').detail);
-    assert.deepEqual(card.verified_items,['型号一致性核验','结论与证据预检']);
+    assert.equal(card.label,'pass');
+    assert.ok(progress.some((step:any)=>step.detail.includes('核对文字和编号')));
     assert.equal(card.evidence[0].page_index,7);
+    assert.deepEqual(card.evidence[0].bbox,[0.1,0.2,0.4,0.5]);
   } finally {
     gate.resolve();
     workbench?.close();

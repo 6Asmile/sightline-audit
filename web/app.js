@@ -15,6 +15,7 @@ import { auditSourceContent } from './audit-source.js';
 import { agentPaneRoutes, installAgentDesk } from './agent-desk.js';
 import { icon, installIcons } from './icons.js';
 import { recoveryNotice } from './error-recovery.js';
+import { ruleVersionHistoryLabel, ruleVersionState } from './rule-versions.js';
 
 const $ = (id) => document.getElementById(id);
 const views = new Set(['overview', 'workflow', 'releases', 'chat', 'supplier', 'audit', 'rules', 'history', 'traces', 'logs', 'employees', 'profile', 'not-found']);
@@ -2577,16 +2578,17 @@ function employeeRuleView(rule, item, versions, current, openHistory, openVersio
     content.append(checks);
   }
   content.append(ruleBody(item.body));
-  if (versions.length > 1) {
+  const alternatives = versions.filter(version => version.artifact_version !== item.artifactVersion);
+  if (alternatives.length) {
     const history = element('details', '', 'employee-rule-versions');
     history.open = openHistory;
-    history.append(element('summary', '历史版本（' + (versions.length - 1) + '）'));
+    history.append(element('summary', ruleVersionHistoryLabel(alternatives)));
     const list = element('ul');
     for (const version of versions) {
       const row = element('li');
       const isSelected = version.artifact_version === item.artifactVersion;
       const text = element('div', '', 'employee-version-name');
-      text.append(element('strong', version.rule_version + ' 版'), pill(version.active ? 'completed' : 'history', version.active ? '当前生效' : '历史归档'));
+      text.append(element('strong', version.rule_version + ' 版'), pill(version.active ? 'completed' : 'history', ruleVersionState(version,item.artifactVersion)));
       if (version.applied_at) {
         const published = element('time', time(version.applied_at));
         published.dateTime = version.applied_at;
@@ -2597,11 +2599,10 @@ function employeeRuleView(rule, item, versions, current, openHistory, openVersio
     }
     history.append(list);
     if (operator) {
-      const alternatives = versions.filter(version => version.artifact_version !== item.artifactVersion);
       const picker = element('select');
       picker.setAttribute('aria-label', '选择对比版本');
       picker.append(...alternatives.map((version, index) => new Option(
-        `${version.rule_version} 版 · ${version.active ? '当前生效' : version.applied_at ? time(version.applied_at) : '初始规则'}`, String(index))));
+        `${version.rule_version} 版 · ${ruleVersionState(version,item.artifactVersion)}`, String(index))));
       const controls = element('div', '', 'actions');
       controls.append(picker, button('对比版本', async event => {
         const alternate = alternatives[Number(picker.value)];
@@ -2688,7 +2689,7 @@ async function ruleDetail(rule, inline = false, openHistory = false, opener = ac
         for (const version of versions) {
           const row = element('div', '', 'memory-version');
           const summary = element('span');
-          summary.append(element('strong', ruleVersionLabel(version.rule_id, version.rule_version) + (version.active ? ' · 生效' : ' · 历史')),
+          summary.append(element('strong', ruleVersionLabel(version.rule_id, version.rule_version) + ' · ' + ruleVersionState(version,item.artifactVersion)),
             element('small', version.artifact_version + ' · ' + (version.applied_at ? time(version.applied_at) : '初始版本'), 'muted'));
           if (version.feedback_id) summary.append(element('small', '反馈来源 ' + version.feedback_id, 'muted'));
           row.append(summary, version.artifact_version === item.artifactVersion ? element('span', '当前查看', 'muted') :
