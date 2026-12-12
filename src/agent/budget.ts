@@ -9,7 +9,7 @@ import { modelCost } from '../costs.ts';
 type Part = ImageContent | TextContent;
 type Receipt = {text:string; confirm:()=>void; covered:Map<number,number>; done:boolean};
 type Metered = Pick<Usage, 'input' | 'output'> & Partial<Usage>;
-type Limits = {window:number; output:number; timeout:number; maxTokens?:number; maxToolCalls?:number; traceId?:string; costRates?:string};
+type Limits = {window:number; output:number; timeout:number; maxTokens?:number; maxToolCalls?:number; traceId?:string; costRates?:string; reserveReview?:boolean};
 const active = new AsyncLocalStorage<RunBudget>();
 
 // Pi accounts for images separately. Its text heuristic assumes mostly ASCII.
@@ -201,7 +201,17 @@ export class RunBudget {
     this.task.add(model,usage,this.limits.costRates);
   }
   // The caller must be able to send its active context again after a subtask returns.
-  get continuationReserve() { return this.request + this.pendingResults + this.reserve; }
+  get continuationReserve() {
+    const next=this.request+this.pendingResults+this.reserve;
+    if(!this.limits.reserveReview||!Number.isFinite(this.remaining)) return next;
+    // Leave room to reconsider and come back from a commit without starving the first trial.
+    const slack=Math.max(0,this.remaining-next-this.reserve);
+    return next+Math.min(next,Math.floor(slack/4));
+  }
+  canReconsider() {
+    return this.remaining>=this.request+this.reserve*2 && this.end-Date.now()>=2000 &&
+      this.calls<(this.limits.maxToolCalls??Infinity);
+  }
   get remaining():number {
     const own=(this.limits.maxTokens ?? Infinity) - (this.parent ? this.local : this.task).consumed;
     return Math.min(own, this.parent ? this.parent.remaining - this.parent.continuationReserve : Infinity);

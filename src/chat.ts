@@ -2,6 +2,7 @@ import {textLines} from './annotation-box.ts';
 import { TaskContext, attachmentRef, type Amendment } from './agent/task-context.ts';
 import {captureHandoff,type Choice} from './agent/audit-handoff.ts';
 import {reviewForModel,revisionDigest} from './agent/draft-review.ts';
+import {taskBrief,reviewOpportunity,type CompletionState} from './agent/task-progress.ts';
 import {inquiries, intent, interpretations, choiceProperties, sourceSchema, refs} from './agent/decision-tools.ts';
 import { MaterialCache } from './agent/material-cache.ts';
 import { currentBudget } from './agent/budget.ts';
@@ -376,6 +377,15 @@ export class EmployeeChat {
     const registry=new ToolRegistry(event=>this.telemetry?.runtime('chat.registry',event,turn.id));
     const refused = new Set<string>();
     const deniedEffects = new Set<string>();
+    let lastToolProblem:string|undefined;
+    const completion=():CompletionState=>({
+      intent:task.intent,clarification:task.clarification,refused:!!(refused.size||deniedEffects.size),
+      restricted:limits.noChanges||limits.noFiles||turn.mode==='dialogue',changing,
+      completed:!!receipts.size||task.committed.size===task.issues.length,
+      draft:task.drafts.size>0,material:!!(task.snapshot().attachments.length||run.product),
+      candidates:!!task.candidates.size,issue:!!(task.unresolved.length||task.hypotheses.some(h=>h.status==='conflict')),
+      error:lastToolProblem,
+    });
     const approve = async (id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal, accepts?: boolean, force = false, preview?: ApprovalPreview) => {
       const cap=capabilities.get(tool);
       const proposal=accessDecision(cap,role,turn.mode,limits,'propose',undefined,accepts);
@@ -1289,8 +1299,13 @@ export class EmployeeChat {
         toolRegistry:registry,history:chatHistory(prior),system:systemPrompt,prompt:input,
         promptCacheKey:'chat-'+sha256(systemPrompt).slice(0,16),
         contextCompactor:createCompactor(cfg.contextCompactor),
+        completionCheck:op||turn.mode==='dialogue'?undefined:completion,
         pinned:()=>({
-          system:systemPrompt,documents:[input,turn.prompt],plan:task.plan,evidence:[...task.observations.values()],task:task.snapshot(),
+          system:systemPrompt,documents:[input,turn.prompt],plan:task.plan,evidence:[...task.observations.values()],
+          task:{...task.snapshot(),sources:task.declared,read:bindings.references(),approvals:[...run.grants],
+            denied:[...deniedEffects],receipts:[...receipts.keys()]},
+          ...(!op&&turn.mode!=='dialogue'&&{live:taskBrief(task,bindings,limits,refused,
+            id=>isCurrent(attempts.get(id)),lastToolProblem)}),
           quotes:{scope:JSON.stringify({product:run.product,attachments:[...files.keys()],limits,
             refused:[...refused],selections:turn.steps.filter(s=>s.kind==='rule_selection').map(s=>s.detail)})},
         }),
@@ -1310,6 +1325,7 @@ export class EmployeeChat {
               approvedReads.clear();
               bindings.clear();
               requestedVersions.clear();
+              lastToolProblem=undefined;
               this.step(run,'user_update');
               await session.steer(['用户补充',text,next.added.length ? '本次新增附件：'+JSON.stringify(next.added):''].filter(Boolean).join('\n'));
               registry.interrupt();
@@ -1318,11 +1334,14 @@ export class EmployeeChat {
         },
         onEvent: event => {
           if (event.type==='model_start') registry.resume();
+          if(event.type==='tool_end'&&event.tool) {
+            lastToolProblem=event.ok?undefined:event.code??'tool_error';
+          }
           this.step(run,event.type,event.tool,event.ok,event.code);
           if(event.type==='model_end'||event.type==='finish') this.step(run,'usage',event.tool,event.ok,JSON.stringify(event.budget));
           this.telemetry?.runtime('chat.agent',event,turn.id);
         },
-        onText: answer => {if(!drafting&&!receipts.size) this.answer(run,replyText(answer));},
+        onText: answer => {if(!drafting&&!receipts.size&&!reviewOpportunity(completion())) this.answer(run,replyText(answer));},
       });
       if(!receipts.size) {
         const preview=[...task.drafts.values()].filter(d=>task.snapshot().review_date&&

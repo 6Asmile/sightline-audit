@@ -11,10 +11,11 @@ import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpiso
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { resilientStream } from './runtime-transport.ts';
 import { RunBudget, estimateMessage, estimateText } from './agent/budget.ts';
+import {projectTask,reviewOpportunity,type CompletionCheck} from './agent/task-progress.ts';
 import { protocolFor } from './models/transport.ts';
 
 export type RunEvent = {
-  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback';
+  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback' | 'completion_check';
   time: string;
   trace_id?: string;
   run_id?: string;
@@ -60,6 +61,7 @@ export type RunOptions = {
   toolRegistry?: ToolRegistry;
   contextCompactor?: ContextCompactor;
   pinned?: () => PinnedState;
+  completionCheck?:CompletionCheck;
   memoryProvider?: MemoryProvider;
   memoryScope?: MemoryScope;
   memoryEpisode?: () => Omit<MemoryEpisode, 'scope' | 'timestamp'>;
@@ -102,7 +104,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const settings = SettingsManager.inMemory();
   const tools = options.toolRegistry?.definitions(options.terminalTool?.name) ?? options.tools ?? [];
   const budget = new RunBudget({window:model.contextWindow, output:model.maxTokens, costRates:cfg.costRates,
-    timeout:options.sessionTimeoutMs ?? cfg.modelTimeout,maxTokens:options.maxTokens,maxToolCalls:options.maxToolCalls,traceId:options.traceId});
+    timeout:options.sessionTimeoutMs ?? cfg.modelTimeout,maxTokens:options.maxTokens,maxToolCalls:options.maxToolCalls,traceId:options.traceId,
+    reserveReview:!!options.completionCheck});
   const reader = tools.length ? options.toolRegistry?.pageReader(budget.pages) : undefined;
   if (reader) tools.push(reader);
   const skills = [...new Set([...(options.skill ? [options.skill] : []), ...options.skills ?? []])];
@@ -151,6 +154,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const nativeTransform = session.agent.transformContext?.bind(session.agent);
   const fixed = estimateText(system) + estimateText(JSON.stringify(tools.map(({name,description,parameters})=>({name,description,parameters}))));
   let contextCompacted = false;
+  let reconsidered=false,reviewPending=false;
   session.agent.transformContext = async (messages, activeSignal) => {
     if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
     const pinned = options.pinned?.();
@@ -160,7 +164,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     const start = size(result);
     if (pinned) {
       const snapshot = structuredClone(pinned);
-      const emergency = start + estimateText(JSON.stringify([snapshot.evidence,snapshot.plan,snapshot.checks])) >= budget.capacity * .90;
+      const live='live' in snapshot;
+      const emergency = start + estimateText(JSON.stringify(live?snapshot.live??{}:[snapshot.evidence,snapshot.plan,snapshot.checks])) >= budget.capacity * .90;
       const ctx = { messages:result, pinned: structuredClone(snapshot), turn: turns, emergency, pages:reader ? budget.pages : undefined,
         nativeTransform: nativeTransform ? (rows: typeof messages) => nativeTransform(rows, activeSignal) : undefined };
       if (compactor.shouldCompact(ctx)) {
@@ -177,7 +182,13 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       // Validate the full pinned state, but only reinject the changing indexes.
       const indexes = { evidence: snapshot.evidence, plan: snapshot.plan, checks: snapshot.checks ?? [],
         ...(contextCompacted && { quotes: snapshot.quotes, task:snapshot.task }) };
-      if (indexes.evidence.length || indexes.plan.length || indexes.checks.length || contextCompacted) {
+      if(live) {
+        result=projectTask(result,snapshot.live,budget,(options.maxTurns??4)-turns,reviewPending);
+        if(reviewPending) {
+          result=[...result,{role:'system',content:'本次正式请求尚未取得回执。请对照当前目标、可用资料与疑点，自行判断是否仍可核实，或需用户补充决定性信息。尊重原有授权。',timestamp:Date.now()}];
+          reviewPending=false;
+        }
+      } else if (indexes.evidence.length || indexes.plan.length || indexes.checks.length || contextCompacted) {
         const summary = { role: 'user' as const, content: [{ type: 'text' as const, text: '<pinned_state>\n' + JSON.stringify(indexes) + '\n</pinned_state>' }], timestamp: Date.now() };
         // Keep the active response paired with its assistant tool call and last in the chat.
         const insert = snapshot.task && result.at(-1)?.role==='toolResult' ? result.findLastIndex(m=>m.role==='assistant') : -1;
@@ -185,7 +196,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       }
     } else if (nativeTransform) result = await nativeTransform(result, activeSignal);
     const reminder = options.onTurnBeforeModel?.(turns);
-    if (reminder) result = [...result, { role: 'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
+    if (reminder) result = [...result, { role: options.completionCheck?'system':'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
     // Pi declares executable tools in system messages. Expose recovery only once
     // there is something to read and leave the normal tool prefix untouched.
     if (reader && budget.pages.size===0) result=result.map(m=>m.role==='system' && m.toolsAdded
@@ -208,6 +219,20 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       return { ...update, context: { ...context, tools: context.tools?.filter(tool => tool.name === terminalTool.name) } };
     };
     session.agent.finishTurn = () => terminalTool.accepted() ? { action: 'end' } : { action: 'continue' };
+  } else if(options.completionCheck) {
+    const original=session.agent.finishTurn;
+    session.agent.finishTurn=async (end,activeSignal)=>{
+      const prior=await original?.(end,activeSignal);
+      if(prior) return prior;
+      if(signal.aborted||activeSignal?.aborted||reconsidered||end.toolResults.length||
+        end.message.stopReason!=='stop'||end.message.content.some(c=>c.type==='toolCall')||
+        session.agent.hasQueuedMessages()||turns>=(options.maxTurns??4)-1||!budget.canReconsider()) return undefined;
+      const reason=reviewOpportunity(options.completionCheck!());
+      if(!reason) return undefined;
+      reconsidered=reviewPending=true;
+      emit({type:'completion_check',code:reason,turn:turns,budget:budget.snapshot()});
+      return {action:'continue'};
+    };
   }
   if (options.perRequestTimeoutMs) {
     session.agent.streamFunction = resilientStream(session.agent.streamFunction, options.perRequestTimeoutMs,

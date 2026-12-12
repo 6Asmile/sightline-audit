@@ -10,6 +10,8 @@ export interface PinnedState {
   checks?: readonly unknown[];
   /** Compact task facts, scope, revision, material references and authorizations. */
   task?: unknown;
+  /** A separate projection for active turns. Never lift task data into system instructions. */
+  live?:unknown;
 }
 export interface CompactionContext {
   messages: AgentMessage[];

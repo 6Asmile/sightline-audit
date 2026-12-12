@@ -13,6 +13,8 @@ import { DefaultSlidingCompactor, assertPinnedState } from '../src/context/compa
 import { ToolRegistry } from '../src/react-tool-registry.ts';
 import { Telemetry } from '../src/telemetry.ts';
 import { runAgent, type RunEvent } from '../src/runtime.ts';
+import {reviewOpportunity,type CompletionState} from '../src/agent/task-progress.ts';
+import {SessionManager} from '@earendil-works/pi-coding-agent';
 
 const limits={window:128000,output:16384,maxTokens:240000,maxToolCalls:12,timeout:60000};
 const photo={type:'image' as const,mimeType:'image/png',data:'AQID'};
@@ -297,4 +299,69 @@ test('Pi executes stateful tools in order, bounds and reloads large results, and
   const sizes=events.find(e=>e.type==='tool_end' && e.tool==='read')?.tool_tokens;
   assert.ok(sizes && sizes.original>128000 && sizes.delivered<=6000);
   assert.equal(events.filter(e=>e.type==='context_budget').length,3);
+});
+
+const unfinished:CompletionState={intent:'audit',material:true,candidates:false,draft:false,issue:false,
+  refused:false,restricted:false,changing:false,completed:false};
+test('completion decisions depend only on task state and leave consultation, clarification and permissions alone',()=>{
+  for(const delta of [{intent:'consult'},{intent:undefined},{intent:'preview'},{changing:true},{completed:true},{refused:true},
+    {restricted:true},{clarification:'订单希望在哪里交接？'},{material:false}] as Partial<CompletionState>[])
+    assert.equal(reviewOpportunity({...unfinished,...delta}),undefined);
+  assert.equal(reviewOpportunity({...unfinished,draft:true}),'pending_draft');
+  assert.equal(reviewOpportunity({...unfinished,error:'page_missing'}),'tool_problem');
+  const protectedParent=new RunBudget({...limits,reserveReview:true});
+  protectedParent.checkRequest(3000);
+  assert.ok(protectedParent.continuationReserve>3000+protectedParent.reserve);
+  assert.equal(protectedParent.canReconsider(),true);
+  protectedParent.calls=limits.maxToolCalls;
+  assert.equal(protectedParent.canReconsider(),false);
+});
+
+test('Pi finishTurn offers at most one review, carries current data with paired tool results and creates no extra user messages',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'progress-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const packets:{messages:{role:string;content:string}[]}[]=[];
+  const server=createServer(async(req,res)=>{
+    const chunks:Buffer[]=[];
+    for await(const part of req) chunks.push(part);
+    packets.push(JSON.parse(Buffer.concat(chunks).toString()));
+    const first=packets.length===1;
+    const delta=first?{role:'assistant',tool_calls:[{index:0,id:'once',type:'function',function:{name:'source',arguments:'{}'}}]}:
+      {role:'assistant',content:packets.length===2?'先到这里。':'还需要核实地点。'};
+    res.writeHead(200,{'content-type':'text/event-stream'}).end('data: '+JSON.stringify({
+      id:String(packets.length),model:'mock',object:'chat.completion.chunk',created:1,
+      choices:[{index:0,delta,finish_reason:first?'tool_calls':'stop'}]})+'\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const address=server.address();
+  assert.ok(address&&typeof address!=='string');
+  const cfg=config({OPENAI_BASE_URL:'http://127.0.0.1:'+address.port+'/v1',OPENAI_API_KEY:'mock',AUDIT_VISION_MODEL:'mock',AUDIT_DATA_DIR:root});
+  const registry=new ToolRegistry();
+  let calls=0;
+  registry.register({name:'source',description:'source',parameters:{type:'object',properties:{},additionalProperties:false},
+    timeoutMs:1000,idempotent:false,execute:async()=>{calls++;return {ok:true};}});
+  const events:RunEvent[]=[];
+  for(const intent of ['audit','preview','consult'] as const) {
+    packets.length=0;calls=0;events.length=0;
+    const manager=SessionManager.inMemory(root);
+    const result=await runAgent(cfg,{role:'vision',system:'assess',prompt:'核实材料',toolRegistry:registry,sessionManager:manager,
+      completionCheck:()=>({...unfinished,intent}),maxTurns:8,onEvent:e=>events.push(e),
+      pinned:()=>({system:'assess',documents:['private-unabridged'],quotes:{},plan:[],evidence:[],
+        task:{source:'unabridged quote'},live:{goal:'核对展区',revision:1}})});
+    const check=intent==='audit';
+    assert.equal(result.text,check?'还需要核实地点。':'先到这里。');
+    assert.equal(calls,1);
+    assert.equal(packets.length,check?3:2);
+    assert.equal(events.filter(e=>e.type==='completion_check').length,Number(check));
+    assert.equal(manager.getBranch().filter(e=>e.type==='message'&&e.message.role==='user').length,1);
+    assert.equal(packets[1].messages.at(-1)?.role,'tool');
+    assert.match(packets[1].messages.at(-1)!.content,/核对展区/);
+    for(const packet of packets) {
+      assert.doesNotMatch(JSON.stringify(packet.messages),/unabridged/);
+      assert.equal(packet.messages.filter(m=>m.role==='user').length,1);
+      for(const msg of packet.messages.filter(m=>m.role==='system')) assert.doesNotMatch(String(msg.content),/核对展区/);
+    }
+    if(check) assert.match(JSON.stringify(packets[2].messages),/review_open_request/);
+  }
 });
