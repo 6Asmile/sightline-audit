@@ -1,3 +1,4 @@
+import {questions,colloquial,incomplete,followups} from './autonomy-cases.ts';
 import type { ChatStep } from '../src/chat-store.ts';
 import assert from 'node:assert/strict';
 import { randomUUID, scryptSync } from 'node:crypto';
@@ -742,6 +743,30 @@ test('employee conversations preserve history, branches, private uploads, and en
       assert.ok(updated.steps.some((step:ChatStep)=>step.kind==='approval_decision' && step.cancelled));
       assert.ok(JSON.stringify(calls.at(-1)?.messages.at(-1)).includes(change.prompt));
       assert.ok(!(await call(route+'/approval',{id:waiting.approvals[0].id,allow:true})).ok);
+    });
+    await t.test('45 natural requests reach Pi unchanged without pre-routing or an extra classifier',async()=>{
+      // The gateway deliberately chooses a direct reply. This checks delivery and
+      // termination, not the language model's ability to understand the examples.
+      for (const group of [questions,colloquial,incomplete,followups]) {
+        const fresh=await value('/api/chat',{mode:'full',model:'vision'});
+        const path='/api/chat/'+fresh.id;
+        let previous:string|undefined;
+        for (const prompt of group) {
+          const before=calls.length;
+          const sent=await value(path+'/send',{turn_id:randomUUID(),prompt,mode:'full',model:'vision',files:[]});
+          const detail=await wait(path,v=>v.turns.at(-1)?.state!=='running');
+          const latest=detail.turns.at(-1);
+          assert.equal(latest.id,sent.id);
+          assert.equal(latest.state,'completed',latest.error);
+          assert.equal(calls.length-before,1,prompt);
+          const messages=calls.at(-1)!.messages;
+          assert.deepEqual(messageTexts(messages.at(-1) as FixtureMessage),[prompt]);
+          if (previous) assert.ok(messages.some(m=>m.role==='user' && messageTexts(m as FixtureMessage).join('')===previous));
+          assert.equal(latest.steps.filter((s:ChatStep)=>s.kind==='tool_start' || s.kind==='audit_result').length,0);
+          assert.equal(detail.approvals.length,0);
+          previous=prompt;
+        }
+      }
     });
     const photoPolicy = {version:photoRule.artifact_version};
     const audited = resultOf(await invoke('audit_uploaded_product',{rule:photoRule.rule_id,version:photoRule.rule_version,
