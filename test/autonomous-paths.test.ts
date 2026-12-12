@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {buildEmployeeAssistantSystem} from '../src/prompts/employee-assistant.ts';
 import {REACT_AUDITOR_SYSTEM} from '../src/prompts/react-auditor.ts';
+import {DefaultSlidingCompactor,registerCompactor} from '../src/context/compactor.ts';
 import {assignment,call,returns,startLab,type Answer,type Chat,type Driver,type Packet} from './decision-gateway.ts';
 
 const query:Driver=()=>call('find_audit_rules',{intent:'audit',query:'剧场通行牌',full:true});
@@ -164,6 +165,25 @@ test('Pi workbench | independent theatre materials and controlled Responses deci
     assert.notEqual(records[1].result.trace.trace_id,records[0].result.trace.trace_id);
     assert.equal(records[1].prediction.evidence[0].rule_quote,lab.rules.seat.rule_text);
   });
+  await t.test('rephrasing the basis reuses a draft and an unchanged round trip cannot buy another trial',async()=>{
+    const c=await lab.open();
+    c.script.actions.push(query,draft(c,gate),draft(c,gate,{basis:'重新查看入场口'}),p=>{
+      const [a,b]=returns(p).filter(d=>d.state==='draft');
+      assert.equal(b.draft_id,a.draft_id);
+      assert.equal(b.reused,true);
+      return draft(c,seat)(p);
+    },draft(c,gate,{basis:'再查一次'}),p=>{
+      assert.match(JSON.stringify(p.input.at(-1)),/draft_unchanged/);
+      return draft(c,seat)(p);
+    },p=>{
+      assert.equal(latest(p).reused,true);
+      return commit()(p);
+    });
+    await c.send(request);
+    const {report}=await settle(c,'no-progress',2,seat);
+    assert.equal(report.changes.length,1);
+    assert.equal(c.script.specialist.length,4);
+  });
   await t.test('recheck material, keep initial choice and do not issue another draft',async()=>{
     const c=await lab.open();
     c.script.actions.push(query,draft(c,gate),picture(c),commit());
@@ -282,3 +302,64 @@ test('Pi workbench | independent theatre materials and controlled Responses deci
   if(output) for(const [file,entries] of [['autonomous-paths',observations],['draft-switching',changes],['context-transfer',contexts]] as const)
     await writeFile(join(output,file+'.json'),JSON.stringify({source:'local-controlled-responses',external_calls:0,entries},null,2)+'\n');
 });
+
+test('Pi compaction keeps live declarations and tool pairs, recovers authorized pages and never revives retired data',
+  {skip:!acceptance,timeout:45000},async t=>{
+    const name='fold-'+randomUUID();
+    registerCompactor(name,()=>new DefaultSlidingCompactor(1,1));
+    const lab=await startLab(name);
+    t.after(lab.close);
+    const c=await lab.open('full',['ticket','score']);
+    const seat=lab.rules.seat.rule_id;
+    let oldId='',ref='',image='';
+    const outputs=(p:Packet)=>p.input.filter((m:Packet)=>m.type==='function_call_output');
+    const getImage=(m:Packet)=>Array.isArray(m.output)&&m.output.find((b:Packet)=>b.type==='input_image')?.image_url;
+    c.script.actions.push(picture(c,{id:c.files.score}),p=>{
+      image=getImage(outputs(p)[0]);
+      assert.ok(image);
+      return call('update_audit_task',{goal:'席区核验',intent:'audit',declarations:{hall:'西馆'}});
+    },query,picture(c),p=>{
+      const folded=JSON.stringify(outputs(p)[0]);
+      ref=/ref=([a-f0-9]{24})/.exec(folded)?.[1]??'';
+      assert.ok(ref,folded.slice(0,320));
+      assert.ok(p.tools.some((f:Packet)=>f.name==='read_context_page'));
+      assert.equal(latest(p).task_state.goal,'席区核验');
+      assert.equal(latest(p).task_state.facts.find((v:string[])=>v[1]==='hall')[2],'西馆');
+      return call('read_context_page',{ref});
+    },p=>{
+      assert.equal(getImage(outputs(p).at(-1)),image);
+      return query(p);
+    },draft(c,seat),p=>{
+      oldId=latest(p).draft_id;
+      assert.ok(oldId);
+      return call('update_audit_task',{retire_files:[c.files.score],declarations:{hall:'东馆'}});
+    },p=>{
+      const state=latest(p).task_state;
+      assert.equal(state.facts.find((v:string[])=>v[1]==='hall')[2],'东馆');
+      assert.equal(state.drafts[0].current,false);
+      assert.equal(state.available,1);
+      assert.ok(!JSON.stringify(outputs(p)).includes(image));
+      assert.ok(!JSON.stringify(outputs(p)).includes('ref='+ref));
+      return call('commit_audit',{draft_id:oldId});
+    },p=>{
+      assert.match(JSON.stringify(p.input.at(-1)),/revision_conflict/);
+      return query(p);
+    },draft(c,seat),commit());
+    await c.send('核对通行牌席区并登记。初填西馆，现更正为东馆，另一份乐谱不用核对。');
+    const turn=await c.wait();
+    assert.equal(turn.state,'completed');
+    assert.equal(c.script.actions.length,0);
+    assert.ok(turn.steps.some((s:Packet)=>s.kind==='context_compacted'));
+    for(const p of c.script.main) {
+      const calls=p.input.filter((m:Packet)=>m.type==='function_call');
+      assert.deepEqual(outputs(p).map((o:Packet)=>o.call_id),calls.map((m:Packet)=>m.call_id));
+    }
+    const rows=await c.records(turn.id);
+    assert.equal(rows.length,2);
+    assert.equal(rows[0].id,oldId);
+    assert.ok(!rows[0].run_id);
+    assert.equal(rows[1].id,rows[1].run_id);
+    assert.equal(rows[1].chat_task.task.metadata.hall,'东馆');
+    assert.equal(rows[1].chat_task.task.materials.length,1);
+    assert.equal(rows[1].chat_task.task.materials[0].material_id,c.files.ticket);
+  });

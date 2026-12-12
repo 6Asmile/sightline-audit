@@ -185,10 +185,30 @@ test('renumbering, arbitrary directory order and new publications preserve conte
     const after=snapshot(entries);
     for(const query of ['通行票的水印','核实验证水印']) assert.equal(searchRules(after,query,{full:true})[0]?.text,expected);
     const pair=snapshot([added,{rule:{...added.rule,version:'2',rule_text:'增补通行票需有防伪水印。'}}]);
-    for(const query of ['增补通行票','增补通行票']) {
+    for(const query of ['增补通行票','通行票的水印']) {
       const page=rulePage(searchRules(pair,query,{full:true}));
       assert.equal(page.versions?.[0].status,'unresolved');
       assert.equal(page.matches.length,2);
     }
   }
+});
+
+test('a renamed candidate follows the current publication and changed condition, even beside a distractor',()=>{
+  const rule_id=randomUUID();
+  const rule={rule_id,version:'7',title:'演奏席',rule_text:'仅室内场次核对座位旁的灯号。'};
+  const renamed={...rule,title:'台前指引'};
+  const revised={...renamed,rule_text:'仅露天场次核对座位旁的灯号。'};
+  const foil={...renamed,rule_id:randomUUID(),rule_text:'音乐会门厅内的灯号供引座员使用。'};
+  const read=(primary:typeof rule,flip:boolean)=>{
+    const rows=searchRules(snapshot((flip?[foil,primary]:[primary,foil]).map(rule=>({rule}))),
+      '座位旁的灯号',{full:true});
+    const result=rows.find(r=>r.rule===rule_id);
+    assert.ok(result?.ref);
+    return result;
+  };
+  const a=read(rule,true),b=read(renamed,false),c=read(revised,true);
+  assert.equal(a.text,b.text);
+  assert.notEqual(b.ref,c.ref);
+  assert.equal(c.text,revised.rule_text);
+  assert.doesNotMatch(JSON.stringify(c),/室内场次/);
 });

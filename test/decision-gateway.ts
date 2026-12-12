@@ -103,7 +103,7 @@ export class Script {
   }
 }
 
-export async function startLab() {
+export async function startLab(compactor='sliding') {
   const root=await mkdtemp(join(tmpdir(),'theatre-pi-'));
   const schema='theatre_'+randomUUID().replaceAll('-','');
   const db=new Pool(),old=process.env.PGOPTIONS;
@@ -149,7 +149,8 @@ export async function startLab() {
     const local='http://127.0.0.1:'+addr.port+'/v1';
     const cfg=config({AUDIT_PACKAGE_DIR:process.env.AUDIT_PACKAGE_DIR,AUDIT_DATA_DIR:root,OPENAI_API_KEY:'offline-only',
       OPENAI_BASE_URL:local,DASHSCOPE_BASE_URL:local,AUDIT_MODEL_PROTOCOL:'openai_responses',AUDIT_OCR_ADAPTER:'vision',
-      AUDIT_VISION_MODEL:'stage-vision',AUDIT_RULE_MODEL:'stage-reader',AUDIT_CHAT_MAX_TURNS:'23',AUDIT_CHAT_MAX_CALLS:'50'});
+      AUDIT_CONTEXT_COMPACTOR:compactor,AUDIT_VISION_MODEL:'stage-vision',AUDIT_RULE_MODEL:'stage-reader',
+      AUDIT_CHAT_MAX_TURNS:'23',AUDIT_CHAT_MAX_CALLS:'50'});
     const src=join(root,'rules.jsonl'),settings=join(root,'config.json'),artifacts=join(root,'artifacts'),input=join(root,'tasks.jsonl');
     const ticket=printTicket('GATE A   ZONE D'),score=printTicket('VIOLA');
     await writeFile(src,jsonl([rules.passage,rules.seat,rules.extra]));
