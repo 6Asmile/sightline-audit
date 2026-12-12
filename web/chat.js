@@ -1082,6 +1082,20 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       }
       if (position !== nodes.block) target.insertBefore(nodes.block,position);
       position = nodes.block.nextElementSibling;
+      // Steering preserves the turn ID. Refresh only the user's changed content,
+      // leaving the streamed answer, focus and disclosure state intact.
+      if (nodes.promptText.textContent !== turn.prompt) {
+        nodes.promptText.textContent = turn.prompt;
+        nodes.content.hidden = nodes.promptText.hidden = !turn.prompt;
+      }
+      if (nodes.turn.files.length !== turn.files.length) {
+        let tray = nodes.user.querySelector('.chat-user-files');
+        if (!tray) {
+          tray = element('div', '', 'chat-message-files chat-user-files');
+          nodes.user.prepend(tray);
+        }
+        tray.replaceChildren(...turn.files.map(file => attachmentCard(file)));
+      }
       nodes.turn = turn;
       nodes.block.dataset.state = turn.state;
       updateActivity(nodes, turn);
@@ -1473,7 +1487,11 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       currentDraft.files = currentDraft.files.filter(({ id }) => !sentFiles.has(id));
       if (selected?.id === current.id) {
         prompt.value = currentDraft.text;
-        if (!turns.some((entry) => entry.id === turn.id)) turns.push(turn);
+        const existing = turns.findIndex(entry => entry.id === turn.id);
+        if (existing < 0) turns.push(turn);
+        else if (target && turns[existing].state === 'running') {
+          turns[existing] = { ...turns[existing], prompt:turn.prompt, files:turn.files };
+        }
         composerFiles();
         render();
         scroll.scrollTop = scroll.scrollHeight;
