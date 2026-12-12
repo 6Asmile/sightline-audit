@@ -2,6 +2,8 @@ import Ajv, { type ValidateFunction } from 'ajv';
 import { createHash } from 'node:crypto';
 import { currentBudget, type ContextPages } from './agent/budget.ts';
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
+import type { RepairTracker } from './agent/repair-tracker.ts';
+import { ValidationError, problem } from './agent/tool-problems.ts';
 import { AuditError } from './config.ts';
 import type { RunEvent } from './runtime.ts';
 
@@ -31,7 +33,12 @@ export class ToolRegistry {
   readonly calls: { name: string; args: ToolArgs; output: ToolResult; duration_ms: number; cached: boolean; turn: number }[] = [];
   turn = 0;
   private onEvent?: (event: RunEvent) => void;
-  constructor(onEvent?: (event: RunEvent) => void) { this.onEvent = onEvent; }
+  private readonly progress?:RepairTracker;
+  onAttempt?:(name:string,args:ToolArgs)=>void;
+  constructor(onEvent?: (event: RunEvent) => void, progress?:RepairTracker) {
+    this.onEvent = onEvent;
+    this.progress=progress;
+  }
   register(tool: RegisteredTool) {
     if (this.tools.has(tool.name)) throw new Error('Duplicate tool: ' + tool.name);
     if (tool.parameters.type !== 'object' || tool.parameters.additionalProperties !== false) throw new Error('Tool schema must be a closed object');
@@ -55,7 +62,7 @@ export class ToolRegistry {
   /** The page reader only resolves data returned in this execution. Never opens external resources. */
   pageReader(pages:ContextPages) {
     this.pages = pages;
-    const reader = new ToolRegistry(this.onEvent);
+    const reader = new ToolRegistry(this.onEvent,this.progress);
     reader.registerPi(defineTool({
       name:'read_context_page',label:'读取之前的内容',description:'按折叠引用读取本任务已有的内容。后续页使用返回的 next 作为 offset。',
       parameters:{type:'object',properties:{ref:{type:'string',pattern:'^[0-9a-f]{24}$'},offset:{type:'integer',minimum:0}},
@@ -81,6 +88,24 @@ export class ToolRegistry {
   get(name: string) { return this.tools.get(name)?.tool; }
   listSchemas() { return [...this.tools.values()].map(({ tool }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })); }
   private emit(event: Omit<RunEvent, 'time'>) { this.onEvent?.({ ...currentBudget()?.ids, ...event, time: new Date().toISOString() }); }
+  /** Pi can reject malformed arguments before invoking execute. Mirror these failures
+   * into the same task ledger without re-executing or accepting the proposed call. */
+  rejectedByPi(name:string,raw:unknown) {
+    if(!this.progress||this.scope.signal.aborted) return;
+    const entry=this.tools.get(name);
+    if(!entry||entry.validate(raw)) return;
+    const args=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw as ToolArgs:{};
+    return this.progress.after(name,args,{ok:false,error_code:'invalid_tool_arguments',
+      issues:this.schemaProblems(name,entry.validate)},this.turn);
+  }
+  private schemaProblems(name:string,validate:ValidateFunction) {
+    return (validate.errors??[]).map(error=>{
+      const parts=error.instancePath.split('/').slice(1);
+      const key=error.params.missingProperty??error.params.additionalProperty;
+      if(key) parts.push(key);
+      return problem('type_mismatch',parts.join('.')||name);
+    });
+  }
   async dispatch(name: string, rawArgs: unknown, outerSignal?: AbortSignal, call?:PiCall): Promise<ToolResult> {
     const started = performance.now();
     const entry = this.tools.get(name);
@@ -94,6 +119,8 @@ export class ToolRegistry {
     else if (!entry) result = { ok: false, error_code: 'unknown_tool', available_tools: this.listSchemas().map(tool => tool.name) };
     else if (!entry.validate(rawArgs)) result = { ok: false, error_code: 'invalid_tool_arguments', errors: structuredClone(entry.validate.errors), hint: 'Correct the listed JSON paths; do not repeat unchanged arguments.' };
     else {
+      this.onAttempt?.(name,args);
+      const paused=this.progress?.before(name,args);
       const controller = new AbortController();
       const signal = outerSignal ? AbortSignal.any([outerSignal, controller.signal]) : controller.signal;
       const execute = async (): Promise<ToolResult> => {
@@ -110,13 +137,14 @@ export class ToolRegistry {
             }),
           ]);
         } catch (error) {
-          return { ok: false, error_code: error instanceof AuditError ? error.code : 'tool_execution_failed',
+          return { ok: false, ...(error instanceof ValidationError&&{issues:error.issues}), error_code: error instanceof AuditError ? error.code : 'tool_execution_failed',
             message: entry.tool.native && !(error instanceof AuditError) ? '工具执行失败，请检查输入或更换方式。' : error instanceof Error ? error.message : String(error), hint: 'Repair the arguments, choose another observation, or report the actual execution failure.' };
         } finally { if (timer) clearTimeout(timer); if (aborted) signal.removeEventListener('abort', aborted); }
       };
       const existing = entry.tool.idempotent ? this.cache.get(key) : undefined;
       cached = Boolean(existing);
-      if (existing) result = { ...await existing, reused:true, duplicate_warning: 'Identical call already executed. Change strategy, inspect a different region, or submit with the existing evidence.' };
+      if(paused) result=paused;
+      else if (existing) result = { ...await existing, reused:true, duplicate_warning: 'Identical call already executed. Change strategy, inspect a different region, or submit with the existing evidence.' };
       else {
         const pending = execute();
         if (entry.tool.idempotent) this.cache.set(key, pending);
@@ -130,7 +158,20 @@ export class ToolRegistry {
         }
       }
     }
-    this.errors = result.ok ? 0 : this.errors + 1;
+    if(this.progress&&!outerSignal?.aborted) {
+      if(entry&&Array.isArray(result.errors)) result.issues=this.schemaProblems(name,entry.validate);
+      // Registration of a new page or rule happens on delivery. Observe progress
+      // only after bounding the actual native content, including deferred page reads.
+      const budget=currentBudget();
+      if(result.ok&&entry?.tool.native&&result.response&&budget&&call) {
+        const response=result.response as Awaited<ReturnType<ToolDefinition['execute']>>;
+        result={...result,response:{...response,content:budget.prepareTool(call.id,response.content)}};
+      }
+      result=this.progress.after(name,args,result,this.turn);
+    }
+    const interrupted=outerSignal?.aborted||Array.isArray(result.issues)&&result.issues.some(p=>!p.retryable);
+    if(interrupted) this.repetitions=0;
+    this.errors = result.ok||interrupted ? 0 : this.errors + 1;
     if (this.repetitions >= 3 || this.errors >= 4) {
       result = { ...result, correction: 'Repeated calls or errors detected. Stop repeating. Inspect the source index, change tool/region, and resolve outstanding checks before submission.' };
       this.emit({ type: 'loop_guard_triggered', tool: name, code: this.errors >= 4 ? 'consecutive_tool_errors' : 'repeated_tool_call' });
@@ -159,8 +200,20 @@ export class ToolRegistry {
         if (tool.native && result.response) {
           const response = result.response as Awaited<ReturnType<ToolDefinition['execute']>>;
           const notice = result.correction ?? result.duplicate_warning;
-          const content = notice ? [...response.content,{type:'text' as const,text:'已有相同结果，请利用现有信息或换一种方法。'}] : response.content;
-          return {...response,content:bounded(content)};
+          const content=notice||result.issues?[...response.content]:response.content;
+          if(result.issues||notice) {
+            // Some providers join text parts with a newline. Keep an object result a
+            // single JSON document, including the original denial state and message.
+            const extra={...(!!result.issues&&{error_code:result.error_code,issues:result.issues}),
+              ...(!!notice&&{correction:'已有相同结果，请利用现有信息或换一种方法。'})};
+            const first=content[0];
+            let data:unknown;
+            if(first?.type==='text') try {data=JSON.parse(first.text);} catch { /* text or media */ }
+            if(data&&typeof data==='object'&&!Array.isArray(data))
+              content[0]={type:'text',text:JSON.stringify({...data,...extra})};
+            else content.push({type:'text',text:JSON.stringify(extra)});
+          }
+          return {...response,content:this.progress&&result.ok&&content===response.content?content:bounded(content)};
         }
         return { content: bounded([{ type: 'text', text: JSON.stringify(result) }]), details: {...result,code:result.error_code}, ...(tool.name === terminalName && result.ok && { terminate: true }) };
       },

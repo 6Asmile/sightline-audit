@@ -1,3 +1,4 @@
+import {RequestMeter,activeMeter,type RequestPool,type WireEvent} from './request-meter.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
@@ -9,7 +10,8 @@ import { modelCost } from '../costs.ts';
 type Part = ImageContent | TextContent;
 type Receipt = {text:string; confirm:()=>void; covered:Map<number,number>; done:boolean};
 type Metered = Pick<Usage, 'input' | 'output'> & Partial<Usage>;
-type Limits = {window:number; output:number; timeout:number; maxTokens?:number; maxToolCalls?:number; traceId?:string; costRates?:string; reserveReview?:boolean};
+type Limits = {window:number; output:number; timeout:number; maxTokens?:number; maxToolCalls?:number; traceId?:string; costRates?:string; reserveReview?:boolean;
+  maxTurns?:number;kind?:string;pool?:RequestPool;onRequest?:(event:WireEvent)=>void;observeRequest?:(body:string)=>void};
 const active = new AsyncLocalStorage<RunBudget>();
 
 // Pi accounts for images separately. Its text heuristic assumes mostly ASCII.
@@ -164,6 +166,8 @@ class Totals {
 /** One execution has a local meter, while descendants share a cumulative task budget. */
 export class RunBudget {
   readonly local = new Totals();
+  readonly meter:RequestMeter;
+  turns=0;
   readonly task:Totals;
   readonly limits:Limits;
   readonly end:number;
@@ -182,8 +186,12 @@ export class RunBudget {
     this.end=Math.min(parent?.end ?? Infinity,Date.now()+limits.timeout);
     const run_id=randomUUID();
     this.ids={run_id,trace_id:parent?.ids.trace_id ?? limits.traceId ?? run_id,...(parent && {parent_id:parent.ids.run_id})};
+    const caller=activeMeter();
+    this.meter=caller?caller.child(limits.kind??'subagent',run_id,parent?.limits.reserveReview?1:0)
+      :new RequestMeter(this.ids.trace_id,run_id,limits.kind??'main',limits.pool,
+        {onEvent:limits.onRequest,observeRequest:limits.observeRequest});
   }
-  run<T>(fn:()=>T) { return active.run(this,fn); }
+  run<T>(fn:()=>T) { return this.meter.run(()=>active.run(this,fn)); }
   prepareTool(id:string, content:Part[]) {
     this.pages.mark(id);
     const prior=this.sizes.get(id);
@@ -209,7 +217,7 @@ export class RunBudget {
     return next+Math.min(next,Math.floor(slack/4));
   }
   canReconsider() {
-    return this.remaining>=this.request+this.reserve*2 && this.end-Date.now()>=2000 &&
+    return this.meter.available>0&&this.remaining>=this.request+this.reserve*2 && this.end-Date.now()>=2000 &&
       this.calls<(this.limits.maxToolCalls??Infinity);
   }
   get remaining():number {
@@ -223,6 +231,7 @@ export class RunBudget {
   }
   snapshot() {
     return {
+      requests:this.meter.snapshot(),remaining_turns:this.limits.maxTurns===undefined?null:Math.max(0,this.limits.maxTurns-this.turns),
       request_tokens:this.request, window:this.limits.window, window_left:this.limits.window-this.request,
       local:this.local.snapshot(),task:this.task.snapshot(),remaining_ms:Math.max(0,this.end-Date.now()),
       remaining_calls:this.limits.maxToolCalls === undefined ? null : Math.max(0,this.limits.maxToolCalls-this.calls),
@@ -233,6 +242,7 @@ export class RunBudget {
   checkRequest(tokens:number) {
     this.pendingResults=0;
     this.request = tokens;
+    if(this.meter.available<=0) throw new AuditError('agent_request_budget','可用请求次数不足。');
     if (tokens + this.limits.output > this.limits.window)
       throw new AuditError('agent_context_budget','当前材料超出了模型可读取的范围，请缩小核对范围。');
     if (tokens + this.reserve > this.remaining)
@@ -241,12 +251,17 @@ export class RunBudget {
   }
 }
 
+const limits=new Set(['agent_turn_limit','agent_request_budget','agent_tool_budget','agent_context_budget',
+  'agent_token_budget','session_timeout']);
+export function isBudgetLimit(code:unknown) {return typeof code==='string'&&limits.has(code);}
 export function currentBudget() { return active.getStore(); }
 export function assertActionBudget(kind:'audit'|'commit') {
   const budget=active.getStore();
   if (!budget) return;
   const reserveCall=kind==='audit' ? 1 : 0;
   const state=budget.snapshot();
+  if (kind==='audit'&&budget.limits.reserveReview&&(budget.meter.available<2||state.remaining_turns!==null&&state.remaining_turns<1))
+    throw new AuditError(budget.meter.available<2?'agent_request_budget':'agent_turn_limit','剩余次数不足以审核并查看草稿。');
   if (state.remaining_calls !== null && state.remaining_calls < reserveCall)
     throw new AuditError('agent_tool_budget','剩余操作次数不足以完成审核和提交。');
   if (state.remaining_ms < (kind==='audit' ? 5000 : 1000))

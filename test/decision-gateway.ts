@@ -103,20 +103,31 @@ export class Script {
   }
 }
 
-export async function startLab(compactor='sliding') {
+export type LabOptions={
+  cases?:Rules; general?:string; images?:{primary:string;secondary:string};
+  script?:(cases:Rules)=>Script; pool?:import('../src/agent/request-meter.ts').RequestPool;
+  preparePool?:(url:string)=>import('../src/agent/request-meter.ts').RequestPool;
+  standardLimits?:boolean;
+  usage?:{input_tokens:number;output_tokens:number;total_tokens:number;input_tokens_details:{cached_tokens:number}};
+};
+export async function startLab(compactor='sliding',options:LabOptions={}) {
   const root=await mkdtemp(join(tmpdir(),'theatre-pi-'));
   const schema='theatre_'+randomUUID().replaceAll('-','');
   const db=new Pool(),old=process.env.PGOPTIONS;
-  const rules=exhibit();
-  let script=new Script(rules);
+  const rules=options.cases??exhibit();
+  const driver=()=>options.script?.(rules)??new Script(rules);
+  let script=driver();
   let app:Awaited<ReturnType<typeof startWorkbench>>|undefined;
   const mock=createServer(async(req,res)=>{
     const chunks:Buffer[]=[];
     for await(const chunk of req) chunks.push(chunk);
     let result:Answer;
+    let streaming=true;
     try {
       assert.equal(req.url,'/v1/responses');
-      result=script.respond(JSON.parse(Buffer.concat(chunks).toString()));
+      const packet=JSON.parse(Buffer.concat(chunks).toString());
+      streaming=packet.stream!==false&&packet.stream!==undefined;
+      result=script.respond(packet);
     } catch(error) {
       script.error??=error;
       res.writeHead(400,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'Unexpected local request'}}));
@@ -125,8 +136,12 @@ export async function startLab(compactor='sliding') {
     const item=typeof result==='string'
       ?{type:'message',id:'msg_'+randomUUID(),role:'assistant',status:'completed',content:[{type:'output_text',text:result,annotations:[]}]}
       :{type:'function_call',id:'fc_'+randomUUID(),call_id:'call_'+randomUUID(),name:result.name,arguments:JSON.stringify(result.args),status:'completed'};
+    if(!streaming) {
+      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({status:'completed',output:[item],usage:options.usage}));
+      return;
+    }
     const events=[{type:'response.output_item.done',output_index:0,item},
-      {type:'response.completed',response:{id:'resp_'+randomUUID(),status:'completed',output:[item]}}];
+      {type:'response.completed',response:{id:'resp_'+randomUUID(),status:'completed',output:[item],usage:options.usage}}];
     res.writeHead(200,{'content-type':'text/event-stream'}).end(events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''));
   });
   const close=async()=>{
@@ -150,11 +165,13 @@ export async function startLab(compactor='sliding') {
     const cfg=config({AUDIT_PACKAGE_DIR:process.env.AUDIT_PACKAGE_DIR,AUDIT_DATA_DIR:root,OPENAI_API_KEY:'offline-only',
       OPENAI_BASE_URL:local,DASHSCOPE_BASE_URL:local,AUDIT_MODEL_PROTOCOL:'openai_responses',AUDIT_OCR_ADAPTER:'vision',
       AUDIT_CONTEXT_COMPACTOR:compactor,AUDIT_VISION_MODEL:'stage-vision',AUDIT_RULE_MODEL:'stage-reader',
-      AUDIT_CHAT_MAX_TURNS:'23',AUDIT_CHAT_MAX_CALLS:'50'});
+      ...(!options.standardLimits&&{AUDIT_CHAT_MAX_TURNS:'23',AUDIT_CHAT_MAX_CALLS:'50'})});
+    const pool=options.preparePool?.(local+'/responses')??options.pool;
+    if(pool) Object.assign(cfg,{requestPool:pool});
     const src=join(root,'rules.jsonl'),settings=join(root,'config.json'),artifacts=join(root,'artifacts'),input=join(root,'tasks.jsonl');
-    const ticket=printTicket('GATE A   ZONE D'),score=printTicket('VIOLA');
+    const ticket=printTicket(options.images?.primary??'GATE A   ZONE D'),score=printTicket(options.images?.secondary??'VIOLA');
     await writeFile(src,jsonl([rules.passage,rules.seat,rules.extra]));
-    await writeFile(settings,JSON.stringify({general:'按剧场发出的条文核对凭证。'}));
+    await writeFile(settings,JSON.stringify({general:options.general??'按剧场发出的条文核对凭证。'}));
     await writeFile(join(root,'separate.png'),score);
     await writeFile(input,jsonl([{audit_unit_id:'theatre-inventory',sample_id:'orchestra',rule_id:rules.extra.rule_id,
       rule_version:rules.extra.version,review_date:'2027-03-04',metadata:{},materials:[
@@ -175,11 +192,11 @@ export async function startLab(compactor='sliding') {
       return body;
     }
     async function open(mode='full',names=['ticket']) {
-      script=new Script(rules);
+      script=driver();
       const path='/api/chat/'+(await api('/api/chat',{mode,model:'vision'})).id;
       const files:Record<string,string>={};
       for(const name of names) {
-        const r=await fetch(url+path+'/upload?name='+name+'.png',{method:'POST',headers:{cookie},body:name==='ticket'?ticket:score});
+        const r=await fetch(url+path+'/upload?name='+name+'.png',{method:'POST',headers:{cookie},body:name==='ticket'||name.startsWith('primary-')?ticket:score});
         assert.equal(r.status,201);files[name]=(await r.json()).id;
       }
       return {path,files,script,
@@ -205,7 +222,7 @@ export async function startLab(compactor='sliding') {
         },
       };
     }
-    return {url,api,cookie,close,open,rules};
+    return {url,api,cookie,close,open,rules,ticket};
   } catch(error) {await close();throw error;}
 }
 export type Lab=Awaited<ReturnType<typeof startLab>>;

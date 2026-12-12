@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Pool } from 'pg';
 import { checkDraftResult, type AuditDraft } from '../src/agent/audit-draft.ts';
+import {sha256} from '../src/protocol.ts';
 import { ChatStore } from '../src/chat-store.ts';
 import { AuditError } from '../src/config.ts';
 import { PgRuns, type SavedAuditTask } from '../src/store.ts';
@@ -39,10 +40,11 @@ function fixture(rule = randomUUID(), catalog = false) {
 
 test('review separates actual checks, cited interpretations and unused facts without granting cross-rule credit',()=>{
   const request='核查剧院的座位安排，楼层 3，剧名竹林。观众包括儿童。';
-  const t=new TaskContext(randomUUID(),request,[]);
+  const {id,result,saved}=fixture();
+  const t=new TaskContext(randomUUID(),request,[],new Date(saved.task.review_date+'T00:00:00Z'));
   t.update({declarations:{level:3,title:'竹林'},goal:'核实座位安排',interpretations:[
     {key:'audience',meaning:'有未成年人在场',citations:[{source:'message',quote:'观众包括儿童'}],rationale:'用户明确提到儿童'}]});
-  const {id,result,saved}=fixture();
+  assert.equal(t.date,saved.task.review_date);
   saved.task.metadata=t.metadata;
   const h=forSpecialist(captureHandoff(t,'single',{},userLimits(request)),saved.task,false);
   const [used,other]=t.declared.map(f=>f.ref);
@@ -251,6 +253,10 @@ test('draft revision races, rollback, commit recovery and explicit re-audit are 
     await first.saveAuditDraft(changed, pending.saved, pending.result);
     const active = (await chat.detail(changed.owner, changed.conversation)).turns[0];
     await chat.supplement(changed.owner, changed.conversation, active, '请改用昨天的审核日期。', []);
+    const delayed=fixture();
+    delayed.saved.requestHash=sha256(active.prompt);
+    await assert.rejects(second.saveAuditDraft(changed,delayed.saved,delayed.result,pending.id),{code:'revision_conflict'});
+    assert.equal((await first.auditDraft(changed))?.id,pending.id);
     await assert.rejects(first.commitAuditDraft(changed, pending.id, validate), {code: 'revision_conflict'});
     assert.equal((await first.auditDraft(changed))?.committed, false);
     assert.equal(await first.get(pending.id, scope.owner), null);

@@ -23,10 +23,12 @@ export function checkNote(h:AuditHandoff|undefined,note:ReviewNote) {
 type Previous={id:string;revision:number;rule:string;version:string;examined?:string;citations:number;pages:string[]};
 type Revision=Previous & {digest:string};
 export type DraftReview={
+  date_source?:string;
   goal:string; scope:string; examined?:string; title:string; rule:string; version:string;
   facts:{received:string[]; computed:string[]; mentioned:string[]; unused:string[]; missing_fields:string[]; catalog_keys:string[]};
   materials:{id:string;page:number;role:string;observed:string[];cited:string[]}[];
   role_differences?:AuditHandoff['role_differences'];
+  coverage?:{uncited:string[];unobserved:string[];unconfirmed:string[];newly_computed:string[];remaining_questions:string[]};
   unselected:string[];
   clauses:EvidenceRef[]; claims:VerifiedClaim[];
   questions:string[]; conflicts:string[]; hypotheses:string[];
@@ -81,15 +83,22 @@ export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDr
     return {id:m.id,page:m.page,role:m.role,observed:[...new Set(views)],
       cited:same.filter(e=>evidence.some(row=>row.source_id===e.id)).map(e=>e.id)};
   });
+  const coverage={
+    uncited:materials.filter(m=>!m.cited.length).map(m=>m.id+':'+m.page),
+    unobserved:materials.filter(m=>!m.observed.length).map(m=>m.id+':'+m.page),
+    unconfirmed:received.filter(ref=>!computed.includes(ref)),
+    newly_computed:computed.filter(ref=>!previous?.saved.review?.facts.computed.includes(ref)),
+    remaining_questions:h.questions,
+  };
   const attempts=previous?[...previous.saved.review?.attempts??[],priorRevision(previous)]:[];
   const previousStep=attempts.map(({digest,...step})=>step).at(-1);
   return {
     goal:h.goal||h.requests.at(-1)?.slice(0,360)||'',scope:h.requested_scope,examined:note.examined,
-    title,rule:task.rule_id,version:task.rule_version,
+    title,rule:task.rule_id,version:task.rule_version,date_source:h.date_source,
     facts:{received,computed,mentioned,unused:received.filter(f=>!computed.includes(f)&&!mentioned.includes(f)),
       missing_fields:[...new Set(checks.flatMap(c=>Array.isArray(c.result.missing)?c.result.missing.filter((k):k is string=>typeof k==='string'):[]))],
       catalog_keys:Object.keys(task.metadata).filter(k=>!h.declarations.some(f=>f.key.split('.')[0]===k))},
-    materials,...(h.role_differences?.length&&{role_differences:h.role_differences}),
+    materials,coverage,...(h.role_differences?.length&&{role_differences:h.role_differences}),
     unselected:h.available.filter(a=>!h.materials.some(m=>m.ref===a.ref)).map(a=>a.ref),clauses:evidence,
     claims:trace.fallback_used?[]:trace.findings?.claims??[],
     questions:[...new Set([...note.questions??[],...trace.audit_plan.filter(p=>p.status!=='done').map(p=>p.note||p.description)])],

@@ -149,8 +149,12 @@ registerOcrAdapter({
       return [{ text: row.text, ...(bbox && { bbox }) }];
     });
     const usage = asRecord(data?.usage);
+    const total=tokenCount(usage?.prompt_tokens??usage?.input_tokens);
+    // Chat and Responses report cached tokens inside total input. Keep Pi's split here too.
+    const cached=tokenCount(asRecord(usage?.prompt_tokens_details??usage?.input_tokens_details)?.cached_tokens);
+    const cacheRead=total!==null&&cached!==null&&cached<=total?cached:undefined;
     return { model: route.id, lines, content: [{ lines }], usage: {
-      input: tokenCount(usage?.prompt_tokens ?? usage?.input_tokens),
+      input: total===null?null:total-(cacheRead??0),...(cacheRead!==undefined&&{cacheRead}),
       output: tokenCount(usage?.completion_tokens ?? usage?.output_tokens),
     } };
   },

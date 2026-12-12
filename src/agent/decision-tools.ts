@@ -5,7 +5,7 @@ const fragment={type:'object',properties:citation,required:['source','quote'],ad
 export const refs={type:'array',maxItems:32,items:text(100),uniqueItems:true};
 export const intent={type:'string',enum:['consult','preview','audit'],description:'按用户要求可标明咨询、仅草拟或正式审核，不代表用户批准。'};
 export const sourceSchema={
-  type:'object',maxProperties:256,description:'字段路径对应原话。source 为 message、已读申报来源或历史 turn: 引用。分散内容可用 fragments，数组元素可按 .序号.字段 分别引用。',
+  type:'object',maxProperties:256,description:'字段路径对应原话。source 选来源目录中对应的消息或已读申报资料引用。message 仅表示最新消息。分散内容可用 fragments，数组元素可按 .序号.字段 分别引用。',
   additionalProperties:{...fragment,properties:{...citation,fragments:{type:'array',items:fragment,maxItems:24}}}
 };
 export const interpretations={
@@ -25,4 +25,9 @@ export const choiceProperties={
   clauses:{type:'array',maxItems:16,uniqueItems:true,description:'选择依据在所读规则中的原句序号，从 1 开始。',items:{type:'integer',minimum:1}},
   alternatives:{type:'array',maxItems:8,description:'仍需斟酌或已排除的其他候选正文引用及关键差异。',
     items:{type:'object',properties:{ref:text(100),difference:text(280)},required:['ref','difference'],additionalProperties:false}},
+};
+export const gap={
+  type:'object',properties:{missing:text(240),impact:text(240),checked:refs,can_investigate:{type:'boolean'},user_required:{type:'boolean'}},
+  required:['missing','impact'],additionalProperties:false,
+  description:'说明哪些判断受影响，已核对的事实或观察引用，现有资料可否继续查证，是否只能由用户决定。'
 };

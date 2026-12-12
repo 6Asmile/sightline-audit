@@ -225,3 +225,48 @@ test('an explicit catalog address can use task facts, but a fact alone cannot ad
   assert.equal(searchRules(view,'',{fact_text:'场次顺序'})[0].rule,rule_id);
   assert.ok(searchRules(view,'',{fact_text:query}).every(hit=>!hit.ref));
 });
+
+test('a local observation can recover a missed candidate beyond the first OCR windows, without granting read proof',()=>{
+  const marker='north'+randomUUID().replaceAll('-','');
+  const make=(text:string)=>({rule:{rule_id:'REF-'+randomUUID().slice(0,8),version:'1',title:'归档要求',rule_text:text}});
+  const a=make('档案附录必须含 '+marker+' 标志。');
+  const b=make('档案附录必须含归属机构。');
+  const book=snapshot([b,a]);
+  const probe='east'+randomUUID().replaceAll('-','');
+  assert.equal(searchRules(book,probe).length,0);
+  const results=searchRules(book,probe,{fact_text:(' · ').repeat(1800)+marker+' 结束'});
+  assert.equal(results.length,1);
+  assert.equal(results[0].rule,a.rule.rule_id);
+  assert.equal(results[0].ref,undefined);
+  const compared=searchRules(book,'',{compare:[a,b].map(item=>item.rule.rule_id+'@1'),compact:true});
+  const binding=new RuleBindings();
+  binding.remember(compared);
+  assert.equal(binding.references().length,0);
+  const read=searchRules(book,results[0].key);
+  assert.throws(()=>binding.requireRead(read[0].ref!),{code:'rule_reference_missing'});
+  binding.remember(read);
+  assert.equal(binding.requireRead(read[0].ref!).rule,a.rule.rule_id);
+});
+
+test('previews and comparisons agree about missing data while retaining zero and negative answers',()=>{
+  const rules=['馆藏图目核查','馆藏图目查阅'].map(title=>({
+    rule:{rule_id:randomUUID(),version:'1',title,rule_text:'核实档案借阅要求。',required_metadata:['sheets','loaned','series.title']}
+  }));
+  const book=snapshot(rules);
+  const ctx={facts:[{key:'sheets',ref:'item'}],observedRoles:[],questions:[]};
+  const input={sheets:0,loaned:false,series:{title:''}};
+  const preview=rulePage(searchRules(book,'馆藏图目'),input,ctx);
+  const keys=preview.matches.map(r=>r.key);
+  assert.equal(keys.length,2);
+  const compact=rulePage(searchRules(book,'',{compare:keys,compact:true}),input,ctx);
+  for(const k of keys) {
+    const p=preview.coverage!.find(v=>v.key===k)!;
+    const c=compact.comparison!.find(v=>v.rule+'@'+v.version===k)!;
+    assert.deepEqual(p.known,['sheets','loaned']);
+    assert.deepEqual(p.known,Object.keys(c.known));
+    assert.deepEqual(p.missing,['series.title']);
+    assert.deepEqual(p.missing,c.missing);
+    assert.equal(c.known.loaned,false);
+    assert.equal(c.known.sheets,0);
+  }
+});

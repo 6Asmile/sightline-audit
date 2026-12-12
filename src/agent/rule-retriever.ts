@@ -143,7 +143,16 @@ export function defaultRetrievers() {
 export function rankRules(query:DiscoveryQuery,index:RuleIndex,retrievers:ReadonlyMap<string,Retriever>) {
   const votes=new Map<number,number>();
   for(const retriever of retrievers.values()) {
-    const ranked=[...retriever.score(query,index)].filter(([i,s])=>
+    // Long OCR passages participate locally in overlapping windows. One vote per
+    // strategy and document prevents repetitions on a page multiplying its rank.
+    const best=new Map<number,number>();
+    for(let offset=0;;offset+=1850) {
+      const text=query.text.slice(offset,offset+2000);
+      for(const [i,score] of retriever.score({...query,text},index))
+        if(Number.isFinite(score)&&score>(best.get(i)??0)) best.set(i,score);
+      if(offset+2000>=query.text.length) break;
+    }
+    const ranked=[...best].filter(([i,s])=>
       Number.isInteger(i) && index.entries[i] && Number.isFinite(s) && s>0).sort((a,b)=>b[1]-a[1]);
     let rank=0;
     ranked.forEach(([i,s],position)=>{

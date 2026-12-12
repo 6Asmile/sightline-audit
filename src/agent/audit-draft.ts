@@ -77,7 +77,7 @@ async function lockActiveTask(db: PoolClient, scope: AuditScope, saved: SavedAud
   const live = await db.query(`SELECT prompt, files, product_ref, mode FROM o2_chat_turns
     WHERE id=$1 AND session_id=$2 AND state='running' AND mode <> 'dialogue'
     AND replaced_by IS NULL AND deadline>clock_timestamp() FOR UPDATE`, [turn, conversation]);
-  if (!live.rowCount) revisionConflict();
+  if (!live.rowCount || saved.requestHash && sha256(live.rows[0].prompt)!==saved.requestHash) revisionConflict();
   if (saved.material_revision !== undefined) {
     // The same key is held by saveProduct and supplier receipt acceptance, including the first material revision.
     const product = saved.product ?? saved.task.audit_unit_id;

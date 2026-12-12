@@ -15,13 +15,14 @@ export type Choice = {
 /** A turn-local, read-only description. No grant, proposed verdict or evidence IDs from a previous run. */
 export function captureHandoff(task:TaskContext, issue:string, choice:Choice, limits:ReturnType<typeof userLimits>) {
   const state=task.snapshot();
+  const source=(id:string)=>id==='message'?id:task.aliasOf(id);
   const declarations=task.declared.map(({ref,key,spans,raw,value,unit,original_unit,replaces})=>
-    ({ref,key,spans,raw,value,unit,original_unit,replaces}));
+    ({ref,key,spans:spans.map(s=>({...s,source:source(s.source)})),raw,value,unit,original_unit,replaces}));
   return structuredClone({
     issue:state.issues.find(i=>i.id===issue)!,
-    requests:task.messages, ...task.objective, revision:state.revision, intent:task.intent,
-    constraints:limits, date_source:state.date_source, declarations,
-    interpretations:task.readings, hypotheses:task.hypotheses.filter(h=>h.status!=='discarded'),
+    requests:task.messages, effective_date:state.review_date,source_refs:state.sources.map(s=>s.ref), ...task.objective, revision:state.revision, intent:task.intent,
+    constraints:limits, date_source:source(state.date_source), declarations,
+    interpretations:task.readings.map(r=>({...r,spans:r.spans.map(s=>({...s,source:source(s.source)}))})), hypotheses:task.hypotheses.filter(h=>h.status!=='discarded'),
     observations:state.observations, available:state.attachments, retired:state.retired_files,
     selection:choice, questions:task.unresolved,
   });
@@ -47,6 +48,8 @@ export function recordedFacts(handoff:TaskHandoff|undefined,task:Task) {
 }
 
 export function forSpecialist(snapshot:TaskHandoff, task:Task, catalog:boolean, prior?:AuditHandoff['prior']):AuditHandoff {
+  if(task.review_date&&(!catalog||snapshot.date_source!=='平台日期')&&snapshot.effective_date!==task.review_date)
+    throw new AuditError('handoff_inconsistent','本次审核日期与任务记录不一致。');
   const received=new Set(recordedFacts(snapshot,task)?.map(([ref])=>ref));
   const missing=snapshot.declarations.filter(d=>!received.has(d.ref));
   if(missing.length) throw new AuditError('handoff_inconsistent',
@@ -56,20 +59,27 @@ export function forSpecialist(snapshot:TaskHandoff, task:Task, catalog:boolean, 
   const relevant=(file?:string,page?:number)=>!file||materials.some(m=>m.id===file&&(!page||m.page===page));
   const observations=snapshot.observations.filter(o=>relevant(String(o.file),Number(o.page)));
   const refs=new Set(observations.map(o=>o.observation));
+  // Related file IDs are references to available material, not a claim to have
+  // inspected it. Export observations only for selected pages of this audit.
+  const available=new Set(snapshot.available.map(a=>a.ref));
   const interpretations=snapshot.interpretations.filter(r=>relevant(r.file,r.page)&&
+    !r.related_files?.some(id=>!available.has(attachmentRef(id)))&&
     !r.observation_refs?.some(ref=>!refs.has(ref)));
   const role_differences=materials.flatMap(m=>{
     const alternatives=interpretations.filter(r=>r.file===m.id&&(!r.page||r.page===m.page)&&r.role&&r.role!==m.role).map(r=>r.ref);
     return alternatives.length?[{id:m.id,page:m.page,selected:m.role,alternatives}]:[];
   });
   const date_source=catalog&&snapshot.date_source==='平台日期'?'商品记录':snapshot.date_source;
-  return {...snapshot,date_source,materials,prior,observations,interpretations,role_differences};
+  const valid=new Set([...refs,...interpretations.map(r=>r.ref),...snapshot.declarations.map(d=>d.ref)]);
+  const hypotheses=snapshot.hypotheses.filter(h=>h.refs.every(ref=>valid.has(ref)));
+  return {...snapshot,date_source,materials,prior,observations,interpretations,role_differences,hypotheses,
+    effective_date:task.review_date};
 }
 
 /** First request and post-compaction view. Full source spans remain accessible with inspect_task_context. */
 export function specialistView(h:AuditHandoff) {
   const {issue,revision,goal,requested_scope,constraints,selection,materials,prior,questions,date_source}=h;
-  return {issue,revision,goal,requested_scope,constraints,selection,materials,prior,questions,date_source,
+  return {issue,revision,goal,requested_scope,constraints,selection,materials,prior,questions,date_source,review_date:h.effective_date,
     requests:h.requests.map((text,index)=>({index,text:text.slice(0,1200),more:text.length>1200})),
     declarations:h.declarations.map(({ref,key,spans,original_unit})=>({ref,key,original_unit,
       origin:spans[0].source,excerpt:spans[0].quote.slice(0,140),parts:spans.length})),
@@ -83,6 +93,7 @@ export function specialistView(h:AuditHandoff) {
 
 // Exclude narration, hypotheses and search order from result identity. A changed task, selection
 // or verified observation can be rechecked. Rewording an explanation cannot buy another run.
-export function handoffKey(h?:TaskHandoff) {
-  return h && sha256(JSON.stringify([h.issue,h.constraints,h.observations.map(o=>o.observation).sort()]));
+export function handoffKey(h?:TaskHandoff,materials?:Task['materials']) {
+  const observations=h?.observations.filter(o=>!materials||materials.some(m=>m.material_id===o.file&&m.page_index===o.page));
+  return h && sha256(JSON.stringify([h.issue,h.constraints,observations?.map(o=>o.observation).sort()]));
 }

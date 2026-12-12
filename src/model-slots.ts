@@ -48,12 +48,12 @@ export class ModelSlots {
     });
   }
 
-  async fetch(input: string, init: RequestInit) {
+  async fetch(input: string, init: RequestInit, send:(url:string,init:RequestInit)=>Promise<Response>=fetch) {
     const signal = init.signal ?? undefined;
     const release = await this.acquire(signal);
     try {
       signal?.throwIfAborted();
-      const response = await fetch(input,init);
+      const response = await send(input,init);
       if (!response.body) {
         release();
         return response;

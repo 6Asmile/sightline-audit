@@ -1,3 +1,4 @@
+import { meteredFetch } from '../agent/request-meter.ts';
 import { AuditError, type ModelConnection } from '../config.ts';
 import { getProviderDialect, resolveProviderDialect } from './dialect-registry.ts';
 import { getProtocolAdapter, type AuthHeaderKind } from './protocol-registry.ts';
@@ -93,7 +94,7 @@ async function readErrorSummary(response: Response, connection: Transport) {
   }
 }
 export function modelFetch(connection: Transport, url: string, init: RequestInit) {
-  return connection.slots ? connection.slots.fetch(url, init) : fetch(url, init);
+  return connection.slots ? connection.slots.fetch(url, init, meteredFetch) : meteredFetch(url, init);
 }
 export async function requestJson(connection: Transport, url: string, signal: AbortSignal, body?: Record<string, unknown> | FormData, native = false) {
   const form = body instanceof FormData;

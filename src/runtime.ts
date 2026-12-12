@@ -10,12 +10,12 @@ import { NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedSta
 import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpisode } from './memory/provider.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { resilientStream } from './runtime-transport.ts';
-import { RunBudget, estimateMessage, estimateText } from './agent/budget.ts';
+import { RunBudget, estimateMessage, estimateText, isBudgetLimit } from './agent/budget.ts';
 import {projectTask,reviewOpportunity,type CompletionCheck} from './agent/task-progress.ts';
 import { protocolFor } from './models/transport.ts';
 
 export type RunEvent = {
-  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback' | 'completion_check';
+  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback' | 'completion_check' | 'request_meter' | 'budget_exhausted';
   time: string;
   trace_id?: string;
   run_id?: string;
@@ -44,6 +44,8 @@ export type RunEvent = {
 
 export type RunOptions = {
   traceId?: string;
+  requestPool?:import('./agent/request-meter.ts').RequestPool;
+  observeRequest?:(body:string)=>void;
   /** Opt in for tools that update the same task state within a single assistant turn. */
   toolExecution?: 'sequential' | 'parallel';
   maxTurns?: number;
@@ -105,6 +107,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const tools = options.toolRegistry?.definitions(options.terminalTool?.name) ?? options.tools ?? [];
   const budget = new RunBudget({window:model.contextWindow, output:model.maxTokens, costRates:cfg.costRates,
     timeout:options.sessionTimeoutMs ?? cfg.modelTimeout,maxTokens:options.maxTokens,maxToolCalls:options.maxToolCalls,traceId:options.traceId,
+    maxTurns:options.maxTurns??4,kind:options.subagent,pool:options.requestPool,
+    onRequest:event=>emit({type:event.phase==='blocked'?'budget_exhausted':'request_meter',
+      turn:turns,code:event.reason,output:event}),observeRequest:options.observeRequest,
     reserveReview:!!options.completionCheck});
   const reader = tools.length ? options.toolRegistry?.pageReader(budget.pages) : undefined;
   if (reader) tools.push(reader);
@@ -145,6 +150,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   let turns = 0;
   let modelStarted=0;
   const toolStarted=new Map<string,number>();
+  const unvalidated=new Map<string,unknown>();
+  const rejected=new Map<string,string>();
   let turnLimit = false;
   let budgetError: AuditError | undefined;
   let mixedTerminalCall = false;
@@ -158,7 +165,12 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   session.agent.transformContext = async (messages, activeSignal) => {
     if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
     const pinned = options.pinned?.();
-    const view = reader ? budget.pages.view(messages) : messages;
+    const checked=rejected.size?messages.map(row=>{
+      if(row.role!=='toolResult'||!row.isError) return row;
+      const summary=rejected.get(row.toolCallId);
+      return summary?{...row,content:[{type:'text' as const,text:summary}]}:row;
+    }):messages;
+    const view = reader ? budget.pages.view(checked) : checked;
     let result = compactor.restoreView?.(view) ?? view;
     const size = (rows:typeof messages) => rows.reduce((n,item)=>n+estimateMessage(item),rows.some(m=>m.role==='system') ? 0 : fixed);
     const start = size(result);
@@ -251,6 +263,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   if (terminalTool || options.maxToolCalls || options.maxTokens) {
     const before = session.agent.beforeToolCall;
     session.agent.beforeToolCall = async (context, activeSignal) => {
+      unvalidated.delete(context.toolCall.id);
       if (++budget.calls > (options.maxToolCalls ?? Infinity))
         budgetError = new AuditError('agent_tool_budget','已达到本次工具调用上限。');
       if (budgetError || signal.aborted || activeSignal?.aborted) {
@@ -271,6 +284,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       options.onText?.(event.message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n'));
     }
     if (event.type === 'turn_start') {
+      budget.turns=turns+1;
       if (++turns > (options.maxTurns ?? 4)) {
         turnLimit = true;
         abort();
@@ -283,13 +297,26 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     }
     if (event.type==='tool_execution_start') {
       toolStarted.set(event.toolCallId,performance.now());
+      if(options.completionCheck) unvalidated.set(event.toolCallId,event.args);
       emit({type:'tool_start',tool:event.toolName});
     }
     if (event.type==='tool_execution_end') {
       const started=toolStarted.get(event.toolCallId);
       toolStarted.delete(event.toolCallId);
       const summary=event.result.details?.summary;
-      const code=event.result.details?.code;
+      let code=event.result.details?.code;
+      if(unvalidated.has(event.toolCallId)&&event.isError&&!signal.aborted&&lastStop!=='length') {
+        const invalid=options.toolRegistry?.rejectedByPi(event.toolName,unvalidated.get(event.toolCallId));
+        if(invalid) {
+          code=invalid.error_code;
+          rejected.set(event.toolCallId,JSON.stringify(invalid));
+          if(++budget.calls>(options.maxToolCalls??Infinity)) {
+            budgetError=new AuditError('agent_tool_budget','已达到本次工具调用上限。');
+            abort();
+          }
+        }
+      }
+      unvalidated.delete(event.toolCallId);
       const tool_tokens=budget.sizes.get(event.toolCallId);
       budget.sizes.delete(event.toolCallId);
       const ocrUsage=event.toolName==='ocr_material' && !event.isError && !event.result.details?.reused ? event.result.details?.usage : undefined;
@@ -317,14 +344,18 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if (providerError && summary) providerError.message += ' 上游：' + summary;
       if (lastStop !== 'aborted') cfg.model.onHealth?.(cfg.model, model.id, providerError?.code, providerError?.message);
       const usage = event.message.usage;
-      if (usage.totalTokens > 0) budget.add(model.id,usage);
+      const reported=usage.totalTokens>0||usage.input>0||usage.output>0||usage.cacheRead>0||usage.cacheWrite>0;
+      if (reported) {
+        budget.add(model.id,usage);
+        budget.meter.record(usage);
+      }
       else budget.markUnmetered();
       if (budget.remaining < 0) {
         budgetError = new AuditError('agent_token_budget','已达到本次用量上限。');
         abort();
       }
       // Failed/aborted requests can still have billable tokens.
-      const actualUsage = usage.totalTokens > 0 ? usage : undefined;
+      const actualUsage = reported ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
         turn:turns,budget:budget.snapshot(),reasoning_tokens:actualUsage?.reasoning,
         ...(summary && { summary }),
@@ -351,7 +382,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     }
     options.onSession?.(session);
     await budget.run(()=>session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false }));
-    if (budgetError) throw budgetError;
+    if (budgetError||budget.meter.denied) throw budgetError??budget.meter.denied;
     if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
     if (providerError) throw providerError;
     if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
@@ -372,8 +403,10 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   } catch (error) {
     const failure = options.signal?.aborted ? new AuditError('cancelled', '运行已取消')
       : deadline.aborted ? new AuditError(options.sessionTimeoutMs ? 'session_timeout' : 'model_timeout', '模型运行超时')
-        : budgetError ?? (turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
+        : budgetError ?? budget.meter.denied ?? (turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
           : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败'));
+    if(isBudgetLimit(failure.code)&&!budget.meter.denied)
+      emit({type:'budget_exhausted',code:failure.code,turn:turns,ok:false,output:{reason:failure.code},budget:budget.snapshot()});
     emit({ type: 'failure', code: failure.code,budget:budget.snapshot() });
     throw failure;
   } finally {

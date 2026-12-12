@@ -120,7 +120,10 @@ function modelOption<T extends string>(env: NodeJS.ProcessEnv, name: string, opt
   return option;
 }
 
-export type Config = ReturnType<typeof config>;
+export type Config = ReturnType<typeof config> & {
+  /** Optional process-local batch ceiling, never taken from a user tool argument. */
+  requestPool?:import('./agent/request-meter.ts').RequestPool;
+};
 
 export class AuditError extends Error {
   constructor(readonlyCode: string, message: string) {

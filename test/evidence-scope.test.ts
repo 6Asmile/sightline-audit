@@ -52,8 +52,12 @@ test('material, role and multi-page statements need matching pages, actual visib
   validateClaims(task,[a,b,c],[claim('consistent','all',[a,b,c])]);
   const missing=add(1,'absent');
   validateClaims(task,[a,missing],[claim('exclusive','material',[a,missing])]);
-  const ctx=new TaskContext(randomUUID(),'请核对整份材料。',[{id:first,name:'票据',size:20,media_type:'application/pdf',pages:3}]);
-  const h=forSpecialist(captureHandoff(ctx,'single',{},userLimits('')),task,false);
+  const ctx=new TaskContext(randomUUID(),'请核对整份材料。',[{id:first,name:'票据',size:20,media_type:'application/pdf',pages:3}],
+    new Date(task.review_date+'T00:00:00Z'));
+  const snapshot=captureHandoff(ctx,'single',{},userLimits(''));
+  const h=forSpecialist(snapshot,task,false);
+  assert.equal(h.effective_date,task.review_date);
+  assert.throws(()=>forSpecialist(snapshot,{...task,review_date:'2034-05-12'},false),{code:'handoff_inconsistent'});
   assert.throws(()=>validateClaims(task,[a,b],[both],h),mismatch);
 });
 test('a transcription cannot prove attribution to an object on its own',()=>{
