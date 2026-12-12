@@ -594,7 +594,7 @@ export class EmployeeChat {
         const {requested,fact_refs,intent:purpose,...options}=args as RuleQuery & {requested?:{quote:string;rule:string;version:string};fact_refs?:string[];intent?:Amendment['intent']};
         if(purpose&&!op) task.update({intent:purpose});
         const facts=task.resolveRefs(fact_refs??[]);
-        const text=[query,...facts.map(f=>f.text.slice(0,180))].filter(Boolean).join(' ').slice(0,2000);
+        const fact_text=facts.map(f=>f.text.slice(0,180)).filter(Boolean).join(' ').slice(0,2000);
         const fields=[...new Set([...options.fields??[],...facts.flatMap(f=>f.key?[f.key]:[])])];
         const roles=[...new Set([...options.roles??[],...facts.flatMap(f=>f.role?[f.role]:[])])];
         // Version provenance annotates search results. Only a verified quote can
@@ -607,7 +607,7 @@ export class EmployeeChat {
         const selected=run.product&&!op?{owner:run.owner,unit:run.product}:undefined;
         const preferences=new Map(requestedVersions);
         if(cited) preferences.set(cited.rule,cited.version);
-        const rows=await sources.rules(text,{...options,fields,roles,
+        const rows=await sources.rules(query,{...options,fields,roles,fact_text,
           review_date:selected&&day.date_source==='平台日期'?undefined:day.review_date??undefined,
           version_context:preferences.size?{requested:Object.fromEntries(preferences)}:undefined} as RuleQuery,selected);
         const candidates=rows.map(row=>row.rule+'@'+row.version);
@@ -625,7 +625,7 @@ export class EmployeeChat {
           this.step(run,'rule_lookup','find_audit_rules',true,traceJson({candidates,read,
             query:query.slice(0,200),fields,roles,delivered:deliveredText(rows),intent:task.intent,
             partial:rows.filter(row=>row.partial).map(row=>[row.rule,row.version,row.quote_start,row.next_quote]),
-            snapshot:page.snapshot,total:page.total,versions:page.versions,...provenance,query_digest:sha256(text),parameters:Object.keys(args),
+            snapshot:page.snapshot,total:page.total,versions:page.versions,...provenance,query_digest:sha256(JSON.stringify([query,fact_text])),parameters:Object.keys(args),
             fact_refs,compared:options.compare,differences:page.comparison?.map(r=>[r.rule,r.version,r.different_clauses])}));
           explore(options.compare?'compare':'lookup',{candidates,read});
         };

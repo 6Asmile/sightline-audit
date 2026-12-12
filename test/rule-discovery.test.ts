@@ -212,3 +212,16 @@ test('a renamed candidate follows the current publication and changed condition,
   assert.equal(c.text,revised.rule_text);
   assert.doesNotMatch(JSON.stringify(c),/室内场次/);
 });
+
+test('an explicit catalog address can use task facts, but a fact alone cannot address a rule',()=>{
+  const rule_id=randomUUID();
+  const view=snapshot([{rule:{rule_id,version:'3',title:'场次',rule_text:'彩排须核对场次顺序。'}},
+    {rule:{rule_id:randomUUID(),version:'3',title:'其他',rule_text:'核对舞台幕布。'}}]);
+  const query=rule_id+'@3';
+  const [exact]=searchRules(view,query,{fact_text:'舞台幕布'});
+  assert.ok(exact?.ref);
+  assert.equal(exact.rule,rule_id);
+  assert.equal(exact.text,'彩排须核对场次顺序。');
+  assert.equal(searchRules(view,'',{fact_text:'场次顺序'})[0].rule,rule_id);
+  assert.ok(searchRules(view,'',{fact_text:query}).every(hit=>!hit.ref));
+});

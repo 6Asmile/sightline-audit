@@ -8,7 +8,7 @@ import { availability,versionOptions,versionWindow,type VersionContext,type Vers
 type Snapshot = ReturnType<typeof loadArtifacts>;
 export type RuleQuery = {
   limit?:number;offset?:number;full?:boolean;shared?:boolean;cursor?:string;
-  fields?:string[];roles?:string[];compare?:string[];quote_start?:number;quote_limit?:number;
+  fact_text?:string;fields?:string[];roles?:string[];compare?:string[];quote_start?:number;quote_limit?:number;
   review_date?:string;version_context?:VersionContext;
 };
 const strategies=defaultRetrievers();
@@ -60,9 +60,11 @@ export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={},
   let data=indexes.get(snapshot);
   if (data?.id!==id) { data=indexRules(snapshot,id); indexes.set(snapshot,data); }
   const {rows,index}=data;
-  const q=normalize(query).replace(/^([a-z][a-z0-9-]*)\s*(?:@|\s+v?)\s*(\d+(?:\.\d+)*)版?$/, '$1@$2');
+  // Only the explicit query can address an exact entry. Referenced material is recall context.
+  const addressed=normalize(query).replace(/^([a-z][a-z0-9-]*)\s*(?:@|\s+v?)\s*(\d+(?:\.\d+)*)版?$/, '$1@$2');
   const {fields,roles,compare,version_context:ctx,review_date:day}=options;
-  const exact=rows.filter(row=>normalize(row.summary.rule)===q||normalize(row.key)===q);
+  const exact=rows.filter(row=>normalize(row.summary.rule)===addressed||normalize(row.key)===addressed);
+  const q=options.fact_text?normalize([query,options.fact_text].filter(Boolean).join(' ').slice(0,2000)):addressed;
   const search=Boolean(q||fields?.length||roles?.length);
   const paged=options.quote_start!==undefined||options.quote_limit!==undefined;
   const full=Boolean(exact.length||options.full||compare||paged);

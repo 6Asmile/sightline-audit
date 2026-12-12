@@ -117,6 +117,11 @@ test('Pi workbench | independent theatre materials and controlled Responses deci
         return call('find_audit_rules',{query:'',compare:hits.slice(0,2).map((r:Packet)=>r.rule+'@'+r.version)});
       },p=>{
         assert.equal(latest(p).comparison.length,2);
+        const chosen=pick(p,seat);
+        return call('find_audit_rules',{query:chosen.rule+'@'+chosen.version,fact_refs:[latest(p).task_state.facts[0][0]]});
+      },p=>{
+        assert.equal(latest(p).matches.length,1);
+        assert.equal(latest(p).matches[0].ref,pick(p,seat).ref);
         const other=pick(p,gate);
         return draft(c,seat,{basis:'目标是辨认席区',supporting:[latest(p).task_state.facts[0][0]],clauses:[1],
           alternatives:[{ref:other.ref,difference:'闸口条文只管入口'}]})(p);
@@ -134,6 +139,7 @@ test('Pi workbench | independent theatre materials and controlled Responses deci
     assert.deepEqual(x.task.metadata,records[0].chat_task.task.metadata);
     assert.equal(records[0].chat_task.task.review_date,x.task.review_date);
     assert.equal(report.reads[1].delivered.length,2);
+    assert.equal(report.reads[2].delivered[0].rule,seat);
     assert.deepEqual(report.reads[0].roles,['package_photos']);
   });
   await t.test('reconsider a finished first draft, replace its rule and block superseded or duplicate commits',async()=>{
