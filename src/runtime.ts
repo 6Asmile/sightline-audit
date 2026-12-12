@@ -31,6 +31,9 @@ export type RunEvent = {
 
 export type RunOptions = {
   maxTurns?: number;
+  maxToolCalls?: number;
+  maxTokens?: number;
+  onSession?: (session: Pick<Awaited<ReturnType<typeof createAgentSession>>['session'], 'steer' | 'followUp' | 'abort'> | undefined) => void;
   role: ChatRole;
   reasoningMode?: ReasoningMode;
   promptCacheKey?: string;
@@ -49,7 +52,7 @@ export type RunOptions = {
   perRequestTimeoutMs?: number;
   sessionTimeoutMs?: number;
   onTurnBeforeModel?: (turn: number) => string | undefined;
-  terminalTool?: { name: string; accepted: () => boolean; onAttempt?: () => void };
+  terminalTool?: { required?: boolean; finalTurns?: number; name: string; accepted: () => boolean; onAttempt?: () => void };
   skill?: 'rule-analysis';
   skills?: string[];
   subagent?: string;
@@ -81,7 +84,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     reasoningMode: options.reasoningMode, promptCacheKey: options.promptCacheKey,
   });
   const settings = SettingsManager.inMemory();
-  const tools = options.toolRegistry?.definitions() ?? options.tools ?? [];
+  const tools = options.toolRegistry?.definitions(options.terminalTool?.name) ?? options.tools ?? [];
   const skills = [...new Set([...(options.skill ? [options.skill] : []), ...options.skills ?? []])];
   if (skills.some(name => !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)))
     throw new AuditError('invalid_skill','审核能力名称无效');
@@ -119,6 +122,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   let modelStarted=0;
   const toolStarted=new Map<string,number>();
   let turnLimit = false;
+  let callsUsed = 0, tokensUsed = 0;
+  let budgetError: AuditError | undefined;
   let mixedTerminalCall = false;
   const terminalTool = options.terminalTool;
   const compactor = options.contextCompactor ?? new NoopCompactor();
@@ -152,26 +157,37 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     if (reminder) result = [...result, { role: 'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
     return result;
   };
-  if (options.toolRegistry) {
+  const finalTurns = terminalTool?.finalTurns ?? 0;
+  const limitToTerminal = (turn:number) =>
+    !!terminalTool && finalTurns > 0 && turn > (options.maxTurns ?? 4) - finalTurns;
+  if (terminalTool?.required) {
     const prepare = session.agent.prepareNextTurnWithContext;
     session.agent.prepareNextTurnWithContext = async (request, activeSignal) => {
       const update = await prepare?.(request, activeSignal);
-      if (turns < 48) return update;
+      if (!limitToTerminal(turns + 1)) return update;
       const context = update?.context ?? request.context;
-      return { ...update, context: { ...context, tools: context.tools?.filter(tool => tool.name === terminalTool?.name) } };
+      return { ...update, context: { ...context, tools: context.tools?.filter(tool => tool.name === terminalTool.name) } };
     };
-    session.agent.finishTurn = () => terminalTool?.accepted() ? { action: 'end' } : { action: 'continue' };
-    session.agent.streamFunction = resilientStream(session.agent.streamFunction, options.perRequestTimeoutMs ?? 90000,
+    session.agent.finishTurn = () => terminalTool.accepted() ? { action: 'end' } : { action: 'continue' };
+  }
+  if (options.perRequestTimeoutMs) {
+    session.agent.streamFunction = resilientStream(session.agent.streamFunction, options.perRequestTimeoutMs,
       (code, attempt) => emit({ type: 'model_retry', code, summary: String(attempt) }));
   }
-  if (terminalTool) {
+  if (terminalTool || options.maxToolCalls || options.maxTokens) {
     const before = session.agent.beforeToolCall;
-    session.agent.beforeToolCall = context => {
-      if (options.toolRegistry && turns >= 49 && context.toolCall.name !== terminalTool.name)
-        return Promise.resolve({ block: true, reason: 'Only submit_verdict is available for the final two turns.' });
-      if (mixedTerminalCall && context.toolCall.name === terminalTool.name)
-        return Promise.resolve({block:true,reason:'提交结论须单独调用，先完成本批核验。'});
-      return before?.(context) ?? Promise.resolve(undefined);
+    session.agent.beforeToolCall = async (context, activeSignal) => {
+      if (++callsUsed > (options.maxToolCalls ?? Infinity))
+        budgetError = new AuditError('agent_tool_budget','已达到本次工具调用上限。');
+      if (budgetError || signal.aborted || activeSignal?.aborted) {
+        abort();
+        return {block:true,reason:budgetError?.message ?? '已停止'};
+      }
+      if (terminalTool && limitToTerminal(turns) && context.toolCall.name !== terminalTool.name)
+        return { block: true, reason: 'Only ' + terminalTool.name + ' is available for the final turns.' };
+      if (mixedTerminalCall && context.toolCall.name === terminalTool?.name)
+        return {block:true,reason:'提交结论须单独调用，先完成本批核验。'};
+      return before?.(context,activeSignal);
     };
   }
   let lastStop: string | undefined;
@@ -185,10 +201,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         turnLimit = true;
         abort();
       } else if (!signal.aborted) {
-        if (options.toolRegistry) {
-          options.toolRegistry.turn = turns;
-          if (turns >= 49) session.setActiveToolsByName([terminalTool?.name ?? 'submit_verdict']);
-        }
+        if (options.toolRegistry) options.toolRegistry.turn = turns;
+        if (terminalTool && limitToTerminal(turns)) session.setActiveToolsByName([terminalTool.name]);
         modelStarted=performance.now();
         emit({ type:'model_start',model_id:model.id });
       }
@@ -221,6 +235,11 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if (providerError && summary) providerError.message += ' 上游：' + summary;
       if (lastStop !== 'aborted') cfg.model.onHealth?.(cfg.model, model.id, providerError?.code, providerError?.message);
       const usage = event.message.usage;
+      tokensUsed += usage.totalTokens || 0;
+      if (tokensUsed > (options.maxTokens ?? Infinity)) {
+        budgetError = new AuditError('agent_token_budget','已达到本次用量上限。');
+        abort();
+      }
       const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
         ...(summary && { summary }),
@@ -245,7 +264,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       emit({ type: 'memory_recalled', summary: memory.name, output: { count: items.length, scope: options.memoryScope } });
       if (items.length) memoryText = '\n<scoped_memory>' + JSON.stringify(items) + '</scoped_memory>';
     }
+    options.onSession?.(session);
     await session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false });
+    if (budgetError) throw budgetError;
     if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
     if (providerError) throw providerError;
     if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
@@ -266,12 +287,13 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   } catch (error) {
     const failure = options.signal?.aborted ? new AuditError('cancelled', '运行已取消')
       : deadline.aborted ? new AuditError(options.sessionTimeoutMs ? 'session_timeout' : 'model_timeout', '模型运行超时')
-        : turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
-          : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败');
+        : budgetError ?? (turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
+          : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败'));
     emit({ type: 'failure', code: failure.code });
     throw failure;
   } finally {
     signal.removeEventListener('abort', abort);
+    options.onSession?.(undefined);
     unsubscribe();
     session.dispose();
   }

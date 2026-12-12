@@ -27,7 +27,7 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
     prompt: JSON.stringify({ rule_text: rule.rule_text, task: deps.task,
       quotes: state.evidence.context().quotes, focus_quotes: deps.policy.clarifications?.map(item => item.quote) ?? [],
       ...(deps.frozenPlan && { frozen_applicability: deps.frozenPlan.applicability, frozen_carrier_limit: deps.frozenPlan.structured_checks?.carrier }) }),
-    toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
+    toolRegistry: registry, terminalTool: { required:true, finalTurns:2, name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
     contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
     pinned: () => ({ system, documents,
       quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks }),

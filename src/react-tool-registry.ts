@@ -90,13 +90,13 @@ export class ToolRegistry {
     this.emit({ type: 'registry_dispatch', tool: name, ok: result.ok, duration_ms, cached, input: args, output: result });
     return result;
   }
-  definitions(): ToolDefinition[] {
+  definitions(terminalName?:string): ToolDefinition[] {
     return [...this.tools.values()].map(({ tool }) => defineTool({
       name: tool.name, label: tool.name, description: tool.description,
       parameters: tool.parameters as ToolDefinition['parameters'],
       execute: async (_id, args: unknown, signal?: AbortSignal) => {
         const result = await this.dispatch(tool.name, args, signal);
-        return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result, ...(tool.name === 'submit_verdict' && result.ok && { terminate: true }) };
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result, ...(tool.name === terminalName && result.ok && { terminate: true }) };
       },
     }));
   }

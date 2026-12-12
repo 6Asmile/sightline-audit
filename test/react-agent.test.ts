@@ -571,7 +571,7 @@ test('runtime actually invokes compactor and scoped memory; fifty-turn guard res
   for (const name of ['inspect_task_context', 'submit_verdict']) registry.register({ name, description: name, parameters: { type: 'object', properties: {}, additionalProperties: false }, timeoutMs: 100, idempotent: name !== 'submit_verdict', execute: async () => ({ ok: name !== 'submit_verdict' }) });
   const events: RunEvent[] = [];
   await assert.rejects(runAgent(cfg, { role: 'vision', system: REACT_AUDITOR_SYSTEM, prompt: 'Exercise runtime loop only.', maxTurns: 50, sessionTimeoutMs: 30000, perRequestTimeoutMs: 1000,
-    toolRegistry: registry, terminalTool: { name: 'submit_verdict', accepted: () => false }, contextCompactor: compactor,
+    toolRegistry: registry, terminalTool: { required:true, finalTurns:2, name: 'submit_verdict', accepted: () => false }, contextCompactor: compactor,
     memoryScope: { mode: 'test', rule_id: 'runtime', rule_version: '1', tenant: 'test' }, memoryProvider: memory,
     pinned: () => ({ system: 'pinned-system', documents: ['pinned-rule'], quotes: { Q1: 'pinned-rule' }, evidence: [{ id: 'O1' }], plan: [{ id: 'p1' }] }), onEvent: event => events.push(event) }),
   (error: unknown) => error instanceof AuditError && error.code === 'agent_turn_limit' && error.message === '工具调用达到 50 轮上限');
