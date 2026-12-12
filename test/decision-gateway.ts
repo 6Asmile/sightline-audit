@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {Pool} from 'pg';
+import {build} from '../src/artifacts.ts';
+import {config} from '../src/config.ts';
+import {jsonl} from '../src/protocol.ts';
+import {startWorkbench} from '../src/workbench.ts';
+import {authPayload,testCaptcha} from './auth-fixture.ts';
+
+// Only this isolated loopback gateway chooses the next tool. The application, version
+// checks, Pi sessions, submitted drafts, receipts, images and PostgreSQL are real.
+export type Packet=Record<string,any>;
+type Call={name:string;args:object};
+export type Answer=Call|string;
+export const call=(name:string,args:object):Call=>({name,args});
+export function texts(content:unknown):string[] {
+  if(typeof content==='string') return [content];
+  return Array.isArray(content)?content.flatMap(c=>typeof c.text==='string'?[c.text]:[]):[];
+}
+export function parsed(text:string) {
+  try {return JSON.parse(text);} catch {return;}
+}
+export const returns=(p:Packet):Packet[]=>p.input.filter((m:Packet)=>m.type==='function_call_output')
+  .flatMap((m:Packet)=>texts(m.output).map(parsed)).filter(Boolean);
+const userData=(p:Packet)=>p.input.filter((m:Packet)=>m.role==='user')
+  .flatMap((m:Packet)=>texts(m.content).map(parsed)).filter(Boolean);
+export function assignment(p:Packet) {
+  return userData(p).find((v:Packet)=>v.task?.materials&&v.assignment&&v.quotes);
+}
+export const hasTool=(packet:Packet,name:string)=>packet.tools?.some((t:Packet)=>t.name===name);
+function issue(title:string,rule_text:string) {
+  return {rule_id:'EV-'+randomUUID().replaceAll('-','').slice(0,9).toUpperCase(),version:'1.0',title,rule_text};
+}
+export const exhibit=()=>{
+  const passage=issue('剧场通行牌入场闸口','剧场通行牌须注明观众入场的闸口。');
+  const seat=issue('观众席区域','剧场通行牌须标出座席区域。');
+  const extra=issue('乐谱装订','演出用总谱首页须标出声部。');
+  return {passage,seat,extra};
+};
+type Rules=ReturnType<typeof exhibit>;
+export function printTicket(line:string) {
+  const result=spawnSync('python',['-B','-c',[
+    'import sys','from PIL import Image,ImageDraw,ImageFont','img=Image.new("RGB",(480,200),"#ecf5ff")',
+    'd=ImageDraw.Draw(img)','d.rectangle((12,12,468,188),outline="navy",width=4)',
+    'd.text((36,54),sys.argv[1],font=ImageFont.load_default(size=32),fill="navy")',
+    'img.save(sys.stdout.buffer,format="PNG")',
+  ].join('\n'),line]);
+  assert.equal(result.status,0,result.stderr?.toString());
+  return result.stdout;
+}
+export type Driver=(p:Packet)=>Answer;
+export class Script {
+  readonly packets:Packet[]=[];
+  readonly main:Packet[]=[];
+  readonly specialist:Packet[]=[];
+  readonly decisions:string[]=[];
+  readonly actions:Driver[]=[];
+  readonly rules:Rules;
+  error?:unknown;
+  constructor(rules:Rules){this.rules=rules;}
+  respond(p:Packet):Answer {
+    this.packets.push(p);
+    if(hasTool(p,'find_audit_rules')) {
+      this.main.push(p);
+      const fn=this.actions.shift();
+      if(!fn) return '核对结束。';
+      const answer=fn(p);
+      if(typeof answer!=='string') this.decisions.push(answer.name);
+      return answer;
+    }
+    if(hasTool(p,'submit_verdict')) {
+      this.specialist.push(p);
+      const input=assignment(p);
+      assert.ok(input,'specialist must receive the task, assignment and original sources');
+      const {task,quotes,assignment:a}=input;
+      assert.equal(p.tools.length,11);
+      const quote=Object.keys(quotes).find(q=>input.rule_text.includes(quotes[q]));
+      assert.ok(quote);
+      const previous=returns(p);
+      const gate=task.rule_id===this.rules.passage.rule_id;
+      const {material_id,page_index}=task.materials[0];
+      if(!previous.length) return call('inspect_image_region',{material_id,page_index,question:gate?'入场闸口写在哪里？':'座席区域写在哪里？'});
+      const id=previous.at(-1)?.facts?.[0]?.id;
+      assert.ok(id,'expected registered observation: '+JSON.stringify(previous.at(-1)).slice(0,300));
+      return call('submit_verdict',{applicability:'applicable',label:'pass',reason_code:'visible',
+        reason:gate?'通行牌印有入场闸口。':'通行牌标出了座席区域。',
+        evidence_refs:[{quote_id:quote,source_id:id}],
+        review:{examined:gate?'闸口':'座席区域',questions:gate?['座席区域还没核对']:[],conflicts:[],
+          fact_refs:gate?[]:a.declarations.map((f:Packet)=>f.ref)},
+        claims:[{kind:'observed',extent:'page',subject:gate?'闸口':'座席区域',source_ids:[id]}]});
+    }
+    const review=userData(p).find(Array.isArray);
+    if(review) return JSON.stringify({supported:review.map(()=>true)});
+    assert.ok(JSON.stringify(p.input).includes('input_image'),'visual tool must receive the original image');
+    return JSON.stringify({facts:[{fact:'GATE A   ZONE D',state:'readable',bbox_2d:[60,230,905,550]}]});
+  }
+}
+
+export async function startLab() {
+  const root=await mkdtemp(join(tmpdir(),'theatre-pi-'));
+  const schema='theatre_'+randomUUID().replaceAll('-','');
+  const db=new Pool(),old=process.env.PGOPTIONS;
+  const rules=exhibit();
+  let script=new Script(rules);
+  let app:Awaited<ReturnType<typeof startWorkbench>>|undefined;
+  const mock=createServer(async(req,res)=>{
+    const chunks:Buffer[]=[];
+    for await(const chunk of req) chunks.push(chunk);
+    let result:Answer;
+    try {
+      assert.equal(req.url,'/v1/responses');
+      result=script.respond(JSON.parse(Buffer.concat(chunks).toString()));
+    } catch(error) {
+      script.error??=error;
+      res.writeHead(400,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'Unexpected local request'}}));
+      return;
+    }
+    const item=typeof result==='string'
+      ?{type:'message',id:'msg_'+randomUUID(),role:'assistant',status:'completed',content:[{type:'output_text',text:result,annotations:[]}]}
+      :{type:'function_call',id:'fc_'+randomUUID(),call_id:'call_'+randomUUID(),name:result.name,arguments:JSON.stringify(result.args),status:'completed'};
+    const events=[{type:'response.output_item.done',output_index:0,item},
+      {type:'response.completed',response:{id:'resp_'+randomUUID(),status:'completed',output:[item]}}];
+    res.writeHead(200,{'content-type':'text/event-stream'}).end(events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''));
+  });
+  const close=async()=>{
+    if(app){app.close();await app.closed;}
+    mock.close();
+    mock.closeAllConnections();
+    if(old===undefined) delete process.env.PGOPTIONS;
+    else process.env.PGOPTIONS=old;
+    await db.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');
+    await db.end();
+    await rm(root,{recursive:true,force:true});
+  };
+  try {
+    await db.query('CREATE SCHEMA '+schema);
+    process.env.PGOPTIONS='-c search_path='+schema;
+    mock.listen(0,'127.0.0.1');
+    await once(mock,'listening');
+    const addr=mock.address();
+    assert.ok(addr&&typeof addr!=='string');
+    const local='http://127.0.0.1:'+addr.port+'/v1';
+    const cfg=config({AUDIT_PACKAGE_DIR:process.env.AUDIT_PACKAGE_DIR,AUDIT_DATA_DIR:root,OPENAI_API_KEY:'offline-only',
+      OPENAI_BASE_URL:local,DASHSCOPE_BASE_URL:local,AUDIT_MODEL_PROTOCOL:'openai_responses',AUDIT_OCR_ADAPTER:'vision',
+      AUDIT_VISION_MODEL:'stage-vision',AUDIT_RULE_MODEL:'stage-reader',AUDIT_CHAT_MAX_TURNS:'23',AUDIT_CHAT_MAX_CALLS:'50'});
+    const src=join(root,'rules.jsonl'),settings=join(root,'config.json'),artifacts=join(root,'artifacts'),input=join(root,'tasks.jsonl');
+    const ticket=printTicket('GATE A   ZONE D'),score=printTicket('VIOLA');
+    await writeFile(src,jsonl([rules.passage,rules.seat,rules.extra]));
+    await writeFile(settings,JSON.stringify({general:'按剧场发出的条文核对凭证。'}));
+    await writeFile(join(root,'separate.png'),score);
+    await writeFile(input,jsonl([{audit_unit_id:'theatre-inventory',sample_id:'orchestra',rule_id:rules.extra.rule_id,
+      rule_version:rules.extra.version,review_date:'2027-03-04',metadata:{},materials:[
+        {material_id:'music',page_index:1,relative_path:'separate.png',media_type:'image/png',role:'package_photos'}]}]));
+    await build(cfg,src,settings,artifacts);
+    app=await startWorkbench(cfg,{input,artifacts,port:0,settingsFile:join(root,'empty.env'),captchaCode:testCaptcha});
+    const url=app.url,path='/api/auth/register';
+    const profile={username:'stage-auditor',password:'Aa7-'+randomUUID()};
+    const response=await fetch(url+path,{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify(await authPayload(url,path,profile))});
+    assert.equal(response.status,201);
+    const cookie=response.headers.getSetCookie()[0].split(';',1)[0];
+    async function api(route:string,data?:unknown) {
+      const r=await fetch(url+route,{method:data===undefined?'GET':'POST',headers:{cookie,'content-type':'application/json'},
+        body:data===undefined?undefined:JSON.stringify(data)});
+      const body=await r.json();
+      assert.ok(r.ok,route+' '+JSON.stringify(body).slice(0,280));
+      return body;
+    }
+    async function open(mode='full',names=['ticket']) {
+      script=new Script(rules);
+      const path='/api/chat/'+(await api('/api/chat',{mode,model:'vision'})).id;
+      const files:Record<string,string>={};
+      for(const name of names) {
+        const r=await fetch(url+path+'/upload?name='+name+'.png',{method:'POST',headers:{cookie},body:name==='ticket'?ticket:score});
+        assert.equal(r.status,201);files[name]=(await r.json()).id;
+      }
+      return {path,files,script,
+        send:(prompt:string)=>api(path+'/send',{turn_id:randomUUID(),mode,model:'vision',files:Object.values(files),prompt}),
+        async wait(pending=false) {
+          for(let i=0;i<350;i++){
+            if(script.error) throw script.error;
+            const row=await api(path);
+            if(pending&&row.approvals.length) return row;
+            const last=row.turns.at(-1);
+            if(last&&last.state!=='running') {
+              if(script.error) throw script.error;
+              assert.ok(!pending,'expected approval '+JSON.stringify(last.steps.slice(-5)).slice(-650));
+              return last;
+            }
+            await sleep(40);
+          }
+          throw Error('The isolated workbench did not finish');
+        },
+        async records(turn:string) {
+          return (await db.query('SELECT d.id,d.saved,d.revision,d.result,r.run_id,r.chat_task,r.prediction FROM '+schema+
+            '.o2_audit_drafts d LEFT JOIN '+schema+'.audit_runs r ON d.id=r.run_id WHERE d.turn_id=$1 ORDER BY d.revision',[turn])).rows;
+        },
+      };
+    }
+    return {url,api,cookie,close,open,rules};
+  } catch(error) {await close();throw error;}
+}
+export type Lab=Awaited<ReturnType<typeof startLab>>;
+export type Chat=Awaited<ReturnType<Lab['open']>>;
