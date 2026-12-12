@@ -1,0 +1,26 @@
+// Shared schema fragments keep the same field meanings across Pi tools.
+const text=(maxLength:number)=>({type:'string',minLength:1,maxLength});
+const citation={source:text(180),quote:text(1000)};
+const fragment={type:'object',properties:citation,required:['source','quote'],additionalProperties:false};
+export const refs={type:'array',maxItems:32,items:text(100),uniqueItems:true};
+export const intent={type:'string',enum:['consult','preview','audit'],description:'按用户要求可标明咨询、仅草拟或正式审核，不代表用户批准。'};
+export const sourceSchema={
+  type:'object',maxProperties:256,description:'字段路径对应原话。source 为 message、已读申报来源或历史 turn: 引用。分散内容可用 fragments，数组元素可按 .序号.字段 分别引用。',
+  additionalProperties:{...fragment,properties:{...citation,fragments:{type:'array',items:fragment,maxItems:24}}}
+};
+export const interpretations={
+  type:'array',maxItems:32,description:'非逐字的语义对应及材料身份。列出原话和理解依据，与原始申报分开保存。传入完整列表，空列表撤销。',
+  items:{type:'object',properties:{key:text(160),meaning:text(240),rationale:text(240),
+    citations:{type:'array',items:fragment,minItems:1,maxItems:8},file:text(120),page:{type:'integer',minimum:1}},
+    required:['key','meaning','rationale','citations'],additionalProperties:false}
+};
+export const inquiries={
+  type:'array',maxItems:12,description:'可随时改写的核验假设，refs 来自当前事实或观察。',
+  items:{type:'object',properties:{topic:text(240),refs,status:{type:'string',enum:['open','supported','conflict','discarded']},question:text(240)},
+    required:['topic','refs','status'],additionalProperties:false}
+};
+export const choiceProperties={
+  supporting:refs,open_question:text(240),
+  alternatives:{type:'array',maxItems:8,description:'仍需斟酌或已排除的其他候选正文引用及关键差异。',
+    items:{type:'object',properties:{ref:text(100),difference:text(280)},required:['ref','difference'],additionalProperties:false}},
+};

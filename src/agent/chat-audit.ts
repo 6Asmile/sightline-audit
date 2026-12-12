@@ -13,9 +13,11 @@ import type {ImageContent} from '@earendil-works/pi-ai';
 import {assertActionBudget} from './budget.ts';
 import type {AuditDraft, AuditScope} from './audit-draft.ts';
 import type {MaterialCache} from './material-cache.ts';
+import {forSpecialist,handoffKey,type TaskHandoff} from './audit-handoff.ts';
 
 type Snapshot=ReturnType<typeof loadArtifacts>;
 export type DraftInput = {
+  handoff?:TaskHandoff;
   scope:AuditScope; context:string; date?:string; metadata:Task['metadata']; retryOf?:string;
   target:{unit:string}|{rule:string;version:string;artifact:string;ref:string;files:Selection[]};
 };
@@ -73,7 +75,7 @@ export function chatAudits(deps:Dependencies) {
       hashes.push([m.material_id,m.page_index,m.role,sha256(image.data)]);
       pages.set(JSON.stringify([m.material_id,m.page_index]),image);
     }
-    const contextDigest=sha256(JSON.stringify([input.context,target,input.retryOf,{...task,audit_unit_id:undefined,sample_id:undefined},hashes,entry.sha256,material_revision]));
+    const contextDigest=sha256(JSON.stringify([input.context,target,input.retryOf,{...task,audit_unit_id:undefined,sample_id:undefined},hashes,entry.sha256,material_revision,handoffKey(input.handoff)]));
     const saved:SavedAuditTask={task,product,artifact:entry.artifact_version,visual,material_revision,contextDigest,retry_of:input.retryOf};
     return {saved,snapshot,pages};
   }
@@ -104,9 +106,10 @@ export function chatAudits(deps:Dependencies) {
       }
       assertActionBudget('audit');
       const {task}=saved;
+      const handoff=input.handoff&&forSpecialist(input.handoff,task,'unit' in input.target);
       const result=await auditUnit(cfg,task,saved.visual??true,'',snapshot,signal,{
         traceId,image:async m=>pages.get(JSON.stringify([m.material_id,m.page_index]))??stale(),
-        react:{materialCache:cache,memoryScope:{mode:'workbench',tenant:scope.owner,session_id:scope.turn,
+        react:{handoff,materialCache:cache,memoryScope:{mode:'workbench',tenant:scope.owner,session_id:scope.turn,
           rule_id:task.rule_id,rule_version:task.rule_version}},
         onEvent:event=>{deps.progress(traceId,event);progress(event);},
       });

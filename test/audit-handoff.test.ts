@@ -1,0 +1,69 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {TaskContext,attachmentRef} from '../src/agent/task-context.ts';
+import {captureHandoff,forSpecialist,specialistView} from '../src/agent/audit-handoff.ts';
+import {userLimits} from '../src/chat-intent.ts';
+import type {Task} from '../src/protocol.ts';
+
+const file=()=>({name:randomUUID(),id:randomUUID(),media_type:'application/pdf',size:500,pages:3});
+const message=(quote:string)=>({source:'message',quote});
+
+test('literal leaves can use separate declarations, semantic readings never masquerade as supplied attributes',()=>{
+  const paper=file(),pic=file();
+  const t=new TaskContext(randomUUID(),'这批样机只供室外展览。配件包括曲柄和单簧管，单簧管 3 支。',[pic,paper]);
+  const source=paper.id+':0';
+  t.addSource(source,'曲柄 12 件，载重 1.4 kg，另附陶片。');
+  t.update({intent:'audit',goal:'核实陈列说明',declarations:{parts:[{name:'曲柄',n:12},{name:'单簧管',n:3}],
+      objects:['曲柄','陶片'],limit_g:'1.4 kg'},
+    sources:{'parts.0.n':{source,quote:'12 件'},objects:{...message('曲柄'),fragments:[{source,quote:'陶片'}]},
+      limit_g:{source,quote:'载重 1.4 kg'}},
+    interpretations:[{key:'usage',meaning:'户外展示',rationale:'用户限定展览场所',citations:[message('只供室外展览')]}]});
+  assert.deepEqual(t.metadata,{parts:[{name:'曲柄',n:12},{name:'单簧管',n:3}],objects:['曲柄','陶片'],limit_g:1400});
+  const {ref,spans}=t.readings[0];
+  assert.equal(spans[0].quote,'只供室外展览');
+  assert.equal(t.resolveRefs([ref])[0].text,'户外展示');
+  assert.equal(t.declared.find(f=>f.key==='limit_g')?.original_unit,'kg');
+  const prev=t.fingerprint();
+  assert.throws(()=>t.update({declarations:{untrusted:'陶片'},interpretations:[{key:'usage',meaning:'abc',rationale:'abc',citations:[message('虚构来源')]}]}));
+  assert.equal(prev,t.fingerprint());
+  t.update({hypotheses:[{topic:'展览场地',refs:[ref],status:'open'}]});
+  t.update({retire_files:[paper.id]});
+  assert.deepEqual(t.metadata,{});
+  assert.equal(t.hypotheses.length,1);
+  t.update({interpretations:[]});
+  assert.throws(()=>t.resolveRefs([ref]));
+  assert.equal(t.hypotheses.length,0);
+});
+
+test('handoff preserves user goals and page roles across amendments. Inactive facts and foreign observations cannot carry over',()=>{
+  const a=file(),b=file(),request='核对展馆标识。第一份第二页是展厅平面示意，编号为舟。';
+  const t=new TaskContext(randomUUID(),request,[a,b]);
+  t.update({goal:'展馆标识',requested_scope:'展厅',declarations:{mark:'舟'},interpretations:[{
+    file:attachmentRef(a.id),page:2,key:'purpose',meaning:'示意图',rationale:'用户指定',citations:[message('第一份第二页是展厅平面示意')]
+  }]});
+  const before=t.fingerprint(),prior=t.declared[0].ref;
+  t.addMessage('编号改用槐',[]);
+  t.update({declarations:{mark:'槐'}});
+  assert.equal(t.declared[0].replaces,prior);
+  assert.equal(t.declared[0].value,'槐');
+  assert.notEqual(t.fingerprint(),before);
+  t.observations.set('first',{file:a.id,page:2,observation:'first'});
+  t.observations.set('foreign',{file:b.id,page:1,observation:'foreign'});
+  const snapshot=captureHandoff(t,'single',{basis:'核对展厅平面'},userLimits(request));
+  const product:Task={audit_unit_id:'new',sample_id:'new',rule_id:'exhibition',rule_version:'v',
+    review_date:t.date,metadata:t.metadata,materials:[{material_id:a.id,page_index:2,media_type:a.media_type,relative_path:'chat:'+a.id,role:'certificate_pages'}]};
+  const view=specialistView(forSpecialist(snapshot,product,false));
+  assert.equal(view.requests.length,2);
+  assert.equal(view.goal,'展馆标识');
+  assert.equal(view.interpretations[0].page,2);
+  assert.equal(view.materials[0].ref,attachmentRef(a.id));
+  assert.deepEqual(view.observations.map(o=>o.observation),['first']);
+  assert.equal(view.declarations[0].excerpt,'槐');
+  assert.equal(view.selection.basis,'核对展厅平面');
+  assert.equal(view.interpretations[0].quotes[0],'第一份第二页是展厅平面示意');
+  t.update({retire_files:[a.id]});
+  assert.equal(t.readings.length,0);
+  assert.equal(snapshot.interpretations.length,1);
+  assert.throws(()=>t.update({hypotheses:[{topic:'旧材料',refs:['first'],status:'open'}]}));
+});

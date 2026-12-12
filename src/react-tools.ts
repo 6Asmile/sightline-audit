@@ -1,4 +1,5 @@
 import type { MaterialCache } from './agent/material-cache.ts';
+import type {AuditHandoff} from './agent/audit-handoff.ts';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import type { ImageContent } from '@earendil-works/pi-ai';
@@ -33,6 +34,7 @@ export interface ReactToolDependencies {
   image: (material: Material) => Promise<ImageContent>;
   onEvent?: (event: RunEvent) => void;
   materialCache?: MaterialCache;
+  handoff?:AuditHandoff;
   ocr?: typeof recognizeImage;
   vision?: typeof runAgent;
   confirm?: typeof confirmPageEvidence;
@@ -135,7 +137,8 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         return result;
       } });
   }
-  register('inspect_task_context', 'Read metadata, review_date, source page list and frozen Q* clauses. No decision is made.', { metadata_field: str }, [], async args => ({ ok: true,
+  register('inspect_task_context', 'Read declarations, original assignment, source spans and frozen clauses. assignment=true retrieves the full handoff.', { metadata_field: str, assignment:{type:'boolean'} }, [], async args => ({ ok: true,
+    ...(args.assignment===true&&deps.handoff&&{assignment:deps.handoff}),
     metadata: args.metadata_field ? field(task.metadata, String(args.metadata_field)) : task.metadata, review_date: task.review_date,
     ...(args.metadata_field ? { metadata_field: args.metadata_field } : {
       materials: task.materials, rule: { rule_id: task.rule_id, rule_version: task.rule_version, title: policy.rule.title }, quotes: state.evidence.context().quotes,

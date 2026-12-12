@@ -7,7 +7,9 @@ import { sha256 } from './protocol.ts';
 import { createReactTools, type ReactToolDependencies, type ReactToolState } from './react-tools.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { runAgent } from './runtime.ts';
+import {specialistView} from './agent/audit-handoff.ts';
 export interface ReactDependencies {
+  handoff?: ReactToolDependencies['handoff'];
   materialCache?: ReactToolDependencies['materialCache'];
   toolRegistry?: ToolRegistry; contextCompactor?: ContextCompactor; memoryProvider?: MemoryProvider;
   memoryScope?: MemoryScope; sessionManager?: SessionManager; runner?: typeof runAgent;
@@ -16,6 +18,7 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
   const { registry, state } = createReactTools(deps, deps.toolRegistry);
   deps.onState?.(state);
   const { general, supplement, rule } = deps.policy;
+  const assignment=deps.handoff&&specialistView(deps.handoff);
   const documents = [general, supplement, rule.rule_text];
   const system = [REACT_AUDITOR_SYSTEM, '【总则】\n' + general, '【补充说明】\n' + supplement].join('\n\n');
   const promptCacheKey = 'audit-prefix-' + sha256(system).slice(0, 16);
@@ -25,12 +28,12 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
   const result = await (deps.runner ?? runAgent)(deps.cfg, {
     role: 'vision', reasoningMode: 'default', subagent: 'audit_react', maxTurns: 50, perRequestTimeoutMs: 90000, sessionTimeoutMs: 360000,
     system, promptCacheKey,
-    prompt: JSON.stringify({ rule_text: rule.rule_text, task: deps.task,
+    prompt: JSON.stringify({ rule_text: rule.rule_text, task: deps.task, assignment,
       quotes: state.evidence.context().quotes, focus_quotes: deps.policy.clarifications?.map(item => item.quote) ?? [],
       ...(deps.frozenPlan && { frozen_applicability: deps.frozenPlan.applicability, frozen_carrier_limit: deps.frozenPlan.structured_checks?.carrier }) }),
     toolRegistry: registry, terminalTool: { required:true, finalTurns:2, name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
     contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
-    pinned: () => ({ system, documents,
+    pinned: () => ({ system, documents, task:assignment,
       quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks }),
     memoryProvider: memory, memoryScope: scope,
     memoryEpisode: () => ({ audit_unit_id: deps.task.audit_unit_id, summary: state.verdict?.reason ?? '', outcome: state.verdict?.label ?? 'error', tools_used: registry.calls.map(call => call.name) }),

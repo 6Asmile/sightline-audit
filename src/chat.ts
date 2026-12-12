@@ -1,5 +1,7 @@
 import {textLines} from './annotation-box.ts';
 import { TaskContext, attachmentRef, type Amendment } from './agent/task-context.ts';
+import {captureHandoff,type Choice} from './agent/audit-handoff.ts';
+import {inquiries, intent, interpretations, choiceProperties, sourceSchema} from './agent/decision-tools.ts';
 import { MaterialCache } from './agent/material-cache.ts';
 import { currentBudget } from './agent/budget.ts';
 import type { chatAudits, DraftInput } from './agent/chat-audit.ts';
@@ -569,15 +571,16 @@ export class EmployeeChat {
     const factProperties={
       review_date:{type:'string',description:'仅引用用户指定的审核基准日期。'},
       use_default_date:{type:'boolean',description:'消息中出现日期，但均与审核基准无关时确认沿用商品或平台日期。'},
-      sources:{type:'object',description:'申报字段路径对应出处。source 用 message、历史 turn:引用或已读申报文件返回的 source，quote 为原文。',
-        additionalProperties:{type:'object',properties:{source:{type:'string'},quote:{type:'string',maxLength:1000}},required:['source','quote'],additionalProperties:false}},
+      sources:sourceSchema,
     };
     const draftOptions={issue:{type:'string',description:'已有事项引用，单项可省略。'},retry_of:{type:'string',description:'用户要求重审的原记录编号。'}};
     const historyRefs=history.map((t,index)=>({ref:'turn:'+t.id,from_end:history.length-index,files:t.files.map(f=>attachmentRef(f.id))}));
     const updateTool=defineTool({
       name:'update_audit_task',label:'整理核验事项',
       description:'按需查看或更新当前目标、范围、申报和计划。新值替换旧值，空数组撤销计划。remove 删除字段，retire_files 停用旧附件。add_issue 用于用户明确要求的独立事项，修正同一事项沿用原引用。不会写入正式审核记录。',
-      parameters:{type:'object',properties:{...factProperties,goal:{type:'string',maxLength:600},requested_scope:{type:'string',maxLength:400},
+      parameters:{type:'object',properties:{...factProperties,intent,interpretations,hypotheses:inquiries,
+        clarification:{type:'string',maxLength:300,description:'只有用户能补充且影响结果的问题，空串表示已解决。'},
+        goal:{type:'string',maxLength:600},requested_scope:{type:'string',maxLength:400},
         declarations:{type:'object',additionalProperties:true},plan:strings,unresolved:strings,remove:strings,retire_files:strings,
         wait_for_user:{type:'boolean',description:'员工想暂停时等员工确认后再继续本轮。'},
         add_issue:{type:'string',minLength:1,maxLength:120}},additionalProperties:false},
@@ -618,8 +621,13 @@ export class EmployeeChat {
       const parent=args.retry_of===undefined?undefined:String(args.retry_of);
       if(parent&&!previousRecords.has(parent)) throw new AuditError('invalid_scope','请核对先前的审核记录。');
       drafting=true;
-      const input:DraftInput={scope:{...scope,issue},target,context:task.fingerprint(),metadata:task.metadata,retryOf:parent,
+      const {basis,supporting,alternatives,open_question}=args as Choice;
+      const handoff=captureHandoff(task,issue,{basis,supporting,alternatives,open_question},limits);
+      const input:DraftInput={scope:{...scope,issue},target,context:task.fingerprint(),metadata:task.metadata,retryOf:parent,handoff,
         date:'unit' in target&&task.snapshot().date_source==='平台日期'?undefined:task.date};
+      this.step(run,'audit_handoff',undefined,true,JSON.stringify({issue,revision:handoff.revision,
+        facts:handoff.declarations.map(f=>[f.ref,f.key]),interpretations:handoff.interpretations.map(r=>r.ref),
+        observations:handoff.observations.map(o=>o.observation),goal:sha256(handoff.goal),scope:sha256(handoff.requested_scope)}));
       const draft=await sources.drafts.prepare(cfg,input,cache,subagentProgress,signal);
       if(changing||input.context!==task.fingerprint()) throw new AuditError('revision_conflict','请按最新要求核对。');
       attempts.set(draft.id,input);
@@ -836,7 +844,7 @@ export class EmployeeChat {
       ruleTool,updateTool,inspectDraft,commitTool,
       defineTool({
         name: 'audit_uploaded_product', label: '审核上传商品', description: '试审或修订同一事项的草稿，返回候选结论和证据。正式办理由 commit_audit 提交。已确认申报自动沿用。用已读正文的 ref 指定一条适用规则。basis 简述选择依据，多个候选时指出关键差异。PDF 默认处理全部页，只有员工限定范围才指定 page。',
-        parameters: { type: 'object', properties: { ...factProperties,...draftOptions,ref:{type:'string'}, basis:{type:'string',maxLength:400}, rule: {type:'string'}, version:{type:'string'}, artifact:{type:'string'},
+        parameters: { type: 'object', properties: { ...factProperties,...draftOptions,...choiceProperties,intent,ref:{type:'string'}, basis:{type:'string',maxLength:400}, rule: {type:'string'}, version:{type:'string'}, artifact:{type:'string'},
           metadata:{type:'object',description:'仅填用户申报或文本附件明确提供的商品字段，可为空。',additionalProperties:true},
           files:{type:'array',minItems:1,maxItems:12,items:{type:'object',properties:{id:{type:'string'},role:{type:'string',enum:materialRoles},page:{type:'integer',minimum:1}},required:['id','role'],additionalProperties:false}}
         }, required:['files'], additionalProperties:false },
@@ -853,7 +861,9 @@ export class EmployeeChat {
             return file.name + (f.page ? ' · 第 ' + f.page + ' 页' : file.media_type === 'application/pdf' ? ' · 全部页' : '');
           }).join('、');
           if (!await approve(id, 'audit_uploaded_product',bound.rule + '@' + bound.version + ' · ' + detail,true,signal)) return denied();
-          task.update({declarations:args.metadata,review_date:args.review_date,use_default_date:args.use_default_date,sources:args.sources} as Amendment);
+          for(const other of (args as Choice).alternatives??[]) bindings.requireRead(other.ref);
+          task.update({declarations:args.metadata,review_date:args.review_date,use_default_date:args.use_default_date,sources:args.sources,intent:args.intent} as Amendment);
+          task.resolveRefs((args as Choice).supporting??[]);
           const chosen=bindings.resolve(ref,task.date);
           const choice={...chosen,ref,basis:args.basis};
           task.selections.set(String(args.issue??'single'),choice);
