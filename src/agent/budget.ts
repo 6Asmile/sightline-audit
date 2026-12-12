@@ -8,7 +8,7 @@ import { modelCost } from '../costs.ts';
 
 type Part = ImageContent | TextContent;
 type Metered = Pick<Usage, 'input' | 'output'> & Partial<Usage>;
-type Limits = {window:number; output:number; timeout:number; maxTokens?:number; maxToolCalls?:number; traceId?:string};
+type Limits = {window:number; output:number; timeout:number; maxTokens?:number; maxToolCalls?:number; traceId?:string; costRates?:string};
 const active = new AsyncLocalStorage<RunBudget>();
 
 // Pi accounts for images separately. Its text heuristic assumes mostly ASCII.
@@ -94,12 +94,18 @@ class Totals {
   cache_write = 0;
   output = 0;
   reasoning:number|null = null;
+  unmetered_calls = 0;
   cost_units:number|null = null;
   private unpriced = false;
   private unknownReasoning = false;
   private rate?:string;
   get consumed() { return this.uncached_input + this.cache_write + this.output; }
-  add(model:string, usage:Metered) {
+  markUnmetered() {
+    this.unmetered_calls++;
+    this.unpriced=this.unknownReasoning=true;
+    this.cost_units=this.reasoning=null;
+  }
+  add(model:string, usage:Metered, rates?:string) {
     const {input,output,cacheRead=0,cacheWrite=0,reasoning}=usage;
     this.input += input + cacheRead + cacheWrite;
     this.uncached_input += input;
@@ -109,7 +115,7 @@ class Totals {
     if (reasoning === undefined) this.unknownReasoning=true;
     this.reasoning = this.unknownReasoning ? null : (this.reasoning ?? 0) + (reasoning ?? 0);
     // The existing rate card has no cache tariff. Do not assume a zero price.
-    const price = modelCost(model,usage);
+    const price = modelCost(model,usage,rates);
     const rate = price && price.version + '/' + (price.currency ?? '');
     if (!price || cacheRead || cacheWrite || (this.rate && this.rate !== rate)) this.unpriced = true;
     this.rate = rate;
@@ -117,7 +123,7 @@ class Totals {
   }
   snapshot() {
     const {input,uncached_input,cache_read,cache_write,output,reasoning,consumed,cost_units}=this;
-    return {input,uncached_input,cache_read,cache_write,output,reasoning,consumed,cost_units,
+    return {input,uncached_input,cache_read,cache_write,output,reasoning,consumed,cost_units,unmetered_calls:this.unmetered_calls,
       ...(cost_units !== null && {rate:this.rate})};
   }
 }
@@ -137,8 +143,8 @@ export class RunBudget {
   request = 0;
   private pendingResults = 0;
   constructor(limits:Limits) {
-    this.limits=limits;
     const parent=this.parent=active.getStore();
+    this.limits={...limits,costRates:limits.costRates ?? parent?.limits.costRates};
     this.task=parent?.task ?? new Totals();
     this.end=Math.min(parent?.end ?? Infinity,Date.now()+limits.timeout);
     const run_id=randomUUID();
@@ -155,10 +161,16 @@ export class RunBudget {
     this.pendingResults+=size.delivered-(prior?.delivered ?? 0);
     return delivered;
   }
-  add(model:string,usage:Metered) { this.local.add(model,usage);this.task.add(model,usage); }
+  markUnmetered() { this.local.markUnmetered();this.task.markUnmetered(); }
+  add(model:string,usage:Metered) {
+    this.local.add(model,usage,this.limits.costRates);
+    this.task.add(model,usage,this.limits.costRates);
+  }
+  // The caller must be able to send its active context again after a subtask returns.
+  get continuationReserve() { return this.request + this.pendingResults + this.reserve; }
   get remaining():number {
     const own=(this.limits.maxTokens ?? Infinity) - (this.parent ? this.local : this.task).consumed;
-    return Math.min(own, this.parent ? this.parent.remaining - this.parent.reserve : Infinity);
+    return Math.min(own, this.parent ? this.parent.remaining - this.parent.continuationReserve : Infinity);
   }
   get capacity() {
     // Cached input still occupies the context window. Only a previously measured
@@ -171,6 +183,7 @@ export class RunBudget {
       local:this.local.snapshot(),task:this.task.snapshot(),remaining_ms:Math.max(0,this.end-Date.now()),
       remaining_calls:this.limits.maxToolCalls === undefined ? null : Math.max(0,this.limits.maxToolCalls-this.calls),
       remaining_tokens:Number.isFinite(this.remaining) ? this.remaining : null, reserved_output:this.reserve,
+      reserved_continuation:this.continuationReserve,
     };
   }
   checkRequest(tokens:number) {
@@ -194,6 +207,6 @@ export function assertActionBudget(kind:'audit'|'commit') {
     throw new AuditError('agent_tool_budget','剩余操作次数不足以完成审核和提交。');
   if (state.remaining_ms < (kind==='audit' ? 5000 : 1000))
     throw new AuditError('session_timeout','剩余时间不足以完成这次操作。');
-  if (budget.remaining < budget.request + budget.reserve*(1+reserveCall))
+  if (budget.remaining < budget.continuationReserve + budget.reserve*reserveCall)
     throw new AuditError('agent_token_budget','剩余用量不足以完成这次操作和回复。');
 }

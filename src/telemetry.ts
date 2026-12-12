@@ -30,9 +30,10 @@ type EventFields = {
 type LogEvent = EventFields & { id: string; time: string };
 type Buffered = { event: LogEvent; writeFile: boolean };
 type Usage = { input:number|null; output:number|null; costs:Record<string,number>; currencies:Record<string,string>;
-  cache_read:number; cache_write:number;
+  cache_read:number; cache_write:number; total_input:number|null; unpriced_calls:number;
   model_calls:number; ocr_calls:number };
-const emptyUsage = ():Usage => ({ input:null, output:null, cache_read:0,cache_write:0, costs:Object.create(null), currencies:Object.create(null), model_calls:0, ocr_calls:0 });
+const emptyUsage = ():Usage => ({ input:null, output:null, cache_read:0,cache_write:0,total_input:null,unpriced_calls:0,
+  costs:Object.create(null), currencies:Object.create(null), model_calls:0, ocr_calls:0 });
 const finishes = ['audit.finish','build.finish','release.finish','chat.finish','annotation.finish'];
 const modelActions = ['model.end','ocr.end'];
 const byTime = (a:LogEvent,b:LogEvent) => a.time.localeCompare(b.time);
@@ -190,7 +191,8 @@ export class Telemetry {
     return [...groups.values()].reverse().slice(0, limit).map((group) => {
       const start = group[0];
       const finish = group.findLast((event) => event.state);
-      return { trace_id: start.trace_id, unit_id: start.unit_id, action: start.action, time: start.time, message: start.message,
+      const task_trace_id=group.find(event=>event.parent_id && event.task_trace_id)?.task_trace_id;
+      return { trace_id: start.trace_id, task_trace_id, unit_id: start.unit_id, action: start.action, time: start.time, message: start.message,
         duration_ms: finish?.duration_ms, state: finish?.state ??
           (group.some(event=>/\.(?:start|queued|running)$/.test(event.action))?'running':start.level==='error'?'error':'completed'), count: group.length,
         entrypoint: start.entrypoint ?? start.action.split('.')[0], usage:this.usage(group) };
@@ -201,11 +203,13 @@ export class Telemetry {
 
   private accumulateUsage(target:Usage, source:Usage) {
     if (source.input !== null) target.input = (target.input ?? 0) + source.input;
+    if (source.total_input !== null) target.total_input = (target.total_input ?? 0) + source.total_input;
     if (source.output !== null) target.output = (target.output ?? 0) + source.output;
     target.model_calls += source.model_calls;
     target.ocr_calls += source.ocr_calls;
     target.cache_read += source.cache_read;
     target.cache_write += source.cache_write;
+    target.unpriced_calls += source.unpriced_calls;
     for (const [version,cost] of Object.entries(source.costs)) {
       target.costs[version] = (target.costs[version] ?? 0) + cost;
     }
@@ -217,12 +221,16 @@ export class Telemetry {
     if (row.action === 'model.end') usage.model_calls++;
     else if (row.action === 'ocr.end') usage.ocr_calls++;
     else return;
-    if (typeof row.input_tokens === 'number') usage.input = (usage.input ?? 0) + row.input_tokens;
+    if (typeof row.input_tokens === 'number') {
+      usage.input = (usage.input ?? 0) + row.input_tokens;
+      usage.total_input = (usage.total_input ?? 0) + row.input_tokens + (row.cache_read ?? 0) + (row.cache_write ?? 0);
+    }
     if (typeof row.output_tokens === 'number') usage.output = (usage.output ?? 0) + row.output_tokens;
     usage.cache_read += row.cache_read ?? 0;
     usage.cache_write += row.cache_write ?? 0;
     const version = row.cost_rate_version;
     if (version && row.cost_units !== undefined) usage.costs[version] = (usage.costs[version] ?? 0) + row.cost_units;
+    else usage.unpriced_calls++;
     if (version && row.cost_currency) usage.currencies[version] = row.cost_currency;
   }
 
@@ -246,11 +254,15 @@ export class Telemetry {
     const usage = emptyUsage();
     const sources = new Map<string,{total:number;failed:number;latency:number[];ids:Set<string>}>();
     const callsByTrace = new Map<string,Usage>();
+    const childTasks = new Map<string,string>();
+    const finished = new Set<string>();
     let total = 0, failed = 0, completed = 0;
     const collect = (row:LogEvent) => {
       if (modelActions.includes(row.action)) {
         this.addCall(usage,row);
         if (row.trace_id) {
+          if (row.parent_id && row.task_trace_id && row.task_trace_id!==row.trace_id)
+            childTasks.set(row.trace_id,row.task_trace_id);
           const calls = callsByTrace.get(row.trace_id) ?? emptyUsage();
           this.addCall(calls,row);
           callsByTrace.set(row.trace_id,calls);
@@ -267,7 +279,10 @@ export class Telemetry {
       const source = sources.get(entrypoint) ?? {total:0,failed:0,latency:[],ids:new Set<string>()};
       source.total++;
       if (row.state === 'error') source.failed++;
-      if (row.trace_id) source.ids.add(row.trace_id);
+      if (row.trace_id) {
+        source.ids.add(row.trace_id);
+        finished.add(row.trace_id);
+      }
       if (row.duration_ms !== undefined) {
         latency.push(row.duration_ms);
         source.latency.push(row.duration_ms);
@@ -284,6 +299,14 @@ export class Telemetry {
       }
     } catch { /* Supplement the records already fetched from the rolling local log. */ }
     for (const row of fallback.values()) collect(row);
+    // Child drafts have a separate trace but no independent completion event.
+    // Attribute them once to the parent entrypoint, retaining standalone runs.
+    for (const [child,task] of childTasks) {
+      if (finished.has(child) || !finished.has(task)) continue;
+      const calls = callsByTrace.get(task) ?? emptyUsage();
+      this.accumulateUsage(calls,callsByTrace.get(child)!);
+      callsByTrace.set(task,calls);
+    }
     const bySource = [...sources.entries()].map(([entrypoint,source])=>{
       const calls = emptyUsage();
       for (const id of source.ids) {

@@ -91,7 +91,7 @@ function modelFailure(message: string) {
   return new AuditError('model_failed', '模型服务执行失败。');
 }
 
-export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'data'>, options: RunOptions) {
+export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'data'> & Partial<Pick<Config,'costRates'>>, options: RunOptions) {
   if (options.signal?.aborted) throw new AuditError('cancelled', '运行已取消');
   const agentDir = join(cfg.data, 'pi');
   await mkdir(agentDir, { recursive: true, mode: 0o700 });
@@ -101,7 +101,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const protocol=protocolFor(cfg.model).protocol;
   const settings = SettingsManager.inMemory();
   const tools = options.toolRegistry?.definitions(options.terminalTool?.name) ?? options.tools ?? [];
-  const budget = new RunBudget({window:model.contextWindow, output:model.maxTokens,
+  const budget = new RunBudget({window:model.contextWindow, output:model.maxTokens, costRates:cfg.costRates,
     timeout:options.sessionTimeoutMs ?? cfg.modelTimeout,maxTokens:options.maxTokens,maxToolCalls:options.maxToolCalls,traceId:options.traceId});
   const reader = tools.length ? options.toolRegistry?.pageReader(budget.pages) : undefined;
   if (reader) tools.push(reader);
@@ -270,6 +270,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       const ocrUsage=event.toolName==='ocr_material' && !event.isError && !event.result.details?.reused ? event.result.details?.usage : undefined;
       if (typeof ocrUsage?.input==='number' && typeof ocrUsage.output==='number')
         budget.add(event.result.details.model ?? model.id,ocrUsage);
+      else if (ocrUsage) budget.markUnmetered();
       emit({type:'tool_end',tool:event.toolName,ok:!event.isError && event.result.details?.ok!==false,
         cached:event.result.details?.reused===true,
         turn:turns,tool_tokens,budget:budget.snapshot(),
@@ -291,12 +292,14 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if (providerError && summary) providerError.message += ' 上游：' + summary;
       if (lastStop !== 'aborted') cfg.model.onHealth?.(cfg.model, model.id, providerError?.code, providerError?.message);
       const usage = event.message.usage;
-      if (usage.totalTokens) budget.add(model.id,usage);
+      if (usage.totalTokens > 0) budget.add(model.id,usage);
+      else budget.markUnmetered();
       if (budget.remaining < 0) {
         budgetError = new AuditError('agent_token_budget','已达到本次用量上限。');
         abort();
       }
-      const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
+      // Failed/aborted requests can still have billable tokens.
+      const actualUsage = usage.totalTokens > 0 ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
         turn:turns,budget:budget.snapshot(),reasoning_tokens:actualUsage?.reasoning,
         ...(summary && { summary }),

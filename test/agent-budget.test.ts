@@ -30,18 +30,24 @@ test('durable telemetry links child runs without logging tool payloads or adding
     arg_fields:['q'],arg_digest:'d'.repeat(64)},'draft-one');
   telemetry.runtime('chat',{...fields,type:'context_compacted',compaction:{before:20200,after:5130,emergency:true,references:3}},'draft-one');
   telemetry.runtime('chat',{...fields,type:'finish'},'draft-one');
+  telemetry.record({level:'info',action:'chat.finish',message:'done',trace_id:'task-one',state:'completed'});
   await telemetry.flush();
   const logs=await new Telemetry(root).logs(undefined,'task-one');
-  assert.equal(logs.length,5);
+  assert.equal(logs.length,6);
   assert.doesNotMatch(JSON.stringify(logs),/private-text|private-data/);
-  assert.equal(logs[0].parent_id,parent.ids.run_id);
-  assert.equal(logs[0].budget?.task.reasoning,4);
+  const call=logs.find(row=>row.action==='model.end');
+  assert.equal(call?.parent_id,parent.ids.run_id);
+  assert.equal(call?.budget?.task.reasoning,4);
   assert.equal(logs.find(row=>row.compaction)?.compaction?.after,5130);
-  const {usage:totals}=await telemetry.metrics(24);
+  const {usage:totals,sources}=await telemetry.metrics(24);
   assert.equal(totals.input,10);
   assert.equal(totals.output,9);
   assert.equal(totals.cache_read,900);
   assert.equal(totals.cache_write,5);
+  assert.equal(totals.total_input,915);
+  assert.equal(totals.unpriced_calls,1);
+  assert.equal(sources[0].model_calls,1);
+  assert.equal(sources[0].total_input,915);
   assert.equal(totals.ocr_calls,0);
   assert.equal(totals.model_calls,1);
   assert.deepEqual(Object.keys(totals.costs),[]);
@@ -59,7 +65,7 @@ test('window checks include media and cached prefixes, task totals count each ne
     assert.equal(child.ids.parent_id,root.ids.run_id);
     child.add('no-rate',{input:400,output:100,reasoning:80});
     assert.equal(child.local.consumed,500);
-    assert.equal(child.remaining,240000-1050-1024);
+    assert.equal(child.remaining,240000-1050-1024-102000);
     root.calls=limits.maxToolCalls;
     assert.throws(()=>assertActionBudget('audit'),{code:'agent_tool_budget'});
     assert.doesNotThrow(()=>assertActionBudget('commit'));
@@ -74,6 +80,50 @@ test('window checks include media and cached prefixes, task totals count each ne
   const low=new RunBudget({...limits,maxTokens:1030});
   low.run(()=>assert.throws(()=>assertActionBudget('audit'),{code:'agent_token_budget'}));
   assert.throws(()=>low.checkRequest(30),{code:'agent_token_budget'});
+});
+
+test('nested Pi calls use live rates, charge once and preserve the same task ID across tool execution',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'nested-meter-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const events:RunEvent[]=[];
+  const onEvent=(event:RunEvent)=>events.push(event);
+  let count=0;
+  const server=createServer(async(req,res)=>{
+    for await (const _ of req) { /* consume */ }
+    const tool=++count===1;
+    const delta=tool ? {role:'assistant',tool_calls:[{index:0,id:'run-child',type:'function',
+      function:{name:'inspect',arguments:'{}'}}]} : {role:'assistant',content:'done'};
+    res.writeHead(200,{'content-type':'text/event-stream'}).end('data: '+JSON.stringify({
+      id:String(count),object:'chat.completion.chunk',created:1,model:'mock',
+      choices:[{index:0,delta,finish_reason:tool?'tool_calls':'stop'}],
+      usage:{prompt_tokens:100,completion_tokens:10,total_tokens:110},
+    })+'\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const address=server.address();
+  assert.ok(address && typeof address!=='string');
+  const cfg=config({OPENAI_BASE_URL:'http://127.0.0.1:'+address.port+'/v1',OPENAI_API_KEY:'mock',
+    AUDIT_VISION_MODEL:'mock',AUDIT_DATA_DIR:root,
+    AUDIT_COST_RATES:JSON.stringify({version:'live',currency:'CNY',models:{mock:{input_per_million:1,output_per_million:10}}})});
+  const registry=new ToolRegistry(onEvent);
+  registry.register({name:'inspect',description:'inspect',parameters:{type:'object',properties:{},additionalProperties:false},
+    timeoutMs:10000,idempotent:true,execute:async()=>{
+      const nested=await runAgent(cfg,{role:'vision',system:'inspect',prompt:'confirm',onEvent,subagent:'child'});
+      return {ok:true,text:nested.text};
+    }});
+  await runAgent(cfg,{role:'vision',system:'main',prompt:'verify',traceId:'user-task',maxTokens:240000,toolRegistry:registry,onEvent});
+  assert.equal(count,3);
+  const ends=events.filter(row=>row.type==='finish');
+  assert.equal(ends.length,2);
+  assert.ok(events.every(event=>event.trace_id==='user-task'));
+  assert.equal(ends[0].parent_id,ends[1].run_id);
+  assert.equal(ends[0].budget?.local.consumed,110);
+  assert.equal(ends[1].budget?.local.consumed,220);
+  assert.equal(ends[1].budget?.task.consumed,330);
+  assert.equal(ends[1].budget?.task.rate,'live/CNY');
+  assert.ok(Math.abs((ends[1].budget?.task.cost_units ?? 0)-0.0006)<1e-10);
 });
 
 test('emergency folding before turn eight preserves task anchors and call pairing, old pages remain retrievable',async()=>{
