@@ -111,7 +111,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     const verdict = sourceId ? JSON.stringify({label:'pass',applicability:'applicable',reason_code:'verified',reason:'测试网关确认包装主视图。',
       evidence:[{material_id:sourceId,page_index:1,fact:'测试图可定位'}]}) : undefined;
     const longContent = JSON.stringify(last?.content);
-    const readOffset = longRead && (longContent.includes('连续读取夹具') ? 0 : foundTool && longContent.includes('next_offset') && longContent.includes('6000') ? 6000 : undefined);
+    const readOffset = longRead && (longContent.includes('连续读取夹具') ? 0 : foundTool && fixtureJson<{next_offset?:number}>(messageTexts(last).join(''))?.next_offset===6000 ? 6000 : undefined);
     const translating = payload.messages.some((message:{role:string;content:unknown}) =>
       message.role==='system' && String(message.content).includes('将补拍要求准确翻成英文'));
     let reactDelta;
@@ -147,13 +147,23 @@ test('employee conversations preserve history, branches, private uploads, and en
     if (selectionFile && payload.tools?.some((t:any)=>t.function.name==='find_audit_rules')) {
       const tool=(name:string,args:unknown)=>({tool_calls:[{index:0,id:randomUUID(),type:'function',function:{name,arguments:JSON.stringify(args)}}]});
       const result=messageTexts(last).join('');
-      const audit=(ref:string)=>tool('audit_uploaded_product',{ref,basis:'要核实包装四边是否完整',metadata:{scenario:{has_outer_package:true}},files:[{id:selectionFile,role:'package_photos'}]});
+      const audit=(ref:string)=>tool('audit_uploaded_product',{ref,basis:'要核实包装四边是否完整',metadata:{scenario:{has_outer_package:true}},sources:{'scenario.has_outer_package':{source:'message',quote:'外包装：是'}},files:[{id:selectionFile,role:'package_photos'}]});
       if (last?.role==='user') selection=tool('find_audit_rules',{query:'包装主视图'});
       else if (result.includes('rule_reference_missing')) selection=tool('find_audit_rules',{query:'包装主视图',full:true});
       else if (result.includes('包装主视图完整性')) {
-        const rows=JSON.parse(result);
+        const rows=JSON.parse(result).matches;
         selection=audit(rows.find((r:any)=>r.title==='包装主视图完整性')?.ref ?? 'unread');
       } else selection={content:'核对完毕'};
+    }
+    if (!react && payload.tools?.some((t:any)=>t.function.name==='commit_audit')) {
+      const call=(name:string,args:unknown)=>({tool_calls:[{index:0,id:randomUUID(),type:'function',function:{name,arguments:JSON.stringify(args)}}]});
+      const result=foundTool?fixtureJson<any>(messageTexts(last).join('')):undefined;
+      if(result?.state==='draft') selection=call('commit_audit',{draft_id:result.draft_id});
+      else if(!selectionFile&&requested?.name==='audit_uploaded_product') {
+        const args=requested.arguments;
+        if(scripted) selection=call('find_audit_rules',{query:args.rule+'@'+args.version,full:true});
+        else if(result?.matches?.[0]?.ref) selection=call(requested.name,{...args,ref:result.matches[0].ref});
+      }
     }
     const delta = selection ?? reactDelta ?? (observation ? {content:JSON.stringify({
       facts: [{ fact: observation.fact, state: 'readable', bbox_2d: [100, 100, 900, 900] }],
@@ -581,7 +591,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     async function invoke(name: string, args: Record<string,unknown>, attachments: string[] = []) {
       requested = {name,arguments:args};
       const requests: Record<string,string> = {
-        audit_uploaded_product:'请审核已上传的商品',
+        audit_uploaded_product:'请审核已上传的商品。'+(args.metadata&&Object.keys(args.metadata).length?JSON.stringify(args.metadata):''),
         open_supplier_case:'请创建供应商补证单',
         register_supplier_receipt:'请登记这份回件',
         recheck_supplier_receipt:'请用供应商回件复核',
@@ -606,6 +616,10 @@ test('employee conversations preserve history, branches, private uploads, and en
       artifact:taskDetails.version,metadata:{},files:[{id:label.id,role:'package_photos'}]}, [label.id]);
     const resultOf = (turn: any) => JSON.parse(turn.steps.find((s: {kind:string}) => s.kind==='audit_result').detail);
     const original = resultOf(firstRun);
+    const firstDraft=JSON.parse(firstRun.steps.find((s:ChatStep)=>s.kind==='audit_draft').detail);
+    assert.equal(firstDraft.draft_id,original.run_id);
+    assert.equal(firstRun.steps.filter((s:ChatStep)=>s.kind==='audit_result').length,1);
+    assert.ok(firstRun.answer.includes(original.reason));
     const writeTools = new Set(['create_audit_batch','manage_audit_batch','cancel_audit_run','save_catalog_product','retry_audit_run']);
     async function invokeNew(name: string, args: Record<string,unknown>, attachments: string[] = [], allow = true) {
       requested={ name, arguments:args };
@@ -717,11 +731,11 @@ test('employee conversations preserve history, branches, private uploads, and en
     await t.test('unlabelled request, discovery, unread reference rejected and recovered in Pi',async()=>{
       selectionFile=label.id;
       try {
-        await send('这张外包装拍全了没有？请帮忙审一下。','full','vision',[label.id]);
+        await send('这张外包装拍全了没有？请帮忙审一下。外包装：是。','full','vision',[label.id]);
         const turn=(await done()).turns.at(-1);
         assert.equal(turn.state,'completed',turn.error);
         assert.deepEqual(turn.steps.filter((s:ChatStep)=>s.kind==='tool_start').map((s:ChatStep)=>s.tool),
-          ['find_audit_rules','audit_uploaded_product','find_audit_rules','audit_uploaded_product']);
+          ['find_audit_rules','audit_uploaded_product','find_audit_rules','audit_uploaded_product','commit_audit']);
         assert.equal(turn.steps.filter((s:ChatStep)=>s.kind==='rule_selection').length,1);
         assert.equal(resultOf(turn).label,'pass');
       } finally { selectionFile=''; }

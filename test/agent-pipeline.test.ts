@@ -477,13 +477,57 @@ test('历史冻结产物保持原摘要，旧执行器单轮兼容',async()=>{
 
 test('员工在原会话实时看到审单进度与证据卡', {skip:process.env.AUDIT_AGENT_ACCEPTANCE!=='1',timeout:45_000},async()=>{
   const gate=Promise.withResolvers<void>();
+  let previousRun:string|undefined;
+  const corrected='OR C12';
+  const quote='申报型号更正为 '+corrected;
+  let reviewExecutions=0;
   const app=await fixture(async packet=>{
     const main=packet.tools?.some(tool=>tool.function.name==='run_product_audit');
     if (main) {
       const steps=replies(packet);
+      if (previousRun) {
+        // Fresh Pi call ids exercise business idempotency independently of transport-level replay.
+        const invoke=(name:string,args:object={})=>{
+          const result=call(name,args);
+          assert.ok('tool_calls' in result);
+          result.tool_calls[0].id='call_'+randomUUID();
+          return result;
+        };
+        const prepare=()=>invoke('run_product_audit',{id:task.audit_unit_id,retry_of:previousRun});
+        const values=steps.map(step=>JSON.parse(String(step.content)));
+        if (!values.length) return prepare();
+        const first=values[0];
+        assert.equal(first.state,'draft');
+        assert.equal(first.revision,1);
+        assert.equal(first.metadata.declared_model,task.metadata.declared_model);
+        if (values.length===1) return prepare();
+        assert.equal(values[1].draft_id,first.draft_id);
+        assert.equal(values[1].revision,1);
+        if (values.length===2) return invoke('inspect_audit_draft');
+        assert.deepEqual(values[2].map((d:any)=>[d.draft_id,d.current]),[[first.draft_id,true]]);
+        if (values.length===3) return invoke('update_audit_task',{
+          declarations:{declared_model:corrected},sources:{declared_model:{source:'message',quote}},
+        });
+        assert.ok(values[3].declarations.some((d:any)=>d.key==='declared_model'&&d.value===corrected&&d.source==='message'));
+        if (values.length===4) return invoke('inspect_audit_draft');
+        assert.deepEqual(values[4].map((d:any)=>[d.draft_id,d.current]),[[first.draft_id,false]]);
+        if (values.length===5) return prepare();
+        const revised=values[5];
+        assert.equal(revised.revision,2);
+        assert.notEqual(revised.draft_id,first.draft_id);
+        assert.equal(revised.metadata.declared_model,corrected);
+        if (values.length===6) return invoke('inspect_audit_draft');
+        assert.deepEqual(values[6].map((d:any)=>[d.draft_id,d.current]),[[revised.draft_id,true]]);
+        if (values.length<9) return invoke('commit_audit',{draft_id:revised.draft_id});
+        assert.deepEqual(values.slice(7).map(v=>[v.run_id,v.conclusion]),[[revised.draft_id,'pass'],[revised.draft_id,'pass']]);
+        return content('审核驳回。');
+      }
       if (!steps.length) return call('run_product_audit',{id:task.audit_unit_id});
+      const draft=JSON.parse(String(steps[0].content));
+      assert.equal(draft.state,'draft');
+      if(steps.length===1) return call('commit_audit',{draft_id:draft.draft_id});
       assert.match(JSON.stringify(steps),/verified_items/);
-      return content('审核通过，货签型号与申报一致。');
+      return content('审核驳回。');
     }
     // Workbench runs current ReAct even when reading a historical artifact.
     if (!packet.tools?.length) {
@@ -492,7 +536,10 @@ test('员工在原会话实时看到审单进度与证据卡', {skip:process.env
       return content({supported:[true]});
     }
     const n=replies(packet).length-1;
-    if (n<0) return call('write_audit_plan',{items:[{id:'model',description:'对照货签型号',status:'pending'}]});
+    if (n<0) {
+      reviewExecutions++;
+      return call('write_audit_plan',{items:[{id:'model',description:'对照货签型号',status:'pending'}]});
+    }
     if (n===0) return call('inspect_image_region',{material_id:'exhibit-front',page_index:7,question:'货签型号'});
     if (n===1) return call('check_text_and_id',{operation:'model_norm_equals',quote_id:'Q1',source_ids:['V1'],metadata_field:'declared_model'});
     if (n===2) {
@@ -548,6 +595,39 @@ test('员工在原会话实时看到审单进度与证据卡', {skip:process.env
     const card=JSON.parse(finished.steps.find((step:any)=>step.kind==='audit_result').detail);
     assert.deepEqual(card.verified_items,['型号一致性核验','结论与证据预检']);
     assert.equal(card.evidence[0].page_index,7);
+    assert.match(finished.answer,/通过/);
+    assert.doesNotMatch(finished.answer,/驳回/);
+    assert.equal(finished.steps.filter((s:any)=>s.kind==='audit_result').length,1);
+    assert.equal(JSON.parse(finished.steps.find((s:any)=>s.kind==='audit_draft').detail).draft_id,card.run_id);
+    assert.equal(reviewExecutions,1);
+    previousRun=card.run_id;
+    const turnId=randomUUID();
+    await api(chat+'/send',{turn_id:turnId,prompt:'请按原申报试审，再更新申报后重新审核并提交。'+quote+'。',
+      mode:'full',model:'vision',files:[],product:task.audit_unit_id});
+    const updated=await waitFor(turn=>turn.id===turnId && turn.state!=='running');
+    assert.equal(updated.state,'completed',updated.error);
+    const cards=updated.steps.filter((s:any)=>s.kind==='audit_result').map((s:any)=>JSON.parse(s.detail));
+    assert.equal(cards.length,1);
+    assert.equal(cards[0].label,'pass');
+    assert.equal(cards[0].evidence[0].page_index,7);
+    assert.match(updated.answer,/通过/);
+    assert.match(updated.answer,/货签型号与申报一致/);
+    assert.doesNotMatch(updated.answer,/驳回/);
+    const drafts=updated.steps.filter((s:any)=>s.kind==='audit_draft').map((s:any)=>JSON.parse(s.detail));
+    assert.deepEqual(drafts.map((d:any)=>d.revision),[1,1,2]);
+    assert.equal(drafts[2].draft_id,cards[0].run_id);
+    assert.ok(drafts[2].facts.some((f:any)=>f.source==='message'&&f.quote===quote&&f.value===corrected));
+    assert.equal(reviewExecutions,3,'one initial audit and two revisions, no extra work on replay or commit');
+    const {rows} = await db.query(`SELECT d.revision, d.id, r.run_id, r.chat_task, r.prediction
+      FROM ${schema}.o2_audit_drafts d LEFT JOIN ${schema}.audit_runs r ON r.run_id=d.id
+      WHERE d.turn_id=$1 AND d.conversation=$2 ORDER BY d.revision`,[turnId,created.id]);
+    assert.equal(rows.length,2);
+    assert.equal(rows[0].run_id,null);
+    assert.equal(rows[1].run_id,cards[0].run_id);
+    assert.equal(rows[1].chat_task.retry_of,previousRun);
+    assert.equal(rows[1].chat_task.task.metadata.declared_model,corrected);
+    assert.equal(rows[1].prediction.label,cards[0].label);
+    assert.equal((await db.query(`SELECT count(*)::int n FROM ${schema}.audit_runs`)).rows[0].n,2);
   } finally {
     gate.resolve();
     workbench?.close();
