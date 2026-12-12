@@ -1,9 +1,9 @@
 import {textLines} from './annotation-box.ts';
 import { TaskContext, attachmentRef, type Amendment } from './agent/task-context.ts';
-import {captureHandoff,type Choice} from './agent/audit-handoff.ts';
+import {captureHandoff,recordedFacts,type Choice} from './agent/audit-handoff.ts';
 import {reviewForModel,revisionDigest} from './agent/draft-review.ts';
 import {taskBrief,reviewOpportunity,type CompletionState} from './agent/task-progress.ts';
-import {deliveredText,factTrail,recordedFacts,traceJson} from './agent/decision-trace.ts';
+import {deliveredText,factTrail,traceJson} from './agent/decision-trace.ts';
 import {inquiries, intent, interpretations, choiceProperties, sourceSchema, refs} from './agent/decision-tools.ts';
 import { MaterialCache } from './agent/material-cache.ts';
 import { currentBudget } from './agent/budget.ts';

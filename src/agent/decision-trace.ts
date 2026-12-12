@@ -1,7 +1,6 @@
-import {sha256,type Task} from '../protocol.ts';
+import {sha256} from '../protocol.ts';
 import type {RuleHit} from '../rule-directory.ts';
 import type {TaskContext} from './task-context.ts';
-import type {TaskHandoff} from './audit-handoff.ts';
 
 // These events stay on the owner's conversation. No request headers, private model reasoning,
 // attachment text, access tokens or hidden model state belong in a decision trace.
@@ -31,16 +30,4 @@ export function deliveredText(rows:RuleHit[]) {
   return rows.flatMap(row=>row.text?[{rule:row.rule,version:row.version,ref:row.ref,artifact:row.artifact,
     start:row.quote_start??1,end:row.next_quote?row.next_quote-1:row.quote_total,partial:!!row.partial,
     text_sha256:sha256(row.text)}]:[]);
-}
-
-export function recordedFacts(handoff:TaskHandoff|undefined,task:Task) {
-  return handoff?.declarations.flatMap(({ref,key})=>{
-    let value:unknown=task.metadata;
-    if(key==='review_date') value=task.review_date;
-    else for(const k of key.split('.')) {
-      if(!value||typeof value!=='object'||!Object.hasOwn(value,k)) return [];
-      value=(value as Record<string,unknown>)[k];
-    }
-    return [[ref,key]];
-  });
 }

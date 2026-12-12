@@ -1,5 +1,6 @@
 import { AuditError } from '../config.ts';
 import { sha256 } from '../protocol.ts';
+import { decimal } from '../verification.ts';
 import { catalogRequirement } from '../chat-materials.ts';
 import type { ChatFile } from '../chat-store.ts';
 
@@ -33,7 +34,7 @@ const secret=/(?:\bsk-[\w-]{12,}|\bbearer\s+[\w.~-]{8,}|(?:password|api[_-]?key|
 const digest=(parts:unknown[])=>sha256(JSON.stringify(parts)).slice(0,16);
 const boolText=new Map([['true',true],['false',false],['是',true],['否',false],['有',true],['无',false],['没有',false],['不是',false],['未有',false],['并非',false],['不含',false],['不具备',false],['含有',true],['具备',true]]);
 const units=new Map<string,[string,number]>([
-  ['g',['mass',1]],['克',['mass',1]],['kg',['mass',1000]],['千克',['mass',1000]],
+  ['g',['mass',1]],['grams',['mass',1]],['克',['mass',1]],['kg',['mass',1000]],['千克',['mass',1000]],
   ['mm',['length',1]],['毫米',['length',1]],['cm',['length',10]],['厘米',['length',10]],
   ['m',['length',1000]],['米',['length',1000]],['ml',['capacity',1]],['毫升',['capacity',1]],
   ['l',['capacity',1000]],['升',['capacity',1000]],
@@ -59,7 +60,7 @@ function fields(data:Data,prefix=''): [string,unknown][] {
     return v && typeof v==='object'&&!Array.isArray(v) ? fields(v as Data,key+'.') : [[key,v]];
   });
 }
-function valueFor(key:string,raw:unknown,quote:string,sourceText:string,offset:number) {
+function valueFor(key:string,raw:unknown,quote:string,sourceText:string,offset:number,sourceUnit?:(unit:string)=>void) {
   const spec=catalogRequirement(key.replace(/^material_context\.[^.]+\./,'material_context.'));
   const unit=key.split('_').at(-1)!;
   const text=normalize(quote);
@@ -81,20 +82,29 @@ function valueFor(key:string,raw:unknown,quote:string,sourceText:string,offset:n
   }
   if(spec.type==='number'||typeof value==='number'){
     const m=/^([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+|毫米|厘米|千克|毫升|米|升|克)?$/u.exec(String(value));
-    if(!m||!Number.isFinite(Number(m[1]))) return invalid();
+    if(!m) return invalid();
+    const proposed=decimal(m[1]);
+    if(!proposed) return invalid();
     const from=units.get(m[2]?.toLowerCase()??unit),to=units.get(unit);
     if(m[2]&&(!from||!to||from[0]!==to[0])) return invalid();
+    const n=proposed.n*BigInt(from?.[1]??1);
+    const d=proposed.d*BigInt(to?.[1]??1);
     const found=Array.from(sourceText.matchAll(/(?<![\d.+-])([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+|毫米|厘米|千克|毫升|米|升|克)?/gu))
-      .some(match=>{
+      .find(match=>{
         const [,num,suffix]=match;
-        const actual=units.get(suffix?.toLowerCase());
-        return match.index>=offset&&match.index+num.length<=offset+text.length&&num===m[1]&&
-          (!m[2]||suffix?.toLowerCase()===m[2].toLowerCase())&&
-          (!actual||!to||actual===from||actual[0]===from?.[0]&&actual[1]===from[1]);
+        if(match.index<offset||match.index+num.length>offset+text.length) return false;
+        const literal=decimal(num),actual=units.get(suffix?.toLowerCase());
+        if(!literal||(m[2]&&!actual)||(to&&suffix&&!actual)||(actual&&to&&actual[0]!==to[0])) return false;
+        // A converted value needs the original unit inside the citation. Including only the
+        // digits cannot make the same number valid under an arbitrary new unit.
+        if(to&&actual&&actual[1]!==to[1]&&match.index+match[0].length>offset+text.length) return false;
+        return literal.n*BigInt(to&&actual?actual[1]:to?.[1]??1)*proposed.d===n*literal.d;
       });
     if(!found) return invalid();
-    const number=Number(m[1])*(from?.[1]??1)/(to?.[1]??1);
-    if(!Number.isFinite(number)||(/_(?:count|quantity)$/.test(key)&&!Number.isSafeInteger(number))) return invalid();
+    const number=Number(n)/Number(d);
+    const roundTrip=decimal(String(number));
+    if(!roundTrip||roundTrip.n*d!==n*roundTrip.d||(/_(?:count|quantity)$/.test(key)&&!Number.isSafeInteger(number))) return invalid();
+    if(to&&found[2]) sourceUnit?.(found[2]);
     return number;
   }
   if(spec.type==='list'&&!Array.isArray(value)) return invalid();
@@ -272,6 +282,7 @@ export class TaskContext {
       const ref=patch.sources?.[path];
       const key=path.replace(/^material_context\.([^.]+)\./,(_,id:string)=>'material_context.'+this.file(id).id+'.');
       const supplied=ref?spansFor(ref):[];
+      let originalUnit:string|undefined;
       const spans=supplied.slice();
       if(key==='review_date'&&spans.some(s=>s.source!=='message'&&!s.source.startsWith('turn:'))) return fail('审核日期应来自用户要求。');
       if(key==='review_date'&&spans.length>1) return fail('请引用一个明确的审核日期。');
@@ -293,7 +304,8 @@ export class TaskContext {
         const available=leaf&&at!==path?spansFor(leaf):ref?supplied:[this.locate({source:'message',quote:String(part)},retired)];
         for(const s of available) {
           try {
-            const verified=valueFor(k,part,s.quote,normalize(this.sources.get(s.source)!),s.offset);
+            const verified=valueFor(k,part,s.quote,normalize(this.sources.get(s.source)!),s.offset,
+              at===path?unit=>{originalUnit=unit;}:undefined);
             if(!spans.some(p=>p.source===s.source&&p.offset===s.offset&&p.quote===s.quote)) spans.push(s);
             return verified;
           } catch(error) {
@@ -315,10 +327,9 @@ export class TaskContext {
       const unit=key.split('_').at(-1)!;
       const id='F'+digest([this.turn,this.revision,key,value,spans]);
       const previous=this.declared.find(f=>f.key===key);
-      const original=typeof raw==='string'?normalize(raw).match(/^[+-]?\d+(?:\.\d+)?\s*(\D+)$/u)?.[1]:undefined;
       return {ref:id,key,raw,value,source,quote,offset,spans,at:new Date().toISOString(),active:true,
         ...(previous&&previous.ref!==id&&{replaces:previous.ref}),...(units.has(unit)&&{unit}),
-        ...(original&&units.has(original.toLowerCase())&&{original_unit:original})};
+        ...(originalUnit&&{original_unit:originalUnit})};
     });
     // Semantics are hypotheses grounded in literal spans, never a shortcut into declared metadata.
     const interpretations=patch.interpretations?.map(({key,meaning,rationale,citations,file,page,role,observation_refs,related_files,uncertain})=>{

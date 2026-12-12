@@ -2,13 +2,42 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {TaskContext,attachmentRef} from '../src/agent/task-context.ts';
-import {captureHandoff,forSpecialist,specialistView} from '../src/agent/audit-handoff.ts';
+import {captureHandoff,forSpecialist,recordedFacts,specialistView} from '../src/agent/audit-handoff.ts';
 import {userLimits} from '../src/chat-intent.ts';
-import {traceJson,factTrail,recordedFacts} from '../src/agent/decision-trace.ts';
+import {traceJson,factTrail} from '../src/agent/decision-trace.ts';
 import type {Task} from '../src/protocol.ts';
 
 const file=()=>({name:randomUUID(),id:randomUUID(),media_type:'application/pdf',size:500,pages:3});
 const message=(quote:string)=>({source:'message',quote});
+
+test('typed quantities can cite different literal units only when the conversion is exact and supported',()=>{
+  const t=new TaskContext(randomUUID(),'琴弓长 ０.５８ 米，松香净重为 1.020 千克，瓶装 0.37 L。',[]);
+  t.update({declarations:{length_mm:580,weight_g:1020,volume_ml:370},
+    sources:{length_mm:message('０.５８ 米'),weight_g:message('1.020 千克'),volume_ml:message('0.37 L')}});
+  assert.deepEqual(t.metadata,{length_mm:580,weight_g:1020,volume_ml:370});
+  assert.deepEqual(t.declared.map(f=>f.original_unit),['米','千克','L']);
+  for(const [value,quote] of [[58,'０.５８ 米'],[580,'０.５８'],[1020,'1.020 千克'],[0.58,'０.５８ 米']]){
+    assert.throws(()=>t.update({declarations:{length_mm:value},sources:{length_mm:message(String(quote))}}),{code:'task_fact_invalid'});
+  }
+  assert.equal(t.declared.length,3);
+});
+
+test('same keys cannot conceal altered values, reordered items, type changes or a different review day',()=>{
+  const t=new TaskContext(randomUUID(),'审核日期是2029年7月1日，北馆 3 层。先看梦，再看泉。',[]);
+  t.update({declarations:{hall:{floor:3},seats:['梦','泉']}});
+  const h=captureHandoff(t,'single',{},userLimits(''));
+  const task={metadata:t.metadata,review_date:t.date,materials:[]} as unknown as Task;
+  assert.equal(recordedFacts(h,task)?.length,3);
+  for(const patch of [{review_date:'2029-07-02'},...[
+    {hall:{floor:'3'}},{hall:{floor:2}},{seats:['泉','梦']},{seats:['梦']}
+  ].map(change=>({metadata:{...task.metadata,...change}}))]){
+    const changed={...task,...patch};
+    assert.equal(recordedFacts(h,changed)?.length,2);
+    assert.throws(()=>forSpecialist(h,changed,false),{code:'handoff_inconsistent'});
+  }
+  const existing=captureHandoff(new TaskContext(randomUUID(),'核对馆内记录',[]),'single',{},userLimits(''));
+  assert.equal(forSpecialist(existing,task,true).date_source,'商品记录');
+});
 
 test('a stated role may disagree with the role inferred from a specific page. Replacing its source invalidates that inference',()=>{
   const a=file(),b=file(),t=new TaskContext(randomUUID(),'第二页是证书。',[a,b]);

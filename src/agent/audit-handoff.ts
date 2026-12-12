@@ -1,3 +1,5 @@
+import {isDeepStrictEqual} from 'node:util';
+import {AuditError} from '../config.ts';
 import {sha256, type Task} from '../protocol.ts';
 import {attachmentRef, type TaskContext} from './task-context.ts';
 import type {userLimits} from '../chat-intent.ts';
@@ -13,8 +15,8 @@ export type Choice = {
 /** A turn-local, read-only description. No grant, proposed verdict or evidence IDs from a previous run. */
 export function captureHandoff(task:TaskContext, issue:string, choice:Choice, limits:ReturnType<typeof userLimits>) {
   const state=task.snapshot();
-  const declarations=task.declared.map(({ref,key,spans,raw,unit,original_unit,replaces})=>
-    ({ref,key,spans,raw,unit,original_unit,replaces}));
+  const declarations=task.declared.map(({ref,key,spans,raw,value,unit,original_unit,replaces})=>
+    ({ref,key,spans,raw,value,unit,original_unit,replaces}));
   return structuredClone({
     issue:state.issues.find(i=>i.id===issue)!,
     requests:task.messages, ...task.objective, revision:state.revision, intent:task.intent,
@@ -31,7 +33,24 @@ export type AuditHandoff=TaskHandoff & {
   prior?:{questions:string[]; uncovered:string[]};
 };
 
+/** Compare the actual typed values, including ordered arrays and the review date outside metadata. */
+export function recordedFacts(handoff:TaskHandoff|undefined,task:Task) {
+  return handoff?.declarations.flatMap(({ref,key,value})=>{
+    let actual:unknown=task.metadata;
+    if(key==='review_date') actual=task.review_date;
+    else for(const k of key.split('.')) {
+      if(!actual||typeof actual!=='object'||!Object.hasOwn(actual,k)) return [];
+      actual=(actual as Record<string,unknown>)[k];
+    }
+    return isDeepStrictEqual(actual,value)?[[ref,key]]:[];
+  });
+}
+
 export function forSpecialist(snapshot:TaskHandoff, task:Task, catalog:boolean, prior?:AuditHandoff['prior']):AuditHandoff {
+  const received=new Set(recordedFacts(snapshot,task)?.map(([ref])=>ref));
+  const missing=snapshot.declarations.filter(d=>!received.has(d.ref));
+  if(missing.length) throw new AuditError('handoff_inconsistent',
+    '这几项申报与当前审核内容不一致，请核对来源和值。'+missing.map(f=>f.ref).join('、'));
   const materials=task.materials.map(m=>({id:m.material_id,page:m.page_index,role:m.role,
     origin:catalog?'catalog' as const:'selection' as const,...(!catalog&&{ref:attachmentRef(m.material_id)})}));
   const relevant=(file?:string,page?:number)=>!file||materials.some(m=>m.id===file&&(!page||m.page===page));
@@ -43,7 +62,8 @@ export function forSpecialist(snapshot:TaskHandoff, task:Task, catalog:boolean, 
     const alternatives=interpretations.filter(r=>r.file===m.id&&(!r.page||r.page===m.page)&&r.role&&r.role!==m.role).map(r=>r.ref);
     return alternatives.length?[{id:m.id,page:m.page,selected:m.role,alternatives}]:[];
   });
-  return {...snapshot,materials,prior,observations,interpretations,role_differences};
+  const date_source=catalog&&snapshot.date_source==='平台日期'?'商品记录':snapshot.date_source;
+  return {...snapshot,date_source,materials,prior,observations,interpretations,role_differences};
 }
 
 /** First request and post-compaction view. Full source spans remain accessible with inspect_task_context. */
