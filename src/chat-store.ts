@@ -581,6 +581,24 @@ export class ChatStore {
     return file;
   }
 
+  /** Append the user's new instruction and newly uploaded files to this live turn only. */
+  async supplement(owner:string, id:string, turn:ChatTurn, text:string, ids:string[]) {
+    return this.transaction(async client=>{
+      const {rows:added}=await client.query<ChatFile>(
+        'UPDATE o2_chat_files SET expires_at=NULL WHERE owner=$1 AND session_id=$2 AND id=ANY($3::uuid[]) RETURNING id,name,media_type,size',
+        [owner,id,ids]);
+      if (added.length!==ids.length) throw new AuditError('chat_file_missing','请选择本会话的附件。');
+      const files=[...turn.files,...ids.map(key=>added.find(f=>f.id===key)!)];
+      const prompt=[turn.prompt,text].filter(Boolean).join('\n\n');
+      if (files.length>24 || prompt.length>12000) throw new AuditError('bad_request','请拆分为多条消息。');
+      const changed=await client.query(
+        "UPDATE o2_chat_turns SET prompt=$3,files=$4 WHERE id=$1 AND session_id=$2 AND state='running' AND prompt=$5",
+        [turn.id,id,prompt,JSON.stringify(files),turn.prompt]);
+      if (!changed.rowCount) throw new AuditError('revision_conflict','这条回复已更新，请重新发送。');
+      return {files,prompt,added};
+    });
+  }
+
   async start(owner: string, id: string, turnId: string, submission: ChatSubmission, lease: number) {
     return this.transaction(async (client) => {
       if (submission.kind !== 'replace') await lockSessionTitles(client,owner);
@@ -617,9 +635,12 @@ export class ChatStore {
         ({ seq, files, mode, model, product_ref:product } = original);
       } else {
         const { rows: found } = await client.query<ChatFile>(`WITH locked AS (
-          SELECT id FROM o2_chat_files WHERE owner=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE
+          SELECT f.id FROM o2_chat_files f WHERE f.owner=$1 AND f.id=ANY($2::uuid[])
+            AND (f.session_id=$3 OR EXISTS (SELECT 1 FROM o2_chat_turns t WHERE t.session_id=$3
+              AND t.replaced_by IS NULL AND t.files @> jsonb_build_array(jsonb_build_object('id',f.id::text))))
+            ORDER BY f.id FOR UPDATE
         ) UPDATE o2_chat_files f SET expires_at=NULL FROM locked WHERE f.id=locked.id
-          RETURNING f.id,f.name,f.media_type,f.size`, [owner, submission.files]);
+          RETURNING f.id,f.name,f.media_type,f.size`, [owner, submission.files,id]);
         if (found.length !== submission.files.length) throw new AuditError('chat_file_missing', '有文件已失效，请重新添加。');
         files = submission.files.map(fileId => found.find(file => file.id === fileId)!);
         ({ mode, model } = submission);
@@ -628,8 +649,8 @@ export class ChatStore {
       if (!prompt && (mode === 'dialogue' || !files.length))
         throw new AuditError('bad_request', '请输入消息内容。');
 
-      const { rows: prior } = await client.query<ChatTurn>(
-        `SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL
+      const { rows: prior } = await client.query<ChatTurn & {product_ref:string|null}>(
+        `SELECT ${turnFields},product_ref FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL
          AND ($2::bigint IS NULL OR seq<$2) ORDER BY seq DESC LIMIT 25`, [id, seq]);
       const { rows: [turn] } = await client.query<ChatTurn>(
         `INSERT INTO o2_chat_turns(id,session_id,prompt,files,mode,model,state,deadline,product_ref,seq,worker_host,worker_pid)
@@ -647,7 +668,11 @@ export class ChatStore {
         const title = draft && firstTitle ? await sessionTitle(client,owner,firstTitle,{exclude:id,archived:Boolean(session.archived_at)}) : session.title;
         await client.query('UPDATE o2_chat_sessions SET title=$2,mode=$3,model=$4,updated_at=now() WHERE id=$1', [id,title,mode,model]);
       }
-      return { turn, prior:prior.reverse(), product:product ?? undefined, grants:mode === 'manual' ? session.read_grants : [] };
+      // Stop at a product switch, including switches back to a previously selected item.
+      const selected = product ?? prior.find(row=>row.product_ref)?.product_ref;
+      const change = prior.findIndex(row=>row.product_ref && row.product_ref!==selected);
+      const context = change<0 ? prior : prior.slice(0,change);
+      return { turn, prior:context.reverse(), product:product ?? undefined, grants:mode === 'manual' ? session.read_grants : [] };
     });
   }
 

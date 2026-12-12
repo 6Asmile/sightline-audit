@@ -1,6 +1,10 @@
 import { actionId } from './action-id.ts';
-import { toolIntent } from './chat-intent.ts';
-import { readCatalogTable, readDeclaration, receiveFiles, renderChatPage, textMedia } from './chat-intake.ts';
+import { capabilities, accessDecision, userLimits } from './chat-intent.ts';
+import { RuleBindings, type RuleHit, type RuleQuery } from './rule-directory.ts';
+import { ToolRegistry } from './react-tool-registry.ts';
+import { createCompactor } from './context/compactor.ts';
+import { sha256 } from './protocol.ts';
+import { cropChatImage, readCatalogTable, readDeclaration, receiveFiles, renderChatPage, textMedia } from './chat-intake.ts';
 import { fieldNames, materialRoles, pdfPageCount, type Selection } from './chat-materials.ts';
 import type { OperatorSupplierCase, SupplierCase } from './chat-store.ts';
 import type { SupplierBrief } from './supplier.ts';
@@ -21,7 +25,10 @@ const supplierStates = { to_send: '待发出', waiting: '待供应商回件', re
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 type Body = Record<string, unknown>;
 type Pending = ChatApproval & { rememberable: boolean; settle: (allow: boolean) => void };
-type Active = { product?: string; displayName: string; owner: string; id: string; turn: ChatTurn; abort: AbortController; pending: Map<string, Pending>; grants: Set<string>; subscribers: Set<ServerResponse>; operator?: OperatorTools; done?: Promise<void> };
+type Active = {
+  steer?: (text:string,ids:string[])=>Promise<void>;
+  changes?:Map<string,Promise<void>>;
+  product?: string; displayName: string; owner: string; id: string; turn: ChatTurn; abort: AbortController; pending: Map<string, Pending>; grants: Set<string>; subscribers: Set<ServerResponse>; operator?: OperatorTools; done?: Promise<void> };
 
 function writeChatEvent(response: ServerResponse, event: string, value: unknown) {
   if (response.destroyed || response.writableEnded) return;
@@ -73,9 +80,10 @@ type AuditTools = {
   readBatch: (owner: string, batchId?: string) => Promise<BatchView>;
   manageBatch: (owner: string, batchId: string, action: 'cancel' | 'retry', requestId?: string) => Promise<BatchView>;
   cancelRun: (owner: string, runId: string) => Promise<{ accepted: boolean }>;
+  ownsProduct: (owner:string, unit:string) => Promise<boolean>;
   catalogRevision: (owner: string, productId: string) => Promise<string | null>;
   saveCatalog: (owner: string, input: CatalogProduct, revision: string | null, requestId: string) => Promise<{product_id:string;audit_unit_id:string;revision:string|null}>;
-  rules: (query: string, intake?: boolean) => Promise<{rule:string;version:string;title:string;text?:string}[]>;
+  rules: (query:string, options?:RuleQuery) => Promise<RuleHit[]>;
   uploaded: (cfg: Config, owner: string, rule: string, version: string, artifact: string, metadata: Body, files: Selection[], signal?: AbortSignal, runId?: string, progress?:Progress) => Promise<AuditResult>;
   recheck: (cfg: Config, owner: string, row: SupplierCase, page?: number, declaration?: Body, signal?: AbortSignal, progress?:Progress) => Promise<AuditResult>;
   verifiedReceipt: (owner: string, id: string, row: SupplierCase) => Promise<boolean>;
@@ -116,7 +124,7 @@ function employeeReply(text: string) {
   return text.slice(0,32000).replace(/\b[a-z][a-z_]+\b/g,word=>Object.hasOwn(fieldNames,word) ? fieldNames[word] : word);
 }
 
-function history(prior: ChatTurn[]) {
+export function chatHistory(prior: ChatTurn[]) {
   const messages: { role: 'user' | 'assistant'; text: string }[] = [];
   let left = 18000;
   for (const turn of prior.slice().reverse()) {
@@ -137,16 +145,19 @@ function history(prior: ChatTurn[]) {
           return ['规则纠偏候选 ' + (item.candidate || '') + (item.run_id ? ' · 记录 ' + item.run_id : '')];
         } catch { return []; }
       }
+      if (step.kind==='approval_decision' && !step.ok) return ['已拒绝 '+step.tool];
+      if (step.kind==='rule_selection' && step.detail) return [step.detail];
       if (step.kind !== 'audit_result' || !step.detail) return [];
       try {
         const result = JSON.parse(step.detail);
-        return ['审核单元 ' + result.id + (result.run_id ? ' · 记录 ' + result.run_id : '')];
+        return [JSON.stringify({product:result.id,record:result.run_id,rule:result.rule,version:result.version,
+          materials:result.materials?.map((m:Record<string,unknown>)=>[m.material_id,m.page_index,m.role]),conclusion:result.label})];
       } catch { return []; }
     }).slice(-6);
     const answer = [turn.answer.slice(0, 7500), ...refs].filter(Boolean).join('\n');
     const cost = turn.prompt.length + answer.length;
     if (cost > left && messages.length) break;
-    messages.unshift({ role: 'user', text: turn.prompt.slice(0, 6500) }, { role: 'assistant', text: answer });
+    messages.unshift({ role: 'user', text: [turn.prompt.slice(0,6500),turn.files.length ? '本条附件引用 '+turn.files.map(f=>f.id).join(',') : ''].filter(Boolean).join('\n') }, { role: 'assistant', text: answer });
     left -= cost;
     if (left <= 0) break;
   }
@@ -320,16 +331,37 @@ export class EmployeeChat {
     const files = new Map<string, ChatFile>();
     for (const message of [...prior, turn]) for (const file of message.files) files.set(file.id, file);
     const conversationFiles = new Set(files.keys());
+    const role = run.operator ? 'operator':'employee';
+    let limits = userLimits(turn.prompt);
+    const bindings = new RuleBindings();
+    const knownUnits=new Set<string>(run.product?[run.product]:[]);
+    for (const previous of prior) for (const step of previous.steps) {
+      if (step.kind==='catalog_product' && step.detail) knownUnits.add(step.detail);
+      if (step.kind==='audit_result' && step.detail) {
+        const hit=JSON.parse(step.detail);
+        if (hit.id) knownUnits.add(hit.id);
+      }
+    }
+    const refused = new Set<string>();
+    const deniedEffects = new Set<string>();
     const approve = async (id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal, accepts?: boolean, force = false, preview?: ApprovalPreview) => {
-      const intent = toolIntent(turn.prompt, tool, accepts);
-      if (intent === 'denied') {
+      const cap=capabilities.get(tool);
+      const proposal=accessDecision(cap,role,turn.mode,limits,'propose',undefined,accepts);
+      if (!cap || proposal==='denied' || refused.has(tool)
+          || deniedEffects.has(cap.effect) || (cap.files && deniedEffects.has('attachment'))) {
         this.step(run, 'approval_decision', tool, false, '本轮未授权这项操作。');
         await this.store.checkpoint(turn.id, turn.steps);
         return false;
       }
-      const allowed = await this.permission(run, id, tool, detail, external, signal, force || intent === 'confirm', preview);
-      if (allowed && intent !== 'read') await this.store.checkpoint(turn.id, turn.steps);
-      return allowed;
+      const allowed = await this.permission(run,id,tool,detail,external,signal,force || proposal==='confirm',preview);
+      if (!allowed && !signal?.aborted) {
+        refused.add(tool);
+        if (cap.effect!=='read') deniedEffects.add(cap.effect);
+        approvedReads.clear();
+      }
+      if (allowed && cap.effect!=='read') await this.store.checkpoint(turn.id, turn.steps);
+      return allowed && !signal?.aborted && !run.abort.signal.aborted &&
+        accessDecision(cap,role,turn.mode,limits,'execute',allowed,accepts)!=='denied';
     };
     const approveChange = (id:string, tool:string, preview:ApprovalPreview, signal?:AbortSignal, accepts?:boolean) =>
       approve(id,tool,preview.target,true,signal,accepts,true,preview);
@@ -338,7 +370,7 @@ export class EmployeeChat {
       await this.store.checkpoint(turn.id,turn.steps);
       return toolResult(modelResult);
     };
-    const denied = () => toolResult({ state: 'denied', message: '本次工具调用已跳过。' });
+    const denied = () => ({...toolResult({state:'denied',message:'按你的要求，本次操作已跳过。'}),details:{ok:false,code:'denied'}});
     const subagentProgress:Progress = event => {
       if (!event.subagent || run.abort.signal.aborted) return;
       const message=auditProgressText(event);
@@ -394,27 +426,32 @@ export class EmployeeChat {
         items:batch.items.map(({audit_unit_id,run_id,state,prediction})=>({audit_unit_id,run_id,state,conclusion:prediction?.label,error:prediction?.error_code}))});
     };
     const readAttachmentTool = defineTool({
-      name: 'read_chat_attachment', label: '读取会话附件', description: '按附件 ID 读取申报文本、Word 正文或 Excel 单元格。next_offset 非空时用 offset 继续。或通过 OCR 读取图像、PDF 的指定源页。PDF 页码从 1 起。',
-      parameters: { type: 'object', properties: { id: { type: 'string' }, offset: {type:'integer',minimum:0}, page: { type: 'integer', minimum: 1, maximum: 2000 } },
+      name: 'read_chat_attachment', label: '读取会话附件', description: '按附件 ID 读取申报文本、Word 正文或 Excel 单元格。next_offset 非空时用 offset 继续。图像或 PDF 可选 view=image 查看原图，crop 指定归一化左上右下坐标放大。默认识别文字与坐标。页码从 1 起。',
+      parameters: { type: 'object', properties: { id: { type: 'string' }, view:{type:'string',enum:['image','ocr']},crop:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},offset: {type:'integer',minimum:0}, page: { type: 'integer', minimum: 1, maximum: 2000 } },
         required: ['id'], additionalProperties: false },
       execute: async (id, args, signal) => {
         const file = files.get(String(args.id ?? ''));
         if (!file) throw new AuditError('chat_file_missing', '该附件不在当前会话。');
         const page = typeof args.page === 'number' && Number.isInteger(args.page) && args.page >= 1 && args.page <= 2000 ? args.page : 1;
-        if (/不要(?:读取|打开|识别|分析)(?:这份|这些|该|我的)?(?:附件|文件|材料|图片|PDF)?|不读取附件|不要看附件/.test(turn.prompt))
-          return toolResult({state:'skipped',message:'按你的要求，本轮没有读取附件。'});
+        if (deniedEffects.has('attachment') || limits.noFiles || (limits.page && page!==limits.page)) return denied();
         const isText = textMedia.has(file.media_type);
         const key = isText ? file.id : file.id+':'+page;
         const provided = turn.files.some(upload=>upload.id===file.id);
-        const confirmFirst = /请确认|先确认|先问我|先征求/.test(turn.prompt);
+        const confirmFirst = limits.confirm;
         if (!approvedReads.has(key)) {
-          if (!await this.permission(run,id,'read_chat_attachment',file.name+(file.media_type==='application/pdf'?' · 第 '+page+' 页':''),
-            !provided || confirmFirst || turn.mode==='manual',signal,confirmFirst)) return denied();
+          if (!await approve(id,'read_chat_attachment',file.name+(file.media_type==='application/pdf'?' · 第 '+page+' 页':''),
+            !provided || confirmFirst || turn.mode==='manual',signal,undefined,confirmFirst)) return denied();
           approvedReads.add(key);
         }
         const data = await this.store.file(run.owner, file.id);
         if (isText) return toolResult(await readDeclaration(file.name, data.bytes, Number(args.offset ?? 0)));
-        const image = await renderChatPage(data.bytes, file.media_type, page);
+        const source = await renderChatPage(data.bytes, file.media_type, page);
+        const image = args.crop ? await cropChatImage(source.data,args.crop as number[]) : source;
+        if (args.view==='image' || args.crop) {
+          if (resolveChatModel(cfg,turn.model).role!=='vision')
+            throw new AuditError('image_model_required','当前是文字模型，请读取文字或选择视觉模型。');
+          return {content:[...toolResult({name:file.name,page,crop:args.crop}).content,image],details:{ok:true}};
+        }
         this.step(run, 'tool_start', 'OCR', undefined, file.name);
         const ocrStart=performance.now();
         let recognition:Awaited<ReturnType<typeof recognizeImage>>|undefined;
@@ -426,6 +463,20 @@ export class EmployeeChat {
           this.telemetry?.runtime('chat',{type:'tool_end',time:new Date().toISOString(),tool:'OCR',ok:Boolean(recognition),
             duration_ms:performance.now()-ocrStart,model_id:recognition?.model,usage:recognition?.usage},turn.id);
         }
+      },
+    });
+    const ruleTool=defineTool({
+      name:'find_audit_rules',label:'查阅合规规则',
+      description:'查询生效规则。空查询浏览目录，关键词检索标题、原文、材料和申报字段。full 返回原文、所需字段、适用条件和本轮引用，准确编号或编号@版本也返回正文。shared 附总则和补充说明。检索顺序不代表适用性。',
+      parameters:{type:'object',properties:{query:{type:'string',maxLength:500},full:{type:'boolean'},shared:{type:'boolean'},
+        limit:{type:'integer',minimum:1,maximum:100},offset:{type:'integer',minimum:0}},required:['query'],additionalProperties:false},
+      execute:async(id,args,signal)=>{
+        const query=String(args.query).trim();
+        if (!await approve(id,'find_audit_rules',query||'当前规则目录',false,signal)) return denied();
+        const rows=bindings.remember(await sources.rules(query,args as RuleQuery));
+        const read=rows.filter(row=>row.text).map(row=>row.rule+'@'+row.version);
+        this.step(run,'rule_lookup','find_audit_rules',true,JSON.stringify({candidates:rows.map(row=>row.rule+'@'+row.version),read}));
+        return toolResult(rows.length ? rows : {matches:[],hint:'可改用相关字段、同义词或浏览目录。'});
       },
     });
     const tools = [
@@ -495,6 +546,7 @@ export class EmployeeChat {
         execute:async(id,args,signal) => {
           const fileId=checkedUUID(args.file_id,'附件编号');
           if (!conversationFiles.has(fileId)) throw new AuditError('chat_file_missing','请选择本会话已上传的商品清单。');
+          if (limits.noFiles || limits.page || deniedEffects.has('attachment') || deniedEffects.has('write')) return denied();
           const file=await this.store.file(run.owner,fileId);
           const plan=await sources.planCatalogImport(run.owner,await readCatalogTable(file.name,file.bytes));
           if (!await approveChange(id,'import_catalog_products',{target:file.name+' · '+plan.target,current_state:plan.current_state,
@@ -599,27 +651,34 @@ export class EmployeeChat {
           return toolResult(result);
         },
       }),
+      ruleTool,
       defineTool({
-        name: 'find_audit_rules', label: '查询合规规则', description: '按关键词、规则编号或编号@版本查询当前生效的合规规则。传准确编号可读取原文、申报字段和复核动作。空查询给出目录。从员工描述匹配，多个可能时追问。',
-        parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
-        execute: async (id, args, signal) => await approve(id, 'find_audit_rules',String(args.query),false,signal)
-          ? toolResult(await sources.rules(String(args.query))) : denied(),
-      }),
-      defineTool({
-        name: 'audit_uploaded_product', label: '审核上传商品', description: '仅使用员工提供的材料及申报字段进行正式审核，返回预测、证据和记录编号。先匹配规则。PDF 默认处理全部页，只有员工限定范围才指定 page。',
-        parameters: { type: 'object', properties: { rule: {type:'string'}, version:{type:'string'}, artifact:{type:'string'},
+        name: 'audit_uploaded_product', label: '审核上传商品', description: '仅使用员工提供的材料及申报字段进行正式审核，返回预测、证据和记录编号。用已读正文的 ref 指定一条适用规则。basis 简述选择依据，多个候选时指出关键差异。PDF 默认处理全部页，只有员工限定范围才指定 page。',
+        parameters: { type: 'object', properties: { ref:{type:'string'}, basis:{type:'string',maxLength:400}, rule: {type:'string'}, version:{type:'string'}, artifact:{type:'string'},
           metadata:{type:'object',description:'仅填用户申报或文本附件明确提供的商品字段，可为空。',additionalProperties:true},
           files:{type:'array',minItems:1,maxItems:12,items:{type:'object',properties:{id:{type:'string'},role:{type:'string',enum:materialRoles},page:{type:'integer',minimum:1}},required:['id','role'],additionalProperties:false}}
-        }, required:['rule','version','artifact','metadata','files'], additionalProperties:false },
+        }, required:['metadata','files'], additionalProperties:false },
         execute: async (id,args,signal) => {
           const selected = (args.files ?? []).map(f => ({ id: String(f.id), role: String(f.role), page: f.page as number | undefined }));
           if (!Array.isArray(selected) || selected.some(f => !files.has(f.id))) throw new AuditError('chat_file_missing','应从当前会话已发送的附件中选择。');
+          if (limits.page && selected.some(f=>(f.page ?? (files.get(f.id)?.media_type==='application/pdf' ? null : 1))!==limits.page)) return denied();
+          // Old clients send the explicit triple. It must resolve to a current, published artifact.
+          if (!args.ref && args.rule && args.version && args.artifact) {
+            const matches=await sources.rules(String(args.rule)+'@'+args.version);
+            const hit=matches.find(r=>r.rule===args.rule && r.version===args.version && r.artifact===args.artifact);
+            if (hit) { bindings.remember([hit]); args.ref=hit.ref; }
+          }
+          const bound=bindings.resolve(String(args.ref??''));
+          if (args.rule && args.rule!==bound.rule || args.version && args.version!==bound.version || args.artifact && args.artifact!==bound.artifact)
+            throw new AuditError('revision_conflict','所选规则版本与已查看的条款不同，请重新核对。');
           const detail = selected.map(f => {
             const file = files.get(f.id)!;
             return file.name + (f.page ? ' · 第 ' + f.page + ' 页' : file.media_type === 'application/pdf' ? ' · 全部页' : '');
           }).join('、');
-          if (!await approve(id, 'audit_uploaded_product',String(args.rule) + '@' + args.version + ' · ' + detail,true,signal)) return denied();
-          return recordAudit(await sources.uploaded(cfg,run.owner,String(args.rule),String(args.version),String(args.artifact),args.metadata as Body,selected,signal,actionId('uploaded audit',turn.id,args.rule,args.version,args.metadata,selected),subagentProgress));
+          if (!await approve(id, 'audit_uploaded_product',bound.rule + '@' + bound.version + ' · ' + detail,true,signal)) return denied();
+          this.step(run,'rule_selection','audit_uploaded_product',true,JSON.stringify({...bound,basis:args.basis}));
+          return recordAudit(await sources.uploaded(cfg,run.owner,bound.rule,bound.version,bound.artifact,args.metadata as Body,selected,signal,
+            actionId('uploaded audit',turn.id,bound,args.metadata,selected),subagentProgress));
         },
       }),
       defineTool({
@@ -685,6 +744,7 @@ export class EmployeeChat {
           const query = String(args.query ?? '').trim().toLowerCase();
           if (!await approve(id, 'find_audit_units', query.slice(0, 100) || '查看可用审核单元', false, signal)) return denied();
           const matches = await sources.units(run.owner,query);
+          for (const row of matches.slice(0,35)) knownUnits.add(row.audit_unit_id);
           return toolResult({ count: matches.length, units: matches.slice(0, 35) });
         },
       }),
@@ -694,7 +754,9 @@ export class EmployeeChat {
         async execute(id, args, signal) {
           const unit = String(args.id ?? '');
           if (!await approve(id, 'read_audit_rule', unit.slice(0, 100), false, signal)) return denied();
-          return toolResult(await sources.rule(unit, run.owner));
+          const result=await sources.rule(unit,run.owner);
+          knownUnits.add(unit);
+          return toolResult(result);
         },
       }),
       defineTool({
@@ -734,8 +796,12 @@ export class EmployeeChat {
         parameters: unitParameters,
         execute: async (id, args, signal) => {
           const unit = String(args.id ?? '');
-          const explicit = run.product===unit && /^(请)?(开始|执行|重新|继续)?(审单|审核|复核)/.test(turn.prompt);
-          if (!await approve(id, 'run_product_audit', unit.slice(0,100), !explicit, signal)) return denied();
+          if (!knownUnits.has(unit) && !await sources.ownsProduct(run.owner,unit)) {
+            this.step(run,'approval_decision','run_product_audit',false,'请先核对商品。');
+            return {...toolResult({message:'请从可用商品或历史记录中确认目标。'}),details:{ok:false,code:'unknown_product'}};
+          }
+          if (run.product && run.product!==unit) throw new AuditError('product_scope','请核对当前选中的商品。');
+          if (!await approve(id, 'run_product_audit', unit.slice(0,100), run.product!==unit, signal)) return denied();
           const result = await sources.audit(cfg, run.owner, unit, signal,actionId('product audit',turn.id,unit),subagentProgress);
           return recordAudit(result);
         },
@@ -744,15 +810,7 @@ export class EmployeeChat {
     ];
     const op = run.operator;
     const operatorTools = op ? [
-      defineTool({
-        name: 'find_audit_rules', label: '查询合规规则', description: '按规则编号或关键词检索当前已发布的合规规则正文。',
-        parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
-        execute: async (id, args, signal) => {
-          const query = String(args.query ?? '').trim().slice(0, 240);
-          if (!await approve(id, 'find_audit_rules', query || '当前全部规则', false, signal)) return denied();
-          return toolResult(await sources.rules(query));
-        },
-      }),
+      ruleTool,
       defineTool({
         name: 'analyze_rule_text', label: '深度分析规则条款', description: '调用规则分析专家引擎对规则条款、边界条件、适用性判定逻辑与证据要求进行深度拆解。',
         parameters: { type: 'object', properties: { prompt: { type: 'string', minLength: 1, maxLength: 6000 } }, required: ['prompt'], additionalProperties: false },
@@ -960,29 +1018,54 @@ export class EmployeeChat {
     let state: ChatTurn['state'] = 'completed';
     let problem: string | null = null;
     try {
-      let ruleContext = '';
-      const namedRule = /\b([A-Z][A-Z0-9-]*\d)\s*(?:@|[ \t]+[vV]?)\s*(\d+(?:\.\d+)+)\b/i.exec(turn.prompt);
-      const asksAboutMaterials = /缺什么|需要哪些|怎么提交|如何提交|先做哪一步|需要什么|准备哪些/.test(turn.prompt);
-      if (!op && turn.mode !== 'dialogue' && asksAboutMaterials && (namedRule || !files.size)) {
-        const key = namedRule ? namedRule[1].toUpperCase() + '@' + namedRule[2] : '查找适用规则';
-        if (await approve(crypto.randomUUID(),'find_audit_rules',key,false,run.abort.signal)) {
-          this.step(run,'tool_start','find_audit_rules',undefined,key);
-          const rows = await sources.rules(namedRule ? key : turn.prompt,!namedRule);
-          this.step(run,'tool_end','find_audit_rules',true,key);
-          ruleContext = '\n匹配到的规则资料（材料只按正文；没有匹配时先引导上传或询问具体规则；多个版本有差异时先问版本）：' + rows.map(row=>row.rule+' '+row.version+' '+row.title+'\n'+employeeReply(row.text ?? '')).join('\n\n');
-        }
+      let changing=false;
+      const registry=new ToolRegistry(event=>this.telemetry?.runtime('chat.registry',event,turn.id));
+      const available=turn.mode==='dialogue' ? [] : (op ? operatorTools : tools);
+      for (const tool of available) {
+        const cap=capabilities.get(tool.name);
+        if (!cap?.roles.includes(role)) throw new AuditError('unregistered_tool','工具权限未登记。');
+        registry.registerPi(tool,{timeoutMs:cfg.chatBudget.timeout,cache:cap.effect==='attachment'});
       }
-      const replyText = (answer:string) => op ? answer.slice(0,32000) : (ruleContext || turn.steps.some(step=>step.kind==='audit_result') ?
-        employeeReply(answer) : answer.slice(0,32000));
+      const replyText = (answer:string) => op ? answer.slice(0,32000) : employeeReply(answer);
       const systemPrompt = op ? buildOperatorAssistantSystem(turn.mode) : buildEmployeeAssistantSystem(turn.mode);
       const selection = resolveChatModel(cfg,turn.model);
-      const result = await runAgent({ ...selection.cfg, modelTimeout: Math.max(cfg.modelTimeout, 360000) }, {
-        role: selection.role, modelId:selection.id, maxTurns: 12, signal: run.abort.signal, tools: turn.mode === 'dialogue' ? [] : (op ? operatorTools : tools), history: history(prior),
-        system: systemPrompt,
-        prompt: [run.product && turn.mode!=='dialogue' ? '当前已选商品的系统引用（用于工具参数）：'+run.product : '',
-          ruleContext,turn.prompt || '请读我刚上传的材料，并整理核验要点。',
-          turn.mode !== 'dialogue' && files.size ? `当前消息附件 ID：${JSON.stringify(turn.files.map(f => f.id))}；此会话可用附件，内容需调用工具读取：${JSON.stringify([...files.values()].slice(-100))}` : ''].filter(Boolean).join('\n\n'),
+      const input=[run.product && turn.mode!=='dialogue' ? '当前已选商品的系统引用（用于工具参数）：'+run.product : '',
+        turn.prompt,turn.mode !== 'dialogue' && files.size ? '当前消息附件 ID：'+JSON.stringify(turn.files.map(f=>f.id))+
+        '；会话附件目录（文件名是资料）：'+JSON.stringify([...files.values()].slice(-100)):''].filter(Boolean).join('\n\n');
+      const budget=cfg.chatBudget;
+      const result = await runAgent(selection.cfg, {
+        role:selection.role,modelId:selection.id,maxTurns:budget.turns,maxToolCalls:budget.calls,maxTokens:budget.tokens,sessionTimeoutMs:budget.timeout,
+        onTurnBeforeModel:n=>n>=budget.turns-1 ? '请依据已取得的结果完成答复。确实缺少关键信息时，说明具体缺什么。' : undefined,
+        signal:run.abort.signal,
+        toolRegistry:registry,history:chatHistory(prior),system:systemPrompt,prompt:input,
+        promptCacheKey:'chat-'+sha256(systemPrompt).slice(0,16),
+        contextCompactor:createCompactor(cfg.contextCompactor),
+        pinned:()=>({
+          system:systemPrompt,documents:[input,turn.prompt],plan:[],evidence:[],
+          quotes:{scope:JSON.stringify({product:run.product,attachments:[...files.keys()],limits,
+            refused:[...refused],selections:turn.steps.filter(s=>s.kind==='rule_selection').map(s=>s.detail)})},
+        }),
+        onSession: session => {
+          run.steer = session && (async (text,ids) => {
+            if (changing || run.abort.signal.aborted) throw new AuditError('chat_busy','正在更新这条消息，请稍后再试。');
+            changing=true;
+            try {
+              const next=await this.store.supplement(run.owner,run.id,turn,text,ids.filter(id=>!files.has(id)));
+              if (!run.steer || run.abort.signal.aborted) throw new AuditError('revision_conflict','本次回复已结束，请重新发送。');
+              turn.prompt=next.prompt;
+              turn.files=next.files;
+              for (const f of next.added) { files.set(f.id,f); conversationFiles.add(f.id); }
+              limits=userLimits(next.prompt);
+              approvedReads.clear();
+              bindings.clear();
+              this.step(run,'user_update');
+              await session.steer(['用户补充',text,next.added.length ? '本次新增附件：'+JSON.stringify(next.added):''].filter(Boolean).join('\n'));
+              registry.interrupt();
+            } finally { changing=false; }
+          });
+        },
         onEvent: event => {
+          if (event.type==='model_start') registry.resume();
           this.step(run,event.type,event.tool,event.ok,event.code);
           this.telemetry?.runtime('chat.agent',event,turn.id);
         },
@@ -1126,7 +1209,7 @@ export class EmployeeChat {
         'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
       return response.end(file.bytes);
     }
-    const route = /^\/api\/chat\/([0-9a-f-]+)(?:\/(branch|send|cancel|approval|upload|organize|stream))?$/.exec(path);
+    const route = /^\/api\/chat\/([0-9a-f-]+)(?:\/(branch|send|steer|cancel|approval|upload|organize|stream))?$/.exec(path);
     if (!route || !uuid.test(route[1])) throw new AuditError('chat_missing', '找不到该会话入口。');
     const [, id, operation] = route;
     if (method === 'GET' && (!operation || operation === 'stream')) {
@@ -1192,6 +1275,22 @@ export class EmployeeChat {
       if (through !== undefined && (typeof through !== 'string' || !uuid.test(through))) throw new AuditError('bad_request', '所选消息无效。');
       return send(201, await this.store.branch(owner, id, through, before === true));
     }
+    if (operation==='steer' && method==='POST') {
+      const {target,prompt,files,turn_id:key}=await body();
+      if (!active || active.owner!==owner || target!==active.turn.id || !active.steer)
+        throw new AuditError('chat_missing','这条回复已结束，请重新发送。');
+      if (typeof key!=='string' || !uuid.test(key) || typeof prompt!=='string' || !Array.isArray(files)
+        || !files.every(id=>typeof id==='string' && uuid.test(id)) || files.length>24
+        || (!prompt.trim() && !files.length) || (active.turn.mode==='dialogue' && files.length))
+        throw new AuditError('bad_request','请核对补充的消息和附件。');
+      const updates=active.changes ??= new Map();
+      if (!updates.has(key)) {
+        if (updates.size>=12) throw new AuditError('chat_busy','请等待本次回复结束。');
+        updates.set(key,active.steer(prompt.trim(),[...new Set<string>(files)]));
+      }
+      try { await updates.get(key); } catch (error) { updates.delete(key); throw error; }
+      return send(202,active.turn);
+    }
     if (operation === 'send' && method === 'POST') {
       const data = await body();
       const { prompt: text, files: ids, turn_id: turnId, replace_turn_id: replace } = data;
@@ -1218,7 +1317,7 @@ export class EmployeeChat {
       this.preparing += 1;
       const started = await (async () => {
         if (submission.kind === 'append' && submission.product) await sources.rule(submission.product,owner);
-        return this.store.start(owner, id, turnId, submission, Math.max(cfg.modelTimeout, 360000) + 60000);
+        return this.store.start(owner, id, turnId, submission, cfg.chatBudget.timeout + 60000);
       })().finally(() => { this.preparing -= 1; });
       if (started.prior) {
         const runtime = started.turn.mode === 'full' ? cfg : { ...cfg, modelTimeout: Math.max(cfg.modelTimeout, 180000) };

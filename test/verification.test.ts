@@ -7,7 +7,7 @@ import { b001OtherFieldsMatch, certificateCoversDeclaredModel, checkCarrierReadi
 import { observePackaging, reviewB001, reviewLabel } from '../src/visual-review.ts';
 import type { B001Sop } from '../src/b001-sop.ts';
 import type { Verdict } from '../src/protocol.ts';
-import { toolIntent } from '../src/chat-intent.ts';
+import { capabilities, accessDecision, userLimits } from '../src/chat-intent.ts';
 import { AuthSessions } from '../src/auth-sessions.ts';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -167,18 +167,22 @@ test('literal OCR preserves case and cannot substitute compatibility or batch te
   assert.equal(verifyReadings({ kind: 'threshold_carrier' }, verified, task, 'carrier rule')?.label, 'ambiguous');
 });
 
-test('operator chat toolIntent enforces read, requested, confirm, and veto boundaries', () => {
-  assert.equal(toolIntent('帮我看看待核验的补拍单', 'list_all_supplier_cases'), 'read');
-  assert.equal(toolIntent('帮我查一下最近 24 小时驳回的审单记录', 'search_audit_runs'), 'read');
-  assert.equal(toolIntent('请督办这个补证单，提醒员工尽快催供应商回传', 'operator_remind_supplier_case'), 'requested');
-  assert.equal(toolIntent('请帮我对这条记录提交人工终审通过', 'operator_submit_manual_review'), 'requested');
-  assert.equal(toolIntent('请基于这条记录发起规则纠偏', 'operator_propose_rule_correction'), 'requested');
-  assert.equal(toolIntent('请采纳这条反馈转草稿', 'operator_handle_rule_feedback'), 'requested');
-  assert.equal(toolIntent('请复核通过这份回件并结单', 'operator_review_supplier_case', true), 'requested');
-  assert.equal(toolIntent('请复核通过这份回件并结单', 'operator_review_supplier_case', false), 'confirm');
-  assert.equal(toolIntent('帮我看看这条审单记录，不要替我终审', 'operator_submit_manual_review'), 'denied');
-  assert.equal(toolIntent('只查看补拍单，别督办也别结单', 'operator_remind_supplier_case'), 'denied');
-  assert.equal(toolIntent('要不要对这条记录发起规则纠偏？', 'operator_propose_rule_correction'), 'denied');
+test('operator access keeps review confirmation mandatory and enforces explicit vetoes', () => {
+  function access(request:string,tool:string,accept?:boolean,phase:'propose'|'execute'='propose') {
+    return accessDecision(capabilities.get(tool),'operator','full',userLimits(request),phase,undefined,accept);
+  }
+  assert.equal(access('执行操作','unregistered'), 'denied');
+  assert.equal(access('帮我看看待核验的补拍单', 'list_all_supplier_cases'), 'read');
+  assert.equal(access('帮我查一下最近 24 小时驳回的审单记录', 'search_audit_runs'), 'read');
+  assert.equal(access('请督办这个补证单，提醒员工尽快催供应商回传', 'operator_remind_supplier_case'), 'confirm');
+  assert.equal(access('请帮我对这条记录提交人工终审通过', 'operator_submit_manual_review'), 'confirm');
+  assert.equal(access('请基于这条记录发起规则纠偏', 'operator_propose_rule_correction'), 'confirm');
+  assert.equal(access('请采纳这条反馈转草稿', 'operator_handle_rule_feedback'), 'confirm');
+  assert.equal(access('请复核通过这份回件并结单', 'operator_review_supplier_case', true), 'confirm');
+  assert.equal(access('请复核通过这份回件并结单', 'operator_review_supplier_case', false), 'confirm');
+  assert.equal(access('帮我看看这条审单记录，不要替我终审', 'operator_submit_manual_review'), 'denied');
+  assert.equal(access('只查看补拍单，别督办也别结单', 'operator_remind_supplier_case'), 'denied');
+  assert.equal(access('要不要对这条记录发起规则纠偏？', 'operator_propose_rule_correction',undefined,'execute'), 'denied');
 });
 
 test('AuthSessions persists hashed sessions across restarts and clears on logout', async () => {

@@ -1,3 +1,4 @@
+import { searchRules, type RuleQuery } from './rule-directory.ts';
 import { actionId } from './action-id.ts';
 import { supplierBrief } from './supplier.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -18,7 +19,7 @@ import { Telemetry } from './telemetry.ts';
 import { isDatabaseConnectionError } from './postgres.ts';
 import { ModelSlots } from './model-slots.ts';
 import type { RunEvent } from './runtime.ts';
-import { auditProgressText } from './audit-progress.ts';
+import { auditProgressText, verifiedItems } from './audit-progress.ts';
 import { WorkbenchSettings } from './settings.ts';
 import { WorkbenchAuth, registrationPassword } from './auth.ts';
 import { emailAddress, RecoveryCodes, smtpMailer, type AuthMailer } from './auth-mail.ts';
@@ -309,7 +310,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
 
   async function chatAuditResult(row: Awaited<ReturnType<typeof submitAudit>>, owner: string, task: Task) {
     if (!row.prediction) throw new AuditError('chat_busy','这次审核正在运行。记录编号 '+row.run_id);
-    return {run_id:row.run_id,...row.prediction,artifact_sha256:row.trace?.artifact_sha256,verified_items:row.trace?.verified_items ?? [],materials:await describeSources((row.chat_task?.task ?? task).materials,owner)};
+    return {run_id:row.run_id,...row.prediction,artifact_sha256:row.trace?.artifact_sha256,verified_items:verifiedItems(row.trace),materials:await describeSources((row.chat_task?.task ?? task).materials,owner)};
   }
 
   async function runPrivate(runtime: Config, owner: string, task: Task, artifact: string, signal?: AbortSignal,
@@ -355,7 +356,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       can_retry:!operator && row.state==='error' && Boolean(chat_task && !chat_task.receipt),
       can_correct:operator && Boolean(releases && task),
       manual_review:manual_reviews[0] ?? null, manual_reviews,
-      artifact_sha256:trace?.artifact_sha256, verified_items:trace?.verified_items ?? [], materials:await describeSources(task?.materials ?? [],actor ?? owner),
+      artifact_sha256:trace?.artifact_sha256, verified_items:verifiedItems(trace), materials:await describeSources(task?.materials ?? [],actor ?? owner),
       ...productIdentity(task),
       ...(operator ? {trace,submitted_by:actor?.replace(/^~(?:employee|operator)~/,'')} : {approval:await store.auditApproval(owner,row.run_id)})};
   }
@@ -535,6 +536,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     async cancelRun(owner:string, id:string) {
       return cancelAudit(owner,id);
     },
+    async ownsProduct(owner:string,unit:string) { return Boolean(await catalogTask(unit,owner)); },
     async catalogRevision(owner:string,id:string) {
       if (!await store.product(owner,id)) throw new AuditError('task_missing','找不到商品。');
       return (await store.productMaterials(owner,'product-'+id))?.revision ?? null;
@@ -558,31 +560,9 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const saved=await store.productMaterials(owner,task.audit_unit_id);
       return {product_id:id,audit_unit_id:task.audit_unit_id,revision:saved?.revision ?? null};
     },
-    async rules(query: string, intake = false) {
-      const exact = query.trim().normalize('NFKC').toUpperCase().replace(/^([A-Z][A-Z0-9-]*\d)\s*(?:@|\s+V?)\s*(\d+(?:\.\d+)+)\s*版?$/, '$1@$2');
-      let matches = await projectRules(intake ? '' : exact);
-      if (intake) {
-        const chunks: string[] = query.normalize('NFKC').toUpperCase().match(/[\p{Script=Han}A-Z0-9-]{3,}/gu) ?? [];
-        const scored = matches.map(row => {
-          if (query.toUpperCase().includes(row.entry.rule_id + '@' + row.entry.rule_version)) return {row,score:100};
-          if (chunks.includes(row.entry.rule_id)) return {row,score:90};
-          const title = row.policy.rule.title;
-          let score = 0;
-          for (let i=0;i<title.length;i++) {
-            for (let n=3;i+n<=title.length && chunks.some(chunk=>chunk.includes(title.slice(i,i+n)));n++) score=Math.max(score,n);
-          }
-          return {row,score};
-        });
-        const best = Math.max(3,...scored.map(item=>item.score));
-        matches = scored.filter(item=>item.score===best).slice(0,4).map(item=>item.row);
-      }
-      return matches.map(({entry, policy, plan}) => ({
-        rule: entry.rule_id, version: entry.rule_version, artifact: entry.artifact_version, title: policy.rule.title,
-        ...(intake || exact === entry.rule_id || exact === entry.rule_id + '@' + entry.rule_version ? {
-          text: policy.rule.rule_text, required_metadata: policy.rule.required_metadata?.length ? policy.rule.required_metadata : plan?.metadata_fields ?? [],
-          material_roles: policy.rule.material_role_candidates, field_names:fieldNames,
-        } : {}),
-      }));
+    async rules(query:string, options?:RuleQuery) {
+      const snapshot=await activeArtifacts();
+      return snapshot ? searchRules(snapshot,query,options) : [];
     },
     async uploaded(runtime: Config, owner: string, rule: string, version: string, artifact: string, metadata: Record<string, unknown>,
       selections: Selection[], signal?: AbortSignal, runId?:string, progress?:(event:RunEvent)=>void) {

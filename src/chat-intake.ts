@@ -129,3 +129,10 @@ export async function receiveFiles(request: IncomingMessage, filename: string | 
   const bytes = Buffer.concat(chunks, size);
   return packed ? expand(name, bytes) : { files: [check(name, bytes)], skipped: [] as string[] };
 }
+
+export async function cropChatImage(data:string,bbox:number[]) {
+  if (bbox.length!==4 || !bbox.every(n=>Number.isFinite(n) && n>=0 && n<=1) || bbox[0]>=bbox[2] || bbox[1]>=bbox[3])
+    throw new AuditError('invalid_bbox','请检查放大区域的边界。');
+  const cropped=await pythonOutput('react-crop.py',[],Buffer.from(JSON.stringify({image:data,bbox})),20*mb);
+  return {type:'image' as const,mimeType:'image/png',data:JSON.parse(cropped) as string};
+}

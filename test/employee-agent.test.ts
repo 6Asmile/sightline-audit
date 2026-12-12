@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { readCatalogTable } from '../src/chat-intake.ts';
-import { toolIntent } from '../src/chat-intent.ts';
+import { capabilities, accessDecision, userLimits } from '../src/chat-intent.ts';
 import { config } from '../src/config.ts';
 import { applyProfiles, presets, resolveChatModel, type Profile } from '../src/model-profiles.ts';
 import { recognizeImage } from '../src/models.ts';
@@ -53,7 +53,11 @@ test('auto OCR falls back after native 401, including for a selected conversatio
   assert.equal(presets.find(item=>item.kind==='deepseek')?.rule,'deepseek-flash');
 });
 
-test('employee tool intent distinguishes an action, a query, and a veto', () => {
+test('employee tool access separates reads, mandatory confirmation and vetoes', () => {
+  function access(request:string,tool:string,accept?:boolean,phase:'propose'|'execute'='propose') {
+    return accessDecision(capabilities.get(tool),'employee','full',userLimits(request),phase,undefined,accept);
+  }
+  assert.equal(access('执行操作','unregistered'), 'denied');
   const cases = [
     ['mark_supplier_case_sent','标记这张补拍单已发给供应商','先别标记为已发'],
     ['cancel_supplier_case','取消这张补拍单','不要取消这张补拍单'],
@@ -62,14 +66,14 @@ test('employee tool intent distinguishes an action, a query, and a veto', () => 
     ['import_catalog_products','导入刚才的 Excel 商品清单','先不要导入清单'],
   ];
   for (const [tool,action,veto] of cases) {
-    assert.equal(toolIntent(action,tool),'requested',tool);
-    assert.equal(toolIntent('如何'+action+'？',tool),'denied',tool);
-    assert.equal(toolIntent(veto,tool),'denied',tool);
+    assert.equal(access(action,tool),'confirm',tool);
+    assert.equal(access('如何'+action+'？',tool,undefined,'execute'),'denied',tool);
+    assert.equal(access(veto,tool),'denied',tool);
   }
-  assert.equal(toolIntent('请提交 R001 的规则反馈：包装标签模糊时需要补拍哪个角度？','submit_rule_feedback'),'requested');
-  assert.equal(toolIntent('先别提交规则反馈：包装标签模糊时需要补拍哪个角度？','submit_rule_feedback'),'denied');
-  assert.equal(toolIntent('请查询规则反馈进度','list_my_rule_feedback'),'read');
-  assert.equal(toolIntent('请查今日待办','get_my_workbench_summary'),'read');
+  assert.equal(access('请提交 R001 的规则反馈：包装标签模糊时需要补拍哪个角度？','submit_rule_feedback'),'confirm');
+  assert.equal(access('先别提交规则反馈：包装标签模糊时需要补拍哪个角度？','submit_rule_feedback'),'denied');
+  assert.equal(access('请查询规则反馈进度','list_my_rule_feedback'),'read');
+  assert.equal(access('请查今日待办','get_my_workbench_summary'),'read');
 });
 
 test('catalog intake preserves sparse XLSX columns and quoted CSV data and enforces the row cap', async () => {

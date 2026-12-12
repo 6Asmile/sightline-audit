@@ -31,6 +31,7 @@ const toolNames = new Map(Object.entries({
 const toolName = tool => toolNames.get(tool) ?? '处理材料';
 const eventNames = new Map(Object.entries({ model_start: '开始分析', model_end: '分析完成', tool_start: '开始处理', tool_end: '处理完成',
   approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断',
+  user_update:'收到补充要求', rule_lookup:'查阅规则', rule_selection:'选用条款',
   audit_progress: '审核进度', audit_result: '审核结论', supplier_case: '关联补拍记录', audit_batch: '批量审单', catalog_product: '保存商品',
   manual_review: '人工终审', rule_correction: '规则纠偏', workbench_summary: '员工待办', rule_feedback: '规则反馈', catalog_import: '商品导入' }));
 const labels = new Map([['pass','通过'],['reject','驳回'],['ambiguous','待确认']]);
@@ -175,8 +176,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     prompt.dispatchEvent(new Event('workbench:resize-text', { bubbles: true }));
     const active = running();
     const files = draft().files;
-    $('chat-send').disabled = !loadStatus.hidden || !modelAvailable(model.value) || sending || files.some(file => file.state === 'uploading') || active || !(prompt.value.trim() || mode.value !== 'dialogue' && files.some(file => file.id));
-    $('chat-send').hidden = active;
+    $('chat-send').disabled = !loadStatus.hidden || !modelAvailable(model.value) || sending || files.some(file => file.state === 'uploading') || !(prompt.value.trim() || mode.value !== 'dialogue' && files.some(file => file.id));
+    $('chat-send').hidden = active && $('chat-send').disabled;
     $('chat-cancel').hidden = !active;
     for (const nodes of turnNodes.values()) {
       nodes.edit.disabled = nodes.fork.disabled = active || sending;
@@ -530,6 +531,14 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       const link = element('a','查看补拍记录','chat-action');
       link.href = '#supplier?id=' + encodeURIComponent(step.detail);
       row.append(link);
+    } else if (step.kind === 'rule_lookup' || step.kind === 'rule_selection') {
+      try {
+        const item = JSON.parse(step.detail);
+        const detail = step.kind === 'rule_lookup'
+          ? (item.read.length ? '已读原文 · ' + item.read.join('、') : '找到 ' + item.candidates.length + ' 条相关规则')
+          : [item.rule + ' · ' + item.version, item.basis].filter(Boolean).join('　');
+        row.append(element('span', readableRuleReferences(detail), 'chat-event-detail'));
+      } catch { /* A historical event may lack a structured detail. */ }
     } else if (step.kind === 'audit_result') {
       try {
         const result = JSON.parse(step.detail);
@@ -609,7 +618,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       const action = pending ? '等待你确认' : current?.kind === 'audit_progress' ? current.detail : current?.kind === 'tool_start'
         ? '正在' + (toolName(current.tool) || '核对材料')
         : turn.answer ? '正在回复' : audited && current?.kind === 'model_start' ? '正在整理结果'
-        : turn.mode === 'dialogue' ? '正在读消息' : '正在核对规则';
+        : '正在读消息';
       const seconds = Math.max(0, (+new Date(turn.finished_at || Date.now()) - +new Date(turn.started_at)) / 1000);
       const duration = '用时 ' + seconds.toFixed(1) + ' 秒';
       const title = running ? action : turn.state === 'completed' ? duration
@@ -1448,7 +1457,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
   async function send() {
     if ($('chat-send').disabled) return;
     const currentDraft = draft();
-    const outgoing = { prompt: prompt.value, product:currentDraft.product, files: currentDraft.files.flatMap(({ id }) => id ? [id] : []), mode: mode.value, model: model.value };
+    const target = runningTurn()?.id;
+    const outgoing = { target, prompt: prompt.value, product:currentDraft.product, files: currentDraft.files.flatMap(({ id }) => id ? [id] : []), mode: mode.value, model: model.value };
     sending = true;
     controls();
     message();
@@ -1456,7 +1466,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       const current = await ensure();
       const key = JSON.stringify([current.id, outgoing]);
       if (sendAttempt?.key !== key) sendAttempt = { key, id: crypto.randomUUID() };
-      const turn = await api(endpoint(current.id) + '/send', { ...outgoing, turn_id: sendAttempt.id });
+      const turn = await api(endpoint(current.id) + (target ? '/steer' : '/send'), { ...outgoing, turn_id: sendAttempt.id });
       sendAttempt = undefined;
       if (currentDraft.text === outgoing.prompt) currentDraft.text = '';
       const sentFiles = new Set(outgoing.files);

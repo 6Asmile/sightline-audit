@@ -5,9 +5,10 @@ import type { RunEvent } from './runtime.ts';
 
 export type ToolArgs = Record<string, unknown>;
 export type ToolResult = { ok: boolean; [key: string]: unknown };
-export interface ToolContext { signal: AbortSignal; turn: number }
+type PiCall = {id:string;update:Parameters<ToolDefinition['execute']>[3];context:Parameters<ToolDefinition['execute']>[4]};
+export interface ToolContext { signal: AbortSignal; turn: number; call?:PiCall }
 export interface RegisteredTool {
-  name: string; description: string; parameters: Record<string, unknown>;
+  label?:string; native?:boolean; name: string; description: string; parameters: Record<string, unknown>;
   timeoutMs: number; idempotent: boolean;
   execute(args: ToolArgs, context: ToolContext): Promise<ToolResult>;
 }
@@ -34,16 +35,39 @@ export class ToolRegistry {
     this.tools.set(tool.name, { tool, validate: this.ajv.compile(tool.parameters) });
     return this;
   }
+  /** Preserve Pi's tool result (including images) and the original call ID used for approvals. */
+  registerPi(definition: ToolDefinition, options:{timeoutMs:number; cache?:boolean}) {
+    const {name,label,description,parameters} = definition;
+    return this.register({
+      name,label,description,parameters:parameters as Record<string,unknown>,native:true,
+      timeoutMs:options.timeoutMs,idempotent:options.cache ?? false,
+      execute:async(args,ctx) => {
+        if (!ctx.call) throw new AuditError('missing_session','请在会话中执行。');
+        const response = await definition.execute(ctx.call.id,args,ctx.signal,ctx.call.update,ctx.call.context);
+        const details = response.details as {ok?:boolean;code?:string}|undefined;
+        return {ok:details?.ok !== false, response, error_code:details?.code};
+      },
+    });
+  }
+  private scope = new AbortController();
+  interrupt() {
+    this.scope.abort();
+    this.cache.clear();
+    this.previousKey = '';
+    this.errors = this.repetitions = 0;
+  }
+  resume() { if (this.scope.signal.aborted) this.scope = new AbortController(); }
   get(name: string) { return this.tools.get(name)?.tool; }
   listSchemas() { return [...this.tools.values()].map(({ tool }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })); }
   private emit(event: Omit<RunEvent, 'time'>) { this.onEvent?.({ ...event, time: new Date().toISOString() }); }
-  async dispatch(name: string, rawArgs: unknown, outerSignal?: AbortSignal): Promise<ToolResult> {
+  async dispatch(name: string, rawArgs: unknown, outerSignal?: AbortSignal, call?:PiCall): Promise<ToolResult> {
     const started = performance.now();
     const entry = this.tools.get(name);
     let cached = false;
     let result: ToolResult;
     const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs as ToolArgs : {};
-    if (!entry) result = { ok: false, error_code: 'unknown_tool', available_tools: this.listSchemas().map(tool => tool.name) };
+    if (outerSignal?.aborted) result = {ok:false,error_code:'cancelled'};
+    else if (!entry) result = { ok: false, error_code: 'unknown_tool', available_tools: this.listSchemas().map(tool => tool.name) };
     else if (!entry.validate(rawArgs)) result = { ok: false, error_code: 'invalid_tool_arguments', errors: structuredClone(entry.validate.errors), hint: 'Correct the listed JSON paths; do not repeat unchanged arguments.' };
     else {
       const key = name + ':' + canonicalJson(args);
@@ -56,7 +80,7 @@ export class ToolRegistry {
         let aborted: (() => void) | undefined;
         try {
           return await Promise.race([
-            Promise.resolve().then(() => entry.tool.execute(args, { signal, turn: this.turn })),
+            Promise.resolve().then(() => entry.tool.execute(args, { signal, turn: this.turn, call })),
             new Promise<ToolResult>((_, reject) => {
               aborted = () => reject(new AuditError(outerSignal?.aborted ? 'cancelled' : 'tool_timeout', name + ' timed out or was cancelled'));
               signal.addEventListener('abort', aborted, { once: true });
@@ -66,7 +90,7 @@ export class ToolRegistry {
           ]);
         } catch (error) {
           return { ok: false, error_code: error instanceof AuditError ? error.code : 'tool_execution_failed',
-            message: error instanceof Error ? error.message : String(error), hint: 'Repair the arguments, choose another observation, or report the actual execution failure.' };
+            message: entry.tool.native && !(error instanceof AuditError) ? '工具执行失败，请检查输入或更换方式。' : error instanceof Error ? error.message : String(error), hint: 'Repair the arguments, choose another observation, or report the actual execution failure.' };
         } finally { if (timer) clearTimeout(timer); if (aborted) signal.removeEventListener('abort', aborted); }
       };
       const existing = entry.tool.idempotent ? this.cache.get(key) : undefined;
@@ -86,17 +110,27 @@ export class ToolRegistry {
       this.repetitions = 0; this.errors = 0;
     }
     const duration_ms = performance.now() - started;
-    this.calls.push({ name, args: structuredClone(args), output: structuredClone(result), duration_ms, cached, turn: this.turn });
-    this.emit({ type: 'registry_dispatch', tool: name, ok: result.ok, duration_ms, cached, input: args, output: result });
+    // Chat payloads may include private files and images. Keep them out of the trace.
+    const input = entry?.tool.native ? {} : args;
+    const output = entry?.tool.native ? {ok:result.ok, error_code:result.error_code} : result;
+    this.calls.push({ name, args: structuredClone(input), output: structuredClone(output), duration_ms, cached, turn: this.turn });
+    this.emit({ type: 'registry_dispatch', tool: name, ok: result.ok, duration_ms, cached, input, output });
     return result;
   }
   definitions(terminalName?:string): ToolDefinition[] {
     return [...this.tools.values()].map(({ tool }) => defineTool({
-      name: tool.name, label: tool.name, description: tool.description,
+      name: tool.name, label: tool.label ?? tool.name, description: tool.description,
       parameters: tool.parameters as ToolDefinition['parameters'],
-      execute: async (_id, args: unknown, signal?: AbortSignal) => {
-        const result = await this.dispatch(tool.name, args, signal);
-        return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result, ...(tool.name === terminalName && result.ok && { terminate: true }) };
+      execute: async (_id, args: unknown, signal, update, context) => {
+        const scope = this.scope.signal;
+        const result = await this.dispatch(tool.name, args, signal ? AbortSignal.any([signal,scope]) : scope, {id:_id,update,context});
+        if (tool.native && result.response) {
+          const response = result.response as Awaited<ReturnType<ToolDefinition['execute']>>;
+          const notice = result.correction ?? result.duplicate_warning;
+          if (!notice) return response;
+          return {...response,content:[...response.content,{type:'text' as const,text:'已有相同结果，请利用现有信息或换一种方法。'}]};
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], details: {...result,code:result.error_code}, ...(tool.name === terminalName && result.ok && { terminate: true }) };
       },
     }));
   }
