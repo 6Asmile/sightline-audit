@@ -1,5 +1,6 @@
 import { AuditError } from './config.ts';
 import { fieldNames } from './chat-materials.ts';
+import { sha256 } from './protocol.ts';
 import type { loadArtifacts } from './artifacts.ts';
 
 type Snapshot = ReturnType<typeof loadArtifacts>;
@@ -41,7 +42,8 @@ function indexRules(snapshot:Snapshot) {
       for (const [token,w] of terms(text)) weights.set(token,Math.max(w*boost,weights.get(token)??0));
     for (const token of weights.keys()) frequency.set(token,(frequency.get(token)??0)+1);
     const summary={rule:entry.rule_id,version:entry.rule_version,title:source.title};
-    return {summary,policy,plan,weights,fields,roles,entry};
+    const shared={general:sha256(policy.general),supplement:sha256(policy.supplement)};
+    return {summary,policy,plan,weights,fields,roles,entry,shared};
   });
   return {rows,frequency};
 }
@@ -63,13 +65,24 @@ export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={})
   const offset=options.offset??0;
   const full=!!exact.length || options.full;
   const limit=Math.min(options.limit??(full?5:q?10:rows.length),full?8:100);
-  return matches.slice(offset,offset+limit).map(({summary,policy,entry,fields,roles,plan})=>({
+  const page=matches.slice(offset,offset+limit);
+  // One copy per distinct document, even if only one of the common documents varies.
+  const sent = new Set<string>();
+  const mixed = options.shared && page.some(row=>row.shared.general!==page[0].shared.general ||
+    row.shared.supplement!==page[0].shared.supplement);
+  function once(digest:string, text:string) {
+    if (sent.has(digest)) return undefined;
+    sent.add(digest);
+    return text;
+  }
+  return page.map(({summary,policy,entry,fields,roles,plan,shared})=>({
     ...summary,
     ...(full && {ref:entry.sha256.slice(0,16),artifact:entry.artifact_version,text:policy.rule.rule_text,
       required_metadata:fields,material_roles:roles,applicability:plan?.applicability,
       field_names:Object.fromEntries([...fields,...roles].map(k=>[k,fieldNames[k]??k])),
       focus:policy.clarifications?.map(c=>c.quote)}),
-    ...(options.shared && {general:policy.general,supplement:policy.supplement}),
+    ...(options.shared && {general:once(shared.general,policy.general),supplement:once(shared.supplement,policy.supplement)}),
+    ...(mixed && {documents:shared}),
   }));
 }
 export type RuleHit = ReturnType<typeof searchRules>[number];
