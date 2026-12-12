@@ -17,6 +17,8 @@ group(both,'read',['find_audit_rules','read_supplier_case']);
 group(both,'attachment',['read_chat_attachment'],{files:true,external:true});
 group(employee,'read',['find_audit_units','list_my_rule_feedback','get_my_workbench_summary','list_supplier_cases',
   'read_audit_batch','read_audit_records','read_audit_rule']);
+group(employee,'read',['update_audit_task','inspect_audit_draft']);
+group(employee,'write',['commit_audit']);
 group(employee,'audit',['run_product_audit','recheck_supplier_receipt'],{external:true});
 group(employee,'audit',['audit_uploaded_product'],{files:true,external:true});
 group(employee,'write',['save_catalog_product','import_catalog_products'],{files:true,confirmation:true});
@@ -35,7 +37,8 @@ group(operator,'write',['operator_propose_rule_correction'],{confirmation:true,e
 // Negative constraints can only reduce existing access. They never select a tool,
 // grant permission, decide applicability, or supply arguments to the model.
 export function userLimits(text:string) {
-  const request = text.normalize('NFKC').trim();
+  const request = text.normalize('NFKC').trim()
+    .replace(/(?:原文|示例|引文|条款|原话)\s*[:为是]?\s*(?:“[^”]*”|「[^」]*」|"[^"]*")/gu,'');
   const clauses = request.split(/[，,。；;！!？?\n]+/);
   const prohibitions = clauses.flatMap(c=>[...c.matchAll(/(?:不要|(?<![识分区特类])别|无需|不必|暂不|暂缓|先不|禁止|不用|不准|不允许|不可以|请勿|取消授权)([^，。；！？]*)/gu)].map(m=>m[1]));
   const page = /(?:只|仅)(?:看|核对|检查|读|读取|审核|审)?第?\s*([一二三四五六七八九十]|\d+)\s*页/u.exec(request);
@@ -51,7 +54,7 @@ export function userLimits(text:string) {
 
 export function permitted(cap:Capability|undefined, role:Portal, mode:ChatMode, limits:ReturnType<typeof userLimits>, accept?:boolean) {
   if (!cap || !cap.roles.includes(role) || mode==='dialogue') return false;
-  if (limits.page && cap.effect==='audit' && !cap.files) return false;
+  if (cap.effect==='audit' && (limits.noFiles || limits.page && !cap.files)) return false;
   if (cap.files && (limits.noFiles || limits.page && !['audit','attachment'].includes(cap.effect))) return false;
   if (cap.effect==='read' || cap.effect==='attachment') return true;
   if (limits.noChanges || (limits.noClose && !(cap.effect==='review' && accept===false))) return false;

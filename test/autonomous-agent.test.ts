@@ -88,6 +88,8 @@ test('explicit limits and portal permissions survive full autonomy',()=>{
   for (const cap of capabilities.values()) for(const role of cap.roles)
     assert.ok(!permitted(cap,role,'dialogue',userLimits('允许')));
   assert.equal(userLimits('只看第二页').page,2);
+  for(const [name,cap] of capabilities) if(cap.effect==='audit')
+    assert.equal(permitted(cap,cap.roles[0],'full',userLimits('请勿读取任何图片。')),false,name);
   assert.equal(userLimits('分别看两份证明，识别文件编号').noFiles,false);
   assert.ok(permitted(capabilities.get('audit_uploaded_product'),'employee','full',userLimits('帮我看看这个能不能卖。')));
 });
