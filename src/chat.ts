@@ -1,6 +1,7 @@
 import {textLines} from './annotation-box.ts';
 import { TaskContext, attachmentRef, type Amendment } from './agent/task-context.ts';
 import {captureHandoff,type Choice} from './agent/audit-handoff.ts';
+import {reviewForModel,revisionDigest} from './agent/draft-review.ts';
 import {inquiries, intent, interpretations, choiceProperties, sourceSchema, refs} from './agent/decision-tools.ts';
 import { MaterialCache } from './agent/material-cache.ts';
 import { currentBudget } from './agent/budget.ts';
@@ -353,6 +354,10 @@ export class EmployeeChat {
     const cache=new MaterialCache(run.owner,turn.id);
     const scope={owner:run.owner,conversation:run.id,turn:turn.id};
     const attempts=new Map<string,DraftInput>();
+    const activeTargets=new Map<string,string>();
+    const isCurrent=(input:DraftInput|undefined)=>!!input&&input.context===task.fingerprint()&&
+      activeTargets.get(input.scope.issue??'single')===revisionDigest(input.target)&&
+      input.handoff?.observations.every(o=>task.observations.has(String(o.observation)))!==false;
     const receipts=new Map<string,AuditResult>();
     const previousRecords=new Set<string>();
     const history=prior.filter(p=>p.state==='completed').slice(-12);
@@ -492,13 +497,16 @@ export class EmployeeChat {
         }
         const count=file.pages??(file.media_type==='application/pdf'?await pdfPageCount(data.bytes):1);
         if(page>count) throw new AuditError('invalid_page','请使用 '+attachmentRef(file.id)+' 的有效页码，共 '+count+' 页。');
-        const source = await renderChatPage(data.bytes, file.media_type, page);
-        const observation=sha256(JSON.stringify([file.id,sha256(source.data),page,args.crop,args.view])).slice(0,16);
-        const observed={file:file.id,page,view:args.crop?'image':args.view??'ocr',crop:args.crop,observation};
+        const source=await cache.render(file.id,sha256(data.bytes),file.media_type,page,()=>renderChatPage(data.bytes,file.media_type,page));
+        const view=args.crop?'image':args.view??'ocr';
+        const scope=sha256(JSON.stringify([file.id,page,args.crop,view])).slice(0,16);
+        const observed={file:file.id,page,view,crop:args.crop,observation:sha256(scope+sha256(source.data)).slice(0,16)};
         const record=(summary?:string)=>{
           if(signal?.aborted||run.abort.signal.aborted||changing) return;
+          const {observation}=observed;
+          for(const [old,hit] of task.observations) if(old!==observation&&hit.scope===scope) task.observations.delete(old);
           const reused=task.observations.has(observation);
-          task.observations.set(observation,{...observed,summary});
+          task.observations.set(observation,{...observed,scope,summary});
           this.step(run,'material_view',undefined,true,JSON.stringify({...observed,file:attachmentRef(file.id),reused}));
         };
         const image = args.crop ? await cropChatImage(source.data,args.crop as number[]) : source;
@@ -514,7 +522,7 @@ export class EmployeeChat {
         let recognition:Awaited<ReturnType<typeof recognizeImage>>|ReturnType<typeof cache.ocr>;
         try {
           const runtime=resolveChatModel(cfg,turn.model).cfg;
-          const key=cache.key(runtime,image,page,'ocr');
+          const key=cache.key(runtime,image,page,'ocr',file.id);
           const hit=args.refresh ? undefined:cache.ocr(key);
           cached=!!hit;
           recognition=hit??await recognizeImage(runtime,image,signal??run.abort.signal);
@@ -522,6 +530,7 @@ export class EmployeeChat {
           if(!hit&&typeof usage?.input==='number'&&typeof usage.output==='number')
             currentBudget()?.add(recognition.model,{...usage,input:usage.input,output:usage.output});
           if(!hit&&!signal?.aborted&&textLines(image,recognition.content).length) cache.put(key,recognition);
+          observed.observation=sha256(observed.observation+JSON.stringify(recognition.content)).slice(0,16);
           const result=toolResult({name:file.name,...observed,ocr:recognition.content,reused:!!hit});
           const summary=textLines(image,recognition.content).map(line=>line.text).join(' ').slice(0,220);
           const budget=currentBudget();
@@ -638,6 +647,7 @@ export class EmployeeChat {
       metadata:d.saved.task.metadata,conclusion:d.result.prediction.label,applicability:d.result.prediction.applicability,
       reason:employeeReply(d.result.prediction.reason),evidence:d.result.prediction.evidence,
       evidence_index:d.result.trace.evidence_index.map(e=>e.id),fallback:d.result.trace.fallback_used,
+      ...(d.saved.review&&{review:reviewForModel(d.saved.review)}),
     });
     const prepare=async(target:DraftInput['target'],args:Body,signal?:AbortSignal)=>{
       const issue=String(args.issue??'single');
@@ -645,6 +655,7 @@ export class EmployeeChat {
       const parent=args.retry_of===undefined?undefined:String(args.retry_of);
       if(parent&&!previousRecords.has(parent)) throw new AuditError('invalid_scope','请核对先前的审核记录。');
       drafting=true;
+      activeTargets.set(issue,revisionDigest(target));
       const {basis,supporting,alternatives,open_question,clauses}=args as Choice;
       const handoff=captureHandoff(task,issue,{basis,supporting,alternatives,open_question,clauses},limits);
       const input:DraftInput={scope:{...scope,issue},target,context:task.fingerprint(),metadata:task.metadata,retryOf:parent,handoff,
@@ -654,12 +665,23 @@ export class EmployeeChat {
         observations:handoff.observations.map(o=>o.observation),goal:sha256(handoff.goal),scope:sha256(handoff.requested_scope)}));
       const draft=await sources.drafts.prepare(cfg,input,cache,subagentProgress,signal);
       if(changing||input.context!==task.fingerprint()) throw new AuditError('revision_conflict','请按最新要求核对。');
+      const reused=attempts.has(draft.id);
       attempts.set(draft.id,input);
       const summary=viewDraft(draft);
-      task.drafts.set(issue,{issue,id:draft.id,revision:draft.revision,conclusion:summary.conclusion,evidence:summary.evidence_index});
+      const review=summary.review;
+      task.drafts.set(issue,{issue,id:draft.id,revision:draft.revision,conclusion:summary.conclusion,evidence:summary.evidence_index,
+        rule:summary.rule,version:summary.version,examined:review?.examined,unused:review?.facts.unused,
+        questions:review?.questions,conflicts:review?.conflicts});
+      const last=review?.previous;
+      this.step(run,'draft_review',undefined,true,JSON.stringify({issue,draft:draft.id,revision:draft.revision,reused,
+        previous:last?.id,rule_changed:!!last&&last.rule!==summary.rule,version_changed:!!last&&last.version!==summary.version,
+        facts:review?.facts,questions:review?.questions.length,conflicts:review?.conflicts.length,
+        retired:task.facts.filter(f=>!f.active).map(f=>f.ref)}));
       this.step(run,'audit_draft','inspect_audit_draft',true,JSON.stringify({...summary,facts:task.facts.filter(f=>f.active),cache_hits:cache.hits}));
       await this.store.checkpoint(turn.id,turn.steps);
-      return toolResult({...summary,...('ref' in target&&{version_basis:bindings.versionBasis(target.ref,input.date)})});
+      const remaining=currentBudget()?.snapshot();
+      return toolResult({...summary,reused,remaining_calls:remaining?.remaining_calls,
+        ...('ref' in target&&{version_basis:bindings.versionBasis(target.ref,input.date)})});
     };
     const inspectDraft=defineTool({
       name:'inspect_audit_draft',label:'核对审核草稿',description:'查看本任务各事项的最新试审、引用页和提交状态。可按当前材料和事实修改原事项后重新核验。',
@@ -668,7 +690,7 @@ export class EmployeeChat {
         if(!await approve(id,'inspect_audit_draft','当前审核草稿',false,signal)) return denied();
         const latest=await sources.drafts.list(scope);
         return toolResult(latest.filter(d=>!args.issue||d.issue===args.issue).map(d=>({...viewDraft(d),
-          current:d.committed||attempts.get(d.id)?.context===task.fingerprint()})));
+          current:d.committed||isCurrent(attempts.get(d.id))})));
       },
     });
     const commitTool=defineTool({
@@ -690,13 +712,17 @@ export class EmployeeChat {
           return bindings.resolve(ref,task.date).artifact===artifact;
         };
         const ready=()=>!run.abort.signal.aborted&&!signal?.aborted&&!changing&&!deniedEffects.has('audit')&&
-          !deniedEffects.has('write')&&!refused.has('commit_audit')&&input.context===task.fingerprint()&&
+          !deniedEffects.has('write')&&!refused.has('commit_audit')&&isCurrent(input)&&
+          task.intent!=='preview'&&task.intent!=='consult'&&
           accessDecision(capabilities.get('commit_audit'),role,turn.mode,limits,'execute',true)!=='denied'&&
           bindingCurrent();
         if(!ready()) throw new AuditError('revision_conflict','要求或材料已变化，请重新核验。');
         if(!await approve(id,'commit_audit',draft.saved.task.rule_id+' · '+employeeReply(draft.result.prediction.reason).slice(0,160),true,signal)) return denied();
         await sources.drafts.commit(input,key,ready,signal);
         task.committed.set(issue,key);
+        this.step(run,'draft_committed',undefined,true,JSON.stringify({draft:key,issue,revision:draft.revision,
+          rule:draft.saved.task.rule_id,version:draft.saved.task.rule_version,
+          written:input.handoff?.declarations.map(f=>[f.ref,f.key]),fields:Object.keys(draft.saved.task.metadata)}));
         return recordAudit(await sources.receipt(run.owner,key));
       },
     });
@@ -1300,10 +1326,11 @@ export class EmployeeChat {
       });
       if(!receipts.size) {
         const preview=[...task.drafts.values()].filter(d=>task.snapshot().review_date&&
-          attempts.get(String(d.id))?.context===task.fingerprint()).map(d=>d.conclusion);
+          isCurrent(attempts.get(String(d.id)))).map(d=>d.conclusion);
         const status=new Map([['pass','通过'],['reject','驳回'],['ambiguous','待确认']]);
         const summary=preview.map(value=>status.get(String(value))).filter(Boolean).join('、');
-        if(drafting) turn.answer=['审核尚未提交。',summary&&'草稿结论为'+summary+'。',...task.unresolved].filter(Boolean).join(' ');
+        if(drafting) turn.answer=[summary?'草稿结论为'+summary+'。':'审核尚未提交。',
+          ...new Set([task.clarification,...task.unresolved])].filter(Boolean).join(' ');
         else this.answer(run,replyText(result.text));
       }
     } catch (error) {

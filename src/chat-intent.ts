@@ -3,11 +3,11 @@ import type { ChatMode } from './chat-store.ts';
 type Effect = 'read'|'attachment'|'audit'|'write'|'review';
 type Portal = 'employee'|'operator';
 export type Capability = {
-  effect:Effect; roles:readonly Portal[]; files:boolean; confirmation:boolean; external:boolean;
+  effect:Effect; roles:readonly Portal[]; files:boolean; confirmation:boolean; external:boolean; draftOnly?:boolean;
 };
 export const capabilities = new Map<string,Capability>();
 const employee:Portal[]=['employee'], operator:Portal[]=['operator'], both:Portal[]=['employee','operator'];
-function group(roles:Portal[], effect:Effect, names:string[], options:Partial<Pick<Capability,'files'|'confirmation'|'external'>>={}) {
+function group(roles:Portal[], effect:Effect, names:string[], options:Partial<Pick<Capability,'files'|'confirmation'|'external'|'draftOnly'>>={}) {
   for (const name of names) {
     if (capabilities.has(name)) throw new Error('Duplicate capability: '+name);
     capabilities.set(name,{roles,effect,files:false,confirmation:false,external:false,...options});
@@ -19,8 +19,9 @@ group(employee,'read',['find_audit_units','list_my_rule_feedback','get_my_workbe
   'read_audit_batch','read_audit_records','read_audit_rule']);
 group(employee,'read',['update_audit_task','inspect_audit_draft']);
 group(employee,'write',['commit_audit']);
-group(employee,'audit',['run_product_audit','recheck_supplier_receipt'],{external:true});
-group(employee,'audit',['audit_uploaded_product'],{files:true,external:true});
+group(employee,'audit',['recheck_supplier_receipt'],{external:true});
+group(employee,'audit',['run_product_audit'],{external:true,draftOnly:true});
+group(employee,'audit',['audit_uploaded_product'],{files:true,external:true,draftOnly:true});
 group(employee,'write',['save_catalog_product','import_catalog_products'],{files:true,confirmation:true});
 group(employee,'write',['register_supplier_receipt'],{files:true});
 group(employee,'write',['open_supplier_case'],{external:true});
@@ -42,9 +43,13 @@ export function userLimits(text:string) {
   const clauses = request.split(/[，,。；;！!？?\n]+/);
   const prohibitions = clauses.flatMap(c=>[...c.matchAll(/(?:不要|(?<![识分区特类])别|无需|不必|暂不|暂缓|先不|禁止|不用|不准|不允许|不可以|请勿|取消授权)([^，。；！？]*)/gu)].map(m=>m[1]));
   const page = /(?:只|仅)(?:看|核对|检查|读|读取|审核|审)?第?\s*([一二三四五六七八九十]|\d+)\s*页/u.exec(request);
+  const previewOnly=/(?:只|仅|先)(?:想|是|能|要|需|需要|做|看|给我)?(?:预览|草拟|试审|草稿)|(?:不要|先不|禁止|暂不|无需|别)(?:正式)?提交/.test(request);
+  const noTrial=prohibitions.some(c=>/审核|试审|预览|审了|审单|复核|核验|操作|识别|调用|分析|草拟/.test(c))
+    ||/(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论)/.test(request);
   return {
+    previewOnly,noTrial,
     noFiles:prohibitions.some(c=>/读|打开|识别|分析|看|访问|附件|图片|文件/.test(c)) || /不读取附件|不看附件/.test(request),
-    noChanges:prohibitions.some(c=>/审核|审了|审单|复核|核验|交卷|提交|发出|发送|已发|标记|入库|保存|导入|取消|操作|修改|变更|重试|督办|终审|写入|留档|建单|下单|补证|补拍/.test(c))
+    noChanges:previewOnly||noTrial||prohibitions.some(c=>/审核|审了|审单|复核|核验|交卷|提交|发出|发送|已发|标记|入库|保存|导入|取消|操作|修改|变更|重试|督办|终审|写入|留档|建单|下单|补证|补拍/.test(c))
       || /(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论|预览|草拟)/.test(request),
     noClose:prohibitions.some(c=>/结单/.test(c)),
     confirm:/请确认|先确认|先问我|先征求/.test(request),
@@ -57,7 +62,8 @@ export function permitted(cap:Capability|undefined, role:Portal, mode:ChatMode, 
   if (cap.effect==='audit' && (limits.noFiles || limits.page && !cap.files)) return false;
   if (cap.files && (limits.noFiles || limits.page && !['audit','attachment'].includes(cap.effect))) return false;
   if (cap.effect==='read' || cap.effect==='attachment') return true;
-  if (limits.noChanges || (limits.noClose && !(cap.effect==='review' && accept===false))) return false;
+  if (limits.noChanges&&!(cap.draftOnly&&limits.previewOnly&&!limits.noTrial)) return false;
+  if (limits.noClose && !(cap.effect==='review' && accept===false)) return false;
   return true;
 }
 

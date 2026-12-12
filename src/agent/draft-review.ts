@@ -1,0 +1,98 @@
+import {AuditError} from '../config.ts';
+import type {AuditHandoff} from './audit-handoff.ts';
+import type {AuditDraft} from './audit-draft.ts';
+import type {EvidenceRef} from '../audit-evidence-registry.ts';
+import {sha256,type Task} from '../protocol.ts';
+
+// Self-report and machine-observed references are separate. Neither can authorize a submission.
+export type ReviewNote={
+  examined?:string;
+  fact_refs?:string[];
+  questions?:string[];
+  conflicts?:string[];
+};
+export type Findings={note:ReviewNote; evidence:EvidenceRef[]};
+export function checkNote(h:AuditHandoff|undefined,note:ReviewNote) {
+  const valid=new Set([...(h?.declarations??[]),...(h?.interpretations??[])].map(item=>item.ref));
+  for(const ref of note.fact_refs??[]) if(!valid.has(ref))
+    throw new AuditError('fact_reference_invalid','Use a current declaration or interpretation reference from the assignment.');
+}
+
+type Previous={id:string;revision:number;rule:string;version:string;examined?:string;citations:number;pages:string[]};
+type Revision=Previous & {digest:string};
+export type DraftReview={
+  goal:string; scope:string; examined?:string; title:string; rule:string; version:string;
+  facts:{received:string[]; computed:string[]; mentioned:string[]; unused:string[]; missing_fields:string[]; catalog_keys:string[]};
+  materials:{id:string;page:number;role:string;observed:string[];cited:string[]}[];
+  unselected:string[];
+  clauses:EvidenceRef[];
+  questions:string[]; conflicts:string[]; hypotheses:string[];
+  previous?:Previous; attempts:Revision[];
+};
+
+function priorRevision(draft:AuditDraft):Revision {
+  const {result:{prediction:p},saved,revision,id}=draft;
+  return {revision,id,rule:p.rule_id,version:p.rule_version,examined:saved.review?.examined,
+    citations:p.evidence.length,pages:[...new Set(p.evidence.map(e=>e.material_id+':'+e.page_index))],
+    digest:saved.contextDigest??''};
+}
+
+// Compare actual inputs, not the wording of the model's selection note.
+export function checkProgress(previous:AuditDraft|undefined,digest:string|undefined) {
+  if(!previous||!digest) return;
+  const tried=previous.saved.review?.attempts;
+  if(!tried?.some(r=>r.digest===digest)) return;
+  const history=[...tried,priorRevision(previous)].map(r=>r.rule+'@'+r.version+' · '+r.revision);
+  throw new AuditError('draft_unchanged','相同材料与事实已核验过。历次草稿 '+history.join('、')+
+    '。当前草稿 '+previous.id+'。可核对已有发现，补充新证据或说明尚缺的信息。');
+}
+
+export function reviewForModel(review:DraftReview) {
+  const {attempts,...data}=review;
+  return {...data,history:attempts.map(({revision,rule,version})=>({revision,rule,version}))};
+}
+
+// Only send open issues and surviving declaration ids. No cross-rule judgment or proof bindings.
+export function carryForward(previous:AuditDraft|undefined,h:AuditHandoff) {
+  const review=previous?.saved.review;
+  if(!review) return;
+  const active=new Set(h.declarations.map(f=>f.ref));
+  return {questions:review.questions.filter(q=>!/\b[QOVC]\d+\b/u.test(q)).slice(0,6),
+    uncovered:review.facts.unused.filter(ref=>active.has(ref))};
+}
+
+export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDraft['result'],previous?:AuditDraft):DraftReview {
+  const {trace}=result;
+  const {note={},evidence=[]}=trace.fallback_used?{}:trace.findings??{};
+  const checks=trace.fallback_used?[]:trace.checks.filter(c=>c.active&&c.result.ok);
+  const keys=new Set(checks.flatMap(c=>c.fields??[]));
+  const received=h.declarations.map(d=>d.ref);
+  const computed=h.declarations.filter(d=>[...keys].some(key=>key===d.key||
+    key.startsWith(d.key+'.')||d.key.startsWith(key+'.'))).map(d=>d.ref);
+  const mentioned=note.fact_refs??[];
+  const index=trace.fallback_used?[]:trace.evidence_index;
+  const materials=h.materials.map(m=>{
+    const same=index.filter(e=>e.material_id===m.id&&e.page_index===m.page);
+    return {id:m.id,page:m.page,role:m.role,observed:[...new Set(same.map(e=>e.kind))],
+      cited:same.filter(e=>evidence.some(row=>row.source_id===e.id)).map(e=>e.id)};
+  });
+  const attempts=previous?[...previous.saved.review?.attempts??[],priorRevision(previous)]:[];
+  const previousStep=attempts.map(({digest,...step})=>step).at(-1);
+  return {
+    goal:h.goal||h.requests.at(-1)?.slice(0,360)||'',scope:h.requested_scope,examined:note.examined,
+    title,rule:task.rule_id,version:task.rule_version,
+    facts:{received,computed,mentioned,unused:received.filter(f=>!computed.includes(f)&&!mentioned.includes(f)),
+      missing_fields:[...new Set(checks.flatMap(c=>Array.isArray(c.result.missing)?c.result.missing.filter((k):k is string=>typeof k==='string'):[]))],
+      catalog_keys:Object.keys(task.metadata).filter(k=>!h.declarations.some(f=>f.key.split('.')[0]===k))},
+    materials,unselected:h.available.filter(a=>!h.materials.some(m=>m.ref===a.ref)).map(a=>a.ref),clauses:evidence,
+    questions:[...new Set([...note.questions??[],...trace.audit_plan.filter(p=>p.status!=='done').map(p=>p.note||p.description)])],
+    conflicts:note.conflicts??[],hypotheses:h.hypotheses.filter(x=>x.status!=='supported').map(x=>x.topic),
+    previous:previousStep,attempts,
+  };
+}
+
+// Sort only unordered object keys. Array order can carry meaning.
+export function revisionDigest(data:unknown) {
+  return sha256(JSON.stringify(data,(_k,v)=>v&&typeof v==='object'&&!Array.isArray(v)
+    ?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v));
+}

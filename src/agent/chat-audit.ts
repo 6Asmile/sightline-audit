@@ -5,7 +5,7 @@ import {auditUnit} from '../audit.ts';
 import {AuditError, type Config} from '../config.ts';
 import {type Material, type Task, sha256} from '../protocol.ts';
 import {searchRules} from '../rule-directory.ts';
-import {validateMaterialDeclarations,type Selection} from '../chat-materials.ts';
+import {materialRevision,validateMaterialDeclarations,type Selection} from '../chat-materials.ts';
 import type {PgRuns, SavedAuditTask} from '../store.ts';
 import type {loadArtifacts} from '../artifacts.ts';
 import type {RunEvent} from '../runtime.ts';
@@ -14,6 +14,7 @@ import {assertActionBudget} from './budget.ts';
 import type {AuditDraft, AuditScope} from './audit-draft.ts';
 import type {MaterialCache} from './material-cache.ts';
 import {forSpecialist,handoffKey,type TaskHandoff} from './audit-handoff.ts';
+import {buildReview,carryForward,checkProgress,revisionDigest} from './draft-review.ts';
 
 type Snapshot=ReturnType<typeof loadArtifacts>;
 export type DraftInput = {
@@ -43,7 +44,7 @@ function stale():never {throw new AuditError('revision_conflict','规则、材�
 
 export function chatAudits(deps:Dependencies) {
   const {store}=deps;
-  async function resolve(input:DraftInput,id:string,signal?:AbortSignal) {
+  async function resolve(input:DraftInput,id:string,signal?:AbortSignal,cache?:MaterialCache) {
     const {target,scope:{owner}}=input;
     if(!await deps.enabled(owner)) throw new AuditError('access_denied','当前账号已停用。');
     const snapshot=await deps.active();
@@ -71,11 +72,13 @@ export function chatAudits(deps:Dependencies) {
     const hashes=[];
     for(const m of task.materials) {
       signal?.throwIfAborted();
-      const image=await deps.image(owner,m);
-      hashes.push([m.material_id,m.page_index,m.role,sha256(image.data)]);
+      const revision=materialRevision(m);
+      const load=()=>deps.image(owner,m);
+      const image=cache&&revision?await cache.render(m.material_id,revision,m.media_type,m.page_index,load):await load();
+      hashes.push([m.material_id,m.page_index,m.role,revision,sha256(image.data)]);
       pages.set(JSON.stringify([m.material_id,m.page_index]),image);
     }
-    const contextDigest=sha256(JSON.stringify([input.context,target,input.retryOf,{...task,audit_unit_id:undefined,sample_id:undefined},hashes,entry.sha256,material_revision,handoffKey(input.handoff)]));
+    const contextDigest=revisionDigest([input.context,target,input.retryOf,{...task,audit_unit_id:undefined,sample_id:undefined},hashes,entry.sha256,material_revision,handoffKey(input.handoff)]);
     const saved:SavedAuditTask={task,product,artifact:entry.artifact_version,visual,material_revision,contextDigest,retry_of:input.retryOf};
     return {saved,snapshot,pages};
   }
@@ -97,8 +100,9 @@ export function chatAudits(deps:Dependencies) {
       const previous=await store.auditDraft(scope);
       if(previous?.committed) throw new AuditError('already_committed','此事项已提交，请查看正式记录。');
       const id=previous?.id??randomUUID();
-      const {saved,snapshot,pages}=await resolve(input,id,signal);
+      const {saved,snapshot,pages}=await resolve(input,id,signal,cache);
       if(previous&&previous.saved.contextDigest===saved.contextDigest) return previous;
+      checkProgress(previous,saved.contextDigest);
       const traceId=previous ? randomUUID() : id;
       if(traceId!==id&&saved.task.audit_unit_id==='chat-'+id) {
         saved.task.audit_unit_id='chat-'+traceId;
@@ -107,12 +111,14 @@ export function chatAudits(deps:Dependencies) {
       assertActionBudget('audit');
       const {task}=saved;
       const handoff=input.handoff&&forSpecialist(input.handoff,task,'unit' in input.target);
+      if(handoff) handoff.prior=carryForward(previous,handoff);
       const result=await auditUnit(cfg,task,saved.visual??true,'',snapshot,signal,{
         traceId,image:async m=>pages.get(JSON.stringify([m.material_id,m.page_index]))??stale(),
         react:{handoff,materialCache:cache,memoryScope:{mode:'workbench',tenant:scope.owner,session_id:scope.turn,
           rule_id:task.rule_id,rule_version:task.rule_version}},
         onEvent:event=>{deps.progress(traceId,event);progress(event);},
       });
+      if(handoff) saved.review=buildReview(handoff,task,snapshot.resolve(task.rule_id,task.rule_version).policy.rule.title,result,previous);
       return store.saveAuditDraft(scope,saved,result,previous?.id,signal);
     },
     list:(scope:AuditScope)=>store.auditDrafts(scope.owner,scope.conversation,scope.turn),

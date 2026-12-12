@@ -1,5 +1,6 @@
 import type { MaterialCache } from './agent/material-cache.ts';
 import type {AuditHandoff} from './agent/audit-handoff.ts';
+import {checkNote,type Findings,type ReviewNote} from './agent/draft-review.ts';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import type { ImageContent } from '@earendil-works/pi-ai';
@@ -25,7 +26,8 @@ export interface ReactToolState {
   verdict?: Verdict;
   ocrFailures: Map<number, string>;
   grounding: { source_id: string; supported: boolean }[];
-  checks: { id: string; active: boolean; name: string; source_ids: string[]; quote_id?: string; result: ToolResult }[];
+  checks: { id: string; active: boolean; name: string; source_ids: string[]; quote_id?: string; fields?:string[]; result: ToolResult }[];
+  findings?:Findings;
 }
 export interface ReactToolDependencies {
   cfg: Config; task: Task; policy: RulePolicy; visualRequired: boolean;
@@ -40,6 +42,8 @@ export interface ReactToolDependencies {
   confirm?: typeof confirmPageEvidence;
 }
 const str = { type: 'string', minLength: 1 };
+const brief={...str,maxLength:280};
+const notes={type:'array',items:brief,maxItems:8};
 const strings = { type: 'array', items: str, minItems: 1, maxItems: 200 };
 const box = { type: 'array', items: { type: 'number', minimum: 0, maximum: 1 }, minItems: 4, maxItems: 4 };
 const page = { material_id: str, page_index: { type: 'integer', minimum: 1 } };
@@ -108,9 +112,15 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       return selected;
     });
   };
+  const usedFields=new WeakMap<ToolArgs,Set<string>>();
+  const readField=(args:ToolArgs,path:string,root:unknown=task.metadata)=>{
+    const value=field(root,path);
+    if (value!==undefined&&value!==null&&value!=='') usedFields.get(args)?.add(path);
+    return value;
+  };
   const expected = (args: ToolArgs) => {
     if (typeof args.metadata_field === 'string') {
-      const value = field(task.metadata, args.metadata_field);
+      const value = readField(args,args.metadata_field);
       if (value === undefined) throw new AuditError('metadata_missing', args.metadata_field);
       return value;
     }
@@ -127,11 +137,14 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         const previous = typeof args.replaces_check_id === 'string' ? state.checks.find(check => check.id === args.replaces_check_id) : undefined;
         if (args.replaces_check_id !== undefined && (!previous || previous.name !== name || previous.quote_id !== args.quote_id))
           throw new AuditError('check_replacement_invalid', 'Select a previous check from the same tool and Q* clause.');
+        const fields=new Set<string>();
+        usedFields.set(args,fields);
         const result = await execute(args, ctx.signal);
         if (name.startsWith('check_') || name === 'analyze_image_geometry') {
           const id = 'C' + (state.checks.length + 1);
           if (previous && result.ok) previous.active = false;
-          state.checks.push({ id, active: true, name, source_ids: args.source_ids as string[] ?? [], quote_id: args.quote_id as string | undefined, result });
+          state.checks.push({ id, active: true, name, source_ids: args.source_ids as string[] ?? [], quote_id: args.quote_id as string | undefined,
+            ...(fields.size&&{fields:[...fields]}),result });
           return { ...result, check_id: id };
         }
         return result;
@@ -150,7 +163,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     const { material, index } = getPage(args);
     try {
       const image = await deps.image(material);
-      const key=deps.materialCache?.key(cfg,image,material.page_index,'ocr');
+      const key=deps.materialCache?.key(cfg,image,material.page_index,'ocr',material.material_id);
       const cached=key && deps.materialCache?.ocr(key);
       const result = cached || await retryModel(() => (deps.ocr ?? recognizeImage)({ ...cfg, modelTimeout: 30000 }, image, signal), { signal });
       if (result.fallback) deps.onEvent?.({ type: 'ocr_fallback', time: new Date().toISOString(), tool: 'ocr_material',
@@ -176,7 +189,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         if (typeof data !== 'string') throw new AuditError('crop_failed', 'Image crop failed.');
         image = { type: 'image', mimeType: 'image/png', data };
       }
-      const key=deps.materialCache?.key(cfg,image,material.page_index,'visual',[crop,args.question]);
+      const key=deps.materialCache?.key(cfg,image,material.page_index,'visual',[material.material_id,crop,args.question]);
       const cached=key&&deps.materialCache?.get<string>(key);
       const response = cached ? {text:cached} : await (deps.vision ?? runAgent)(cfg, { role: 'vision', reasoningMode: 'off', subagent: 'inspect_image_region',
         images: [image], maxTurns: 1, signal, onEvent: deps.onEvent,
@@ -236,7 +249,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       const mismatch: string[] = [], missing: string[] = [];
       for (const condition of conditions) {
         if (conditions === supplied && typeof condition.value !== 'boolean' && condition.op !== 'integer_above') requireLiteral(args, condition.value);
-        const actual = field(task.metadata, condition.field);
+        const actual = readField(args,condition.field);
         if (actual === undefined || actual === null || actual === '') missing.push(condition.field);
         else if (condition.op === 'equals' ? actual !== condition.value : !Number.isSafeInteger(actual) || Number(actual) <= Number(condition.value)) mismatch.push(condition.field);
       }
@@ -254,6 +267,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     { ...calculation, operation: enumString(['valid_gregorian', 'batch_code_date', 'date_order', 'in_closed_interval', 'elapsed_days', 'cutoff_date_compare']), use_review_date: { type: 'boolean' }, cutoff: str, inclusive: { type: 'boolean' } }, ['operation', 'quote_id'], async args => {
       quote(args); requireLiteral(args, args.threshold); requireLiteral(args, args.cutoff);
       const values = args.source_ids ? sourceValues(args) : typeof args.metadata_field === 'string' ? [String(expected(args))] : args.use_review_date ? [task.review_date] : [];
+      if(!args.source_ids&&typeof args.metadata_field!=='string'&&args.use_review_date) usedFields.get(args)?.add('review_date');
       if (!values.length) throw new AuditError('source_required', 'Select source_ids, metadata_field or use_review_date.');
       return dateOperator(String(args.operation), values, task[parameters('date_calendar').date_source], args, parameters('date_calendar'));
     });
@@ -277,7 +291,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         if (!limit) requireLiteral(args, args.threshold);
         const carrier = state.evidence.image(String(args.carrier_source_id));
         if (!carrier.carrier) throw new AuditError('carrier_unknown', 'Inspect carrier type first.');
-        const size = limit ? field(task[carrierPolicy.measurement_source], limit.size_field) : expected(args);
+        const size = limit ? readField(args,limit.size_field,task[carrierPolicy.measurement_source]) : expected(args);
         const thresholdValue = limit?.min_outer_mm ?? args.threshold;
         if (thresholdValue === undefined || limit && (size === undefined || size === null || size === ''))
           return { ok: true, passed: null, reason: thresholdValue === undefined ? 'threshold_undefined' : 'size_unknown', policy_outcome: carrierPolicy.undefined_threshold };
@@ -323,6 +337,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     }, 2000, false);
   register('submit_verdict', 'Only terminal tool. Submit a verdict backed by registered O*/V* and exact Q* IDs. Invalid evidence returns actionable errors for same-session repair.',
     { label: enumString(['pass', 'reject', 'ambiguous']), applicability: enumString(['applicable', 'not_applicable', 'unknown']), reason_code: str, reason: str,
+      review:obj({examined:brief,fact_refs:{type:'array',items:str,maxItems:64,uniqueItems:true},questions:notes,conflicts:notes}),
       evidence_refs: { type: 'array', maxItems: 100, items: obj({ source_id: str, quote_id: str }, ['source_id', 'quote_id']) } }, ['label', 'applicability', 'reason_code', 'reason', 'evidence_refs'], async (args, signal) => {
       const failures = [...state.ocrFailures];
       const blocked = failures.filter(([index, code]) =>
@@ -335,6 +350,8 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       if (!applicability && (args.applicability !== 'applicable' || Boolean(plan?.applicability.length)) || applicability && applicability.result.applicability !== args.applicability)
         throw new AuditError('applicability_unchecked', 'Run check_applicability for not_applicable/unknown and use the active result when present.');
       const refs = args.evidence_refs as EvidenceRef[];
+      const note=(args.review??{}) as ReviewNote;
+      checkNote(deps.handoff,note);
       if (args.label === 'pass' && args.applicability === 'applicable' && state.checks.some(check => check.active && check.result.passed === false))
         throw new AuditError('check_conflict', 'Active failed checks: ' + state.checks.filter(check => check.active && check.result.passed === false).map(check => check.id).join(',') + '. Re-run with corrected sources and replaces_check_id, or submit the supported failure.');
       const resolved = refs.map(ref => state.evidence.resolve(ref));
@@ -381,6 +398,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       const verdict: Verdict = { label: args.label as Verdict['label'], applicability: args.applicability as Verdict['applicability'],
         reason_code: String(args.reason_code), reason: String(args.reason), evidence: resolved.map(row => row.evidence) };
       checkCompletedPrediction(cfg, task, { ...verdict, ...deps.base(), execution_status: 'completed' }, deps.visualRequired);
+      state.findings={note,evidence:refs};
       state.verdict = verdict;
       return { ok: true, accepted: true, verdict };
     }, 90000, false);

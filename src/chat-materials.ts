@@ -1,7 +1,11 @@
 import { execFile } from 'node:child_process';
 import { AuditError } from './config.ts';
 import type { ChatFile } from './chat-store.ts';
-import type { Material } from './protocol.ts';
+import {sha256,type Material} from './protocol.ts';
+
+// Associate the bytes checked for this selection without adding fields to the protocol.
+const revisions=new WeakMap<Material,string>();
+export const materialRevision=(page:Material)=>revisions.get(page);
 
 export type Selection = { id: string; role: string; page?: number };
 export const materialRoles = ['package_photos', 'certificate_pages', 'product_photos', 'label_photos', 'tag_photos'];
@@ -80,13 +84,16 @@ export async function chatMaterials(selections: Selection[], file: (id: string) 
     const count = pdf ? await pdfPageCount(data.bytes) : 1;
     const first = item.page ?? 1;
     const last = item.page ?? count;
-    if (!Number.isInteger(first) || first < 1 || first > count) throw new AuditError('bad_request', '所选页码超出附件范围。');
+    if (!Number.isInteger(first) || first < 1 || first > count) throw new AuditError('bad_request', '所选页码超出附件范围，共 '+count+' 页。');
     if (materials.length + last - first + 1 > 12) throw new AuditError('bad_request', '当前规则一次最多审核 12 页，请与员工确认审核范围后指定页码。');
+    const digest=sha256(data.bytes);
     for (let page = first; page <= last; page++) {
       const key = item.id + ':' + page;
       if (seen.has(key)) throw new AuditError('bad_request', '同一材料页重复。');
       seen.add(key);
-      materials.push({ material_id: item.id, role: item.role, media_type: data.media_type, page_index: page, relative_path: 'chat:' + item.id });
+      const material={material_id:item.id,role:item.role,media_type:data.media_type,page_index:page,relative_path:'chat:'+item.id};
+      revisions.set(material,digest);
+      materials.push(material);
     }
   }
   return materials;

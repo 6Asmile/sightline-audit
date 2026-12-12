@@ -10,7 +10,15 @@ export class MaterialCache {
   hits=0;
   constructor(owner:string,turn:string) {this.scope=sha256(JSON.stringify([owner,turn]));}
   key(cfg:Pick<Config,'model'>,image:ImageContent,page:number,operation:string,options?:unknown) {
-    return sha256(JSON.stringify([this.scope,sha256(image.data),page,operation,options,sha256(JSON.stringify(cfg.model))]));
+    return sha256(JSON.stringify([this.scope,sha256(image.data),image.mimeType,page,operation,options,sha256(JSON.stringify(cfg.model))]));
+  }
+  async render(id:string,digest:string,mime:string,page:number,load:()=>Promise<ImageContent>) {
+    const key=sha256(JSON.stringify([this.scope,'render',id,digest,mime,page]));
+    const hit=this.get<ImageContent>(key);
+    if(hit) return hit;
+    const image=await load();
+    this.put(key,image);
+    return image;
   }
   get<T>(key:string):T|undefined {
     if(!this.entries.has(key)) return;

@@ -7,6 +7,11 @@ import { checkDraftResult, type AuditDraft } from '../src/agent/audit-draft.ts';
 import { ChatStore } from '../src/chat-store.ts';
 import { AuditError } from '../src/config.ts';
 import { PgRuns, type SavedAuditTask } from '../src/store.ts';
+import {buildReview,checkNote,checkProgress,carryForward,reviewForModel,revisionDigest} from '../src/agent/draft-review.ts';
+import {captureHandoff,forSpecialist} from '../src/agent/audit-handoff.ts';
+import {TaskContext} from '../src/agent/task-context.ts';
+import {capabilities,userLimits,accessDecision} from '../src/chat-intent.ts';
+import {MaterialCache} from '../src/agent/material-cache.ts';
 
 function fixture(rule = randomUUID(), catalog = false) {
   const id = randomUUID();
@@ -31,6 +36,67 @@ function fixture(rule = randomUUID(), catalog = false) {
   };
   return {id, saved, result};
 }
+
+test('review separates actual checks, cited interpretations and unused facts without granting cross-rule credit',()=>{
+  const request='核查剧院的座位安排，楼层 3，剧名竹林。观众包括儿童。';
+  const t=new TaskContext(randomUUID(),request,[]);
+  t.update({declarations:{level:3,title:'竹林'},goal:'核实座位安排',interpretations:[
+    {key:'audience',meaning:'有未成年人在场',citations:[{source:'message',quote:'观众包括儿童'}],rationale:'用户明确提到儿童'}]});
+  const {id,result,saved}=fixture();
+  saved.task.metadata=t.metadata;
+  const h=forSpecialist(captureHandoff(t,'single',{},userLimits(request)),saved.task,false);
+  const [used,other]=t.declared.map(f=>f.ref);
+  assert.throws(()=>checkNote(h,{fact_refs:['foreign']}),{code:'fact_reference_invalid'});
+  const note={examined:'楼层',questions:['座位排数','旧版 Q1'],fact_refs:[t.readings[0].ref]};
+  checkNote(h,note);
+  result.trace.findings={note,evidence:[{source_id:'V1',quote_id:'Q1'}]};
+  result.trace.checks=[{id:'C1',name:'check_applicability',active:true,result:{ok:true},fields:['level'],source_ids:[]},
+    {id:'C2',name:'check_text_and_id',active:false,result:{ok:true},fields:['title'],source_ids:[]}];
+  const r=buildReview(h,saved.task,'位置',result);
+  assert.deepEqual(r.facts,{received:[used,other],computed:[used],mentioned:[t.readings[0].ref],unused:[other],missing_fields:[],catalog_keys:[]});
+  assert.equal(r.goal,'核实座位安排');
+  assert.equal(r.examined,'楼层');
+  assert.deepEqual(r.materials[0].cited,['V1']);
+  const draft={result,saved:{...saved,review:r},id,issue:'single',revision:1,committed:false};
+  assert.deepEqual(carryForward(draft,h),{questions:['座位排数'],uncovered:[other]});
+  const second=fixture();
+  second.saved.review=buildReview(h,second.saved.task,'座次',second.result,draft);
+  assert.deepEqual(second.saved.review.clauses,[]);
+  assert.equal(second.saved.review.previous?.id,id);
+  assert.equal(JSON.stringify(reviewForModel(second.saved.review)).includes(saved.contextDigest!),false);
+  const revised={...second,issue:'single',revision:2,committed:false};
+  assert.throws(()=>checkProgress(revised,saved.contextDigest),{code:'draft_unchanged'});
+  checkProgress(revised,randomUUID());
+  assert.equal(revisionDigest({a:3,b:{d:false,e:1}}),revisionDigest({b:{e:1,d:false},a:3}));
+});
+
+test('a preview can prepare a draft only, with existing permission checks intact',()=>{
+  const access=(name:string,text:string)=>accessDecision(capabilities.get(name),'employee','full',userLimits(text),'propose');
+  for(const text of ['只做预览','仅草拟，不要提交','先试审']) {
+    for(const name of ['run_product_audit','audit_uploaded_product']) assert.equal(access(name,text),'audit');
+    for(const name of ['commit_audit','recheck_supplier_receipt','create_audit_batch','save_catalog_product'])
+      assert.equal(access(name,text),'denied');
+  }
+  assert.equal(access('audit_uploaded_product','只预览，先问我'),'confirm');
+  for(const text of ['只讨论，不要提交','不要审单，只预览','先试审，不要读图','先不调用工具，只预览'])
+    assert.equal(access('audit_uploaded_product',text),'denied');
+});
+
+test('a rendered source page can be reused only for identical bytes, identity, type, page and live task',async()=>{
+  const cache=new MaterialCache('same','one');
+  let n=0;
+  const load=async()=>({data:String(++n),type:'image' as const,mimeType:'image/png'});
+  const args=['paper','original','application/pdf',1] as const;
+  const page=await cache.render(...args,load);
+  assert.equal(page.data,'1');
+  page.data='changed';
+  assert.equal((await cache.render(...args,load)).data,'1');
+  for(const entry of [['other','original','application/pdf',1],['paper','changed','application/pdf',1],
+    ['paper','original','image/png',1],['paper','original','application/pdf',2]] as [string,string,string,number][])
+    assert.notEqual((await cache.render(...entry,load)).data,'1');
+  assert.notEqual((await new MaterialCache('same','two').render(...args,load)).data,'1');
+  assert.equal(n,6);
+});
 
 test('drafts require a completed result, matching task, valid protocol and verified source evidence', () => {
   const {saved, result} = fixture();

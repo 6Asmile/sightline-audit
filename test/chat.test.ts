@@ -150,7 +150,7 @@ test('employee conversations preserve history, branches, private uploads, and en
       const audit=(ref:string)=>tool('audit_uploaded_product',{ref,basis:'要核实包装四边是否完整',metadata:{scenario:{has_outer_package:true}},sources:{'scenario.has_outer_package':{source:'message',quote:'外包装：是'}},files:[{id:selectionFile,role:'package_photos'}]});
       if (last?.role==='user') selection=tool('find_audit_rules',{query:'包装主视图'});
       else if (result.includes('rule_reference_missing')) selection=tool('find_audit_rules',{query:'包装主视图',full:true});
-      else if (result.includes('包装主视图完整性')) {
+      else if (Array.isArray(fixtureJson<any>(result)?.matches)) {
         const rows=JSON.parse(result).matches;
         selection=audit(rows.find((r:any)=>r.title==='包装主视图完整性')?.ref ?? 'unread');
       } else selection={content:'核对完毕'};
