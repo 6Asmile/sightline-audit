@@ -485,8 +485,22 @@ test('员工在原会话实时看到审单进度与证据卡', {skip:process.env
       assert.match(JSON.stringify(steps),/verified_items/);
       return content('审核通过，货签型号与申报一致。');
     }
-    if (replies(packet).length===3) await gate.promise;
-    return planReview(packet);
+    // Workbench runs current ReAct even when reading a historical artifact.
+    if (!packet.tools?.length) {
+      if (JSON.stringify(packet.messages).includes('只描述当前图像'))
+        return content({facts:[{fact:'OR-C12',state:'readable',bbox_2d:[100,200,400,500]}]});
+      return content({supported:[true]});
+    }
+    const n=replies(packet).length-1;
+    if (n<0) return call('write_audit_plan',{items:[{id:'model',description:'对照货签型号',status:'pending'}]});
+    if (n===0) return call('inspect_image_region',{material_id:'exhibit-front',page_index:7,question:'货签型号'});
+    if (n===1) return call('check_text_and_id',{operation:'model_norm_equals',quote_id:'Q1',source_ids:['V1'],metadata_field:'declared_model'});
+    if (n===2) {
+      await gate.promise;
+      return call('submit_verdict',{label:'pass',applicability:'applicable',reason_code:'verified',
+        reason:'货签型号与申报一致。',evidence_refs:[{source_id:'V1',quote_id:'Q1'}]});
+    }
+    throw new Error('Unexpected extra review: '+JSON.stringify(replies(packet).at(-1)).slice(0,350));
   });
   const db=new Pool();
   const schema='o2_agent_'+randomUUID().replaceAll('-','');

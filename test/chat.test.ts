@@ -1,3 +1,4 @@
+import type { ChatStep } from '../src/chat-store.ts';
 import assert from 'node:assert/strict';
 import { randomUUID, scryptSync } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -67,6 +68,7 @@ test('employee conversations preserve history, branches, private uploads, and en
   const oldOptions = process.env.PGOPTIONS;
   const calls: { model: string; messages: { role: string; content: unknown }[] }[] = [];
   let fileId = '';
+  let selectionFile = '';
   let supplierArgs: Record<string,unknown> = {};
   let supplierId = '';
   let receiptEvidenceId: string | undefined;
@@ -138,7 +140,21 @@ test('employee conversations preserve history, branches, private uploads, and en
         });
       }
     }
-    const delta = reactDelta ?? (observation ? {content:JSON.stringify({
+    // Only the test gateway chooses a sequence. Its second request uses an invalid
+    // reference so the model has to read a published clause before retrying.
+    let selection;
+    if (selectionFile && payload.tools?.some((t:any)=>t.function.name==='find_audit_rules')) {
+      const tool=(name:string,args:unknown)=>({tool_calls:[{index:0,id:randomUUID(),type:'function',function:{name,arguments:JSON.stringify(args)}}]});
+      const result=messageTexts(last).join('');
+      const audit=(ref:string)=>tool('audit_uploaded_product',{ref,basis:'要核实包装四边是否完整',metadata:{scenario:{has_outer_package:true}},files:[{id:selectionFile,role:'package_photos'}]});
+      if (last?.role==='user') selection=tool('find_audit_rules',{query:'包装主视图'});
+      else if (result.includes('rule_reference_missing')) selection=tool('find_audit_rules',{query:'包装主视图',full:true});
+      else if (result.includes('包装主视图完整性')) {
+        const rows=JSON.parse(result);
+        selection=audit(rows.find((r:any)=>r.title==='包装主视图完整性')?.ref ?? 'unread');
+      } else selection={content:'核对完毕'};
+    }
+    const delta = selection ?? reactDelta ?? (observation ? {content:JSON.stringify({
       facts: [{ fact: observation.fact, state: 'readable', bbox_2d: [100, 100, 900, 900] }],
     })} : claims ? {content:JSON.stringify({ supported: claims.map(() => true) })}
       : translating ? {content:'Please include the product declaration fields.'}
@@ -697,6 +713,36 @@ test('employee conversations preserve history, branches, private uploads, and en
     assert.equal((await value(inbox,cardInput)).id,cardCase.id);
     const updatedCatalogTurn=await invokeNew('save_catalog_product',{...catalogInput,product_id:storedCatalog.id,product_name:'更新的会话商品'},[imageFile.id]);
     assert.equal(updatedCatalogTurn.steps.find((step:{kind:string})=>step.kind==='catalog_product').detail,conversationProduct);
+    await t.test('unlabelled request, discovery, unread reference rejected and recovered in Pi',async()=>{
+      selectionFile=label.id;
+      try {
+        await send('这张外包装拍全了没有？请帮忙审一下。','full','vision',[label.id]);
+        const turn=(await done()).turns.at(-1);
+        assert.equal(turn.state,'completed',turn.error);
+        assert.deepEqual(turn.steps.filter((s:ChatStep)=>s.kind==='tool_start').map((s:ChatStep)=>s.tool),
+          ['find_audit_rules','audit_uploaded_product','find_audit_rules','audit_uploaded_product']);
+        assert.equal(turn.steps.filter((s:ChatStep)=>s.kind==='rule_selection').length,1);
+        assert.equal(resultOf(turn).label,'pass');
+      } finally { selectionFile=''; }
+    });
+    await t.test('steering cancels an outstanding approval and delivers only the new session attachment',async()=>{
+      const temp=await value('/api/chat',{mode:'manual',model:'vision'});
+      const path='/api/chat/'+temp.id;
+      const body={turn_id:randomUUID(),prompt:'读取夹具',mode:'manual',model:'vision',files:[fileId]};
+      assert.ok(!(await call(path+'/send',body)).ok);
+      const turn=await send('查找夹具','manual');
+      const waiting=await wait(route,r=>r.approvals.length===1);
+      const change={target:turn.id,turn_id:randomUUID(),files:[batch.members[1].id],prompt:'改成只讨论，不要提交。'};
+      assert.equal((await call(route+'/steer',change,{cookie:other})).status,404);
+      await value(route+'/steer',change);
+      const updated=(await done()).turns.at(-1);
+      assert.equal(updated.id,turn.id);
+      assert.ok(updated.files.some((f:{id:string})=>f.id===batch.members[1].id));
+      assert.ok(updated.prompt.endsWith(change.prompt));
+      assert.ok(updated.steps.some((step:ChatStep)=>step.kind==='approval_decision' && step.cancelled));
+      assert.ok(JSON.stringify(calls.at(-1)?.messages.at(-1)).includes(change.prompt));
+      assert.ok(!(await call(route+'/approval',{id:waiting.approvals[0].id,allow:true})).ok);
+    });
     const photoPolicy = {version:photoRule.artifact_version};
     const audited = resultOf(await invoke('audit_uploaded_product',{rule:photoRule.rule_id,version:photoRule.rule_version,
       artifact:photoPolicy.version,metadata:{scenario:{has_outer_package:true}},files:[{id:label.id,role:'package_photos'}]},[label.id]));
