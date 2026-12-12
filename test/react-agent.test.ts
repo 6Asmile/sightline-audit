@@ -588,3 +588,17 @@ test('main ReAct modules contain no rule compiler shortcuts or rule ID branches'
     else assert.doesNotMatch(source, /evaluateApplicability|evaluateObservation|verifyReadings|runAuditFallback/u, filename);
   }
 });
+
+test('Pi session with a registry can finish a conversation with or without a lookup', async t => {
+  for (const lookup of [false, true]) {
+    const { cfg, packets } = await localRuntimeModel(t, (_, turn) =>
+      lookup && turn === 1 ? {name:'directory'} : {text:'已答复'});
+    const registry = new ToolRegistry();
+    registry.register({ name:'directory', description:'目录', parameters:{ type:'object', properties:{}, additionalProperties:false },
+      timeoutMs:1000, idempotent:true, execute:async () => ({ok:true}) });
+    const result = await runAgent(cfg, {role:'rule',system:'会话',prompt:'请介绍一下',maxTurns:3,toolRegistry:registry});
+    assert.equal(result.text,'已答复');
+    assert.equal(packets.length,lookup ? 2 : 1);
+    assert.equal(registry.calls.length,Number(lookup));
+  }
+});
