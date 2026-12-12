@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolClient } from 'pg';
 import type { auditUnit } from '../audit.ts';
+import {fallbackAllowed} from '../react-failure.ts';
 import { checkCompletedPrediction } from '../audit-output.ts';
 import { fieldNames } from '../chat-materials.ts';
 import { AuditError, config } from '../config.ts';
@@ -116,7 +117,16 @@ export function checkDraftResult(saved: SavedAuditTask, {prediction, trace}: Aud
         value.rule_id !== task.rule_id || value.rule_version !== task.rule_version))
     throw new AuditError('audit_snapshot_mismatch', '审核结果与原任务或规则版本不一致。');
   checkCompletedPrediction(config({}), task, prediction, saved.visual ?? true);
-  if (trace.fallback_used) return; // The legacy engine keeps its own evidence trace.
+  if (trace.fallback_used) {
+    // A previous unsuccessful attempt's evidence index cannot authenticate a different execution.
+    const frozen=trace.fallback_trace as Record<string,unknown>|undefined;
+    if(!frozen||trace.execution_mode!=='fallback'||!fallbackAllowed(trace.fallback_reason??'')||
+       trace.react_error_code!==trace.fallback_reason||frozen.audit_unit_id!==task.audit_unit_id||
+       frozen.rule_id!==task.rule_id||frozen.rule_version!==task.rule_version||
+       frozen.artifact_version!==artifact||frozen.artifact_sha256!==trace.artifact_sha256)
+      throw new AuditError('audit_snapshot_mismatch','请核对本次执行记录与规则来源。');
+    return;
+  }
   const confirmed = new Map(trace.grounding.map(item => [item.source_id, item.supported]));
   for (const fact of prediction.evidence) {
     const verified = trace.evidence_index.some(source => source.material_id === fact.material_id &&

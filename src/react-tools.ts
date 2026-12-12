@@ -154,7 +154,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         code: result.fallback.code, summary: result.fallback.message, model_id: result.model });
       const lines = sourceText(image, result.content, task, index);
       if (!lines.length) throw new AuditError('ocr_no_coordinates', 'OCR did not return text with usable coordinates.');
-      if(key&&!cached) deps.materialCache?.put(key,result);
+      if(key&&!cached&&!signal?.aborted) deps.materialCache?.put(key,result);
       state.ocrFailures.delete(index);
       return { ok: true, ...(cached&&{reused:true}), lines: state.evidence.addOcr(lines, material.role), model: result.model, usage: result.usage,
         ...(result.fallback && { fallback: result.fallback }) };
@@ -185,7 +185,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         fact.bbox_2d = fact.bbox_2d.map((coordinate, i) => Math.round(1000 * (crop[i % 2] + coordinate / 1000 * (crop[i % 2 + 2] - crop[i % 2]))));
       const facts = state.evidence.addVision(raw, material);
       if (!facts.length || facts.some(fact => !fact.bbox)) throw new AuditError('observation_invalid', 'Visible facts require valid page coordinates.');
-      if(key&&!cached) deps.materialCache?.put(key,response.text);
+      if(key&&!cached&&!signal?.aborted) deps.materialCache?.put(key,response.text);
       visualWitnesses.set(index, facts[0]);
       return { ok: true, facts, ...(cached&&{reused:true}) };
     }, 60000);

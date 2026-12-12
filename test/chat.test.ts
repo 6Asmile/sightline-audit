@@ -740,6 +740,23 @@ test('employee conversations preserve history, branches, private uploads, and en
         assert.equal(resultOf(turn).label,'pass');
       } finally { selectionFile=''; }
     });
+    await t.test('an explicit wait suspends the autonomous session until the user resumes it',async()=>{
+      const old=requested;
+      try {
+        requested={name:'update_audit_task',arguments:{wait_for_user:true}};
+        await send('业务链夹具，先暂停一下。','full');
+        const waiting=await wait(route,r=>r.approvals.length||r.turns.at(-1)?.state!=='running');
+        const pending=waiting.approvals[0];
+        assert.equal(pending?.tool,'update_audit_task');
+        assert.equal(pending.rememberable,false);
+        assert.equal(waiting.turns.at(-1).state,'running');
+        await value(route+'/approval',{id:pending.id,allow:true});
+        const resumed=(await done()).turns.at(-1);
+        assert.equal(resumed.state,'completed');
+        assert.ok(resumed.steps.some((s:ChatStep)=>s.kind==='approval_decision'&&s.ok));
+        assert.ok(!resumed.steps.some((s:ChatStep)=>s.kind==='audit_result'));
+      } finally { requested=old; }
+    });
     await t.test('steering cancels an outstanding approval and delivers only the new session attachment',async()=>{
       const temp=await value('/api/chat',{mode:'manual',model:'vision'});
       const path='/api/chat/'+temp.id;

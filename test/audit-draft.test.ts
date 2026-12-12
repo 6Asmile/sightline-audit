@@ -49,6 +49,23 @@ test('drafts require a completed result, matching task, valid protocol and verif
   assert.throws(check, {code: 'audit_incomplete'});
 });
 
+test('an isolated final failure must carry its own matching execution trace',()=>{
+  const {result,saved}=fixture();
+  const trace=result.trace;
+  const check=()=>checkDraftResult(saved,result);
+  Object.assign(trace,{fallback_used:true,execution_mode:'fallback',fallback_reason:'agent_turn_limit',react_error_code:'agent_turn_limit'});
+  assert.throws(check,{code:'audit_snapshot_mismatch'});
+  const frozen={trace_id:randomUUID(),audit_unit_id:trace.audit_unit_id,rule_id:trace.rule_id,
+    rule_version:trace.rule_version,artifact_version:trace.artifact_version,artifact_sha256:trace.artifact_sha256};
+  Object.assign(trace,{fallback_trace:frozen});
+  check();
+  frozen.rule_id=randomUUID();
+  assert.throws(check,{code:'audit_snapshot_mismatch'});
+  frozen.rule_id=trace.rule_id;
+  Object.assign(trace,{fallback_reason:'cancelled',react_error_code:'cancelled'});
+  assert.throws(check,{code:'audit_snapshot_mismatch'});
+});
+
 const withPostgres = process.env.AUDIT_RESILIENCE_ACCEPTANCE === '1' || process.env.AUDIT_CHAT_ACCEPTANCE === '1';
 
 test('draft revision races, rollback, commit recovery and explicit re-audit are isolated in PostgreSQL',

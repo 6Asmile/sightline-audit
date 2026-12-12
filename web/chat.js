@@ -10,6 +10,8 @@ const $ = (id) => document.getElementById(id);
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const day = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
 const toolNames = new Map(Object.entries({
+  update_audit_task: '核对当前要求', inspect_audit_draft: '查看审核草稿', commit_audit: '正式提交审核',
+  read_context_page: '回看已读资料',
   find_audit_rules: '查询合规规则', audit_uploaded_product: '审核上传商品', read_audit_records: '查看审单记录',
   recheck_supplier_receipt: '用新图重新审单', read_supplier_case: '查看补拍记录', open_supplier_case: '生成中英补拍话术',
   register_supplier_receipt: '关联供应商新图', review_supplier_receipt: '记录补拍核验结果',
@@ -31,7 +33,7 @@ const toolNames = new Map(Object.entries({
 const toolName = tool => toolNames.get(tool) ?? '处理材料';
 const eventNames = new Map(Object.entries({ model_start: '开始分析', model_end: '分析完成', tool_start: '开始处理', tool_end: '处理完成',
   approval_wait: '等待授权', approval_decision: '审批决定', finish: '回复完成', failure: '运行中断',
-  user_update:'收到补充要求', rule_lookup:'查阅规则', rule_selection:'选用条款',
+  task_update:'更新核验要求', audit_draft:'生成审核草稿', user_update:'收到补充要求', rule_lookup:'查阅规则', rule_selection:'选用条款',
   audit_progress: '审核进度', audit_result: '审核结论', supplier_case: '关联补拍记录', audit_batch: '批量审单', catalog_product: '保存商品',
   manual_review: '人工终审', rule_correction: '规则纠偏', workbench_summary: '员工待办', rule_feedback: '规则反馈', catalog_import: '商品导入' }));
 const labels = new Map([['pass','通过'],['reject','驳回'],['ambiguous','待确认']]);
@@ -531,6 +533,14 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       const link = element('a','查看补拍记录','chat-action');
       link.href = '#supplier?id=' + encodeURIComponent(step.detail);
       row.append(link);
+    } else if (step.kind === 'task_update' || step.kind === 'audit_draft') {
+      try {
+        const item = JSON.parse(step.detail);
+        const detail = step.kind === 'audit_draft'
+          ? [item.rule, '第 ' + item.revision + ' 版', labels.get(item.conclusion)]
+          : [item.goal, item.requested_scope, item.review_date];
+        row.append(element('span', readableRuleReferences(detail.filter(Boolean).join(' · ')), 'chat-event-detail'));
+      } catch { /* An older entry may only have a title. */ }
     } else if (step.kind === 'rule_lookup' || step.kind === 'rule_selection') {
       try {
         const item = JSON.parse(step.detail);
@@ -768,7 +778,9 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     if (tool === 'open_supplier_case') return '生成中英补拍话术，保存补拍记录。';
     if (tool === 'register_supplier_receipt') return '将指定附件关联到补拍记录，转为待核验。';
     if (tool === 'review_supplier_receipt' || tool === 'operator_review_supplier_case') return '记录核验决定，更新补拍状态。';
-    if (['audit_uploaded_product', 'run_product_audit', 'recheck_supplier_receipt', 'operator_recheck_supplier_case'].includes(tool)) return '运行核验并保存本次结论和证据。';
+    if (['audit_uploaded_product', 'run_product_audit'].includes(tool)) return '生成审核草稿，核对结论和证据。';
+    if (tool === 'commit_audit') return '将本次结论和证据写入审单记录。';
+    if (['recheck_supplier_receipt', 'operator_recheck_supplier_case'].includes(tool)) return '运行核验并保存本次结论和证据。';
     if (tool === 'operator_remind_supplier_case') return '向员工发送一条运营补证督办提醒。';
     if (tool === 'operator_submit_manual_review') return '写入人工终审结论（退回补正时自动建立供应商补拍单）。';
     if (tool === 'operator_handle_rule_feedback') return '更新员工规则反馈状态或转为规则草稿。';

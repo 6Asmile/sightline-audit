@@ -1,3 +1,4 @@
+import {textLines} from './annotation-box.ts';
 import { TaskContext, attachmentRef, type Amendment } from './agent/task-context.ts';
 import { MaterialCache } from './agent/material-cache.ts';
 import { currentBudget } from './agent/budget.ts';
@@ -452,8 +453,8 @@ export class EmployeeChat {
         items:batch.items.map(({audit_unit_id,run_id,state,prediction})=>({audit_unit_id,run_id,state,conclusion:prediction?.label,error:prediction?.error_code}))});
     };
     const readAttachmentTool = defineTool({
-      name: 'read_chat_attachment', label: '读取会话附件', description: '按附件 ID 读取申报文本、Word 正文或 Excel 单元格。next_offset 非空时用 offset 继续。图像或 PDF 可选 view=image 查看原图，crop 指定归一化左上右下坐标放大。默认识别文字与坐标。页码从 1 起。info 查询文件摘要和实际页数。',
-      parameters: { type: 'object', properties: { id: { type: 'string' }, view:{type:'string',enum:['image','ocr','info']},crop:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},offset: {type:'integer',minimum:0}, page: { type: 'integer', minimum: 1, maximum: 2000 } },
+      name: 'read_chat_attachment', label: '读取会话附件', description: '按附件 ID 读取申报文本、Word 正文或 Excel 单元格。next_offset 非空时用 offset 继续。图像或 PDF 可选 view=image 查看原图，crop 指定归一化左上右下坐标放大。默认识别文字与坐标。页码从 1 起。info 查询文件摘要和实际页数。需要独立重读时 refresh 可重新识别该页。',
+      parameters: { type: 'object', properties: { id: { type: 'string' }, refresh:{type:'boolean'},view:{type:'string',enum:['image','ocr','info']},crop:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},offset: {type:'integer',minimum:0}, page: { type: 'integer', minimum: 1, maximum: 2000 } },
         required: ['id'], additionalProperties: false },
       execute: async (id, args, signal) => {
         const file = task.file(String(args.id??''));
@@ -478,8 +479,12 @@ export class EmployeeChat {
           const offset=Number(args.offset??0);
           const part=await readDeclaration(file.name,data.bytes,offset);
           const ref=file.id+':'+offset;
-          task.addSource(ref,part.text??JSON.stringify(part.rows??[]));
-          return toolResult({...part,source:ref});
+          const result=toolResult({...part,source:ref});
+          const delivered=()=>{if(!signal?.aborted) task.addSource(ref,part.text??JSON.stringify(part.rows??[]));};
+          const budget=currentBudget();
+          if(budget) budget.pages.track(result.content[0],delivered);
+          else delivered();
+          return result;
         }
         if(file.media_type!=='application/pdf'&&page!==1) throw new AuditError('invalid_page','单张图片只有第 1 页。');
         const source = await renderChatPage(data.bytes, file.media_type, page);
@@ -499,13 +504,13 @@ export class EmployeeChat {
         try {
           const runtime=resolveChatModel(cfg,turn.model).cfg;
           const key=cache.key(runtime,image,page,'ocr');
-          const hit=cache.ocr(key);
+          const hit=args.refresh ? undefined:cache.ocr(key);
           cached=!!hit;
           recognition=hit??await recognizeImage(runtime,image,signal??run.abort.signal);
           const usage=recognition.usage;
           if(!hit&&typeof usage?.input==='number'&&typeof usage.output==='number')
             currentBudget()?.add(recognition.model,{...usage,input:usage.input,output:usage.output});
-          if(!hit) cache.put(key,recognition);
+          if(!hit&&!signal?.aborted&&textLines(image,recognition.content).length) cache.put(key,recognition);
           task.observations.set(observation,observed);
           return toolResult({name:file.name,...observed,ocr:recognition.content,reused:!!hit});
         } finally {
@@ -573,8 +578,16 @@ export class EmployeeChat {
       description:'按需查看或更新当前目标、范围、申报和计划。新值替换旧值，空数组撤销计划。remove 删除字段，retire_files 停用旧附件。add_issue 用于用户明确要求的独立事项，修正同一事项沿用原引用。不会写入正式审核记录。',
       parameters:{type:'object',properties:{...factProperties,goal:{type:'string',maxLength:600},requested_scope:{type:'string',maxLength:400},
         declarations:{type:'object',additionalProperties:true},plan:strings,unresolved:strings,remove:strings,retire_files:strings,
+        wait_for_user:{type:'boolean',description:'员工想暂停时等员工确认后再继续本轮。'},
         add_issue:{type:'string',minLength:1,maxLength:120}},additionalProperties:false},
       execute:async(id,args,signal)=>{
+        if(args.wait_for_user){
+          if(!await this.permission(run,id,'update_audit_task','本次核验已暂停，确认后继续。',false,signal,true)){
+            if(!signal?.aborted&&!run.abort.signal.aborted) run.abort.abort();
+            return denied();
+          }
+          return toolResult({state:'resumed'});
+        }
         const title=String(args.add_issue??'').trim();
         const extra=title&&!task.issues.some(i=>i.title===title);
         if(extra&&(limits.noChanges||!await approve(id,'update_audit_task','另行核验「'+title+'」',true,signal,undefined,true))) return denied();
@@ -611,7 +624,7 @@ export class EmployeeChat {
       attempts.set(draft.id,input);
       const summary=viewDraft(draft);
       task.drafts.set(issue,{issue,id:draft.id,revision:draft.revision,conclusion:summary.conclusion,evidence:summary.evidence_index});
-      this.step(run,'audit_draft','审核草稿',true,JSON.stringify({...summary,facts:task.facts.filter(f=>f.active),cache_hits:cache.hits}));
+      this.step(run,'audit_draft','inspect_audit_draft',true,JSON.stringify({...summary,facts:task.facts.filter(f=>f.active),cache_hits:cache.hits}));
       await this.store.checkpoint(turn.id,turn.steps);
       return toolResult(summary);
     };
@@ -1241,7 +1254,8 @@ export class EmployeeChat {
         onText: answer => {if(!drafting&&!receipts.size) this.answer(run,replyText(answer));},
       });
       if(!receipts.size) {
-        const preview=[...task.drafts.values()].map(d=>d.conclusion);
+        const preview=[...task.drafts.values()].filter(d=>task.snapshot().review_date&&
+          attempts.get(String(d.id))?.context===task.fingerprint()).map(d=>d.conclusion);
         const status=new Map([['pass','通过'],['reject','驳回'],['ambiguous','待确认']]);
         const summary=preview.map(value=>status.get(String(value))).filter(Boolean).join('、');
         if(drafting) turn.answer=['审核尚未提交。',summary&&'草稿结论为'+summary+'。',...task.unresolved].filter(Boolean).join(' ');

@@ -155,7 +155,9 @@ export class TaskContext {
     }
   }
   private dateProblem=false;
-  addSource(ref:string,text:string) { this.sources.set(ref,text); }
+  addSource(ref:string,text:string) {
+    if(!this.retired.has(ref.split(':')[0])) this.sources.set(ref,text);
+  }
   file(id:string) {
     const f=[...this.files.values()].find(row=>row.id===id||attachmentRef(row.id)===id);
     if(!f||this.retired.has(f.id)) throw new AuditError('chat_file_missing','请选择这次会话中仍可用的附件。');
