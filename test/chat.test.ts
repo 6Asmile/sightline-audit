@@ -612,6 +612,14 @@ test('employee conversations preserve history, branches, private uploads, and en
       return turn;
     }
     await invoke('find_audit_rules',{query:unit.rule_id});
+    const hintLookup=await invoke('find_audit_rules',{query:unit.rule_id,requested:{
+      rule:unit.rule_id,version:unit.rule_version,quote:randomUUID()}});
+    const hintResult=hintLookup.steps.find((s:ChatStep)=>s.kind==='rule_lookup');
+    assert.ok(hintResult?.ok,'an untrusted optional version must not disable read-only search');
+    const observed=JSON.parse(hintResult.detail);
+    assert.ok(observed.candidates.includes(unit.rule_id+'@'+unit.rule_version));
+    assert.equal(observed.version_hint,'ignored');
+    assert.ok(observed.versions.every((v:{sources:{source:string}[]})=>v.sources.every(s=>s.source!=='requested')));
     const firstRun = await invoke('audit_uploaded_product',{rule:unit.rule_id,version:unit.rule_version,
       artifact:taskDetails.version,metadata:{},files:[{id:label.id,role:'package_photos'}]}, [label.id]);
     const resultOf = (turn: any) => JSON.parse(turn.steps.find((s: {kind:string}) => s.kind==='audit_result').detail);

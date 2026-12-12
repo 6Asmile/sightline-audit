@@ -1,3 +1,4 @@
+import {defineTool} from '@earendil-works/pi-coding-agent';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -104,7 +105,11 @@ test('Responses share an explicit prompt cache key across sessions and honor the
     protocol: 'openai_responses', model: 'gpt-6-luna' }, { AUDIT_DATA_DIR: await localAgentDir(t) });
   const promptCacheKey = 'audit-prefix-1234567890abcdef';
   const request = { role: 'vision' as const, system: 'Shared fixture.', prompt: 'First task.', promptCacheKey };
-  const first = await runAgent(cfg, request);
+  const lookup=defineTool({name:'lookup_publication',label:'查阅',description:'查询资料',
+    parameters:{type:'object',properties:{query:{type:'string'},cursor:{type:'string'},
+      options:{type:'object',properties:{edition:{type:'string'}},required:['edition'],additionalProperties:false}},
+      required:['query'],additionalProperties:false},async execute(){throw Error('unused')}});
+  const first = await runAgent(cfg, {...request,tools:[lookup]});
   const second = await runAgent(cfg, { ...request, prompt: 'Second task.' });
   assert.notEqual(first.sessionId, second.sessionId);
   assert.equal(first.text, 'OK');
@@ -116,6 +121,10 @@ test('Responses share an explicit prompt cache key across sessions and honor the
     ['/v1/responses', 'profile-key'], ['/v1/chat/completions', undefined],
   ]);
   assert.ok(!Object.hasOwn(packets[3].body, 'prompt_cache_key'));
+  const functions=packets[0].body.tools as {name:string;strict?:boolean;parameters:{required:string[]}}[];
+  const sent=functions.find(item=>item.name===lookup.name)!;
+  assert.deepEqual(sent.parameters.required,['query']);
+  assert.equal(sent.strict,false,'optional fields must stay optional in the Responses request');
 });
 
 test('registering a dialect, protocol and OCR adapter routes real Pi traffic and image OCR dispatch', async t => {

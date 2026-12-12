@@ -535,20 +535,21 @@ export class EmployeeChat {
         const query=String(args.query).trim();
         if (!await approve(id,'find_audit_rules',query||'当前规则目录',false,signal)) return denied();
         const {requested,...options}=args as RuleQuery & {requested?:{quote:string;rule:string;version:string}};
-        if(requested){
-          const tokens:string[]=requested.quote.normalize('NFKC').match(/[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*/gu)??[];
-          if(!turn.prompt.includes(requested.quote)||![requested.rule,requested.version].every(v=>tokens.includes(v)))
-            throw new AuditError('source_invalid','请核对用户指定的规则和版本原话。');
-        }
+        // Version provenance annotates search results. Only a verified quote can
+        // contribute an explicit preference. It never supplies the read proof.
+        const tokens=new Set(requested?.quote.normalize('NFKC').match(/[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*/gu));
+        const cited=requested&&turn.prompt.includes(requested.quote)&&tokens.has(requested.rule)&&tokens.has(requested.version)
+          ?requested:undefined;
+        const provenance=requested?{version_hint:cited?'verified':'ignored'}:{};
         const day=task.snapshot();
         const selected=run.product&&!op?{owner:run.owner,unit:run.product}:undefined;
         const rows=await sources.rules(query,{...options,
           review_date:selected&&day.date_source==='平台日期'?undefined:day.review_date??undefined,
-          version_context:requested?{requested:{[requested.rule]:requested.version}}:undefined} as RuleQuery,selected);
+          version_context:cited?{requested:{[cited.rule]:cited.version}}:undefined} as RuleQuery,selected);
         const candidates=rows.map(row=>row.rule+'@'+row.version);
         const page=rulePage(rows,task.metadata);
         const requirements=Object.fromEntries(rows.flatMap(r=>r.required_metadata??[]).map(key=>[key,catalogRequirement(key)]));
-        const result=toolResult({...page,requirements,...(!rows.length&&{hint:'可换用其他描述或浏览目录。'})});
+        const result=toolResult({...page,requirements,...provenance,...(!rows.length&&{hint:'可换用其他描述或浏览目录。'})});
         const delivered=()=>{
           if(signal?.aborted||run.abort.signal.aborted||changing) return;
           bindings.remember(rows);
@@ -556,7 +557,7 @@ export class EmployeeChat {
           for(const key of candidates) task.candidates.add(key);
           this.step(run,'rule_lookup','find_audit_rules',true,JSON.stringify({candidates,read,
             partial:rows.filter(row=>row.partial).map(row=>[row.rule,row.version,row.quote_start,row.next_quote]),
-            snapshot:page.snapshot,total:page.total,versions:page.versions,query_digest:sha256(query),parameters:Object.keys(args)}));
+            snapshot:page.snapshot,total:page.total,versions:page.versions,...provenance,query_digest:sha256(query),parameters:Object.keys(args)}));
         };
         const budget=currentBudget();
         if(budget) budget.pages.track(result.content[0],delivered);
