@@ -48,11 +48,12 @@ function revisionConflict(): never {
   throw new AuditError('revision_conflict', '审核草稿已变更，请查看最新结果。');
 }
 
-export async function latestDraft(db: Pool | PoolClient, scope: AuditScope) {
+export async function readDraft(db: Pool | PoolClient, scope: AuditScope, revision?:number) {
   const {rows} = await db.query<AuditDraft>(`SELECT ${fields} FROM o2_audit_drafts WHERE ${byTurn} AND issue=$4
-    ORDER BY revision DESC LIMIT 1`, scopeKey(scope));
+    AND ($5::integer IS NULL OR revision=$5) ORDER BY revision DESC LIMIT 1`, [...scopeKey(scope),revision??null]);
   return rows.at(0);
 }
+export const latestDraft=(db:Pool|PoolClient,scope:AuditScope)=>readDraft(db,scope);
 
 export async function latestDrafts(db: Pool, scope: Omit<AuditScope, 'issue'>) {
   const {rows} = await db.query<AuditDraft>(`SELECT DISTINCT ON (issue) ${fields} FROM o2_audit_drafts

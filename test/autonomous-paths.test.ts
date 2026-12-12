@@ -140,7 +140,13 @@ test('Pi workbench | independent theatre materials and controlled Responses deci
     c.script.actions.push(query,draft(c,gate),p=>{
       assert.ok(latest(p).review.questions.includes('座席区域还没核对'));
       return call('find_audit_rules',{query:'座席区域',full:true});
-    },picture(c),draft(c,seat,{basis:'闸口不足以解释席区'}),commit(0),p=>{
+    },picture(c),draft(c,seat,{basis:'闸口不足以解释席区'}),()=>call('inspect_audit_draft',{revision:1}),p=>{
+      const [previous]=latest(p) as Packet[];
+      assert.equal(previous.rule,gate);
+      assert.equal(previous.current,false);
+      assert.equal(previous.state,'superseded');
+      return commit(0)(p);
+    },p=>{
       assert.match(JSON.stringify(p.input.at(-1)),/revision_conflict/);
       return commit()(p);
     },commit());

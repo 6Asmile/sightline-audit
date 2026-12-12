@@ -26,6 +26,7 @@ export type DraftReview={
   goal:string; scope:string; examined?:string; title:string; rule:string; version:string;
   facts:{received:string[]; computed:string[]; mentioned:string[]; unused:string[]; missing_fields:string[]; catalog_keys:string[]};
   materials:{id:string;page:number;role:string;observed:string[];cited:string[]}[];
+  role_differences?:AuditHandoff['role_differences'];
   unselected:string[];
   clauses:EvidenceRef[]; claims:VerifiedClaim[];
   questions:string[]; conflicts:string[]; hypotheses:string[];
@@ -88,7 +89,8 @@ export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDr
     facts:{received,computed,mentioned,unused:received.filter(f=>!computed.includes(f)&&!mentioned.includes(f)),
       missing_fields:[...new Set(checks.flatMap(c=>Array.isArray(c.result.missing)?c.result.missing.filter((k):k is string=>typeof k==='string'):[]))],
       catalog_keys:Object.keys(task.metadata).filter(k=>!h.declarations.some(f=>f.key.split('.')[0]===k))},
-    materials,unselected:h.available.filter(a=>!h.materials.some(m=>m.ref===a.ref)).map(a=>a.ref),clauses:evidence,
+    materials,...(h.role_differences?.length&&{role_differences:h.role_differences}),
+    unselected:h.available.filter(a=>!h.materials.some(m=>m.ref===a.ref)).map(a=>a.ref),clauses:evidence,
     claims:trace.fallback_used?[]:trace.findings?.claims??[],
     questions:[...new Set([...note.questions??[],...trace.audit_plan.filter(p=>p.status!=='done').map(p=>p.note||p.description)])],
     conflicts:note.conflicts??[],hypotheses:h.hypotheses.filter(x=>x.status!=='supported').map(x=>x.topic),

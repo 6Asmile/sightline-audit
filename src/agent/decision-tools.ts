@@ -9,10 +9,11 @@ export const sourceSchema={
   additionalProperties:{...fragment,properties:{...citation,fragments:{type:'array',items:fragment,maxItems:24}}}
 };
 export const interpretations={
-  type:'array',maxItems:32,description:'非逐字的语义对应及材料身份。列出原话和理解依据，与原始申报分开保存。传入完整列表，空列表撤销。',
+  type:'array',maxItems:32,description:'非逐字的理解或材料身份。引用原话 citations 或同页观察 observation_refs。来源冲突可分别记录，不确定时标记 uncertain。传入完整列表，空列表撤销。',
   items:{type:'object',properties:{key:text(160),meaning:text(240),rationale:text(240),
-    citations:{type:'array',items:fragment,minItems:1,maxItems:8},file:text(120),page:{type:'integer',minimum:1},role:text(80)},
-    required:['key','meaning','rationale','citations'],additionalProperties:false}
+    citations:{type:'array',items:fragment,minItems:1,maxItems:8},file:text(120),page:{type:'integer',minimum:1},role:text(80),
+    observation_refs:refs,related_files:refs,uncertain:{type:'boolean'}},
+    required:['key','meaning','rationale'],additionalProperties:false}
 };
 export const inquiries={
   type:'array',maxItems:12,description:'可随时改写的核验假设，refs 来自当前事实或观察。',

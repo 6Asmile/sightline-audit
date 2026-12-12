@@ -8,7 +8,7 @@ import type { BuildExecutor, Rule } from './artifacts.ts';
 import type { Capability } from './rule-plan.ts';
 import { pageWindow, type PageRequest } from './pagination.ts';
 import { pgTransaction, poolOptions } from './postgres.ts';
-import { auditDraftSchema, commitDraft, latestDraft, latestDrafts, saveDraft, type AuditDraft, type AuditScope } from './agent/audit-draft.ts';
+import { auditDraftSchema, commitDraft, readDraft, latestDrafts, saveDraft, type AuditDraft, type AuditScope } from './agent/audit-draft.ts';
 
 type RuleSource = { version: string; artifact: string };
 export type ReceiptReview = { id: string; revision: number; product: string; base: string | null };
@@ -214,9 +214,9 @@ export class PgRuns {
     await this.ready;
   }
 
-  async auditDraft(scope: AuditScope) {
+  async auditDraft(scope: AuditScope,revision?:number) {
     await this.ensureTable();
-    return latestDraft(this.pool, scope);
+    return readDraft(this.pool, scope,revision);
   }
 
   async auditDrafts(owner: string, conversation: string, turn: string) {

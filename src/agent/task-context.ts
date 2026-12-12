@@ -9,7 +9,8 @@ export type Span = Citation & {offset:number};
 export type FactSource = Citation & {fragments?:Citation[]};
 export type Inquiry = {topic:string; refs:string[]; status:'open'|'supported'|'conflict'|'discarded'; question?:string};
 export type Interpretation = {
-  key:string; meaning:string; citations:Citation[]; rationale:string;
+  key:string; meaning:string; citations?:Citation[]; rationale:string;
+  observation_refs?:string[]; related_files?:string[]; uncertain?:boolean;
   file?:string; page?:number; role?:string;
 };
 export type Intent = 'audit'|'preview'|'consult';
@@ -110,6 +111,7 @@ export class TaskContext {
   private readonly sources=new Map<string,string>();
   private readonly retired=new Set<string>();
   private readonly files=new Map<string,ChatFile>();
+  private readonly addedAt=new Map<string,number>();
   readonly facts:Declaration[]=[];
   readonly observations=new Map<string,Data>();
   readonly issues:Issue[]=[{id:'single',title:'当前事项'}];
@@ -154,7 +156,7 @@ export class TaskContext {
     this.revision++;
     this.sources.set('message',prompt);
     this.requests.push(prompt);
-    for(const f of files) this.files.set(f.id,f);
+    for(const f of files) this.include(f);
     this.selections.clear();
     this.candidates.clear();
     // A labelled review date is a data field. Never infer one from arbitrary dates on a page.
@@ -196,7 +198,21 @@ export class TaskContext {
     }
     return f;
   }
-  include(file:ChatFile) { this.files.set(file.id,file); }
+  include(file:ChatFile) {
+    this.files.set(file.id,file);
+    if(!this.addedAt.has(file.id)) this.addedAt.set(file.id,this.revision);
+  }
+  observe(id:string,row:Data) {
+    for(const [old,hit] of this.observations)
+      if(old!==id&&row.scope&&hit.scope===row.scope) this.observations.delete(old);
+    this.observations.set(id,row);
+    this.readings=this.readings.filter(r=>r.observation_refs?.every(ref=>this.observations.has(ref))!==false);
+    this.hypotheses=this.supported(this.hypotheses);
+  }
+  private supported(rows:Inquiry[]) {
+    const refs=new Set([...this.observations.keys(),...this.readings.map(r=>r.ref),...this.declared.map(f=>f.ref)]);
+    return rows.filter(h=>h.refs.every(ref=>refs.has(ref)));
+  }
   get messages() {return [...this.requests];}
   get declared() {return this.facts.filter(f=>f.active);}
   get objective() {return {goal:this.goal,requested_scope:this.requestedScope};}
@@ -305,13 +321,19 @@ export class TaskContext {
         ...(original&&units.has(original.toLowerCase())&&{original_unit:original})};
     });
     // Semantics are hypotheses grounded in literal spans, never a shortcut into declared metadata.
-    const interpretations=patch.interpretations?.map(({key,meaning,rationale,citations,file,page,role})=>{
-      const spans=citations.map(c=>this.locate(c,retired));
+    const interpretations=patch.interpretations?.map(({key,meaning,rationale,citations,file,page,role,observation_refs,related_files,uncertain})=>{
+      const spans=(citations??[]).map(c=>this.locate(c,retired));
       const attachment=file?this.file(file):undefined;
-      if(!spans.length||!meaning.trim()||!rationale.trim()||secret.test(meaning+rationale)||
+      const related=related_files?.map(ref=>this.file(ref).id);
+      if(observation_refs?.some(ref=>{
+        const row=this.observations.get(ref);
+        return !row||!attachment||row.file!==attachment.id||(page!==undefined&&row.page!==page);
+      })) return fail('观察引用应来自当前指定的附件与页面。');
+      if((!spans.length&&!observation_refs?.length)||!meaning.trim()||!rationale.trim()||secret.test(meaning+rationale)||
+        (related?.some(id=>retired.includes(id)||id===attachment?.id))||
         (attachment&&retired.includes(attachment.id))||(page!=null&&(!attachment||page<1||page>(attachment.pages??Infinity))))
         return fail('请核对原话、对应材料和页码。');
-      const row={key,meaning,rationale,spans,file:attachment?.id,page,role};
+      const row={key,meaning,rationale,spans,file:attachment?.id,page,role,observation_refs,related_files:related,uncertain};
       return {...row,ref:'I'+digest([this.turn,this.revision,row])};
     });
     for(const item of patch.hypotheses??[]) this.resolveRefs(item.refs);
@@ -326,9 +348,9 @@ export class TaskContext {
     }
     for(const f of this.facts) if((changed.has(f.key)&&!next.some(n=>n.ref===f.ref))||f.spans.some(s=>this.retired.has(s.source.split(':')[0]))||retired.some(id=>f.key.startsWith('material_context.'+id+'.')||JSON.stringify(f.value).includes(id))) f.active=false;
     this.facts.push(...next.filter(n=>!this.declared.some(f=>f.ref===n.ref)));
-    this.readings=interpretations??this.readings.filter(r=>!changed.has(r.key)&&(!r.file||!this.retired.has(r.file))&&r.spans.every(s=>!this.retired.has(s.source.split(':')[0])));
-    const refs=new Set([...this.observations.keys(),...this.readings.map(r=>r.ref),...this.declared.map(f=>f.ref)]);
-    this.hypotheses=(patch.hypotheses??this.hypotheses).filter(h=>h.refs.every(ref=>refs.has(ref)));
+    this.readings=interpretations??this.readings.filter(r=>!changed.has(r.key)&&(!r.file||!this.retired.has(r.file))&&
+      !r.related_files?.some(id=>this.retired.has(id))&&r.spans.every(s=>!this.retired.has(s.source.split(':')[0])));
+    this.hypotheses=this.supported(patch.hypotheses??this.hypotheses);
     this.intent=patch.intent??this.intent;
     this.clarification=patch.clarification?.trim()??this.clarification;
     this.plan=patch.plan??this.plan;
@@ -345,7 +367,8 @@ export class TaskContext {
       revision:this.revision,intent:this.intent,clarification:this.clarification,interpretations:this.readings,hypotheses:this.hypotheses,
       ...(this.dateProblem?{review_date:null,date_source:'需确认',date_candidates:this.unclassifiedDates.length?this.unclassifiedDates:this.dateCandidates}:{review_date:this.date,date_source:this.facts.find(f=>f.active&&f.key==='review_date')?.source??'平台日期'}),
       declarations:this.declared.map(({ref,key,value,source})=>({ref,key,value,source})),issues:this.issues,
-      attachments:[...this.files.values()].filter(f=>!this.retired.has(f.id)).map(f=>({ref:attachmentRef(f.id),pages:f.pages})),
+      attachments:[...this.files.values()].filter(f=>!this.retired.has(f.id)).map(f=>({ref:attachmentRef(f.id),pages:f.pages,
+        added_in:this.addedAt.get(f.id)})),retired_files:[...this.retired].map(attachmentRef),
       observations:[...this.observations.values()],candidate_rules:[...this.candidates],selected_rules:[...this.selections.values()],
       drafts:[...this.drafts.values()],committed:Object.fromEntries(this.committed)};
   }

@@ -10,6 +10,30 @@ import type {Task} from '../src/protocol.ts';
 const file=()=>({name:randomUUID(),id:randomUUID(),media_type:'application/pdf',size:500,pages:3});
 const message=(quote:string)=>({source:'message',quote});
 
+test('a stated role may disagree with the role inferred from a specific page. Replacing its source invalidates that inference',()=>{
+  const a=file(),b=file(),t=new TaskContext(randomUUID(),'第二页是证书。',[a,b]);
+  t.observe('seen',{observation:'seen',file:a.id,page:2,scope:'box'});
+  const subject={key:'kind',file:attachmentRef(a.id),meaning:'实物照片',page:2,uncertain:true,
+    role:'product_photos',rationale:'照片里是舞台',observation_refs:['seen'],related_files:[b.id]};
+  assert.throws(()=>t.update({interpretations:[{...subject,page:1}]}),{code:'task_fact_invalid'});
+  assert.throws(()=>t.update({interpretations:[{...subject,file:b.id,related_files:[]}]}),{code:'task_fact_invalid'});
+  t.update({interpretations:[subject,{key:'reported',file:a.id,page:2,meaning:'证明文件',role:'certificate_pages',
+    rationale:'用户指定',citations:[message('第二页是证书')]}]});
+  const h=captureHandoff(t,'single',{},userLimits(''));
+  const x=specialistView(forSpecialist(h,{materials:[{material_id:a.id,page_index:2,role:'certificate_pages'}]} as Task,false));
+  assert.deepEqual(x.role_differences?.[0].alternatives,[t.readings[0].ref]);
+  assert.deepEqual(x.interpretations[0].observation_refs,['seen']);
+  assert.deepEqual(x.interpretations[0].related_files,[b.id]);
+  assert.equal(x.interpretations[0].uncertain,true);
+  assert.deepEqual(x.interpretations[1].origins,['message']);
+  assert.equal(t.declared.length,0);
+  const key=t.fingerprint();
+  t.observe('fresh',{observation:'fresh',file:a.id,page:2,scope:'box'});
+  assert.notEqual(t.fingerprint(),key);
+  assert.equal(t.readings.length,1);
+  assert.equal(t.readings[0].role,'certificate_pages');
+});
+
 test('decision trace scopes roles to a viewed page and accounts for withdrawn or missing fields',()=>{
   const ticket=file(),other=file();
   const t=new TaskContext(randomUUID(),'剧场东门，第二页是展厅平面图。',[ticket,other]);

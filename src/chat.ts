@@ -353,6 +353,17 @@ export class EmployeeChat {
     this.step(run,'task_input',undefined,true,JSON.stringify({prompt_digest:sha256(turn.prompt),materials:turn.files.map(file=>({
       ref:attachmentRef(file.id),size:file.size,type:file.media_type,pages:file.pages}))}));
     const task=new TaskContext(turn.id,turn.prompt,[...files.values()]);
+    const amend=(patch:Amendment,tool:string)=>{
+      try { task.update(patch); }
+      catch(error) {
+        this.step(run,'task_rejected',tool,false,traceJson({
+          keys:Object.keys(patch.declarations??{}),date:patch.review_date!==undefined,
+          code:error instanceof AuditError?error.code:'task_update_failed',
+          reason:error instanceof AuditError?error.message:undefined,
+        }));
+        throw error;
+      }
+    };
     const cache=new MaterialCache(run.owner,turn.id);
     const scope={owner:run.owner,conversation:run.id,turn:turn.id};
     const attempts=new Map<string,DraftInput>();
@@ -526,9 +537,8 @@ export class EmployeeChat {
         const record=(summary?:string)=>{
           if(signal?.aborted||run.abort.signal.aborted||changing) return;
           const {observation}=observed;
-          for(const [old,hit] of task.observations) if(old!==observation&&hit.scope===scope) task.observations.delete(old);
           const reused=task.observations.has(observation);
-          task.observations.set(observation,{...observed,scope,summary});
+          task.observe(observation,{...observed,scope,summary});
           this.step(run,'material_view',undefined,true,JSON.stringify({...observed,file:attachmentRef(file.id),reused}));
           explore('material',{observation,reused});
         };
@@ -653,7 +663,7 @@ export class EmployeeChat {
         const title=String(args.add_issue??'').trim();
         const extra=title&&!task.issues.some(i=>i.title===title);
         if(extra&&(limits.noChanges||!await approve(id,'update_audit_task','另行核验「'+title+'」',true,signal,undefined,true))) return denied();
-        task.update(args as Amendment);
+        amend(args as Amendment,'update_audit_task');
         if(args.retire_files?.length) {
           registry.invalidateContext();
           approvedReads.clear();
@@ -716,13 +726,22 @@ export class EmployeeChat {
         ...('ref' in target&&{version_basis:bindings.versionBasis(target.ref,input.date)})});
     };
     const inspectDraft=defineTool({
-      name:'inspect_audit_draft',label:'核对审核草稿',description:'查看本任务各事项的最新试审、引用页和提交状态。可按当前材料和事实修改原事项后重新核验。',
-      parameters:{type:'object',properties:{issue:draftOptions.issue},additionalProperties:false},
+      name:'inspect_audit_draft',label:'核对审核草稿',description:'查看当前任务各事项的最新核验范围、遗漏、疑点和提交状态。可用 revision 回顾同一事项早期草稿，旧版仅供对照。',
+      parameters:{type:'object',properties:{issue:draftOptions.issue,revision:{type:'integer',minimum:1,maximum:2147483647}},additionalProperties:false},
       execute:async(id,args,signal)=>{
         if(!await approve(id,'inspect_audit_draft','当前审核草稿',false,signal)) return denied();
-        const latest=await sources.drafts.list(scope);
-        return toolResult(latest.filter(d=>!args.issue||d.issue===args.issue).map(d=>({...viewDraft(d),
-          current:d.committed||isCurrent(attempts.get(d.id))})));
+        const rows=args.revision===undefined?await sources.drafts.list(scope):
+          [await sources.drafts.revision({...scope,issue:String(args.issue??'single')},Number(args.revision))];
+        return toolResult(rows.flatMap<Body>(d=>{
+          if(!d||(args.issue&&d.issue!==args.issue)) return [];
+          const input=attempts.get(d.id);
+          const scopeChanged=!input||!task.snapshot().review_date||input.context!==task.fingerprint()||
+            limits.noFiles||deniedEffects.has('attachment');
+          if(scopeChanged) return [{draft_id:d.id,issue:d.issue,revision:d.revision,current:false,state:'unavailable'}];
+          const latest=task.drafts.get(d.issue)?.id===d.id;
+          const current=!!d.committed||!!latest&&isCurrent(input);
+          return [{...viewDraft(d),current,...(!current&&{state:'superseded'})}];
+        }));
       },
     });
     const commitTool=defineTool({
@@ -952,7 +971,7 @@ export class EmployeeChat {
           if (!await approve(id, 'audit_uploaded_product',bound.rule + '@' + bound.version + ' · ' + detail,true,signal)) return denied();
           for(const other of (args as Choice).alternatives??[]) bindings.requireRead(other.ref);
           bindings.verifyClauses(ref,(args as Choice).clauses??[]);
-          task.update({declarations:args.metadata,review_date:args.review_date,use_default_date:args.use_default_date,sources:args.sources,intent:args.intent} as Amendment);
+          amend({declarations:args.metadata,review_date:args.review_date,use_default_date:args.use_default_date,sources:args.sources,intent:args.intent} as Amendment,'audit_uploaded_product');
           task.resolveRefs((args as Choice).supporting??[]);
           const chosen=bindings.resolve(ref,task.date);
           const choice={...chosen,ref,basis:args.basis,alternatives:args.alternatives,supporting:args.supporting,
@@ -1074,7 +1093,7 @@ export class EmployeeChat {
       }),
       defineTool({
         name: 'run_product_audit', label: '执行商品审核', description: '根据所选商品的绑定规则和申报生成审核草稿。正式办理由 commit_audit 提交。新上传的商品必须使用 audit_uploaded_product，供应商回件用 recheck_supplier_receipt。',
-        parameters:{...unitParameters,properties:{...unitParameters.properties,...draftOptions}},
+        parameters:{...unitParameters,properties:{...unitParameters.properties,...draftOptions,intent}},
         execute: async (id, args, signal) => {
           const unit = String(args.id ?? '');
           if (!knownUnits.has(unit) && !await sources.ownsProduct(run.owner,unit)) {
@@ -1083,6 +1102,7 @@ export class EmployeeChat {
           }
           if (run.product && run.product!==unit) throw new AuditError('product_scope','请核对当前选中的商品。');
           if (!await approve(id, 'run_product_audit', unit.slice(0,100), run.product!==unit, signal)) return denied();
+          if(args.intent) amend({intent:args.intent as Amendment['intent']},'run_product_audit');
           return prepare({unit},args,signal);
         },
       }),

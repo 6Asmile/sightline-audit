@@ -18,7 +18,8 @@ export function factTrail(task:TaskContext) {
     review_date:state.review_date,date_source:state.date_source,issues:state.issues,
     declarations:task.declared.map(({ref,key,spans,value,replaces})=>({ref,key,replaces,
       type:Array.isArray(value)?'array':typeof value,sources:spans.map(s=>[s.source,s.offset,sha256(s.quote)])})),
-    interpretations:state.interpretations.map(({ref,key,file,role,page})=>({ref,key,file,role,page})),
+    interpretations:state.interpretations.map(({ref,key,file,role,page,observation_refs,uncertain})=>({ref,key,file,role,page,observation_refs,uncertain})),
+    retired_files:state.retired_files,attachments:state.attachments,
     withdrawn:task.facts.filter(f=>!f.active).map(f=>f.ref),hypotheses:state.hypotheses,
     clarification:state.clarification,unresolved:state.unresolved,
   };

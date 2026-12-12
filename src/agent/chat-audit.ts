@@ -122,6 +122,7 @@ export function chatAudits(deps:Dependencies) {
       return store.saveAuditDraft(scope,saved,result,previous?.id,signal);
     },
     list:(scope:AuditScope)=>store.auditDrafts(scope.owner,scope.conversation,scope.turn),
+    revision:(scope:AuditScope,n:number)=>store.auditDraft(scope,n),
     async commit(input:DraftInput,id:string,authorize:()=>boolean,signal?:AbortSignal) {
       const {scope}=input;
       const draft=await store.auditDraft(scope);
