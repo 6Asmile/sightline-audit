@@ -11,7 +11,7 @@ export const sourceSchema={
 export const interpretations={
   type:'array',maxItems:32,description:'非逐字的语义对应及材料身份。列出原话和理解依据，与原始申报分开保存。传入完整列表，空列表撤销。',
   items:{type:'object',properties:{key:text(160),meaning:text(240),rationale:text(240),
-    citations:{type:'array',items:fragment,minItems:1,maxItems:8},file:text(120),page:{type:'integer',minimum:1}},
+    citations:{type:'array',items:fragment,minItems:1,maxItems:8},file:text(120),page:{type:'integer',minimum:1},role:text(80)},
     required:['key','meaning','rationale','citations'],additionalProperties:false}
 };
 export const inquiries={
@@ -21,6 +21,7 @@ export const inquiries={
 };
 export const choiceProperties={
   supporting:refs,open_question:text(240),
+  clauses:{type:'array',maxItems:16,uniqueItems:true,description:'选择依据在所读规则中的原句序号，从 1 开始。',items:{type:'integer',minimum:1}},
   alternatives:{type:'array',maxItems:8,description:'仍需斟酌或已排除的其他候选正文引用及关键差异。',
     items:{type:'object',properties:{ref:text(100),difference:text(280)},required:['ref','difference'],additionalProperties:false}},
 };

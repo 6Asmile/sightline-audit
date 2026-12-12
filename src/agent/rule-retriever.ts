@@ -28,6 +28,23 @@ function terms(text:string) {
 
 type Document = {title:string;text:string;fields:string[];roles:string[];focus:string[]};
 export type DiscoveryQuery = {text:string;fields?:string[];roles?:string[]};
+
+/** Source pointers only. A preview never carries a read proof or votes for a result. */
+export function describeMatches(query:DiscoveryQuery) {
+  const requested=terms(query.text);
+  const labels=new Set([...query.fields??[],...query.roles??[]].map(normalize));
+  return (clauses:string[], fields:string[], roles:string[])=>{
+    const overlap=(values:string[])=>values.filter(key=>[key,fieldNames[key]].some(k=>k&&
+      (labels.has(normalize(k))||query.text.includes(normalize(k)))));
+    const candidates=clauses.map((raw,i)=>{
+      const matched=[...terms(raw).keys()].filter(k=>requested.has(k));
+      return {raw,i,matched};
+    });
+    const best=candidates.reduce((a,b)=>b.matched.length>a.matched.length?b:a);
+    return {clause:best.i+1,excerpt:best.raw.trim().slice(0,140),matched:best.matched.slice(0,5),
+      fields:overlap(fields),roles:overlap(roles)};
+  };
+}
 type Scores = ReadonlyMap<number,number>;
 export interface Retriever {
   score(query:DiscoveryQuery,index:RuleIndex): Scores;

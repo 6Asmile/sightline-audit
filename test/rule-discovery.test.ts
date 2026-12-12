@@ -136,6 +136,44 @@ test('lexical, BM25, structured and optional vector recall use only the supplied
   assert.deepEqual(searchRules(data,'语言',{},new Map()),[]);
 });
 
+test('source previews cannot bind a rule and comparisons trace only matching facts and observed roles',()=>{
+  const fields=['opening','closing'],roles=['invitation','admission'];
+  const rows=fields.map((name,i)=>({rule:{rule_id:randomUUID(),version:'1',title:'活动安排',
+    required_metadata:[name],material_role_candidates:[roles[i]],rule_text:'活动细则。'+(i?'核对散场地点。':'核对入场通道。')}}));
+  const data=snapshot(rows),bindings=new RuleBindings();
+  const [preview]=bindings.remember(searchRules(data,'入场通道'));
+  assert.equal(preview.preview?.excerpt,'核对入场通道。');
+  assert.equal(preview.preview?.clause,2);
+  assert.ok(preview.preview!.matched.length);
+  assert.equal(preview.ref,undefined);
+  assert.deepEqual(bindings.references(),[]);
+  const page=rulePage(bindings.remember(searchRules(data,'',{compare:rows.map(r=>r.rule.rule_id+'@1')})),
+    {opening:false},{facts:[{ref:'F',key:'opening'}],observedRoles:['admission'],observations:[{ref:'P',role:'admission'}],questions:['入场时间是否变动']});
+  assert.deepEqual(page.comparison![0].related_facts,['F']);
+  assert.deepEqual(page.comparison![1].other_facts,['F']);
+  assert.deepEqual(page.comparison![0].related_observations,[]);
+  assert.deepEqual(page.comparison![1].related_observations,['P']);
+  assert.equal(page.open_questions!.length,1);
+  bindings.verifyClauses(page.matches[0].ref!,[2]);
+  assert.throws(()=>bindings.verifyClauses(page.matches[0].ref!,[3]));
+});
+
+test('exploratory versions need reliable provenance before commit, even if the agent chose a version to read',()=>{
+  const rule=randomUUID(),data=snapshot(['12','3'].map(version=>({rule:{rule_id:rule,version,title:'预约',rule_text:'以当期预约信息为准。'}})));
+  const bindings=new RuleBindings(),day='2025-02-23';
+  const [a,b]=bindings.remember(searchRules(data,rule));
+  assert.equal(bindings.resolve(a.ref!).version,'12');
+  for(const r of [a,b]) assert.throws(()=>bindings.assertCommittable(r.ref!,day),{code:'rule_version_unresolved'});
+  bindings.remember(searchRules(data,rule,{version_context:{requested:{[rule]:'3'}}}));
+  assert.throws(()=>bindings.assertCommittable(a.ref!,day),{code:'rule_version_unresolved'});
+  bindings.assertCommittable(b.ref!,day);
+  bindings.remember(searchRules(data,rule,{version_context:{requested:{[rule]:'3'},product:{[rule]:'12'}}}));
+  assert.throws(()=>bindings.assertCommittable(b.ref!,day),{code:'rule_version_unresolved'});
+  const [effective]=bindings.remember(searchRules(data,rule,{version_context:{windows:{[rule+'@3']:{effective_until:'2024-01-01'}}}}));
+  bindings.assertCommittable(effective.ref!,day);
+  assert.throws(()=>bindings.assertCommittable(effective.ref!,'2023-01-01'),{code:'rule_version_unresolved'});
+});
+
 test('renumbering, arbitrary directory order and new publications preserve content-based recall',()=>{
   const expected='增补通行票须带验证水印。';
   for(let run=0;run<6;run++) {

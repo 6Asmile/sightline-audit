@@ -10,7 +10,7 @@ export type FactSource = Citation & {fragments?:Citation[]};
 export type Inquiry = {topic:string; refs:string[]; status:'open'|'supported'|'conflict'|'discarded'; question?:string};
 export type Interpretation = {
   key:string; meaning:string; citations:Citation[]; rationale:string;
-  file?:string; page?:number;
+  file?:string; page?:number; role?:string;
 };
 export type Intent = 'audit'|'preview'|'consult';
 export type Amendment = {
@@ -189,7 +189,11 @@ export class TaskContext {
   }
   file(id:string) {
     const f=[...this.files.values()].find(row=>row.id===id||attachmentRef(row.id)===id);
-    if(!f||this.retired.has(f.id)) throw new AuditError('chat_file_missing','请选择这次会话中仍可用的附件。');
+    if(!f||this.retired.has(f.id)) {
+      const files=[...this.files.values()].filter(row=>!this.retired.has(row.id)).slice(-12);
+      throw new AuditError('chat_file_missing','请核对当前附件引用。可用资料 '+files.map(row=>
+        attachmentRef(row.id)+(row.pages?' 共 '+row.pages+' 页':'')).join('、'));
+    }
     return f;
   }
   include(file:ChatFile) { this.files.set(file.id,file); }
@@ -209,7 +213,7 @@ export class TaskContext {
   resolveRefs(refs:string[]) {
     const index=new Map<string,{key?:string; text:string; role?:string}>();
     for(const f of this.declared) index.set(f.ref,{key:f.key,text:f.spans.map(s=>s.quote).join(' ')});
-    for(const f of this.readings) index.set(f.ref,{key:f.key,text:f.meaning});
+    for(const f of this.readings) index.set(f.ref,{key:f.key,text:f.meaning,role:f.role});
     for(const [ref,item] of this.observations)
       index.set(ref,{text:String(item.summary??''),role:item.role?String(item.role):undefined});
     return [...new Set(refs)].map(ref=>index.get(ref)??fail('资料已更新，请使用当前任务中仍有效的引用。'));
@@ -291,13 +295,13 @@ export class TaskContext {
         ...(original&&units.has(original.toLowerCase())&&{original_unit:original})};
     });
     // Semantics are hypotheses grounded in literal spans, never a shortcut into declared metadata.
-    const interpretations=patch.interpretations?.map(({key,meaning,rationale,citations,file,page})=>{
+    const interpretations=patch.interpretations?.map(({key,meaning,rationale,citations,file,page,role})=>{
       const spans=citations.map(c=>this.locate(c,retired));
       const attachment=file?this.file(file):undefined;
       if(!spans.length||!meaning.trim()||!rationale.trim()||secret.test(meaning+rationale)||
         (attachment&&retired.includes(attachment.id))||(page!=null&&(!attachment||page<1||page>(attachment.pages??Infinity))))
         return fail('请核对原话、对应材料和页码。');
-      const row={key,meaning,rationale,spans,file:attachment?.id,page};
+      const row={key,meaning,rationale,spans,file:attachment?.id,page,role};
       return {...row,ref:'I'+digest([this.turn,this.revision,row])};
     });
     for(const item of patch.hypotheses??[]) this.resolveRefs(item.refs);

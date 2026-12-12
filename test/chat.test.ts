@@ -161,7 +161,8 @@ test('employee conversations preserve history, branches, private uploads, and en
       if(result?.state==='draft') selection=call('commit_audit',{draft_id:result.draft_id});
       else if(!selectionFile&&requested?.name==='audit_uploaded_product') {
         const args=requested.arguments;
-        if(scripted) selection=call('find_audit_rules',{query:args.rule+'@'+args.version,full:true});
+        if(scripted) selection=call('find_audit_rules',{query:args.rule+'@'+args.version,full:true,
+          requested:{rule:args.rule,version:args.version,quote:args.rule+'@'+args.version}});
         else if(result?.matches?.[0]?.ref) selection=call(requested.name,{...args,ref:result.matches[0].ref});
       }
     }
@@ -591,7 +592,7 @@ test('employee conversations preserve history, branches, private uploads, and en
     async function invoke(name: string, args: Record<string,unknown>, attachments: string[] = []) {
       requested = {name,arguments:args};
       const requests: Record<string,string> = {
-        audit_uploaded_product:'请审核已上传的商品。'+(args.metadata&&Object.keys(args.metadata).length?JSON.stringify(args.metadata):''),
+        audit_uploaded_product:'请按 '+args.rule+'@'+args.version+' 审核已上传的商品。'+(args.metadata&&Object.keys(args.metadata).length?JSON.stringify(args.metadata):''),
         open_supplier_case:'请创建供应商补证单',
         register_supplier_receipt:'请登记这份回件',
         recheck_supplier_receipt:'请用供应商回件复核',
@@ -624,6 +625,7 @@ test('employee conversations preserve history, branches, private uploads, and en
       artifact:taskDetails.version,metadata:{},files:[{id:label.id,role:'package_photos'}]}, [label.id]);
     const resultOf = (turn: any) => JSON.parse(turn.steps.find((s: {kind:string}) => s.kind==='audit_result').detail);
     const original = resultOf(firstRun);
+    assert.equal(JSON.parse(firstRun.steps.find((s:ChatStep)=>s.kind==='rule_lookup').detail).version_hint,'verified');
     const firstDraft=JSON.parse(firstRun.steps.find((s:ChatStep)=>s.kind==='audit_draft').detail);
     assert.equal(firstDraft.draft_id,original.run_id);
     assert.equal(firstRun.steps.filter((s:ChatStep)=>s.kind==='audit_result').length,1);

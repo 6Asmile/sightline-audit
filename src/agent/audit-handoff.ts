@@ -5,6 +5,7 @@ import type {userLimits} from '../chat-intent.ts';
 export type Choice = {
   basis?:string;
   supporting?:string[];
+  clauses?:number[];
   alternatives?:{ref:string; difference:string}[];
   open_question?:string;
 };
@@ -45,8 +46,8 @@ export function specialistView(h:AuditHandoff) {
     requests:h.requests.map((text,index)=>({index,text:text.slice(0,1200),more:text.length>1200})),
     declarations:h.declarations.map(({ref,key,spans,original_unit})=>({ref,key,original_unit,
       origin:spans[0].source,excerpt:spans[0].quote.slice(0,140),parts:spans.length})),
-    interpretations:h.interpretations.map(({ref,key,meaning,rationale,spans,file,page})=>
-      ({ref,key,meaning,rationale,quotes:spans.map(s=>s.quote.slice(0,160)),file,page})),
+    interpretations:h.interpretations.map(({ref,key,meaning,rationale,spans,file,page,role})=>
+      ({ref,key,meaning,rationale,quotes:spans.map(s=>s.quote.slice(0,160)),file,page,role})),
     observations:h.observations.slice(-12),hypotheses:h.hypotheses,
     available_count:h.available.length,unselected:h.available.filter(a=>!materials.some(m=>m.ref===a.ref)).map(a=>a.ref)};
 }

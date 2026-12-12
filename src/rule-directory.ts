@@ -2,7 +2,7 @@ import { AuditError } from './config.ts';
 import { fieldNames } from './chat-materials.ts';
 import { sha256 } from './protocol.ts';
 import { type loadArtifacts, type Rule } from './artifacts.ts';
-import { createRuleIndex,defaultRetrievers,normalize,rankRules,type Retriever } from './agent/rule-retriever.ts';
+import { createRuleIndex,defaultRetrievers,describeMatches,normalize,rankRules,type Retriever } from './agent/rule-retriever.ts';
 import { availability,versionOptions,versionWindow,type VersionContext,type VersionWindow } from './agent/rule-versions.ts';
 
 type Snapshot = ReturnType<typeof loadArtifacts>;
@@ -43,8 +43,8 @@ function indexRules(snapshot:Snapshot,id:string) {
 const indexes=new WeakMap<Snapshot,ReturnType<typeof indexRules>>();
 type PageInfo={snapshot:string;total:number;next_cursor?:string;versions:ReturnType<typeof versionOptions>[];compare:boolean};
 const pages=new WeakMap<object,PageInfo>();
-type ReadProof={snapshot:string;ref:string;rule:string;version:string;artifact:string;fields:string[];roles:string[];
-  start:number;end:number;count:number;window?:VersionWindow;day?:string};
+type ReadProof={snapshot:string;ref:string;rule:string;version:string;artifact:string;fields:string[];roles:string[];clauses:string[];
+  start:number;end:number;count:number;window?:VersionWindow;day?:string;versions?:ReturnType<typeof versionOptions>};
 const proof=new WeakMap<object,ReadProof>();
 
 function pageOffset({cursor,offset=0}:RuleQuery,key:string) {
@@ -99,6 +99,7 @@ export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={},
     sent.add(hash);
     return text;
   }
+  const describe=search&&!full?describeMatches({text:q,fields,roles}):undefined;
   const hits=page.map(row=>{
     const {summary,policy,entry,fields,roles,plan,shared,clauses,quoteIds}=row;
     if(start>=clauses.length) throw new AuditError('rule_clause_invalid','条款起点超过正文范围。');
@@ -106,6 +107,8 @@ export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={},
     const ref=digest([snapshotId,row.key,entry.sha256]).slice(0,24);
     const hit={
       ...summary,
+      ...(describe&&{preview:{...describe(clauses,fields,roles),required:fields,materials:roles,
+        conditions:plan?.applicability?.length?plan.applicability:undefined}}),
       ...(full&&{ref,artifact:entry.artifact_version,text:paged?clauses.slice(start,end).join(''):policy.rule.rule_text,
         required_metadata:[...fields],material_roles:[...roles],applicability:plan?.applicability,
         field_names:Object.fromEntries([...fields,...roles].map(k=>[k,fieldNames[k]??k])),
@@ -116,7 +119,8 @@ export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={},
       ...(mixed&&{documents:shared}),
     };
     if(full) proof.set(hit,{snapshot:snapshotId,rule:summary.rule,version:summary.version,artifact:entry.artifact_version,ref,
-      fields,roles,start,end,count:clauses.length,window:windowFor(row),day});
+      fields,roles,clauses,start,end,count:clauses.length,window:windowFor(row),day,
+      versions:versions.find(v=>v.rule===summary.rule)});
     return hit;
   });
   pages.set(hits,{snapshot:snapshotId,total:matches.length,versions,compare:!!compare,
@@ -135,7 +139,9 @@ function provided(metadata:Record<string,unknown>,key:string) {
   return value;
 }
 
-export function rulePage(rows:RuleHit[],knownMetadata:Record<string,unknown>={}) {
+export function rulePage(rows:RuleHit[],knownMetadata:Record<string,unknown>={},context?:{
+  facts:{ref:string;key:string}[];observedRoles:string[];questions:string[];observations?:{ref:string;role:string}[];
+}) {
   const page=pages.get(rows);
   const clauses=page?.compare&&!rows.some(r=>r.partial)?new Map(
     rows.map(row=>[row,row.text?.split(/(?<=[。！？；\n])/u).map(s=>s.trim())??[]])):undefined;
@@ -152,12 +158,17 @@ export function rulePage(rows:RuleHit[],knownMetadata:Record<string,unknown>={})
     const others=rows.filter(r=>r!==row);
     const unique=(keys:string[],pick:(hit:RuleHit)=>string[]|undefined)=>keys.filter(k=>others.some(other=>!pick(other)?.includes(k)));
     return {rule:row.rule,version:row.version,known,missing,different_fields:unique(fields,r=>r.required_metadata),
+      ...(context&&{related_facts:context.facts.filter(f=>fields.includes(f.key)).map(f=>f.ref),
+        other_facts:context.facts.filter(f=>!fields.includes(f.key)).map(f=>f.ref),
+        common_roles:context.observedRoles.filter(role=>row.material_roles?.includes(role)),
+        related_observations:context.observations?.filter(o=>row.material_roles?.includes(o.role)).map(o=>o.ref)}),
       different_materials:unique(row.material_roles??[],r=>r.material_roles),
       // Point to the source sentences above instead of repeating the same document.
       different_clauses:clauses?.get(row)?.flatMap((s,i)=>s&&others.some(r=>!membership.get(r)?.has(s))?[i+1]:[])};
   }):undefined;
   return {matches:rows,total:page?.total??rows.length,snapshot:page?.snapshot,next_cursor:page?.next_cursor,
-    versions:page?.versions.length?page.versions:undefined,comparison};
+    versions:page?.versions.length?page.versions:undefined,comparison,
+    ...(comparison&&context&&{open_questions:context.questions})};
 }
 
 export class RuleBindings {
@@ -186,6 +197,12 @@ export class RuleBindings {
     return rows;
   }
   hasRead(ref:string) {return this.read.has(ref);}
+  references() {return [...this.read.values()].map(({ref,rule,version})=>({ref,rule,version}));}
+  verifyClauses(ref:string,parts:number[]) {
+    const {clauses}=this.requireRead(ref);
+    for(const part of parts) if(!Number.isInteger(part)||!clauses[part-1]?.trim())
+      throw new AuditError('rule_clause_invalid','条款序号超出当前规则正文，请核对原句。');
+  }
   requireRead(ref:string) {
     const hit=this.read.get(ref);
     if(!hit) throw new AuditError('rule_reference_missing','请查阅这条生效规则的完整正文，再使用返回的引用。');
@@ -200,6 +217,24 @@ export class RuleBindings {
     if(availability(hit.window,reviewDate??hit.day)==='outside')
       throw new AuditError('rule_version_inactive','该版本在审核日期不生效，请核对版本和日期。');
     return {rule:hit.rule,version:hit.version,artifact:hit.artifact};
+  }
+  versionBasis(ref:string,day?:string) {
+    const hit=this.requireRead(ref);
+    const options=hit.versions;
+    if(!options) return {status:'unique' as const,selected:hit.version,confirmed:true,sources:[]};
+    const context:VersionContext={};
+    for(const s of options.sources) context[s.source]={[hit.rule]:s.version};
+    const {status,sources,alternatives}=versionOptions(hit.rule,
+      options.alternatives.map(v=>({version:v.version,window:versionWindow(v)})),day??hit.day,context);
+    const selected=status==='unique'?alternatives.find(v=>v.validity!=='outside')?.version:
+      status==='specified'?sources[0]?.version:undefined;
+    return {status,sources,selected,confirmed:selected===hit.version};
+  }
+  assertCommittable(ref:string,day:string) {
+    this.resolve(ref,day);
+    const basis=this.versionBasis(ref,day);
+    if(!basis.confirmed) throw new AuditError('rule_version_unresolved',
+      '当前版本缺少唯一的生效依据或与指定版本冲突。请核对发布信息、审核时间或用户原话。');
   }
   clear() { this.read.clear();this.parts.clear();this.snapshot=undefined; }
 }
