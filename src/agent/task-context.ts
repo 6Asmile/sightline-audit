@@ -200,6 +200,13 @@ export class TaskContext {
   get messages() {return [...this.requests];}
   get declared() {return this.facts.filter(f=>f.active);}
   get objective() {return {goal:this.goal,requested_scope:this.requestedScope};}
+  /** Only associate a role with a view of the same attachment and page.
+   * The role remains an interpretation, never a visual or declared fact. */
+  observationRoles() {
+    return [...this.observations].flatMap(([ref,o])=>this.readings.flatMap(row=>
+      row.role&&row.file&&row.file===o.file&&(row.page===undefined||row.page===o.page)
+        ? [{ref,role:row.role,interpretation:row.ref}] : []));
+  }
   /** An OCR line or a tool response is never a declaration source. */
   private locate({source,quote}:Citation,retired:string[]):Span {
     const text=this.sources.get(source);
@@ -214,8 +221,11 @@ export class TaskContext {
     const index=new Map<string,{key?:string; text:string; role?:string}>();
     for(const f of this.declared) index.set(f.ref,{key:f.key,text:f.spans.map(s=>s.quote).join(' ')});
     for(const f of this.readings) index.set(f.ref,{key:f.key,text:f.meaning,role:f.role});
-    for(const [ref,item] of this.observations)
-      index.set(ref,{text:String(item.summary??''),role:item.role?String(item.role):undefined});
+    const roles=this.observationRoles();
+    for(const [ref,item] of this.observations) {
+      const related=[...new Set(roles.filter(r=>r.ref===ref).map(r=>r.role))];
+      index.set(ref,{text:String(item.summary??''),role:related.length===1?related[0]:undefined});
+    }
     return [...new Set(refs)].map(ref=>index.get(ref)??fail('资料已更新，请使用当前任务中仍有效的引用。'));
   }
   get date() {

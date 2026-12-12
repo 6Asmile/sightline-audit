@@ -3,6 +3,7 @@ import { TaskContext, attachmentRef, type Amendment } from './agent/task-context
 import {captureHandoff,type Choice} from './agent/audit-handoff.ts';
 import {reviewForModel,revisionDigest} from './agent/draft-review.ts';
 import {taskBrief,reviewOpportunity,type CompletionState} from './agent/task-progress.ts';
+import {deliveredText,factTrail,recordedFacts,traceJson} from './agent/decision-trace.ts';
 import {inquiries, intent, interpretations, choiceProperties, sourceSchema, refs} from './agent/decision-tools.ts';
 import { MaterialCache } from './agent/material-cache.ts';
 import { currentBudget } from './agent/budget.ts';
@@ -277,7 +278,7 @@ export class EmployeeChat {
 
   private step(run: Active, kind: string, tool?: string, ok?: boolean, detail?: string, cancelled?: true) {
     const index = run.turn.steps.length;
-    if (index >= 320 && !['audit_result','audit_draft','task_update','approval_decision','rule_selection','rule_lookup'].includes(kind)) return;
+    if (index >= 320 && ['audit_progress','context_budget','model_start','registry_dispatch'].includes(kind)) return;
     const step = { kind, tool, ok, detail, cancelled, at: new Date().toISOString() };
     run.turn.steps.push(step);
     publish(run, 'step', { index, step });
@@ -360,6 +361,10 @@ export class EmployeeChat {
       activeTargets.get(input.scope.issue??'single')===revisionDigest(input.target)&&
       input.handoff?.observations.every(o=>task.observations.has(String(o.observation)))!==false;
     const receipts=new Map<string,AuditResult>();
+    const explore=(action:string,detail:object)=>{
+      const drafts=[...task.drafts.entries()].filter(([key])=>!task.committed.has(key)).map(([,d])=>d.id);
+      if(drafts.length) this.step(run,'draft_exploration',undefined,true,traceJson({drafts,action,...detail}));
+    };
     const previousRecords=new Set<string>();
     const history=prior.filter(p=>p.state==='completed').slice(-12);
     for(const p of history) task.addSource('turn:'+p.id,p.prompt);
@@ -381,7 +386,7 @@ export class EmployeeChat {
     const completion=():CompletionState=>({
       intent:task.intent,clarification:task.clarification,refused:!!(refused.size||deniedEffects.size),
       restricted:limits.noChanges||limits.noFiles||turn.mode==='dialogue',changing,
-      completed:!!receipts.size||task.committed.size===task.issues.length,
+      completed:task.committed.size===task.issues.length||(!!receipts.size&&!task.drafts.size),
       draft:task.drafts.size>0,material:!!(task.snapshot().attachments.length||run.product),
       candidates:!!task.candidates.size,issue:!!(task.unresolved.length||task.hypotheses.some(h=>h.status==='conflict')),
       error:lastToolProblem,
@@ -499,7 +504,14 @@ export class EmployeeChat {
           const part=await readDeclaration(file.name,data.bytes,offset);
           const ref=file.id+':'+offset;
           const result=toolResult({...part,source:ref});
-          const delivered=()=>{if(!signal?.aborted) task.addSource(ref,part.text??JSON.stringify(part.rows??[]));};
+          const delivered=()=>{
+            if(signal?.aborted||run.abort.signal.aborted||changing) return;
+            const data=part.text??JSON.stringify(part.rows??[]);
+            task.addSource(ref,data);
+            this.step(run,'material_view',undefined,true,traceJson({file:attachmentRef(file.id),view:'declaration',
+              offset,source:ref,digest:sha256(data)}));
+            explore('declaration',{source:ref});
+          };
           const budget=currentBudget();
           if(budget) budget.pages.track(result.content[0],delivered);
           else delivered();
@@ -518,6 +530,7 @@ export class EmployeeChat {
           const reused=task.observations.has(observation);
           task.observations.set(observation,{...observed,scope,summary});
           this.step(run,'material_view',undefined,true,JSON.stringify({...observed,file:attachmentRef(file.id),reused}));
+          explore('material',{observation,reused});
         };
         const image = args.crop ? await cropChatImage(source.data,args.crop as number[]) : source;
         if (args.view==='image' || args.crop) {
@@ -588,7 +601,7 @@ export class EmployeeChat {
           review_date:selected&&day.date_source==='平台日期'?undefined:day.review_date??undefined,
           version_context:preferences.size?{requested:Object.fromEntries(preferences)}:undefined} as RuleQuery,selected);
         const candidates=rows.map(row=>row.rule+'@'+row.version);
-        const observations=[...task.observations].map(([ref,o])=>({ref,role:String(o.role??'')}));
+        const observations=task.observationRoles();
         const page=rulePage(rows,task.metadata,{facts:task.declared,observedRoles:[...new Set(observations.map(o=>o.role).filter(Boolean))],
           observations,questions:task.unresolved});
         const requirements=Object.fromEntries(rows.flatMap(r=>r.required_metadata??[]).map(key=>[key,catalogRequirement(key)]));
@@ -599,10 +612,12 @@ export class EmployeeChat {
           if(cited) requestedVersions.set(cited.rule,cited.version);
           const read=rows.filter(row=>row.ref&&bindings.hasRead(row.ref)).map(row=>row.rule+'@'+row.version);
           for(const key of candidates) task.candidates.add(key);
-          this.step(run,'rule_lookup','find_audit_rules',true,JSON.stringify({candidates,read,
+          this.step(run,'rule_lookup','find_audit_rules',true,traceJson({candidates,read,
+            query:query.slice(0,200),fields,roles,delivered:deliveredText(rows),intent:task.intent,
             partial:rows.filter(row=>row.partial).map(row=>[row.rule,row.version,row.quote_start,row.next_quote]),
             snapshot:page.snapshot,total:page.total,versions:page.versions,...provenance,query_digest:sha256(text),parameters:Object.keys(args),
             fact_refs,compared:options.compare,differences:page.comparison?.map(r=>[r.rule,r.version,r.different_clauses])}));
+          explore(options.compare?'compare':'lookup',{candidates,read});
         };
         const budget=currentBudget();
         if(budget) budget.pages.track(result.content[0],delivered);
@@ -646,7 +661,9 @@ export class EmployeeChat {
         }
         if(extra) task.issues.push({id:'item-'+(task.issues.length+1),title});
         const snapshot=task.snapshot();
-        this.step(run,'task_update','update_audit_task',true,JSON.stringify(snapshot));
+        this.step(run,'task_update','update_audit_task',true,traceJson(factTrail(task)));
+        if(args.clarification!==undefined) this.step(run,'clarification',undefined,true,
+          traceJson({question:task.clarification,open:!!task.clarification,revision:snapshot.revision}));
         await this.store.checkpoint(turn.id,turn.steps);
         return toolResult({...snapshot,history_sources:historyRefs});
       },
@@ -670,7 +687,9 @@ export class EmployeeChat {
       const handoff=captureHandoff(task,issue,{basis,supporting,alternatives,open_question,clauses},limits);
       const input:DraftInput={scope:{...scope,issue},target,context:task.fingerprint(),metadata:task.metadata,retryOf:parent,handoff,
         date:'unit' in target&&task.snapshot().date_source==='平台日期'?undefined:task.date};
-      this.step(run,'audit_handoff',undefined,true,JSON.stringify({issue,revision:handoff.revision,
+      this.step(run,'audit_handoff',undefined,true,traceJson({issue,revision:handoff.revision,
+        intent:task.intent,date:input.date,date_source:handoff.date_source,constraints:handoff.constraints,
+        selection:'files' in target?target.files.map(f=>[attachmentRef(f.id),f.page,f.role]):undefined,
         facts:handoff.declarations.map(f=>[f.ref,f.key]),interpretations:handoff.interpretations.map(r=>r.ref),
         observations:handoff.observations.map(o=>o.observation),goal:sha256(handoff.goal),scope:sha256(handoff.requested_scope)}));
       const draft=await sources.drafts.prepare(cfg,input,cache,subagentProgress,signal);
@@ -683,11 +702,14 @@ export class EmployeeChat {
         rule:summary.rule,version:summary.version,examined:review?.examined,unused:review?.facts.unused,
         questions:review?.questions,conflicts:review?.conflicts});
       const last=review?.previous;
-      this.step(run,'draft_review',undefined,true,JSON.stringify({issue,draft:draft.id,revision:draft.revision,reused,
+      this.step(run,'draft_review',undefined,true,traceJson({issue,draft:draft.id,revision:draft.revision,reused,
         previous:last?.id,rule_changed:!!last&&last.rule!==summary.rule,version_changed:!!last&&last.version!==summary.version,
         facts:review?.facts,questions:review?.questions.length,conflicts:review?.conflicts.length,
         retired:task.facts.filter(f=>!f.active).map(f=>f.ref)}));
-      this.step(run,'audit_draft','inspect_audit_draft',true,JSON.stringify({...summary,facts:task.facts.filter(f=>f.active),cache_hits:cache.hits}));
+      if(!reused&&last&&(last.rule!==summary.rule||last.version!==summary.version))
+        this.step(run,'rule_change',undefined,true,traceJson({issue,from:[last.rule,last.version,last.id],
+          to:[summary.rule,summary.version,draft.id],basis,supporting,open_question}));
+      this.step(run,'audit_draft','inspect_audit_draft',true,traceJson({...summary,facts:task.declared,cache_hits:cache.hits}));
       await this.store.checkpoint(turn.id,turn.steps);
       const remaining=currentBudget()?.snapshot();
       return toolResult({...summary,reused,remaining_calls:remaining?.remaining_calls,
@@ -732,7 +754,7 @@ export class EmployeeChat {
         task.committed.set(issue,key);
         this.step(run,'draft_committed',undefined,true,JSON.stringify({draft:key,issue,revision:draft.revision,
           rule:draft.saved.task.rule_id,version:draft.saved.task.rule_version,
-          written:input.handoff?.declarations.map(f=>[f.ref,f.key]),fields:Object.keys(draft.saved.task.metadata)}));
+          written:recordedFacts(input.handoff,draft.saved.task),fields:Object.keys(draft.saved.task.metadata)}));
         return recordAudit(await sources.receipt(run.owner,key));
       },
     });
@@ -936,7 +958,7 @@ export class EmployeeChat {
           const choice={...chosen,ref,basis:args.basis,alternatives:args.alternatives,supporting:args.supporting,
             open_question:args.open_question,clauses:args.clauses,version_basis:bindings.versionBasis(ref,task.date)};
           task.selections.set(String(args.issue??'single'),choice);
-          this.step(run,'rule_selection','audit_uploaded_product',true,JSON.stringify(choice));
+          this.step(run,'rule_selection','audit_uploaded_product',true,traceJson({...choice,issue:args.issue??'single'}));
           return prepare({...chosen,ref,files:selected},args,signal);
         },
       }),
@@ -1326,7 +1348,8 @@ export class EmployeeChat {
               bindings.clear();
               requestedVersions.clear();
               lastToolProblem=undefined;
-              this.step(run,'user_update');
+              this.step(run,'user_update',undefined,true,traceJson({revision:task.snapshot().revision,
+                request:sha256(text),added:next.added.map(f=>attachmentRef(f.id)),limits}));
               await session.steer(['用户补充',text,next.added.length ? '本次新增附件：'+JSON.stringify(next.added):''].filter(Boolean).join('\n'));
               registry.interrupt();
             } finally { changing=false; }
@@ -1338,7 +1361,8 @@ export class EmployeeChat {
             lastToolProblem=event.ok?undefined:event.code??'tool_error';
           }
           this.step(run,event.type,event.tool,event.ok,event.code);
-          if(event.type==='model_end'||event.type==='finish') this.step(run,'usage',event.tool,event.ok,JSON.stringify(event.budget));
+          if(event.type==='model_end'||event.type==='finish') this.step(run,'usage',event.tool,event.ok,
+            JSON.stringify({...event.budget,tokens:event.usage,reasoning_tokens:event.reasoning_tokens,turn:event.turn,duration_ms:event.duration_ms}));
           this.telemetry?.runtime('chat.agent',event,turn.id);
         },
         onText: answer => {if(!drafting&&!receipts.size&&!reviewOpportunity(completion())) this.answer(run,replyText(answer));},
@@ -1362,6 +1386,8 @@ export class EmployeeChat {
         employeeReply(p.reason)].join('\n')).join('\n\n'));
     }
     try {
+      this.step(run,'task_ended',undefined,state==='completed',traceJson({state,receipts:[...receipts.keys()],
+        intent:task.intent,clarification:!!task.clarification,refused:[...refused],elapsed_ms:Math.round(performance.now()-started)}));
       const finished = await this.store.finish(turn.id, state, turn.answer, turn.steps, problem);
       const complete=finished?.state==='completed';
       this.telemetry?.record({level:complete?'info':'error',action:'chat.finish',message:complete?'会话回复完成':'会话回复结束',

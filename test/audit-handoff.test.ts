@@ -4,10 +4,33 @@ import {randomUUID} from 'node:crypto';
 import {TaskContext,attachmentRef} from '../src/agent/task-context.ts';
 import {captureHandoff,forSpecialist,specialistView} from '../src/agent/audit-handoff.ts';
 import {userLimits} from '../src/chat-intent.ts';
+import {traceJson,factTrail,recordedFacts} from '../src/agent/decision-trace.ts';
 import type {Task} from '../src/protocol.ts';
 
 const file=()=>({name:randomUUID(),id:randomUUID(),media_type:'application/pdf',size:500,pages:3});
 const message=(quote:string)=>({source:'message',quote});
+
+test('decision trace scopes roles to a viewed page and accounts for withdrawn or missing fields',()=>{
+  const ticket=file(),other=file();
+  const t=new TaskContext(randomUUID(),'剧场东门，第二页是展厅平面图。',[ticket,other]);
+  t.update({declarations:{hall:{gate:'东门'}},interpretations:[{key:'page',file:ticket.id,page:2,role:'certificate_pages',
+    meaning:'平面图',citations:[message('第二页是展厅平面图')],rationale:'员工注明页码'}]});
+  t.observations.set('a',{file:ticket.id,page:1});
+  t.observations.set('b',{file:ticket.id,page:2});
+  t.observations.set('c',{file:other.id,page:2});
+  assert.deepEqual(t.resolveRefs(['a','b','c']).map(r=>r.role),[undefined,'certificate_pages',undefined]);
+  const h=captureHandoff(t,'single',{},userLimits(''));
+  assert.deepEqual(recordedFacts(h,{metadata:{}} as Task),[]);
+  assert.deepEqual(recordedFacts(h,{metadata:t.metadata} as Task),[[t.declared[0].ref,'hall.gate']]);
+  const ref=t.declared[0].ref;
+  t.update({retire_files:[ticket.id],remove:['hall.gate']});
+  assert.deepEqual(t.observationRoles(),[]);
+  assert.deepEqual(factTrail(t).withdrawn,[ref]);
+  const detail=traceJson({note:'邮箱 demo@example.test',reasoning_content:'private',cookie:'private',
+    data:{msg:'密码：private',other:'Bearer private',ok:2}});
+  assert.equal(JSON.parse(detail).data.ok,2);
+  assert.doesNotMatch(detail,/private|demo@|reasoning_content/);
+});
 
 test('literal leaves can use separate declarations, semantic readings never masquerade as supplied attributes',()=>{
   const paper=file(),pic=file();
