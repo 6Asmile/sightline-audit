@@ -7,6 +7,7 @@ import { fieldNames } from '../chat-materials.ts';
 import { AuditError, config } from '../config.ts';
 import { pgTransaction } from '../postgres.ts';
 import { sha256 } from '../protocol.ts';
+import {validateClaims} from './evidence-scope.ts';
 import type { SavedAuditTask } from '../store.ts';
 
 /** The workbench assigns the turn and issue. Tool call ids and proposed rules never determine this key. */
@@ -128,6 +129,15 @@ export function checkDraftResult(saved: SavedAuditTask, {prediction, trace}: Aud
     return;
   }
   const confirmed = new Map(trace.grounding.map(item => [item.source_id, item.supported]));
+  if(trace.findings) {
+    const cited=trace.findings.evidence.map(ref=>trace.evidence_index.find(e=>e.id===ref.source_id));
+    if(cited.length!==prediction.evidence.length||cited.some((s,i)=>{
+      const e=prediction.evidence[i];
+      return !s||s.material_id!==e.material_id||s.page_index!==e.page_index||s.fact!==e.fact||
+        !isDeepStrictEqual(s.bbox,e.bbox)||(s.kind==='vision'&&!confirmed.get(s.id));
+    })) throw new AuditError('evidence_invalid','证据位置已变更，请重新核对。');
+    validateClaims(task,cited.filter(s=>s!==undefined),trace.findings.claims??[]);
+  }
   for (const fact of prediction.evidence) {
     const verified = trace.evidence_index.some(source => source.material_id === fact.material_id &&
       source.page_index === fact.page_index && source.fact === fact.fact && isDeepStrictEqual(source.bbox, fact.bbox) &&

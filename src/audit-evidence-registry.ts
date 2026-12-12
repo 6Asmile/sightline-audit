@@ -5,7 +5,7 @@ import type { sourceText } from './ocr-verification.ts';
 
 export type ObservationState = 'readable' | 'occluded' | 'absent' | 'unreadable';
 export type EvidenceRef = { source_id: string; quote_id?: string };
-export type ImageSource = Evidence & {id:string; kind:'ocr'|'vision'; state:ObservationState; role:string; check_id?:string; assessment?:'satisfied'|'violated'|'unknown'; table_complete?:boolean; carrier?:'outer'|'attached_tag'; void_mark?:boolean};
+export type ImageSource = Evidence & {id:string; kind:'ocr'|'vision'; state:ObservationState; role:string; observed_region?:number[]; check_id?:string; assessment?:'satisfied'|'violated'|'unknown'; table_complete?:boolean; carrier?:'outer'|'attached_tag'; void_mark?:boolean};
 const observationStates = new Set<unknown>(['readable','occluded','absent','unreadable']);
 
 export class AuditEvidenceRegistry {
@@ -47,7 +47,7 @@ export class AuditEvidenceRegistry {
     }));
   }
 
-  addVision(raw:unknown, material:Material, checkId?:string) {
+  addVision(raw:unknown, material:Material, checkId?:string, observedRegion?:number[]) {
     const observation=raw as {facts?:unknown;assessment?:unknown}|null;
     const facts=observation?.facts;
     if (!Array.isArray(facts)) throw new AuditError('evidence_invalid','局部观察必须返回 facts 列表。');
@@ -59,6 +59,7 @@ export class AuditEvidenceRegistry {
       const assessment=emittedAssessment==='satisfied' || emittedAssessment==='violated' || emittedAssessment==='unknown' ?
         emittedAssessment : undefined;
       return [this.add({fact:row.fact,state:row.state,kind:'vision',role:material.role,
+        ...(observedRegion&&{observed_region:[...observedRegion]}),
         ...(checkId && assessment && {check_id:checkId,assessment}),...(row.table_complete===true && {table_complete:true}),
         ...(row.carrier==='outer' || row.carrier==='attached_tag' ? {carrier:row.carrier} : {}),
         ...(typeof row.void_mark==='boolean' && {void_mark:row.void_mark}),

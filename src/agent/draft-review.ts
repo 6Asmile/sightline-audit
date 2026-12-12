@@ -3,6 +3,8 @@ import type {AuditHandoff} from './audit-handoff.ts';
 import type {AuditDraft} from './audit-draft.ts';
 import type {EvidenceRef} from '../audit-evidence-registry.ts';
 import {sha256,type Task} from '../protocol.ts';
+import type {VerifiedClaim} from './evidence-scope.ts';
+import {canonicalJson} from '../react-tool-registry.ts';
 
 // Self-report and machine-observed references are separate. Neither can authorize a submission.
 export type ReviewNote={
@@ -11,7 +13,7 @@ export type ReviewNote={
   questions?:string[];
   conflicts?:string[];
 };
-export type Findings={note:ReviewNote; evidence:EvidenceRef[]};
+export type Findings={note:ReviewNote; evidence:EvidenceRef[]; claims?:VerifiedClaim[]};
 export function checkNote(h:AuditHandoff|undefined,note:ReviewNote) {
   const valid=new Set([...(h?.declarations??[]),...(h?.interpretations??[])].map(item=>item.ref));
   for(const ref of note.fact_refs??[]) if(!valid.has(ref))
@@ -25,7 +27,7 @@ export type DraftReview={
   facts:{received:string[]; computed:string[]; mentioned:string[]; unused:string[]; missing_fields:string[]; catalog_keys:string[]};
   materials:{id:string;page:number;role:string;observed:string[];cited:string[]}[];
   unselected:string[];
-  clauses:EvidenceRef[];
+  clauses:EvidenceRef[]; claims:VerifiedClaim[];
   questions:string[]; conflicts:string[]; hypotheses:string[];
   previous?:Previous; attempts:Revision[];
 };
@@ -73,7 +75,9 @@ export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDr
   const index=trace.fallback_used?[]:trace.evidence_index;
   const materials=h.materials.map(m=>{
     const same=index.filter(e=>e.material_id===m.id&&e.page_index===m.page);
-    return {id:m.id,page:m.page,role:m.role,observed:[...new Set(same.map(e=>e.kind))],
+    const views:string[]=same.map(e=>e.observed_region?'region':e.kind);
+    if(checks.some(c=>c.name==='analyze_image_geometry'&&same.some(e=>c.source_ids.includes(e.id)))) views.push('geometry');
+    return {id:m.id,page:m.page,role:m.role,observed:[...new Set(views)],
       cited:same.filter(e=>evidence.some(row=>row.source_id===e.id)).map(e=>e.id)};
   });
   const attempts=previous?[...previous.saved.review?.attempts??[],priorRevision(previous)]:[];
@@ -85,6 +89,7 @@ export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDr
       missing_fields:[...new Set(checks.flatMap(c=>Array.isArray(c.result.missing)?c.result.missing.filter((k):k is string=>typeof k==='string'):[]))],
       catalog_keys:Object.keys(task.metadata).filter(k=>!h.declarations.some(f=>f.key.split('.')[0]===k))},
     materials,unselected:h.available.filter(a=>!h.materials.some(m=>m.ref===a.ref)).map(a=>a.ref),clauses:evidence,
+    claims:trace.fallback_used?[]:trace.findings?.claims??[],
     questions:[...new Set([...note.questions??[],...trace.audit_plan.filter(p=>p.status!=='done').map(p=>p.note||p.description)])],
     conflicts:note.conflicts??[],hypotheses:h.hypotheses.filter(x=>x.status!=='supported').map(x=>x.topic),
     previous:previousStep,attempts,
@@ -93,6 +98,5 @@ export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDr
 
 // Sort only unordered object keys. Array order can carry meaning.
 export function revisionDigest(data:unknown) {
-  return sha256(JSON.stringify(data,(_k,v)=>v&&typeof v==='object'&&!Array.isArray(v)
-    ?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v));
+  return sha256(canonicalJson(data));
 }

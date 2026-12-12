@@ -1,6 +1,7 @@
 import type { MaterialCache } from './agent/material-cache.ts';
 import type {AuditHandoff} from './agent/audit-handoff.ts';
 import {checkNote,type Findings,type ReviewNote} from './agent/draft-review.ts';
+import {localClaimView,validateClaims,type EvidenceClaim} from './agent/evidence-scope.ts';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import type { ImageContent } from '@earendil-works/pi-ai';
@@ -199,7 +200,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       const raw = parseModelJson(response.text) as { facts?: { bbox_2d?: number[] }[] };
       if (crop && Array.isArray(raw.facts)) for (const fact of raw.facts) if (Array.isArray(fact.bbox_2d) && fact.bbox_2d.length === 4)
         fact.bbox_2d = fact.bbox_2d.map((coordinate, i) => Math.round(1000 * (crop[i % 2] + coordinate / 1000 * (crop[i % 2 + 2] - crop[i % 2]))));
-      const facts = state.evidence.addVision(raw, material);
+      const facts = state.evidence.addVision(raw, material,undefined,crop);
       if (!facts.length || facts.some(fact => !fact.bbox)) throw new AuditError('observation_invalid', 'Visible facts require valid page coordinates.');
       if(key&&!cached&&!signal?.aborted) deps.materialCache?.put(key,response.text);
       visualWitnesses.set(index, facts[0]);
@@ -210,6 +211,11 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       relation: enumString(['left_of', 'upper_half', 'height_ratio', 'crosses_cut_line']), point_source_ids: strings, vertex_source_ids: strings,
       axis: enumString(['x', 'y']), line_source_id: str, quote_id: str }, ['source_ids', 'mode'], async (args, signal) => {
       const sources = (args.source_ids as string[]).map(id => state.evidence.image(id));
+      const related=[...args.vertex_source_ids as string[]??[],...args.point_source_ids as string[]??[]].map(id=>state.evidence.image(id));
+      if([...sources,...related].some(row=>row.material_id!==sources[0].material_id||row.page_index!==sources[0].page_index))
+        throw new AuditError('geometry_page_mismatch','Compare geometry on a single original page.');
+      if((args.material_id!==undefined&&args.material_id!==sources[0].material_id)||(args.page_index!==undefined&&args.page_index!==sources[0].page_index))
+        throw new AuditError('geometry_page_mismatch','The requested page differs from the cited positions.');
       const geometry = parameters('visual_matrix');
       if (sources.some(source => !source.bbox || source.bbox.some(n => n < geometry.min || n > geometry.max)))
         throw new AuditError('bbox_missing', 'Geometry requires registered normalized source coordinates.');
@@ -231,7 +237,6 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         return { ok: true, relation: args.relation, value, source_ids: args.source_ids };
       }
       const source = sources[0];
-      if (sources.some(row => row.material_id !== source.material_id || row.page_index !== source.page_index)) throw new AuditError('geometry_page_mismatch', 'Pixel geometry sources must belong to one original page.');
       const material = task.materials.find(row => row.material_id === source.material_id && row.page_index === source.page_index)!;
       const image = await deps.image(material);
       const mode = String(args.mode);
@@ -338,6 +343,12 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
   register('submit_verdict', 'Only terminal tool. Submit a verdict backed by registered O*/V* and exact Q* IDs. Invalid evidence returns actionable errors for same-session repair.',
     { label: enumString(['pass', 'reject', 'ambiguous']), applicability: enumString(['applicable', 'not_applicable', 'unknown']), reason_code: str, reason: str,
       review:obj({examined:brief,fact_refs:{type:'array',items:str,maxItems:64,uniqueItems:true},questions:notes,conflicts:notes}),
+      claims:{type:'array',maxItems:32,description:'For absence, exclusivity, consistency or ownership, specify the subject, scope and supporting cited sources. Page coordinates are normalized.',
+        items:obj({kind:enumString(['observed','absent','exclusive','consistent','attribution','uncertain']),
+          extent:enumString(['region','page','pages','material','role','all']),subject:brief,
+          source_ids:{...strings,uniqueItems:true},role:str,bbox:box,
+          pages:{type:'array',items:obj(page,['material_id','page_index']),minItems:1,maxItems:100,uniqueItems:true}},
+          ['kind','extent','subject','source_ids'])},
       evidence_refs: { type: 'array', maxItems: 100, items: obj({ source_id: str, quote_id: str }, ['source_id', 'quote_id']) } }, ['label', 'applicability', 'reason_code', 'reason', 'evidence_refs'], async (args, signal) => {
       const failures = [...state.ocrFailures];
       const blocked = failures.filter(([index, code]) =>
@@ -355,6 +366,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       if (args.label === 'pass' && args.applicability === 'applicable' && state.checks.some(check => check.active && check.result.passed === false))
         throw new AuditError('check_conflict', 'Active failed checks: ' + state.checks.filter(check => check.active && check.result.passed === false).map(check => check.id).join(',') + '. Re-run with corrected sources and replaces_check_id, or submit the supported failure.');
       const resolved = refs.map(ref => state.evidence.resolve(ref));
+      const verified=validateClaims(task,resolved.map(r=>r.source),(args.claims??[]) as EvidenceClaim[],deps.handoff);
       const limit = plan?.structured_checks?.carrier;
       if (limit && args.applicability === 'applicable' && args.label !== 'reject' && Number(field(task.metadata, limit.size_field)) >= limit.min_outer_mm) {
         const samePage = (a: ImageSource, b: ImageSource) => a.material_id === b.material_id && a.page_index === b.page_index;
@@ -391,14 +403,16 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       for (const claims of pages.values()) {
         const source = claims[0].source;
         const material = task.materials.find(row => row.material_id === source.material_id && row.page_index === source.page_index)!;
-        const supported = await (deps.confirm ?? confirmPageEvidence)(cfg, await deps.image(material), claims.map(row => row.evidence), signal, deps.onEvent, true);
+        const supported = await (deps.confirm ?? confirmPageEvidence)(cfg,await deps.image(material),claims.map(row=>row.evidence),
+          signal,deps.onEvent,true,claims.map(row=>localClaimView(row.source,verified)));
+        if(supported.length!==claims.length) throw new AuditError('evidence_invalid','Missing page verification results.');
         supported.forEach((value, i) => state.grounding.push({ source_id: claims[i].source.id, supported: value }));
         if (supported.some(value => !value)) throw new AuditError('evidence_not_supported', 'Original image does not support sources: ' + claims.filter((_, i) => !supported[i]).map(row => row.source.id).join(','));
       }
       const verdict: Verdict = { label: args.label as Verdict['label'], applicability: args.applicability as Verdict['applicability'],
         reason_code: String(args.reason_code), reason: String(args.reason), evidence: resolved.map(row => row.evidence) };
       checkCompletedPrediction(cfg, task, { ...verdict, ...deps.base(), execution_status: 'completed' }, deps.visualRequired);
-      state.findings={note,evidence:refs};
+      state.findings={note,evidence:refs,claims:verified};
       state.verdict = verdict;
       return { ok: true, accepted: true, verdict };
     }, 90000, false);
