@@ -7,6 +7,7 @@ import { AuditError } from '../config.ts';
 import { modelCost } from '../costs.ts';
 
 type Part = ImageContent | TextContent;
+type Receipt = {text:string; confirm:()=>void; covered:Map<number,number>; done:boolean};
 type Metered = Pick<Usage, 'input' | 'output'> & Partial<Usage>;
 type Limits = {window:number; output:number; timeout:number; maxTokens?:number; maxToolCalls?:number; traceId?:string; costRates?:string};
 const active = new AsyncLocalStorage<RunBudget>();
@@ -34,11 +35,39 @@ export class ContextPages {
   private parts = new Map<string,Part>();
   private seen = new Set<string>();
   private revoked = new Set<string>();
+  private tracked = new WeakMap<TextContent,Receipt>();
+  private fragments = new WeakMap<TextContent,{receipt:Receipt;text:string;offset:number;end:number}>();
   get size() { return this.parts.size; }
-  clear() { this.parts.clear(); this.seen.clear(); this.revoked.clear(); }
+  clear() { this.invalidate(); this.seen.clear(); this.revoked.clear(); }
   invalidate() {
     this.parts.clear();
+    this.tracked = new WeakMap();
+    this.fragments = new WeakMap();
     for (const id of this.seen) this.revoked.add(id);
+  }
+  /** Register the exact result object. Previews, equivalent JSON and unreturned reads never count. */
+  track(part:TextContent, confirm:()=>void) {
+    this.tracked.set(part,{text:part.text,confirm,covered:new Map(),done:false});
+  }
+  delivered(id:string, content:Part[]) {
+    if (this.revoked.has(id)) return;
+    for (const part of content) {
+      if (part.type!=='text') continue;
+      const fragment=this.fragments.get(part);
+      const receipt=fragment?.receipt ?? this.tracked.get(part);
+      if (!receipt || receipt.done || part.text!==(fragment?.text ?? receipt.text)) continue;
+      if (fragment) {
+        receipt.covered.set(fragment.offset,fragment.end);
+        let contiguous=0;
+        for (const [start,end] of [...receipt.covered].sort(([a],[b])=>a-b)) {
+          if (start>contiguous) break;
+          contiguous=Math.max(contiguous,end);
+        }
+        if (contiguous!==receipt.text.length) continue;
+      }
+      receipt.done=true;
+      receipt.confirm();
+    }
   }
   /** Never reconstruct retired attachment data from Pi's original tool transcript. */
   view(messages:AgentMessage[]) {
@@ -66,7 +95,11 @@ export class ContextPages {
     if (part.type === 'image') return [part];
     let end = Math.min(part.text.length, offset + 3200);
     if (end < part.text.length && /[\uD800-\uDBFF]/u.test(part.text[end - 1])) end--;
-    return [{type:'text',text:JSON.stringify({ref,offset,next:end < part.text.length ? end : null,text:part.text.slice(offset,end)})}];
+    const page:TextContent={type:'text',text:JSON.stringify({ref,offset,next:end < part.text.length ? end : null,text:part.text.slice(offset,end)})};
+    const receipt=this.tracked.get(part);
+    if (receipt && !receipt.done && part.text===receipt.text)
+      this.fragments.set(page,{receipt,text:page.text,offset,end});
+    return [page];
   }
   bound(content:Part[], limit=6000):Part[] {
     if (estimateContent(content) <= limit) return content;
@@ -159,6 +192,7 @@ export class RunBudget {
     const size={original:prior?.original ?? estimateContent(content),delivered:estimateContent(delivered)};
     this.sizes.set(id,size);
     this.pendingResults+=size.delivered-(prior?.delivered ?? 0);
+    this.pages.delivered(id,delivered);
     return delivered;
   }
   markUnmetered() { this.local.markUnmetered();this.task.markUnmetered(); }

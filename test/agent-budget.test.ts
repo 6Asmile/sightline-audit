@@ -6,8 +6,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import { defineTool } from '@earendil-works/pi-coding-agent';
 import { config } from '../src/config.ts';
-import { ContextPages, RunBudget, assertActionBudget, estimateContent } from '../src/agent/budget.ts';
+import { ContextPages, RunBudget, assertActionBudget, currentBudget, estimateContent } from '../src/agent/budget.ts';
 import { DefaultSlidingCompactor, assertPinnedState } from '../src/context/compactor.ts';
 import { ToolRegistry } from '../src/react-tool-registry.ts';
 import { Telemetry } from '../src/telemetry.ts';
@@ -15,6 +16,78 @@ import { runAgent, type RunEvent } from '../src/runtime.ts';
 
 const limits={window:128000,output:16384,maxTokens:240000,maxToolCalls:12,timeout:60000};
 const photo={type:'image' as const,mimeType:'image/png',data:'AQID'};
+test('delivery receipts require the original object or complete, contiguous, actually delivered pages',()=>{
+  const budget=new RunBudget(limits);
+  let accepted=0;
+  const short={type:'text' as const,text:'正文'};
+  budget.pages.track(short,()=>accepted++);
+  budget.prepareTool('copy',[{...short}]);
+  assert.equal(accepted,0);
+  budget.prepareTool('original',[short]);
+  budget.prepareTool('original',[short]);
+  assert.equal(accepted,1);
+  const original={type:'text' as const,text:'文'.repeat(6700)};
+  budget.pages.track(original,()=>accepted++);
+  const preview=budget.prepareTool('lookup',[original]);
+  const ref=JSON.stringify(preview).match(/ref=([0-9a-f]+)/)![1];
+  const page=(offset:number)=>budget.pages.read(ref,offset);
+  const middle=page(3200);
+  budget.prepareTool('last',page(6400));
+  budget.prepareTool('first',page(0));
+  budget.prepareTool('fake',structuredClone(middle));
+  budget.prepareTool('overlap',page(1000));
+  assert.equal(accepted,1);
+  budget.checkRequest(budget.capacity-600);
+  assert.match(JSON.stringify(budget.prepareTool('refold',middle)),/read_context_page/);
+  assert.equal(accepted,1);
+  budget.checkRequest(1000);
+  budget.prepareTool('middle',page(3200));
+  budget.prepareTool('repeat',middle);
+  assert.equal(accepted,2);
+  const retired={type:'text' as const,text:'旧材料'};
+  budget.pages.track(retired,()=>accepted++);
+  budget.pages.invalidate();
+  budget.prepareTool('stale',[retired]);
+  assert.equal(accepted,2);
+});
+
+test('Pi reader preserves receipt identity across native tool wrapping and afterToolCall',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'delivery-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  let accepted=0;
+  const checkpoints:number[]=[];
+  const server=createServer(async(req,res)=>{
+    const chunks:Buffer[]=[];
+    for await(const chunk of req) chunks.push(chunk);
+    const ref=Buffer.concat(chunks).toString().match(/ref=([a-f0-9]+)/)?.[1];
+    checkpoints.push(accepted);
+    const request=checkpoints.length;
+    const fn=request===1?{name:'read',arguments:'{}'}:{name:'read_context_page',arguments:JSON.stringify({ref,offset:(request-2)*3200})};
+    const delta=request>4?{role:'assistant',content:'done'}:{role:'assistant',tool_calls:[
+      {index:0,id:'tool-'+request,type:'function',function:fn},
+    ]};
+    res.writeHead(200,{'content-type':'text/event-stream'}).end('data: '+JSON.stringify({
+      id:String(request),object:'chat.completion.chunk',created:1,model:'mock',
+      choices:[{index:0,delta,finish_reason:request>4?'stop':'tool_calls'}],
+    })+'\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const address=server.address();
+  assert.ok(address && typeof address!=='string');
+  const cfg=config({OPENAI_BASE_URL:'http://127.0.0.1:'+address.port+'/v1',OPENAI_API_KEY:'mock',AUDIT_VISION_MODEL:'mock',AUDIT_DATA_DIR:root});
+  const registry=new ToolRegistry();
+  registry.registerPi(defineTool({name:'read',label:'read',description:'read',
+    parameters:{type:'object',properties:{},additionalProperties:false},
+    execute:async()=>{
+      const part={type:'text' as const,text:'文'.repeat(6700)};
+      currentBudget()?.pages.track(part,()=>accepted++);
+      return {content:[part],details:{}};
+    }}),{timeoutMs:1000});
+  await runAgent(cfg,{role:'vision',system:'inspect',prompt:'read',maxTurns:6,toolRegistry:registry});
+  assert.deepEqual(checkpoints,[0,0,0,0,1]);
+});
 test('durable telemetry links child runs without logging tool payloads or adding cumulative snapshots twice',async t=>{
   const root=await mkdtemp(join(tmpdir(),'budget-traces-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
