@@ -1,0 +1,250 @@
+import { AuditError } from '../config.ts';
+import { sha256 } from '../protocol.ts';
+import { catalogRequirement } from '../chat-materials.ts';
+import type { ChatFile } from '../chat-store.ts';
+
+type Data = Record<string,unknown>;
+type Evidence = { source:string; quote:string };
+export type Amendment = {
+  goal?:string; requested_scope?:string; unresolved?:string[]; plan?:string[];
+  use_default_date?:boolean; declarations?:Data; sources?:Record<string,Evidence>; review_date?:string; remove?:string[];
+  retire_files?:string[];
+};
+export type Declaration = Evidence & {
+  key:string; raw:unknown; value:unknown; at:string; active:boolean; offset:number; unit?:string;
+};
+export type Issue = {id:string; title:string};
+const fail=(message:string):never=>{throw new AuditError('task_fact_invalid',message);};
+const calendar = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
+const normalize=(s:string)=>s.normalize('NFKC').trim();
+const boolText=new Map([['true',true],['false',false],['是',true],['否',false],['有',true],['无',false],['没有',false],['不是',false],['未有',false],['并非',false],['不含',false],['不具备',false],['含有',true],['具备',true]]);
+const units=new Map<string,[string,number]>([
+  ['g',['mass',1]],['克',['mass',1]],['kg',['mass',1000]],['千克',['mass',1000]],
+  ['mm',['length',1]],['毫米',['length',1]],['cm',['length',10]],['厘米',['length',10]],
+  ['m',['length',1000]],['米',['length',1000]],['ml',['capacity',1]],['毫升',['capacity',1]],
+  ['l',['capacity',1000]],['升',['capacity',1000]],
+]);
+const dates=/\b(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)/gu;
+
+export function calendarDay(raw:string) {
+  const m=Array.from(normalize(raw).matchAll(dates));
+  if(m.length!==1 || m[0][0]!==normalize(raw)) return fail('请明确一个完整的年月日。');
+  const [,year,month,day]=m[0];
+  const iso=[year,month.padStart(2,'0'),day.padStart(2,'0')].join('-');
+  const time=Date.parse(iso);
+  if(!Number.isFinite(time)||new Date(time).toISOString().slice(0,10)!==iso) return fail('日期不存在，请核对年月日。');
+  return iso;
+}
+
+function fields(data:Data,prefix=''): [string,unknown][] {
+  if (!data || typeof data!=='object'||Array.isArray(data) || prefix.split('.').length>6) return fail('请核对申报字段的层级。');
+  return Object.entries(data).flatMap(([k,v]):[string,unknown][]=>{
+    const key=prefix+k;
+    if (key.length>160||key.split('.').some(part=>!part||Object.hasOwn(Object.prototype,part)||part==='prototype'))
+      return fail('申报字段名无效。');
+    return v && typeof v==='object'&&!Array.isArray(v) ? fields(v as Data,key+'.') : [[key,v]];
+  });
+}
+function valueFor(key:string,raw:unknown,quote:string,sourceText:string,offset:number) {
+  const spec=catalogRequirement(key);
+  const unit=key.split('_').at(-1)!;
+  const text=normalize(quote);
+  const value=typeof raw==='string'?normalize(raw):raw;
+  const invalid=()=>fail('请核对「'+spec.label+'」的类型、单位和原文出处。');
+  if(spec.type==='date'){
+    const day=calendarDay(String(value));
+    if(![...text.matchAll(dates)].some(m=>calendarDay(m[0])===day)) return invalid();
+    return day;
+  }
+  if(spec.type==='boolean'||typeof value==='boolean'){
+    const b=boolText.get(String(value));
+    const tokens=[...sourceText.matchAll(/\btrue\b|\bfalse\b|没有|不是|未有|并非|不含|不具备|含有|具备|是|否|有|无/gu)]
+      .filter(m=>m.index>=offset&&m.index+m[0].length<=offset+text.length);
+    if (b===undefined||!tokens.length||tokens.some(m=>boolText.get(m[0])!==b)) return invalid();
+    return b;
+  }
+  if(spec.type==='number'||typeof value==='number'){
+    const m=/^([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+|毫米|厘米|千克|毫升|米|升|克)?$/u.exec(String(value));
+    if(!m||!Number.isFinite(Number(m[1]))) return invalid();
+    const from=units.get(m[2]?.toLowerCase()??unit),to=units.get(unit);
+    if(m[2]&&(!from||!to||from[0]!==to[0])) return invalid();
+    const found=Array.from(sourceText.matchAll(/(?<![\d.+-])([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+|毫米|厘米|千克|毫升|米|升|克)?/gu))
+      .some(match=>{
+        const [,num,suffix]=match;
+        const actual=units.get(suffix?.toLowerCase());
+        return match.index>=offset&&match.index+num.length<=offset+text.length&&num===m[1]&&
+          (!m[2]||suffix?.toLowerCase()===m[2].toLowerCase())&&
+          (!actual||!to||actual===from||actual[0]===from?.[0]&&actual[1]===from[1]);
+      });
+    if(!found) return invalid();
+    const number=Number(m[1])*(from?.[1]??1)/(to?.[1]??1);
+    if(!Number.isFinite(number)||(/_(?:count|quantity)$/.test(key)&&!Number.isSafeInteger(number))) return invalid();
+    return number;
+  }
+  if(spec.type==='list'&&!Array.isArray(value)) return invalid();
+  const values=Array.isArray(value)?value:[value];
+  if(!values.length||!values.every(v=>['string','number'].includes(typeof v)&&normalize(String(v))&&text.includes(normalize(String(v))))) return invalid();
+  return value;
+}
+
+export function attachmentRef(id:string) {return 'f'+sha256(id).slice(0,12);}
+
+// Facts may originate only from messages or an explicitly read declaration.
+// Image observations and tool answers have separate namespaces.
+export class TaskContext {
+  private readonly sources=new Map<string,string>();
+  private readonly retired=new Set<string>();
+  private readonly files=new Map<string,ChatFile>();
+  readonly facts:Declaration[]=[];
+  readonly observations=new Map<string,Data>();
+  readonly issues:Issue[]=[{id:'single',title:'当前事项'}];
+  readonly candidates=new Set<string>();
+  readonly selections=new Map<string,Data>();
+  readonly drafts=new Map<string,Data>();
+  readonly committed=new Map<string,string>();
+  readonly defaultDate:string;
+  private revision=0;
+  private dateCandidates:string[]=[];
+  private unclassifiedDates:string[]=[];
+  private dateLocked=false;
+  private goal='';
+  private requestedScope='';
+  plan:string[]=[];
+  unresolved:string[]=[];
+  readonly turn:string;
+  constructor(turn:string,prompt:string,files:ChatFile[],now=new Date()) {
+    this.turn=turn;
+    this.defaultDate=calendar.format(now);
+    this.addMessage(prompt,files);
+  }
+  addMessage(prompt:string,files:ChatFile[]) {
+    if(this.revision) {
+      const ref='turn:'+this.turn+':'+this.revision;
+      this.sources.set(ref,this.sources.get('message')!);
+      for(const fact of this.facts) if(fact.source==='message') fact.source=ref;
+    }
+    this.revision++;
+    this.sources.set('message',prompt);
+    for(const f of files) this.files.set(f.id,f);
+    this.selections.clear();
+    this.candidates.clear();
+    // A labelled review date is a data field. Never infer one from arbitrary dates on a page.
+    const explicit=Array.from(normalize(prompt).matchAll(/(?:审[核单查]|核验|评审)(?:基准)?日期\s*[:为是]?\s*(\d{1,4}[-/.年]\d{1,2}[-/.月]\d{1,4}日?)/gu));
+    if(explicit.length) {
+      this.dateProblem=true;
+      this.dateCandidates=[];
+      this.unclassifiedDates=[];
+      this.dateLocked=true;
+      try {
+        this.dateCandidates=[...new Set(explicit.map(m=>calendarDay(m[1])))];
+        if(this.dateCandidates.length===1) {
+          this.dateLocked=false;
+          this.update({review_date:explicit[0][1]});
+        }
+      } catch { /* allow clarification in the same conversation */ }
+    } else {
+      const unassigned=[...normalize(prompt).matchAll(dates)]
+        .filter(m=>!/(?:有效期至|有效期|生产日期|出厂日期|作废日期|签发日期|到期日|失效日期|撤回日期)\s*[:为是]?\s*$/u.test(normalize(prompt).slice(0,m.index)))
+        .map(m=>m[0]);
+      if(unassigned.length) {
+        this.dateLocked=false;
+        this.dateCandidates=[];
+        this.unclassifiedDates=unassigned;
+        this.dateProblem=true;
+      }
+    }
+  }
+  private dateProblem=false;
+  addSource(ref:string,text:string) { this.sources.set(ref,text); }
+  file(id:string) {
+    const f=[...this.files.values()].find(row=>row.id===id||attachmentRef(row.id)===id);
+    if(!f||this.retired.has(f.id)) throw new AuditError('chat_file_missing','请选择这次会话中仍可用的附件。');
+    return f;
+  }
+  include(file:ChatFile) { this.files.set(file.id,file); }
+  get date() {
+    if(this.dateProblem) return fail('审核日期不明确，请确认本次核验使用哪一天。');
+    return String(this.facts.find(f=>f.active&&f.key==='review_date')?.value??this.defaultDate);
+  }
+  get metadata() {
+    const result:Data={};
+    for(const fact of this.facts.filter(f=>f.active&&f.key!=='review_date')) {
+      const parts=fact.key.split('.');
+      let node=result;
+      for(const k of parts.slice(0,-1)) node=(node[k]??={}) as Data;
+      node[parts.at(-1)!]=structuredClone(fact.value);
+    }
+    return result;
+  }
+  update(patch:Amendment) {
+    if(patch.remove?.includes('review_date')) return fail('更改审核日期时请提供新的日期。');
+    const updates=fields(patch.declarations??{});
+    if(updates.some(([k])=>/(?:^|\.)(?:access_?token|api_?key|password|secret|cookie|authorization)(?:\.|$)/i.test(k)))
+      return fail('请只提供商品申报字段。');
+    if(patch.review_date!==undefined) updates.push(['review_date',patch.review_date]);
+    const retired=(patch.retire_files??[]).map(f=>this.file(f).id);
+    if(patch.use_default_date && (this.dateLocked||this.dateCandidates.length||updates.some(([key])=>key==='review_date')))
+      return fail('请先确认用户指定的审核日期。');
+    const next=updates.map(([path,raw]):Declaration=>{
+      const ref=patch.sources?.[path];
+      const key=path.replace(/^material_context\.([^.]+)\./,(_,id:string)=>'material_context.'+this.file(id).id+'.');
+      const source=ref?.source??'message';
+      const text=this.sources.get(source);
+      if(!text||retired.includes(source.split(':')[0])||this.retired.has(source.split(':')[0])) return fail('请引用已经读取的申报资料或用户消息。');
+      if(key==='review_date'&&source!=='message'&&!source.startsWith('turn:')) return fail('审核日期应来自用户要求。');
+      const quote=ref?.quote??(Array.isArray(raw)?JSON.stringify(raw):String(raw));
+      if(quote.length>1500||/\b(?:sk-[\w-]{12,}|bearer\s+[\w.~-]{8,})/i.test(quote)) return fail('请仅引用对应的申报字段。');
+      const offset=normalize(text).indexOf(normalize(quote));
+      if(!normalize(quote)||offset<0) return fail('在申报来源中未找到「'+key+'」对应的原文。');
+      const verify=(k:string,part:unknown,depth=0):unknown=>{
+        if(depth>5) return fail('请简化申报字段层级。');
+        if(Array.isArray(part)) {
+          if(!part.length||part.length>250) return fail('请核对清单内容。');
+          return part.map(item=>verify('item',item,depth+1));
+        }
+        if(part&&typeof part==='object') {
+          return Object.fromEntries(Object.entries(part).map(([name,v])=>{
+            if(Object.hasOwn(Object.prototype,name)||name==='prototype') return fail('请检查字段名称。');
+            return [name,verify(name,v,depth+1)];
+          }));
+        }
+        if(k==='material_id') return this.file(String(part)).id;
+        return valueFor(k,part,quote,normalize(text),offset);
+      };
+      const value=verify(key,raw);
+      if(key==='review_date'&&/(?:生产日期|出厂日期|有效期至|作废日期|签发日期|到期日|失效日期|撤回日期)\s*[:为是]?\s*$/u.test(normalize(text).slice(0,offset+normalize(quote).indexOf(String(raw)))))
+        return fail('该日期属于商品或文件，请确认审核基准日期。');
+      if(key==='review_date'&&(this.dateLocked||
+         (this.dateCandidates.length&&!this.dateCandidates.includes(String(value)))))
+        return fail('该日期与明确指定的审核日期冲突，请确认。');
+      const unit=key.split('_').at(-1)!;
+      return {key,raw,value,source,quote,offset,at:new Date().toISOString(),active:true,...(units.has(unit)&&{unit})};
+    });
+    const changed=new Set([...next.map(f=>f.key),...(patch.remove??[])]);
+    const keys=[...this.facts.filter(f=>f.active&&!changed.has(f.key)),...next].map(f=>f.key);
+    if(keys.length>128||new Set(keys).size!==keys.length||keys.some(k=>keys.some(p=>k.startsWith(p+'.'))))
+      return fail('申报项重复或字段层级冲突。');
+    if(changed.has('review_date')||patch.use_default_date) {this.dateProblem=false;this.unclassifiedDates=[];}
+    for(const id of retired) {
+      this.retired.add(id);
+      for(const [k,o] of this.observations) if(o.file===id) this.observations.delete(k);
+    }
+    for(const f of this.facts) if(changed.has(f.key)||this.retired.has(f.source.split(':')[0])||retired.some(id=>f.key.startsWith('material_context.'+id+'.')||JSON.stringify(f.value).includes(id))) f.active=false;
+    this.facts.push(...next);
+    this.plan=patch.plan??this.plan;
+    this.unresolved=patch.unresolved??this.unresolved;
+    this.goal=patch.goal??this.goal;
+    this.requestedScope=patch.requested_scope??this.requestedScope;
+  }
+  fingerprint() {
+    return sha256(JSON.stringify([this.turn,this.revision,this.date,this.metadata,[...this.retired],this.requestedScope,this.goal,this.facts.filter(f=>f.active).map(({key,source,quote,offset})=>({key,source,quote,offset})).sort((a,b)=>a.key.localeCompare(b.key))]));
+  }
+  snapshot(){
+    return {task:this.turn,goal:this.goal,requested_scope:this.requestedScope,plan:this.plan,unresolved:this.unresolved,
+      ...(this.dateProblem?{review_date:null,date_source:'需确认',date_candidates:this.unclassifiedDates.length?this.unclassifiedDates:this.dateCandidates}:{review_date:this.date,date_source:this.facts.find(f=>f.active&&f.key==='review_date')?.source??'平台日期'}),
+      declarations:this.facts.filter(f=>f.active).map(({key,value,source})=>({key,value,source})),issues:this.issues,
+      attachments:[...this.files.values()].filter(f=>!this.retired.has(f.id)).map(f=>({ref:attachmentRef(f.id),pages:f.pages})),
+      observations:[...this.observations.values()],candidate_rules:[...this.candidates],selected_rules:[...this.selections.values()],
+      drafts:[...this.drafts.values()],committed:Object.fromEntries(this.committed)};
+  }
+}

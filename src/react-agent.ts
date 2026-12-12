@@ -8,6 +8,7 @@ import { createReactTools, type ReactToolDependencies, type ReactToolState } fro
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { runAgent } from './runtime.ts';
 export interface ReactDependencies {
+  materialCache?: ReactToolDependencies['materialCache'];
   toolRegistry?: ToolRegistry; contextCompactor?: ContextCompactor; memoryProvider?: MemoryProvider;
   memoryScope?: MemoryScope; sessionManager?: SessionManager; runner?: typeof runAgent;
 }

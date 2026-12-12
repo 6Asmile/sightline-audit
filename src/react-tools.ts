@@ -1,3 +1,4 @@
+import type { MaterialCache } from './agent/material-cache.ts';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import type { ImageContent } from '@earendil-works/pi-ai';
@@ -31,6 +32,7 @@ export interface ReactToolDependencies {
   base: () => Omit<Prediction, keyof Verdict | 'execution_status'>;
   image: (material: Material) => Promise<ImageContent>;
   onEvent?: (event: RunEvent) => void;
+  materialCache?: MaterialCache;
   ocr?: typeof recognizeImage;
   vision?: typeof runAgent;
   confirm?: typeof confirmPageEvidence;
@@ -145,13 +147,16 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     const { material, index } = getPage(args);
     try {
       const image = await deps.image(material);
-      const result = await retryModel(() => (deps.ocr ?? recognizeImage)({ ...cfg, modelTimeout: 30000 }, image, signal), { signal });
+      const key=deps.materialCache?.key(cfg,image,material.page_index,'ocr');
+      const cached=key && deps.materialCache?.ocr(key);
+      const result = cached || await retryModel(() => (deps.ocr ?? recognizeImage)({ ...cfg, modelTimeout: 30000 }, image, signal), { signal });
       if (result.fallback) deps.onEvent?.({ type: 'ocr_fallback', time: new Date().toISOString(), tool: 'ocr_material',
         code: result.fallback.code, summary: result.fallback.message, model_id: result.model });
       const lines = sourceText(image, result.content, task, index);
       if (!lines.length) throw new AuditError('ocr_no_coordinates', 'OCR did not return text with usable coordinates.');
+      if(key&&!cached) deps.materialCache?.put(key,result);
       state.ocrFailures.delete(index);
-      return { ok: true, lines: state.evidence.addOcr(lines, material.role), model: result.model, usage: result.usage,
+      return { ok: true, ...(cached&&{reused:true}), lines: state.evidence.addOcr(lines, material.role), model: result.model, usage: result.usage,
         ...(result.fallback && { fallback: result.fallback }) };
     } catch (error) { state.ocrFailures.set(index, error instanceof AuditError ? error.code : 'ocr_failed'); throw error; }
   }, 30000);
@@ -168,7 +173,9 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         if (typeof data !== 'string') throw new AuditError('crop_failed', 'Image crop failed.');
         image = { type: 'image', mimeType: 'image/png', data };
       }
-      const response = await (deps.vision ?? runAgent)(cfg, { role: 'vision', reasoningMode: 'off', subagent: 'inspect_image_region',
+      const key=deps.materialCache?.key(cfg,image,material.page_index,'visual',[crop,args.question]);
+      const cached=key&&deps.materialCache?.get<string>(key);
+      const response = cached ? {text:cached} : await (deps.vision ?? runAgent)(cfg, { role: 'vision', reasoningMode: 'off', subagent: 'inspect_image_region',
         images: [image], maxTurns: 1, signal, onEvent: deps.onEvent,
         system: '只描述当前图像的可见事实，禁止给出审核结论或臆测被遮挡文字。返回 JSON: {facts:[{fact:string,state:"readable"|"occluded"|"absent"|"unreadable",bbox_2d:[左,上,右,下],carrier?:"outer"|"attached_tag",void_mark?:boolean,table_complete?:boolean}]}。bbox_2d 是本次所见图的 0..1000 整数坐标。字符串和编号逐字记录，字段名和值放在同一条 fact 内。几何点、轮廓、多边形顶点请记录归一化坐标，不做数值推算。',
         prompt: String(args.question),
@@ -178,8 +185,9 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         fact.bbox_2d = fact.bbox_2d.map((coordinate, i) => Math.round(1000 * (crop[i % 2] + coordinate / 1000 * (crop[i % 2 + 2] - crop[i % 2]))));
       const facts = state.evidence.addVision(raw, material);
       if (!facts.length || facts.some(fact => !fact.bbox)) throw new AuditError('observation_invalid', 'Visible facts require valid page coordinates.');
+      if(key&&!cached) deps.materialCache?.put(key,response.text);
       visualWitnesses.set(index, facts[0]);
-      return { ok: true, facts };
+      return { ok: true, facts, ...(cached&&{reused:true}) };
     }, 60000);
   register('analyze_image_geometry', 'Compute actual frame, cell, polygon or bbox relations. Coordinates are derived from referenced source boxes. Python modes use original pixels.',
     { ...page, source_ids: strings, mode: enumString(['label_frames', 'frame_boundary', 'matrix_cell', 'polygon_containment', 'spatial_relation']),
