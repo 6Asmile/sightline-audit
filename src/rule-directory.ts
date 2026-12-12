@@ -1,102 +1,205 @@
 import { AuditError } from './config.ts';
 import { fieldNames } from './chat-materials.ts';
 import { sha256 } from './protocol.ts';
-import type { loadArtifacts } from './artifacts.ts';
+import { type loadArtifacts, type Rule } from './artifacts.ts';
+import { createRuleIndex,defaultRetrievers,normalize,rankRules,type Retriever } from './agent/rule-retriever.ts';
+import { availability,versionOptions,versionWindow,type VersionContext,type VersionWindow } from './agent/rule-versions.ts';
 
 type Snapshot = ReturnType<typeof loadArtifacts>;
-export type RuleQuery = {limit?:number; offset?:number; full?:boolean; shared?:boolean};
-const words = new Intl.Segmenter('zh',{granularity:'word'});
-const normalize = (s:string) => s.normalize('NFKC').toLowerCase().trim();
-// Equivalent vocabulary only affects recall. No identifiers, priorities or applicability decisions.
-const synonyms = new Map<string,string[]>();
-for (const group of [
-  ['证书','报告','证明','证明文件'],['盒子','外盒','包装','外包装'],['吊牌','吊签','附签'],
-  ['款号','型号','机型'],['期限','到期','有效期','过期'],['一致','相同','匹配','对应'],
-  ['失效','作废'],['件数','数量'],['厂商','主体','联系方'],['货品','商品','产品'],
-]) for (const word of group) synonyms.set(word,group);
+export type RuleQuery = {
+  limit?:number;offset?:number;full?:boolean;shared?:boolean;cursor?:string;
+  fields?:string[];roles?:string[];compare?:string[];quote_start?:number;quote_limit?:number;
+  review_date?:string;version_context?:VersionContext;
+};
+const strategies=defaultRetrievers();
+const digest=(data:unknown)=>sha256(JSON.stringify(data));
 
-function terms(text:string) {
-  const result = new Map<string,number>();
-  const add=(k:string,w:number)=>result.set(k,Math.max(w,result.get(k)??0));
-  for (const {segment,isWordLike} of words.segment(normalize(text))) {
-    if (!isWordLike) continue;
-    if (segment.length>1) add(segment,1);
-    for (const alias of synonyms.get(segment)??[]) add(alias,.45);
-  }
-  for (const [part] of normalize(text).matchAll(/\p{Script=Han}+/gu)) {
-    for (let i=0;i<part.length-1;i++) add(part.slice(i,i+2),.65);
-  }
-  return result;
-}
-
-function indexRules(snapshot:Snapshot) {
-  const frequency = new Map<string,number>();
+function indexRules(snapshot:Snapshot,id:string) {
   const rows=snapshot.entries.map(entry=>{
     const {policy,plan}=snapshot.resolve(entry.rule_id,entry.rule_version);
-    const source=policy.rule;
+    const source:Rule & VersionWindow=policy.rule;
     const fields=source.required_metadata?.length ? source.required_metadata : plan?.metadata_fields ?? [];
     const roles:string[]=Array.isArray(source.material_role_candidates) ? source.material_role_candidates.filter(k=>typeof k==='string') : [];
-    const attributes=[...fields,...roles].flatMap(k=>[k,fieldNames[k]??'']).join(' ');
-    const weights=new Map<string,number>();
-    for (const [text,boost] of [[source.title,3],[source.rule_text,1.5],[attributes,1]] as const)
-      for (const [token,w] of terms(text)) weights.set(token,Math.max(w*boost,weights.get(token)??0));
-    for (const token of weights.keys()) frequency.set(token,(frequency.get(token)??0)+1);
     const summary={rule:entry.rule_id,version:entry.rule_version,title:source.title};
     const shared={general:sha256(policy.general),supplement:sha256(policy.supplement)};
-    return {summary,policy,plan,weights,fields,roles,entry,shared};
+    const key=summary.rule+'@'+summary.version;
+    const focus=policy.clarifications?.map(c=>c.quote)??[];
+    // Keep punctuation, repeated clauses and whitespace, so joined pages reproduce the exact original.
+    const clauses=source.rule_text.split(/(?<=[。！？；\n])/u);
+    const quotes=new Map<string,string>();
+    const quoteIds=clauses.map(part=>{
+      const text=part.trim();
+      if(!text) return null;
+      if(!quotes.has(text)) quotes.set(text,'Q'+(quotes.size+1));
+      return quotes.get(text)!;
+    });
+    const window=versionWindow(source);
+    return {summary,policy,plan,fields,roles,entry,shared,key,focus,window,clauses,quoteIds};
   });
-  return {rows,frequency};
+  const index=createRuleIndex(rows.map(row=>({title:row.summary.title,text:row.policy.rule.rule_text,
+    fields:row.fields,roles:row.roles,focus:row.focus})));
+  return {id,rows,index};
 }
-const indexes = new WeakMap<Snapshot,ReturnType<typeof indexRules>>();
-export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={}) {
-  let index=indexes.get(snapshot);
-  if (!index) { index=indexRules(snapshot); indexes.set(snapshot,index); }
-  const {rows,frequency}=index;
-  const q=normalize(query).replace(/^([a-z][a-z0-9-]*\d)\s*(?:@|\s+v?)\s*(\d+(?:\.\d+)+)版?$/, '$1@$2');
-  const tokens=terms(q);
-  const exact=rows.filter(({summary:s})=>[s.rule,s.rule+'@'+s.version].some(key=>normalize(key)===q));
-  const matches=exact.length ? exact : !q ? rows : rows.map(row=>{
-    let score=0;
-    for (const [term,weight] of tokens) {
-      score+=weight*(row.weights.get(term)??0)*Math.log(1+(rows.length+.5)/((frequency.get(term)??0)+.5));
-    }
-    return {row,score};
-  }).filter(item=>item.score>0).sort((a,b)=>b.score-a.score).map(item=>item.row);
-  const offset=options.offset??0;
-  const full=!!exact.length || options.full;
-  const limit=Math.min(options.limit??(full?5:q?10:rows.length),full?8:100);
+const indexes=new WeakMap<Snapshot,ReturnType<typeof indexRules>>();
+type PageInfo={snapshot:string;total:number;next_cursor?:string;versions:ReturnType<typeof versionOptions>[];compare:boolean};
+const pages=new WeakMap<object,PageInfo>();
+type ReadProof={snapshot:string;ref:string;rule:string;version:string;artifact:string;fields:string[];roles:string[];
+  start:number;end:number;count:number;window?:VersionWindow;day?:string};
+const proof=new WeakMap<object,ReadProof>();
+
+function pageOffset({cursor,offset=0}:RuleQuery,key:string) {
+  if(cursor===undefined) return offset;
+  const [position,signature,...extra]=cursor.split('.');
+  if(!/^\d+$/u.test(position)||!Number.isSafeInteger(+position)||signature!==key||extra.length)
+    throw new AuditError('rule_cursor_invalid','查询条件或规则目录已变更，请重新搜索。');
+  return +position;
+}
+
+export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={},retrievers:ReadonlyMap<string,Retriever>=strategies) {
+  const id=digest(snapshot.entries.map(e=>[e.rule_id,e.rule_version,e.artifact_version,e.sha256]));
+  let data=indexes.get(snapshot);
+  if (data?.id!==id) { data=indexRules(snapshot,id); indexes.set(snapshot,data); }
+  const {rows,index}=data;
+  const q=normalize(query).replace(/^([a-z][a-z0-9-]*)\s*(?:@|\s+v?)\s*(\d+(?:\.\d+)*)版?$/, '$1@$2');
+  const {fields,roles,compare,version_context:ctx,review_date:day}=options;
+  const exact=rows.filter(row=>normalize(row.summary.rule)===q||normalize(row.key)===q);
+  const search=Boolean(q||fields?.length||roles?.length);
+  const paged=options.quote_start!==undefined||options.quote_limit!==undefined;
+  const full=Boolean(exact.length||options.full||compare||paged);
+  const start=(options.quote_start??1)-1,span=options.quote_limit??64;
+  if(paged&&(!Number.isSafeInteger(start)||start<0||!Number.isSafeInteger(span)||span<1||span>64))
+    throw new AuditError('rule_clause_invalid','请使用有效的条款起点和条数。');
+  let matches;
+  if(compare) {
+    const keys=new Set(compare.map(normalize));
+    if(keys.size<2||keys.size>5||keys.size!==compare.length)
+      throw new AuditError('rule_comparison_invalid','请选择两到五个不同的规则版本。');
+    matches=Array.from(keys,key=>{
+      const hit=rows.find(r=>normalize(r.key)===key);
+      if(!hit) throw new AuditError('rule_not_built','未找到要比较的版本，请核对规则目录。');
+      return hit;
+    });
+  } else matches=exact.length?exact:!search?rows:rankRules({text:q,fields,roles},index,retrievers).map(i=>rows[i]);
+  const snapshotId=digest([id,ctx?.windows]);
+  const key=digest([snapshotId,q,fields,roles,compare,day,full,options.shared,matches.map(r=>r.key)]).slice(0,24);
+  const offset=pageOffset(options,key);
+  const limit=compare?matches.length:Math.min(options.limit??(full?5:search?10:rows.length),full?8:100);
   const page=matches.slice(offset,offset+limit);
+  const windowFor=(row:typeof rows[number])=>versionWindow(row.window??{},ctx?.windows?.[row.key]);
+  const versions=Array.from(new Set(page.map(r=>r.summary.rule)),rule=>versionOptions(rule,
+    rows.filter(r=>r.summary.rule===rule).map(r=>({version:r.summary.version,window:windowFor(r)})),day,ctx))
+    .filter(info=>info.alternatives.length>1||info.sources.length||info.alternatives.some(v=>v.effective_from||v.effective_until));
+
   // One copy per distinct document, even if only one of the common documents varies.
-  const sent = new Set<string>();
-  const mixed = options.shared && page.some(row=>row.shared.general!==page[0].shared.general ||
+  const sent=new Set<string>();
+  const mixed=options.shared&&page.some(row=>row.shared.general!==page[0].shared.general ||
     row.shared.supplement!==page[0].shared.supplement);
-  function once(digest:string, text:string) {
-    if (sent.has(digest)) return undefined;
-    sent.add(digest);
+  function once(hash:string,text:string) {
+    if(sent.has(hash)) return undefined;
+    sent.add(hash);
     return text;
   }
-  return page.map(({summary,policy,entry,fields,roles,plan,shared})=>({
-    ...summary,
-    ...(full && {ref:entry.sha256.slice(0,16),artifact:entry.artifact_version,text:policy.rule.rule_text,
-      required_metadata:fields,material_roles:roles,applicability:plan?.applicability,
-      field_names:Object.fromEntries([...fields,...roles].map(k=>[k,fieldNames[k]??k])),
-      focus:policy.clarifications?.map(c=>c.quote)}),
-    ...(options.shared && {general:once(shared.general,policy.general),supplement:once(shared.supplement,policy.supplement)}),
-    ...(mixed && {documents:shared}),
-  }));
+  const hits=page.map(row=>{
+    const {summary,policy,entry,fields,roles,plan,shared,clauses,quoteIds}=row;
+    if(start>=clauses.length) throw new AuditError('rule_clause_invalid','条款起点超过正文范围。');
+    const end=paged?Math.min(start+span,clauses.length):clauses.length;
+    const ref=digest([snapshotId,row.key,entry.sha256]).slice(0,24);
+    const hit={
+      ...summary,
+      ...(full&&{ref,artifact:entry.artifact_version,text:paged?clauses.slice(start,end).join(''):policy.rule.rule_text,
+        required_metadata:[...fields],material_roles:[...roles],applicability:plan?.applicability,
+        field_names:Object.fromEntries([...fields,...roles].map(k=>[k,fieldNames[k]??k])),
+        focus:policy.clarifications?.map(c=>c.quote)}),
+      ...(paged&&{quote_start:start+1,quote_total:clauses.length,quote_ids:quoteIds.slice(start,end),
+        next_quote:end<clauses.length?end+1:undefined,partial:start>0||end<clauses.length}),
+      ...(options.shared&&{general:once(shared.general,policy.general),supplement:once(shared.supplement,policy.supplement)}),
+      ...(mixed&&{documents:shared}),
+    };
+    if(full) proof.set(hit,{snapshot:snapshotId,rule:summary.rule,version:summary.version,artifact:entry.artifact_version,ref,
+      fields,roles,start,end,count:clauses.length,window:windowFor(row),day});
+    return hit;
+  });
+  pages.set(hits,{snapshot:snapshotId,total:matches.length,versions,compare:!!compare,
+    next_cursor:offset+limit<matches.length?(offset+limit)+'.'+key:undefined});
+  return hits;
 }
-export type RuleHit = ReturnType<typeof searchRules>[number];
+export type RuleHit=ReturnType<typeof searchRules>[number];
+
+function provided(metadata:Record<string,unknown>,key:string) {
+  if(Object.hasOwn(metadata,key)) return metadata[key];
+  let value:unknown=metadata;
+  for(const part of key.split('.')) {
+    if(!value||typeof value!=='object'||!Object.hasOwn(value,part)) return;
+    value=(value as Record<string,unknown>)[part];
+  }
+  return value;
+}
+
+export function rulePage(rows:RuleHit[],knownMetadata:Record<string,unknown>={}) {
+  const page=pages.get(rows);
+  const clauses=page?.compare&&!rows.some(r=>r.partial)?new Map(
+    rows.map(row=>[row,row.text?.split(/(?<=[。！？；\n])/u).map(s=>s.trim())??[]])):undefined;
+  const membership=new Map(Array.from(clauses??[],([row,parts])=>[row,new Set(parts)]));
+  const comparison=page?.compare?rows.map(row=>{
+    const fields=row.required_metadata??[];
+    const known:Record<string,unknown>=Object.create(null);
+    const missing:string[]=[];
+    for(const k of fields) {
+      const value=provided(knownMetadata,k);
+      if(value===undefined||value===null||value==='') missing.push(k);
+      else known[k]=value;
+    }
+    const others=rows.filter(r=>r!==row);
+    const unique=(keys:string[],pick:(hit:RuleHit)=>string[]|undefined)=>keys.filter(k=>others.some(other=>!pick(other)?.includes(k)));
+    return {rule:row.rule,version:row.version,known,missing,different_fields:unique(fields,r=>r.required_metadata),
+      different_materials:unique(row.material_roles??[],r=>r.material_roles),
+      // Point to the source sentences above instead of repeating the same document.
+      different_clauses:clauses?.get(row)?.flatMap((s,i)=>s&&others.some(r=>!membership.get(r)?.has(s))?[i+1]:[])};
+  }):undefined;
+  return {matches:rows,total:page?.total??rows.length,snapshot:page?.snapshot,next_cursor:page?.next_cursor,
+    versions:page?.versions.length?page.versions:undefined,comparison};
+}
 
 export class RuleBindings {
-  private readonly read = new Map<string,RuleHit>();
+  private snapshot?:string;
+  private readonly read=new Map<string,ReadProof>();
+  private readonly parts=new Map<string,Set<number>>();
+  private scope(id:string) {
+    if(this.snapshot!==id) this.clear();
+    this.snapshot=id;
+  }
   remember(rows:RuleHit[]) {
-    for (const row of rows) if (row.text && row.ref && row.artifact) this.read.set(row.ref,row);
+    const page=pages.get(rows);
+    if(page) this.scope(page.snapshot);
+    for(const row of rows) {
+      const hit=proof.get(row);
+      if(!hit||hit.ref!==row.ref||!row.text) continue;
+      this.scope(hit.snapshot);
+      if(hit.start!==0||hit.end!==hit.count) {
+        const parts=this.parts.get(hit.ref)??new Set<number>();
+        for(let i=hit.start;i<hit.end;i++) parts.add(i);
+        this.parts.set(hit.ref,parts);
+        if(parts.size<hit.count) continue;
+      }
+      this.read.set(hit.ref,hit);
+    }
     return rows;
   }
-  resolve(ref:string) {
+  hasRead(ref:string) {return this.read.has(ref);}
+  requireRead(ref:string) {
     const hit=this.read.get(ref);
-    if (!hit?.artifact) throw new AuditError('rule_reference_missing','请查阅这条生效规则的正文，再使用返回的引用。');
+    if(!hit) throw new AuditError('rule_reference_missing','请查阅这条生效规则的完整正文，再使用返回的引用。');
+    return hit;
+  }
+  requirements(ref:string) {
+    const hit=this.requireRead(ref);
+    return {fields:[...hit.fields],roles:[...hit.roles]};
+  }
+  resolve(ref:string,reviewDate?:string) {
+    const hit=this.requireRead(ref);
+    if(availability(hit.window,reviewDate??hit.day)==='outside')
+      throw new AuditError('rule_version_inactive','该版本在审核日期不生效，请核对版本和日期。');
     return {rule:hit.rule,version:hit.version,artifact:hit.artifact};
   }
-  clear() { this.read.clear(); }
+  clear() { this.read.clear();this.parts.clear();this.snapshot=undefined; }
 }

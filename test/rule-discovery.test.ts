@@ -1,7 +1,9 @@
+import { randomUUID,randomInt } from 'node:crypto';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {sha256} from '../src/protocol.ts';
-import {searchRules} from '../src/rule-directory.ts';
+import {RuleBindings,rulePage,searchRules} from '../src/rule-directory.ts';
+import {defaultRetrievers,vectorRetriever} from '../src/agent/rule-retriever.ts';
 import type {Rule,RulePolicy,loadArtifacts} from '../src/artifacts.ts';
 
 type EntryFixture = {rule:Rule;general?:string;supplement?:string};
@@ -35,4 +37,120 @@ test('each page includes one copy per distinct shared document, even for mixed p
     for(const [i,row] of page.entries()) assert.equal(row.documents?.supplement,sha256(entries[i+offset].supplement));
   }
   assert.ok(searchRules(data,'').every(row=>!row.general&&!row.supplement&&!row.documents));
+});
+
+const documents:EntryFixture[]=Array.from({length:4},(_,i)=>({
+  rule:{rule_id:'DOC-'+i,version:'1',title:'词条'+i,rule_text:'条文'+i+'。\n另有规定时除外。'},
+}));
+test('catalog cursor binds query and publication, old references cannot survive republish',()=>{
+  const original=snapshot(documents);
+  const bindings=new RuleBindings();
+  const first=rulePage(bindings.remember(searchRules(original,'',{limit:2,full:true})));
+  const cursor=first.next_cursor,ref=first.matches[0].ref!;
+  assert.ok(cursor);
+  assert.equal(first.total,documents.length);
+  assert.equal(bindings.resolve(ref).rule,documents[0].rule.rule_id);
+  const next=rulePage(searchRules(original,'',{cursor,limit:2,full:true}));
+  assert.equal(next.next_cursor,undefined);
+  assert.deepEqual([...first.matches,...next.matches],searchRules(original,'',{full:true}));
+  assert.throws(()=>searchRules(original,'词条',{cursor,full:true}));
+  const replaced=snapshot([...documents.slice(0,-1)]);
+  assert.throws(()=>searchRules(replaced,'',{cursor,full:true}));
+  bindings.remember(searchRules(replaced,''));
+  assert.throws(()=>bindings.resolve(ref));
+  const [newEntry]=searchRules(replaced,documents[0].rule.rule_id);
+  assert.notEqual(newEntry.ref,ref);
+  bindings.remember([{...newEntry}]);
+  assert.throws(()=>bindings.resolve(newEntry.ref!));
+  // A new manifest with the same object identity also invalidates the index.
+  Object.assign(original,replaced);
+  assert.equal(searchRules(original,'').length,replaced.entries.length);
+});
+
+test('partial reads preserve source characters and require every segment, including repeated text',()=>{
+  const rule={...documents[0].rule,rule_text:'尺寸 11.5 mm；另有约定时除外。\n说明。说明。'};
+  const data=snapshot([{rule}]);
+  const bindings=new RuleBindings();
+  let start:number|undefined=1,joined='';
+  const ids=[];
+  while(start!==undefined) {
+    const [hit]=bindings.remember(searchRules(data,rule.rule_id,{quote_start:start,quote_limit:1}));
+    joined+=hit.text;
+    ids.push(...hit.quote_ids!);
+    start=hit.next_quote;
+    if(start) assert.throws(()=>bindings.resolve(hit.ref!));
+    else assert.equal(bindings.resolve(hit.ref!).version,rule.version);
+  }
+  assert.equal(joined,rule.rule_text);
+  assert.deepEqual(ids.filter(Boolean),['Q1','Q2','Q3','Q3']);
+  assert.throws(()=>searchRules(data,rule.rule_id,{quote_start:1000}));
+});
+
+test('version comparison reports unknowns, ranges, contradictions and scoped facts without selecting by number',()=>{
+  const base={...documents[1].rule,required_metadata:['base.flag','quantity'],material_role_candidates:['front']};
+  const newer={...base,version:'20',rule_text:base.rule_text.replace('条文','新文'),required_metadata:['base.flag','other']};
+  const data=snapshot([{rule:newer},{rule:base}]);
+  const compare=[base,newer].map(r=>r.rule_id+'@'+r.version);
+  const choices=rulePage(searchRules(data,'',{compare}),{base:{flag:false},quantity:0});
+  assert.equal(choices.versions?.[0].status,'unresolved');
+  assert.equal(choices.comparison?.[0].known['base.flag'],false);
+  assert.equal(choices.comparison?.[0].known.quantity,0);
+  assert.deepEqual(choices.comparison?.[1].missing,['other']);
+  assert.deepEqual(choices.comparison?.[1].different_clauses,[1]);
+  assert.deepEqual(choices.comparison?.[0].different_fields,['quantity']);
+  const versions={windows:{[compare[0]]:{effective_from:'2024-01-01',effective_until:'2024-01-31'},
+    [compare[1]]:{effective_from:'2024-02-01'}},product:{[base.rule_id]:base.version}};
+  const bindings=new RuleBindings();
+  const page=rulePage(bindings.remember(searchRules(data,'',{compare,version_context:versions,review_date:'2024-01-31'})));
+  assert.equal(page.versions?.[0].status,'specified');
+  const [first,second]=page.matches;
+  assert.equal(bindings.resolve(first.ref!).version,base.version);
+  assert.deepEqual(bindings.requirements(first.ref!),{fields:base.required_metadata,roles:base.material_role_candidates});
+  assert.throws(()=>bindings.resolve(first.ref!,'2024-02-01'));
+  assert.throws(()=>bindings.resolve(second.ref!));
+  assert.throws(()=>bindings.resolve(first.ref!,'2024-02-31'));
+  assert.equal(bindings.resolve(second.ref!,'2024-02-01').version,newer.version);
+  const conflict=rulePage(searchRules(data,base.rule_id,{version_context:{...versions,historical:{[base.rule_id]:newer.version}}}));
+  assert.equal(conflict.versions?.[0].status,'conflict');
+  assert.throws(()=>searchRules(data,'',{compare:[compare[0],compare[0]]}));
+});
+
+test('lexical, BM25, structured and optional vector recall use only the supplied publication',()=>{
+  const special={...documents[2].rule,title:'展示资料',rule_text:'语言清晰。',required_metadata:['locale'],material_role_candidates:['context']};
+  const data=snapshot([...documents.slice(0,2),{rule:special}]);
+  for(const name of ['lexical','bm25']) {
+    const hits=searchRules(data,'语言清晰',{},new Map([[name,defaultRetrievers().get(name)!]]));
+    assert.equal(hits[0].rule,special.rule_id);
+    assert.equal(hits[0].ref,undefined);
+  }
+  for(const query of [{fields:['locale']},{roles:['context']}])
+    assert.deepEqual(searchRules(data,'',query).map(h=>h.rule),[special.rule_id]);
+  const seen:string[]=[];
+  const injected=vectorRetriever(body=>{seen.push(body);return [1,body.length];});
+  const retrievers=defaultRetrievers();
+  retrievers.set('local',injected);
+  searchRules(data,'语言',{},retrievers);
+  assert.equal(seen.length,1+data.entries.length);
+  searchRules(data,'语言',{},retrievers);
+  assert.equal(seen.length,2+data.entries.length);
+  assert.deepEqual(searchRules(data,'语言',{},new Map()),[]);
+});
+
+test('renumbering, arbitrary directory order and new publications preserve content-based recall',()=>{
+  const expected='增补通行票须带验证水印。';
+  for(let run=0;run<6;run++) {
+    const entries=documents.map(({rule})=>({rule:{...rule,rule_id:randomUUID()}}));
+    const added={rule:{rule_id:randomUUID(),version:'1',title:'增补通行票',rule_text:expected}};
+    const before=snapshot(entries);
+    assert.ok(!searchRules(before,'验证水印',{full:true}).some(hit=>hit.text===expected));
+    entries.splice(randomInt(entries.length+1),0,added);
+    const after=snapshot(entries);
+    for(const query of ['通行票的水印','核实验证水印']) assert.equal(searchRules(after,query,{full:true})[0]?.text,expected);
+    const pair=snapshot([added,{rule:{...added.rule,version:'2',rule_text:'增补通行票需有防伪水印。'}}]);
+    for(const query of ['增补通行票','增补通行票']) {
+      const page=rulePage(searchRules(pair,query,{full:true}));
+      assert.equal(page.versions?.[0].status,'unresolved');
+      assert.equal(page.matches.length,2);
+    }
+  }
 });
