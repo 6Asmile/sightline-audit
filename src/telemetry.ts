@@ -23,12 +23,16 @@ type EventFields = {
   cost_currency?:string;
   state?: 'completed' | 'error' | 'cancelled' | 'interrupted';
   entrypoint?: string;
-};
+  task_trace_id?: string;
+  cache_read?: number;
+  cache_write?: number;
+} & Pick<RunEvent,'run_id'|'parent_id'|'protocol'|'turn'|'subagent'|'arg_digest'|'arg_fields'|'cached'|'tool_tokens'|'budget'|'compaction'|'reasoning_tokens'|'stop_reason'>;
 type LogEvent = EventFields & { id: string; time: string };
 type Buffered = { event: LogEvent; writeFile: boolean };
 type Usage = { input:number|null; output:number|null; costs:Record<string,number>; currencies:Record<string,string>;
+  cache_read:number; cache_write:number;
   model_calls:number; ocr_calls:number };
-const emptyUsage = ():Usage => ({ input:null, output:null, costs:Object.create(null), currencies:Object.create(null), model_calls:0, ocr_calls:0 });
+const emptyUsage = ():Usage => ({ input:null, output:null, cache_read:0,cache_write:0, costs:Object.create(null), currencies:Object.create(null), model_calls:0, ocr_calls:0 });
 const finishes = ['audit.finish','build.finish','release.finish','chat.finish','annotation.finish'];
 const modelActions = ['model.end','ocr.end'];
 const byTime = (a:LogEvent,b:LogEvent) => a.time.localeCompare(b.time);
@@ -131,10 +135,16 @@ export class Telemetry {
     const isOCR=event.tool==='ocr_material' || event.tool==='OCR';
     const action=event.type==='model_start'?'model.start':event.type==='model_end'?'model.end'
       : event.type==='tool_start'? (isOCR?'ocr.start':'tool.start') : event.type==='tool_end' ? (isOCR?'ocr.end':'tool.end') : scope+'.'+event.type;
-    const cost=modelCost(event.model_id,event.usage,this.rates());
+    // The configured card prices plain input and output only. A cache tariff cannot be inferred.
+    const cost=event.cached || event.usage?.cacheRead || event.usage?.cacheWrite ? undefined : modelCost(event.model_id,event.usage,this.rates());
+    // Keep the existing trace lookup ID (e.g. a draft) and the enclosing task ID.
+    // Tool input/output, credentials, images and user text never enter telemetry.
+    const {run_id,parent_id,protocol,turn,subagent,arg_digest,arg_fields,cached,tool_tokens,budget,compaction,reasoning_tokens,stop_reason}=event;
     this.record({level:event.ok===false || event.type==='failure'?'error':event.type==='ocr_fallback'?'warn':'info',action,
       message:event.type==='ocr_fallback' ? '已切换至视觉 OCR。' + (event.summary ?? '') : event.tool ?? scope,
       trace_id,unit_id,model_id:event.model_id,code:event.code,duration_ms:event.duration_ms,
+      task_trace_id:event.trace_id,run_id,parent_id,protocol,turn,subagent,arg_digest,arg_fields,cached,tool_tokens,budget,compaction,reasoning_tokens,stop_reason,
+      cache_read:event.usage?.cacheRead,cache_write:event.usage?.cacheWrite,
       input_tokens:event.usage?.input,output_tokens:event.usage?.output,...(cost && {cost_units:cost.units,cost_rate_version:cost.version,cost_currency:cost.currency})});
   }
 
@@ -171,7 +181,7 @@ export class Telemetry {
   async logs(level?: string, query = '', limit = 100, trace?: string) {
     const needle = query.toLowerCase();
     return (await this.read(trace)).filter((entry) => (!level || level === entry.level) &&
-      (!needle || [entry.action, entry.message, entry.code, entry.trace_id, entry.unit_id].some((field) => field?.toLowerCase().includes(needle))))
+      (!needle || [entry.action, entry.message, entry.code, entry.trace_id, entry.unit_id,entry.task_trace_id,entry.run_id,entry.parent_id].some((field) => field?.toLowerCase().includes(needle))))
       .reverse().slice(0, limit);
   }
 
@@ -194,6 +204,8 @@ export class Telemetry {
     if (source.output !== null) target.output = (target.output ?? 0) + source.output;
     target.model_calls += source.model_calls;
     target.ocr_calls += source.ocr_calls;
+    target.cache_read += source.cache_read;
+    target.cache_write += source.cache_write;
     for (const [version,cost] of Object.entries(source.costs)) {
       target.costs[version] = (target.costs[version] ?? 0) + cost;
     }
@@ -201,11 +213,14 @@ export class Telemetry {
   }
 
   private addCall(usage:Usage, row:LogEvent) {
+    if (row.cached) return;
     if (row.action === 'model.end') usage.model_calls++;
     else if (row.action === 'ocr.end') usage.ocr_calls++;
     else return;
     if (typeof row.input_tokens === 'number') usage.input = (usage.input ?? 0) + row.input_tokens;
     if (typeof row.output_tokens === 'number') usage.output = (usage.output ?? 0) + row.output_tokens;
+    usage.cache_read += row.cache_read ?? 0;
+    usage.cache_write += row.cache_write ?? 0;
     const version = row.cost_rate_version;
     if (version && row.cost_units !== undefined) usage.costs[version] = (usage.costs[version] ?? 0) + row.cost_units;
     if (version && row.cost_currency) usage.currencies[version] = row.cost_currency;

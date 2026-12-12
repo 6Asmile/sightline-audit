@@ -1,4 +1,6 @@
 import Ajv, { type ValidateFunction } from 'ajv';
+import { createHash } from 'node:crypto';
+import { currentBudget, type ContextPages } from './agent/budget.ts';
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { AuditError } from './config.ts';
 import type { RunEvent } from './runtime.ts';
@@ -21,6 +23,7 @@ export function canonicalJson(value: unknown): string {
 export class ToolRegistry {
   private tools = new Map<string, { tool: RegisteredTool; validate: ValidateFunction }>();
   private cache = new Map<string, Promise<ToolResult>>();
+  private results = new Set<string>();
   private ajv = new Ajv.default({ strict: true, allErrors: true, allowUnionTypes: true });
   private previousKey = '';
   private repetitions = 0;
@@ -49,30 +52,48 @@ export class ToolRegistry {
       },
     });
   }
+  /** The page reader only resolves data returned in this execution. Never opens external resources. */
+  pageReader(pages:ContextPages) {
+    this.pages = pages;
+    const reader = new ToolRegistry(this.onEvent);
+    reader.registerPi(defineTool({
+      name:'read_context_page',label:'读取之前的内容',description:'按折叠引用读取本任务已有的内容。后续页使用返回的 next 作为 offset。',
+      parameters:{type:'object',properties:{ref:{type:'string',pattern:'^[0-9a-f]{24}$'},offset:{type:'integer',minimum:0}},
+        required:['ref'],additionalProperties:false},
+      execute:async (_id,args:{ref:string;offset?:number}) => ({content:pages.read(args.ref,args.offset),details:{ok:true}}),
+    }),{timeoutMs:1000});
+    return reader.definitions()[0];
+  }
   private scope = new AbortController();
+  private pages?: ContextPages;
   interrupt() {
     this.scope.abort();
+    this.invalidateContext();
+  }
+  invalidateContext() {
     this.cache.clear();
+    this.results.clear();
+    this.pages?.invalidate();
     this.previousKey = '';
     this.errors = this.repetitions = 0;
   }
   resume() { if (this.scope.signal.aborted) this.scope = new AbortController(); }
   get(name: string) { return this.tools.get(name)?.tool; }
   listSchemas() { return [...this.tools.values()].map(({ tool }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })); }
-  private emit(event: Omit<RunEvent, 'time'>) { this.onEvent?.({ ...event, time: new Date().toISOString() }); }
+  private emit(event: Omit<RunEvent, 'time'>) { this.onEvent?.({ ...currentBudget()?.ids, ...event, time: new Date().toISOString() }); }
   async dispatch(name: string, rawArgs: unknown, outerSignal?: AbortSignal, call?:PiCall): Promise<ToolResult> {
     const started = performance.now();
     const entry = this.tools.get(name);
     let cached = false;
     let result: ToolResult;
     const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs as ToolArgs : {};
+    const key = name + ':' + createHash('sha256').update(canonicalJson(rawArgs)).digest('hex');
+    this.repetitions = key === this.previousKey ? this.repetitions + 1 : 1;
+    this.previousKey = key;
     if (outerSignal?.aborted) result = {ok:false,error_code:'cancelled'};
     else if (!entry) result = { ok: false, error_code: 'unknown_tool', available_tools: this.listSchemas().map(tool => tool.name) };
     else if (!entry.validate(rawArgs)) result = { ok: false, error_code: 'invalid_tool_arguments', errors: structuredClone(entry.validate.errors), hint: 'Correct the listed JSON paths; do not repeat unchanged arguments.' };
     else {
-      const key = name + ':' + canonicalJson(args);
-      this.repetitions = key === this.previousKey ? this.repetitions + 1 : 1;
-      this.previousKey = key;
       const controller = new AbortController();
       const signal = outerSignal ? AbortSignal.any([outerSignal, controller.signal]) : controller.signal;
       const execute = async (): Promise<ToolResult> => {
@@ -95,12 +116,18 @@ export class ToolRegistry {
       };
       const existing = entry.tool.idempotent ? this.cache.get(key) : undefined;
       cached = Boolean(existing);
-      if (existing) result = { ...await existing, duplicate_warning: 'Identical call already executed. Change strategy, inspect a different region, or submit with the existing evidence.' };
+      if (existing) result = { ...await existing, reused:true, duplicate_warning: 'Identical call already executed. Change strategy, inspect a different region, or submit with the existing evidence.' };
       else {
         const pending = execute();
         if (entry.tool.idempotent) this.cache.set(key, pending);
         result = await pending;
-        if (!result.ok) this.cache.delete(key);
+        if (!result.ok && this.cache.get(key) === pending) this.cache.delete(key);
+        if (result.ok && entry.tool.idempotent && !signal.aborted) {
+          const data = entry.tool.native ? (result.response as {content:unknown}).content : result;
+          const signature = name + ':' + createHash('sha256').update(canonicalJson(data)).digest('hex');
+          if (this.results.has(signature)) result = {...result,duplicate_warning:'This returned the same information as a previous read. Use it or request a different detail.'};
+          this.results.add(signature);
+        }
       }
     }
     this.errors = result.ok ? 0 : this.errors + 1;
@@ -114,7 +141,9 @@ export class ToolRegistry {
     const input = entry?.tool.native ? {} : args;
     const output = entry?.tool.native ? {ok:result.ok, error_code:result.error_code} : result;
     this.calls.push({ name, args: structuredClone(input), output: structuredClone(output), duration_ms, cached, turn: this.turn });
-    this.emit({ type: 'registry_dispatch', tool: name, ok: result.ok, duration_ms, cached, input, output });
+    this.emit({ type: 'registry_dispatch', tool: name, ok: result.ok, duration_ms, cached, input, output,
+      arg_fields:Object.keys(entry?.tool.parameters.properties ?? {}).filter(key=>Object.hasOwn(args,key)),
+      turn:this.turn, arg_digest:key.slice(-64), ...(result.error_code && typeof result.error_code === 'string' ? {code:result.error_code} : {}) });
     return result;
   }
   definitions(terminalName?:string): ToolDefinition[] {
@@ -124,13 +153,16 @@ export class ToolRegistry {
       execute: async (_id, args: unknown, signal, update, context) => {
         const scope = this.scope.signal;
         const result = await this.dispatch(tool.name, args, signal ? AbortSignal.any([signal,scope]) : scope, {id:_id,update,context});
+        const budget = currentBudget();
+        const bounded = (content:Awaited<ReturnType<ToolDefinition['execute']>>['content']) =>
+          budget && budget.pages===this.pages ? budget.prepareTool(_id,content) : content;
         if (tool.native && result.response) {
           const response = result.response as Awaited<ReturnType<ToolDefinition['execute']>>;
           const notice = result.correction ?? result.duplicate_warning;
-          if (!notice) return response;
-          return {...response,content:[...response.content,{type:'text' as const,text:'已有相同结果，请利用现有信息或换一种方法。'}]};
+          const content = notice ? [...response.content,{type:'text' as const,text:'已有相同结果，请利用现有信息或换一种方法。'}] : response.content;
+          return {...response,content:bounded(content)};
         }
-        return { content: [{ type: 'text', text: JSON.stringify(result) }], details: {...result,code:result.error_code}, ...(tool.name === terminalName && result.ok && { terminate: true }) };
+        return { content: bounded([{ type: 'text', text: JSON.stringify(result) }]), details: {...result,code:result.error_code}, ...(tool.name === terminalName && result.ok && { terminate: true }) };
       },
     }));
   }

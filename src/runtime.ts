@@ -10,10 +10,22 @@ import { NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedSta
 import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpisode } from './memory/provider.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { resilientStream } from './runtime-transport.ts';
+import { RunBudget, estimateMessage, estimateText } from './agent/budget.ts';
+import { protocolFor } from './models/transport.ts';
 
 export type RunEvent = {
-  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback';
+  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback';
   time: string;
+  trace_id?: string;
+  run_id?: string;
+  parent_id?: string;
+  arg_digest?: string;
+  arg_fields?: string[];
+  protocol?: string;
+  reasoning_tokens?: number;
+  compaction?: {before:number;after:number;emergency:boolean;references:number};
+  budget?: ReturnType<RunBudget['snapshot']>;
+  tool_tokens?: {original:number; delivered:number};
   tool?: string;
   ok?: boolean;
   usage?: ModelUsage;
@@ -30,6 +42,9 @@ export type RunEvent = {
 };
 
 export type RunOptions = {
+  traceId?: string;
+  /** Opt in for tools that update the same task state within a single assistant turn. */
+  toolExecution?: 'sequential' | 'parallel';
   maxTurns?: number;
   maxToolCalls?: number;
   maxTokens?: number;
@@ -83,8 +98,13 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const { runtime, model } = await openChatModel(cfg, options.role, options.modelId, {
     reasoningMode: options.reasoningMode, promptCacheKey: options.promptCacheKey,
   });
+  const protocol=protocolFor(cfg.model).protocol;
   const settings = SettingsManager.inMemory();
   const tools = options.toolRegistry?.definitions(options.terminalTool?.name) ?? options.tools ?? [];
+  const budget = new RunBudget({window:model.contextWindow, output:model.maxTokens,
+    timeout:options.sessionTimeoutMs ?? cfg.modelTimeout,maxTokens:options.maxTokens,maxToolCalls:options.maxToolCalls,traceId:options.traceId});
+  const reader = tools.length ? options.toolRegistry?.pageReader(budget.pages) : undefined;
+  if (reader) tools.push(reader);
   const skills = [...new Set([...(options.skill ? [options.skill] : []), ...options.skills ?? []])];
   if (skills.some(name => !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)))
     throw new AuditError('invalid_skill','审核能力名称无效');
@@ -112,8 +132,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     settingsManager: settings, resourceLoader, sessionManager: manager,
     customTools: tools, tools: tools.map((tool) => tool.name),
   });
+  if (options.toolExecution) session.agent.toolExecution=options.toolExecution;
 
-  const emit = (event: Omit<RunEvent, 'time'>) => options.onEvent?.({ ...event, time: new Date().toISOString(),
+  const emit = (event: Omit<RunEvent, 'time'>) => options.onEvent?.({ ...budget.ids, protocol, ...event, time: new Date().toISOString(),
     ...(options.subagent && {subagent:options.subagent}) });
   const deadline = AbortSignal.timeout(options.sessionTimeoutMs ?? cfg.modelTimeout);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
@@ -122,21 +143,25 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   let modelStarted=0;
   const toolStarted=new Map<string,number>();
   let turnLimit = false;
-  let callsUsed = 0, tokensUsed = 0;
   let budgetError: AuditError | undefined;
   let mixedTerminalCall = false;
   const terminalTool = options.terminalTool;
-  const compactor = options.contextCompactor ?? new NoopCompactor();
+  const compactor: ContextCompactor = options.contextCompactor ?? new NoopCompactor();
   const memory = options.memoryScope ? isolatedMemory(options.memoryScope, options.memoryProvider) : undefined;
   const nativeTransform = session.agent.transformContext?.bind(session.agent);
+  const fixed = estimateText(system) + estimateText(JSON.stringify(tools.map(({name,description,parameters})=>({name,description,parameters}))));
   let contextCompacted = false;
   session.agent.transformContext = async (messages, activeSignal) => {
     if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
     const pinned = options.pinned?.();
-    let result = messages;
+    const view = reader ? budget.pages.view(messages) : messages;
+    let result = compactor.restoreView?.(view) ?? view;
+    const size = (rows:typeof messages) => rows.reduce((n,item)=>n+estimateMessage(item),rows.some(m=>m.role==='system') ? 0 : fixed);
+    const start = size(result);
     if (pinned) {
       const snapshot = structuredClone(pinned);
-      const ctx = { messages, pinned: structuredClone(snapshot), turn: turns,
+      const emergency = start + estimateText(JSON.stringify([snapshot.evidence,snapshot.plan,snapshot.checks])) >= budget.capacity * .90;
+      const ctx = { messages:result, pinned: structuredClone(snapshot), turn: turns, emergency, pages:reader ? budget.pages : undefined,
         nativeTransform: nativeTransform ? (rows: typeof messages) => nativeTransform(rows, activeSignal) : undefined };
       if (compactor.shouldCompact(ctx)) {
         const compressed = await compactor.compact(ctx);
@@ -144,17 +169,31 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         result = compressed.messages;
         if (compressed.compacted) {
           contextCompacted = true;
-          emit({ type: 'context_compacted', turn: turns, summary: compactor.name });
+          emit({ type: 'context_compacted', turn: turns, summary: compactor.name,
+            compaction:{before:start,after:size(result),emergency,references:budget.pages.size},
+            input:{tokens:start,emergency},output:{tokens:size(result),references:budget.pages.size} });
         }
-      } else if (nativeTransform) result = await nativeTransform(messages, activeSignal);
+      } else if (nativeTransform) result = await nativeTransform(result, activeSignal);
       // Validate the full pinned state, but only reinject the changing indexes.
       const indexes = { evidence: snapshot.evidence, plan: snapshot.plan, checks: snapshot.checks ?? [],
-        ...(contextCompacted && { quotes: snapshot.quotes }) };
-      if (indexes.evidence.length || indexes.plan.length || indexes.checks.length || contextCompacted)
-        result = [...result, { role: 'user', content: [{ type: 'text', text: '<pinned_state>\n' + JSON.stringify(indexes) + '\n</pinned_state>' }], timestamp: Date.now() }];
-    } else if (nativeTransform) result = await nativeTransform(messages, activeSignal);
+        ...(contextCompacted && { quotes: snapshot.quotes, task:snapshot.task }) };
+      if (indexes.evidence.length || indexes.plan.length || indexes.checks.length || contextCompacted) {
+        const summary = { role: 'user' as const, content: [{ type: 'text' as const, text: '<pinned_state>\n' + JSON.stringify(indexes) + '\n</pinned_state>' }], timestamp: Date.now() };
+        // Keep the active response paired with its assistant tool call and last in the chat.
+        const insert = snapshot.task && result.at(-1)?.role==='toolResult' ? result.findLastIndex(m=>m.role==='assistant') : -1;
+        result = result.toSpliced(insert < 0 ? result.length : insert,0,summary);
+      }
+    } else if (nativeTransform) result = await nativeTransform(result, activeSignal);
     const reminder = options.onTurnBeforeModel?.(turns);
     if (reminder) result = [...result, { role: 'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
+    // Pi declares executable tools in system messages. Expose recovery only once
+    // there is something to read and leave the normal tool prefix untouched.
+    if (reader && budget.pages.size===0) result=result.map(m=>m.role==='system' && m.toolsAdded
+      ? {...m, toolsAdded:m.toolsAdded.filter(tool=>tool.name!==reader.name)} : m);
+    const tokens = size(result);
+    try { budget.checkRequest(tokens); }
+    catch (error) { if (error instanceof AuditError) budgetError=error; throw error; }
+    emit({type:'context_budget',turn:turns,budget:budget.snapshot()});
     return result;
   };
   const finalTurns = terminalTool?.finalTurns ?? 0;
@@ -174,10 +213,20 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     session.agent.streamFunction = resilientStream(session.agent.streamFunction, options.perRequestTimeoutMs,
       (code, attempt) => emit({ type: 'model_retry', code, summary: String(attempt) }));
   }
+  if (reader) {
+    const after = session.agent.afterToolCall;
+    session.agent.afterToolCall = async (context,activeSignal) => {
+      const override = await after?.(context,activeSignal);
+      const content = override?.content ?? context.result.content;
+      // Also catches native Pi tools and parallel responses, before they enter session history.
+      const delivered = budget.prepareTool(context.toolCall.id,content);
+      return {...override,content:delivered};
+    };
+  }
   if (terminalTool || options.maxToolCalls || options.maxTokens) {
     const before = session.agent.beforeToolCall;
     session.agent.beforeToolCall = async (context, activeSignal) => {
-      if (++callsUsed > (options.maxToolCalls ?? Infinity))
+      if (++budget.calls > (options.maxToolCalls ?? Infinity))
         budgetError = new AuditError('agent_tool_budget','已达到本次工具调用上限。');
       if (budgetError || signal.aborted || activeSignal?.aborted) {
         abort();
@@ -216,11 +265,18 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       toolStarted.delete(event.toolCallId);
       const summary=event.result.details?.summary;
       const code=event.result.details?.code;
+      const tool_tokens=budget.sizes.get(event.toolCallId);
+      budget.sizes.delete(event.toolCallId);
+      const ocrUsage=event.toolName==='ocr_material' && !event.isError && !event.result.details?.reused ? event.result.details?.usage : undefined;
+      if (typeof ocrUsage?.input==='number' && typeof ocrUsage.output==='number')
+        budget.add(event.result.details.model ?? model.id,ocrUsage);
       emit({type:'tool_end',tool:event.toolName,ok:!event.isError && event.result.details?.ok!==false,
+        cached:event.result.details?.reused===true,
+        turn:turns,tool_tokens,budget:budget.snapshot(),
         ...(typeof code==='string' && {code}),
         ...(typeof summary==='string' && summary.trim() && {summary:summary.replace(/\s+/g,' ').trim().slice(0,120)}),
         duration_ms:started===undefined?undefined:performance.now()-started,
-        ...(event.toolName==='ocr_material' && !event.isError ? {usage:event.result.details?.usage,model_id:event.result.details?.model} : {})});
+        ...(ocrUsage ? {usage:ocrUsage,model_id:event.result.details?.model} : {})});
     }
     if (event.type === 'message_end' && event.message.role === 'assistant') {
       lastStop = event.message.stopReason;
@@ -235,13 +291,14 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if (providerError && summary) providerError.message += ' 上游：' + summary;
       if (lastStop !== 'aborted') cfg.model.onHealth?.(cfg.model, model.id, providerError?.code, providerError?.message);
       const usage = event.message.usage;
-      tokensUsed += usage.totalTokens || 0;
-      if (tokensUsed > (options.maxTokens ?? Infinity)) {
+      if (usage.totalTokens) budget.add(model.id,usage);
+      if (budget.remaining < 0) {
         budgetError = new AuditError('agent_token_budget','已达到本次用量上限。');
         abort();
       }
       const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
+        turn:turns,budget:budget.snapshot(),reasoning_tokens:actualUsage?.reasoning,
         ...(summary && { summary }),
         code: providerError?.code, stop_reason: lastStop, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined,
         usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null,
@@ -265,7 +322,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if (items.length) memoryText = '\n<scoped_memory>' + JSON.stringify(items) + '</scoped_memory>';
     }
     options.onSession?.(session);
-    await session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false });
+    await budget.run(()=>session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false }));
     if (budgetError) throw budgetError;
     if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
     if (providerError) throw providerError;
@@ -277,24 +334,25 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         await memory.record({ ...options.memoryEpisode(), scope: options.memoryScope, timestamp: new Date().toISOString() }, signal);
         emit({ type: 'memory_recorded', summary: memory.name });
       }
-      emit({ type:'finish' });
+      emit({ type:'finish',budget:budget.snapshot() });
       return {sessionId:manager.getSessionId(),modelId:model.id,text:'',turns};
     }
     const text = session.getLastAssistantText()?.trim();
     if (!text) throw new AuditError('agent_no_text', '模型未返回文本结果');
-    emit({ type: 'finish' });
+    emit({ type: 'finish',budget:budget.snapshot() });
     return { sessionId: manager.getSessionId(), modelId: model.id, text, turns };
   } catch (error) {
     const failure = options.signal?.aborted ? new AuditError('cancelled', '运行已取消')
       : deadline.aborted ? new AuditError(options.sessionTimeoutMs ? 'session_timeout' : 'model_timeout', '模型运行超时')
         : budgetError ?? (turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
           : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败'));
-    emit({ type: 'failure', code: failure.code });
+    emit({ type: 'failure', code: failure.code,budget:budget.snapshot() });
     throw failure;
   } finally {
     signal.removeEventListener('abort', abort);
     options.onSession?.(undefined);
     unsubscribe();
     session.dispose();
+    budget.pages.clear();
   }
 }

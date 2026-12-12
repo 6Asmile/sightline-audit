@@ -1,0 +1,177 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import { config } from '../src/config.ts';
+import { ContextPages, RunBudget, assertActionBudget, estimateContent } from '../src/agent/budget.ts';
+import { DefaultSlidingCompactor, assertPinnedState } from '../src/context/compactor.ts';
+import { ToolRegistry } from '../src/react-tool-registry.ts';
+import { Telemetry } from '../src/telemetry.ts';
+import { runAgent, type RunEvent } from '../src/runtime.ts';
+
+const limits={window:128000,output:16384,maxTokens:240000,maxToolCalls:12,timeout:60000};
+const photo={type:'image' as const,mimeType:'image/png',data:'AQID'};
+test('durable telemetry links child runs without logging tool payloads or adding cumulative snapshots twice',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'budget-traces-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const telemetry=new Telemetry(root,()=>JSON.stringify({version:'test',models:{m:{input_per_million:3,output_per_million:10}}}));
+  const parent=new RunBudget({...limits,traceId:'task-one'});
+  const child=parent.run(()=>new RunBudget(limits));
+  const usage={input:10,output:9,cacheRead:900,cacheWrite:5,reasoning:4};
+  child.add('m',usage);
+  const fields={...child.ids,time:new Date().toISOString(),model_id:'m',budget:child.snapshot()};
+  telemetry.runtime('chat',{...fields,type:'model_end',usage,reasoning_tokens:usage.reasoning},'draft-one');
+  telemetry.runtime('chat',{...fields,type:'tool_end',tool:'ocr_material',cached:true,usage},'draft-one');
+  telemetry.runtime('chat',{...fields,type:'registry_dispatch',input:{q:'private-text'},output:{secret:'private-data'},
+    arg_fields:['q'],arg_digest:'d'.repeat(64)},'draft-one');
+  telemetry.runtime('chat',{...fields,type:'context_compacted',compaction:{before:20200,after:5130,emergency:true,references:3}},'draft-one');
+  telemetry.runtime('chat',{...fields,type:'finish'},'draft-one');
+  await telemetry.flush();
+  const logs=await new Telemetry(root).logs(undefined,'task-one');
+  assert.equal(logs.length,5);
+  assert.doesNotMatch(JSON.stringify(logs),/private-text|private-data/);
+  assert.equal(logs[0].parent_id,parent.ids.run_id);
+  assert.equal(logs[0].budget?.task.reasoning,4);
+  assert.equal(logs.find(row=>row.compaction)?.compaction?.after,5130);
+  const {usage:totals}=await telemetry.metrics(24);
+  assert.equal(totals.input,10);
+  assert.equal(totals.output,9);
+  assert.equal(totals.cache_read,900);
+  assert.equal(totals.cache_write,5);
+  assert.equal(totals.ocr_calls,0);
+  assert.equal(totals.model_calls,1);
+  assert.deepEqual(Object.keys(totals.costs),[]);
+});
+test('window checks include media and cached prefixes, task totals count each nested usage once', async () => {
+  const root=new RunBudget({...limits,traceId:'turn'});
+  root.add('no-rate',{input:400,output:100,cacheRead:100000,cacheWrite:50,reasoning:70});
+  assert.ok(estimateContent([photo])>estimateContent([{type:'text',text:photo.data}]));
+  assert.throws(()=>root.checkRequest(120000),{code:'agent_context_budget'});
+  root.checkRequest(102000);
+  assert.equal(root.remaining,240000-550);
+  await root.run(async()=>{
+    const child=new RunBudget(limits);
+    assert.equal(child.ids.trace_id,'turn');
+    assert.equal(child.ids.parent_id,root.ids.run_id);
+    child.add('no-rate',{input:400,output:100,reasoning:80});
+    assert.equal(child.local.consumed,500);
+    assert.equal(child.remaining,240000-1050-1024);
+    root.calls=limits.maxToolCalls;
+    assert.throws(()=>assertActionBudget('audit'),{code:'agent_tool_budget'});
+    assert.doesNotThrow(()=>assertActionBudget('commit'));
+  });
+  const {task,local}=root.snapshot();
+  assert.equal(task.input,100850);
+  assert.equal(task.consumed,1050);
+  assert.equal(task.reasoning,150);
+  assert.equal(task.cost_units,null);
+  assert.equal(local.consumed,550);
+  assert.equal(new RunBudget(limits).task.consumed,0);
+  const low=new RunBudget({...limits,maxTokens:1030});
+  low.run(()=>assert.throws(()=>assertActionBudget('audit'),{code:'agent_token_budget'}));
+  assert.throws(()=>low.checkRequest(30),{code:'agent_token_budget'});
+});
+
+test('emergency folding before turn eight preserves task anchors and call pairing, old pages remain retrievable',async()=>{
+  const pinned={system:'system',documents:['doc'],evidence:[],quotes:{},plan:[{done:false}],task:{scope:'current',confirmed:true}};
+  const long='反复核对'.repeat(7000);
+  const pages=new ContextPages();
+  const messages:AgentMessage[]=[
+    {role:'toolResult',toolCallId:'call-1',toolName:'read',isError:false,timestamp:1,content:[{type:'text',text:long},photo]},
+    {role:'toolResult',toolCallId:'call-2',toolName:'read',isError:false,timestamp:2,content:[{type:'text',text:'recent'}]},
+  ];
+  const compactor=new DefaultSlidingCompactor();
+  const ctx={messages,pinned,pages,turn:2};
+  assert.equal(compactor.shouldCompact(ctx),false);
+  assert.equal(compactor.shouldCompact({...ctx,emergency:true}),true);
+  const result=await compactor.compact({...ctx,emergency:true});
+  assertPinnedState(pinned,result.pinned);
+  assert.throws(()=>assertPinnedState(pinned,{...pinned,task:{}}));
+  assert.deepEqual(result.messages,compactor.restoreView(messages));
+  assert.equal(result.messages[1],messages[1]);
+  const first=result.messages[0];
+  assert.ok(first.role==='toolResult');
+  assert.equal(first.toolCallId,'call-1');
+  const refs=[...JSON.stringify(first).matchAll(/ref=([a-f0-9]+)/g)].map(m=>m[1]);
+  assert.equal(refs.length,2);
+  assert.deepEqual(pages.read(refs[1]),[photo]);
+  let offset:number|null=0, full='';
+  while (offset!==null) {
+    const [part]=pages.read(refs[0],offset);
+    assert.ok(part.type==='text');
+    const page=JSON.parse(part.text);
+    full+=page.text;
+    offset=page.next;
+  }
+  assert.equal(full,long);
+  assert.throws(()=>new ContextPages().read(refs[0]),{code:'context_reference_invalid'});
+  const registry=new ToolRegistry();
+  registry.pageReader(pages);
+  pages.view(messages);
+  registry.interrupt();
+  registry.resume();
+  assert.throws(()=>pages.read(refs[1]),{code:'context_reference_invalid'});
+  const fresh=pages.view(messages);
+  assert.doesNotMatch(JSON.stringify(fresh),/反复核对|AQID/);
+  await compactor.compact({...ctx,messages:fresh,emergency:true});
+  assert.equal(pages.size,0);
+});
+
+test('Pi executes stateful tools in order, bounds and reloads large results, and blocks oversized inputs before transport',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'budget-test-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const packets:string[]=[];
+  const server=createServer(async(req,res)=>{
+    const chunks:Buffer[]=[];
+    for await(const chunk of req) chunks.push(chunk);
+    const packet=Buffer.concat(chunks).toString();
+    const ref=packet.match(/ref=([a-f0-9]+)/)?.[1];
+    packets.push(packet);
+    const name=packets.length===1?'read':'read_context_page';
+    const delta=packets.length>2?{role:'assistant',content:'完成'}:{role:'assistant',tool_calls:[
+      ...(packets.length===1?[{index:0,id:'prepare',type:'function',function:{name:'prepare',arguments:'{}'}}]:[]),
+      {index:packets.length===1?1:0,id:'call-'+packets.length,type:'function',function:{name,arguments:JSON.stringify(ref?{ref,offset:3200}:{})}},
+    ]};
+    res.writeHead(200,{'content-type':'text/event-stream'}).end('data: '+JSON.stringify({
+      id:String(packets.length),object:'chat.completion.chunk',created:1,model:'mock',
+      choices:[{index:0,delta,finish_reason:packets.length>2?'stop':'tool_calls'}],
+    })+'\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const address=server.address();
+  assert.ok(address && typeof address!=='string');
+  const cfg=config({OPENAI_BASE_URL:'http://127.0.0.1:'+address.port+'/v1',OPENAI_API_KEY:'mock',AUDIT_VISION_MODEL:'mock',AUDIT_DATA_DIR:root});
+  const registry=new ToolRegistry();
+  const order:string[]=[];
+  registry.register({name:'prepare',description:'prepare',parameters:{type:'object',properties:{},additionalProperties:false},
+    timeoutMs:1000,idempotent:false,execute:async()=>{
+      await new Promise(resolve=>setTimeout(resolve,15)); order.push('prepared'); return {ok:true};
+    }});
+  registry.register({name:'read',description:'read',parameters:{type:'object',properties:{},additionalProperties:false},
+    timeoutMs:1000,idempotent:true,execute:async()=>{
+      order.push('read');return {ok:true,text:'x'.repeat(3300)+'RELOADED'+'z'.repeat(550000)};
+    }});
+  const events:RunEvent[]=[];
+  const options={role:'vision' as const,system:'read',prompt:'start',toolExecution:'sequential' as const,
+    toolRegistry:registry,onEvent:(event:RunEvent)=>events.push(event)};
+  await assert.rejects(runAgent(cfg,{...options,prompt:'x'.repeat(550000)}),{code:'agent_context_budget'});
+  assert.equal(packets.length,0);
+  const answer=await runAgent(cfg,options);
+  assert.equal(answer.text,'完成');
+  assert.deepEqual(order,['prepared','read']);
+  assert.equal(packets.length,3);
+  assert.doesNotMatch(packets[0],/read_context_page/);
+  assert.match(packets[1],/read_context_page/);
+  assert.doesNotMatch(packets[1],/RELOADED/);
+  assert.match(packets[2],/RELOADED/);
+  assert.ok(packets.every(p=>p.length<30000));
+  const sizes=events.find(e=>e.type==='tool_end' && e.tool==='read')?.tool_tokens;
+  assert.ok(sizes && sizes.original>128000 && sizes.delivered<=6000);
+  assert.equal(events.filter(e=>e.type==='context_budget').length,3);
+});
