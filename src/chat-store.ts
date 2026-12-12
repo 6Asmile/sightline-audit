@@ -10,6 +10,7 @@ import { pgTransaction, poolOptions } from './postgres.ts';
 export type ChatMode = 'full' | 'llm' | 'manual' | 'dialogue';
 export type ChatFile = { id: string; name: string; media_type: string; size: number; pages?: number };
 export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string; cancelled?: true };
+type AuditReceipt = {run: string; answer: string; step: ChatStep};
 export type ApprovalPreview = { target: string; current_state: string; after_state: string; risk?: string };
 export type ChatApproval = { id: string; tool: string; detail: string; preview?: ApprovalPreview };
 export type ChatSession = {
@@ -53,6 +54,18 @@ async function logCaseTurn(client: PoolClient, id: string, prompt: string, answe
 const fields = 'id,title,mode,model,fork_id,updated_at,pinned_at,archived_at';
 const turnFields = 'id,prompt,answer,files,steps,mode,model,state,error,started_at,finished_at';
 const missing = () => new AuditError('chat_missing', '此会话已不存在。');
+
+// Recover only receipts atomically written to this very turn. A checkpoint may already contain some cards.
+function interruptedTurn(state: 'error' | 'cancelled', messageParameter: '$2' | '$3') {
+  return `state=CASE WHEN audit_receipts='[]' THEN '${state}' ELSE 'completed' END,
+    error=CASE WHEN audit_receipts='[]' THEN ${messageParameter}::text ELSE NULL END, finished_at=now(),
+    answer=coalesce((SELECT string_agg(r->>'answer', E'\\n' ORDER BY n)
+      FROM jsonb_array_elements(audit_receipts) WITH ORDINALITY AS receipts(r,n)), answer),
+    steps=steps || coalesce((SELECT jsonb_agg(r->'step' ORDER BY n)
+      FROM jsonb_array_elements(audit_receipts) WITH ORDINALITY AS receipts(r,n)
+      WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(steps) s
+        WHERE s->>'kind'='audit_result' AND strpos(s->>'detail', r->>'run')>0)), '[]'::jsonb)`;
+}
 
 const titleSuffix = /(?: \([1-9]\d*\)| · 分支(?: [1-9]\d*)?)+$/u;
 
@@ -157,6 +170,7 @@ export class ChatStore {
       );
       ALTER TABLE o2_chat_turns ADD COLUMN IF NOT EXISTS worker_host text, ADD COLUMN IF NOT EXISTS worker_pid integer,
         ADD COLUMN IF NOT EXISTS replaced_by uuid, ADD COLUMN IF NOT EXISTS product_ref text;
+      ALTER TABLE o2_chat_turns ADD COLUMN IF NOT EXISTS audit_receipts jsonb NOT NULL DEFAULT '[]';
       CREATE TABLE IF NOT EXISTS o2_chat_approvals (
         turn_id uuid NOT NULL REFERENCES o2_chat_turns(id), request_id text NOT NULL,
         tool text NOT NULL, detail text NOT NULL, rememberable boolean NOT NULL,
@@ -481,8 +495,8 @@ export class ChatStore {
     await query.query(`WITH expired AS (
       UPDATE o2_chat_approvals a SET state='expired',decided_at=now() FROM o2_chat_turns t
       WHERE t.id=a.turn_id AND t.session_id=$1 AND a.state='pending' AND a.expires_at<=now() RETURNING a.turn_id
-    ) UPDATE o2_chat_turns SET state='error',error='本轮回复已中断，请重新发送。',finished_at=now()
-      WHERE session_id=$1 AND state='running' AND deadline<=now()`,[id]);
+    ) UPDATE o2_chat_turns SET ${interruptedTurn('error', '$2')}
+      WHERE session_id=$1 AND state='running' AND deadline<=now()`,[id, '本轮回复已中断，请重新发送。']);
   }
 
   async assertSession(owner: string, id: string) {
@@ -698,9 +712,10 @@ export class ChatStore {
       "SELECT DISTINCT worker_pid FROM o2_chat_turns WHERE state='running' AND worker_host=$1",[workerHost])).rows);
     if (!abandoned.length) return;
     await this.pool.query(`WITH stopped AS (
-      UPDATE o2_chat_turns SET state='error',error='上次回复已中断，可以重新发送。',finished_at=now()
+      UPDATE o2_chat_turns SET ${interruptedTurn('error', '$3')}
       WHERE state='running' AND worker_host=$1 AND worker_pid=ANY($2::integer[]) RETURNING id)
-      UPDATE o2_chat_approvals SET state='expired',decided_at=now() WHERE state='pending' AND turn_id IN (SELECT id FROM stopped)`,[workerHost,abandoned]);
+      UPDATE o2_chat_approvals SET state='expired',decided_at=now() WHERE state='pending' AND turn_id IN (SELECT id FROM stopped)`,
+    [workerHost,abandoned, '上次回复已中断，可以重新发送。']);
   }
 
   async cancelInterrupted(id:string) {
@@ -708,11 +723,11 @@ export class ChatStore {
     if (!worker || (worker.worker_host && (worker.worker_host !== workerHost ||
         worker.worker_pid !== process.pid && !exitedWorkers([worker]).length))) return false;
     const result = await this.pool.query(`WITH stopped AS (
-      UPDATE o2_chat_turns SET state='cancelled',error='已停止本轮回复。',finished_at=now()
+      UPDATE o2_chat_turns SET ${interruptedTurn('cancelled', '$2')}
       WHERE id=$1 AND state='running' RETURNING id
     ), expired AS (
       UPDATE o2_chat_approvals SET state='expired',decided_at=now() WHERE turn_id IN (SELECT id FROM stopped) AND state='pending'
-    ) SELECT id FROM stopped`,[id]);
+    ) SELECT id FROM stopped`,[id, '已停止本轮回复。']);
     return Boolean(result.rowCount);
   }
 
@@ -737,11 +752,30 @@ export class ChatStore {
   }
 
   async finish(id: string, state: ChatTurn['state'], answer: string, steps: ChatStep[], error: string | null) {
-    await this.open();
-    const { rows: [turn] } = await this.pool.query<ChatTurn>(
-      `UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
-       WHERE id=$1 AND state='running' RETURNING ${turnFields}`, [id, state, answer, JSON.stringify(steps), error]);
-    return turn;
+    return this.transaction(async client => {
+      // Lock the same row as commitDraft. A lost tool response must not hide or contradict an accepted audit.
+      const {rows: [live]} = await client.query<{audit_receipts: AuditReceipt[]}>(
+        "SELECT audit_receipts FROM o2_chat_turns WHERE id=$1 AND state='running' FOR UPDATE", [id]);
+      if (!live) return undefined;
+      const receipts = live.audit_receipts;
+      if (receipts.length) {
+        const missing = new Map(receipts.map(r => [r.run, r.step]));
+        for (const step of steps) {
+          if (step.kind !== 'audit_result' || !step.detail || !step.ok) continue;
+          try { missing.delete(JSON.parse(step.detail).run_id); }
+          catch { /* The committed card is still available. */ }
+        }
+        if (state !== 'completed' || !answer.trim() || missing.size)
+          answer = receipts.map(r => r.answer).join('\n\n');
+        steps = [...steps, ...missing.values()];
+        state = 'completed';
+        error = null;
+      }
+      const {rows: [turn]} = await client.query<ChatTurn>(
+        `UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
+         WHERE id=$1 AND state='running' RETURNING ${turnFields}`, [id, state, answer, JSON.stringify(steps), error]);
+      return turn;
+    });
   }
 
   async close() { await Promise.all([this.pool.end(),...this.retiring]); }

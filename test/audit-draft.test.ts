@@ -1,0 +1,213 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import { Pool } from 'pg';
+import { checkDraftResult, type AuditDraft } from '../src/agent/audit-draft.ts';
+import { ChatStore } from '../src/chat-store.ts';
+import { AuditError } from '../src/config.ts';
+import { PgRuns, type SavedAuditTask } from '../src/store.ts';
+
+function fixture(rule = randomUUID(), catalog = false) {
+  const id = randomUUID();
+  const unit = {audit_unit_id: catalog ? randomUUID() : 'chat-' + id, rule_id: rule, rule_version: '1'};
+  const source = {material_id: 'image', page_index: 1, fact: '已核对标签', bbox: [.1,.1,.4,.4]};
+  const saved: SavedAuditTask = {
+    artifact: randomUUID(), contextDigest: randomUUID(), visual: true,
+    task: {...unit, sample_id: randomUUID(), review_date: '2026-01-01', metadata: {},
+      materials: [{material_id: source.material_id, page_index: 1, role: 'package_photos',
+        relative_path: catalog ? 'file.png' : 'chat:' + randomUUID(), media_type: 'image/png'}]},
+  };
+  const identity = {...unit, trace_id: id, artifact_version: saved.artifact};
+  const result: AuditDraft['result'] = {
+    prediction: {...identity, execution_status: 'completed', applicability: 'applicable', label: 'pass',
+      latency_ms: 17, cost_units: .05, reason_code: 'consistent', reason: '信息一致',
+      evidence: [{...source, rule_quote: '核对标签'}]},
+    trace: {...identity, executor: 'pi-agent-2', execution_mode: 'react', artifact_sha256: 'b'.repeat(64),
+      fallback_used: false, fallback_reason: undefined, react_error_code: undefined, react_turns_used: 4,
+      model_id: 'offline', session_id: randomUUID(), events: [], audit_plan: [], checks: [], verified_checks: [],
+      check_results: [], grounding: [{source_id: 'V1', supported: true}],
+      evidence_index: [{...source, id: 'V1', kind: 'vision', role: 'package_photos', state: 'readable'}]},
+  };
+  return {id, saved, result};
+}
+
+test('drafts require a completed result, matching task, valid protocol and verified source evidence', () => {
+  const {saved, result} = fixture();
+  const check = () => checkDraftResult(saved, result);
+  check();
+  result.trace.grounding[0].supported = false;
+  assert.throws(check, {code: 'evidence_invalid'});
+  result.trace.grounding[0].supported = true;
+  result.prediction.evidence[0].page_index = 2;
+  assert.throws(check, {code: 'wrong_evidence_page'});
+  result.prediction.evidence[0].page_index = 1.5;
+  assert.throws(check, {code: 'invalid_schema'});
+  result.prediction.artifact_version = randomUUID();
+  assert.throws(check, {code: 'audit_snapshot_mismatch'});
+  result.prediction.execution_status = 'error';
+  assert.throws(check, {code: 'audit_incomplete'});
+});
+
+const withPostgres = process.env.AUDIT_RESILIENCE_ACCEPTANCE === '1' || process.env.AUDIT_CHAT_ACCEPTANCE === '1';
+
+test('draft revision races, rollback, commit recovery and explicit re-audit are isolated in PostgreSQL',
+  {skip: !withPostgres}, async () => {
+  const admin = new Pool();
+  const schema = 'o2_draft_' + randomUUID().replaceAll('-', '');
+  const settings = {options: '-c search_path=' + schema};
+  const db = new Pool(settings);
+  const first = new PgRuns(undefined, settings), second = new PgRuns(undefined, settings);
+  const chat = new ChatStore(settings);
+  async function begin(owner = randomUUID()) {
+    const {id: conversation} = await chat.create(owner, '离线事务检查', 'full', 'offline');
+    const turn = randomUUID();
+    await chat.start(owner, conversation, turn, {kind: 'append', prompt: '请核对商品', files: [], mode: 'full', model: 'offline'}, 60_000);
+    return {owner, conversation, turn};
+  }
+  const validate = async () => {};
+  await admin.query('CREATE SCHEMA ' + schema);
+  try {
+    const scope = await begin();
+    const initial = fixture();
+    const draft = await first.saveAuditDraft(scope, initial.saved, initial.result);
+    assert.equal(draft.revision, 1);
+    assert.deepEqual(await second.saveAuditDraft(scope, initial.saved, initial.result), draft);
+    assert.equal(await first.get(initial.id, scope.owner), null);
+    assert.equal((await first.history()).items.length, 0);
+    for (const key of ['owner', 'conversation', 'turn', 'issue']) {
+      const foreign = {...scope, [key]: randomUUID()};
+      assert.equal(await first.auditDraft(foreign), undefined);
+      await assert.rejects(first.commitAuditDraft(foreign, initial.id, validate), {code: 'revision_conflict'});
+    }
+    const forged = fixture();
+    await assert.rejects(first.saveAuditDraft({...scope, owner: randomUUID()}, forged.saved, forged.result), {code: 'chat_missing'});
+    const competing = [fixture(), fixture()];
+    const revisions = await Promise.allSettled(competing.map(({saved, result}, i) =>
+      [first, second][i].saveAuditDraft(scope, saved, result, initial.id)));
+    assert.equal(revisions.filter(row => row.status === 'fulfilled').length, 1);
+    const current = (await first.auditDraft(scope))!;
+    assert.equal(current.revision, 2);
+    assert.notEqual(current.saved.task.rule_id, initial.saved.task.rule_id);
+    await assert.rejects(first.commitAuditDraft(scope, initial.id, validate), {code: 'revision_conflict'});
+    await assert.rejects(first.commitAuditDraft(scope, current.id, async () => {
+      throw new AuditError('revision_conflict', '材料已变更');
+    }), {code: 'revision_conflict'});
+    const cancelled = new AbortController();
+    await assert.rejects(first.commitAuditDraft(scope, current.id, async () => cancelled.abort(), cancelled.signal),
+      {code: 'cancelled'});
+    // Force failure after INSERT, before COMMIT. Both the ledger and draft flag must roll back.
+    await db.query('ALTER TABLE o2_audit_drafts ADD CONSTRAINT interrupt_commit CHECK (committed_at IS NULL)');
+    await assert.rejects(first.commitAuditDraft(scope, current.id, validate), {code: '23514'});
+    assert.equal((await first.auditDraft(scope))?.committed, false);
+    assert.equal((await first.history()).items.length, 0);
+    await db.query('ALTER TABLE o2_audit_drafts DROP CONSTRAINT interrupt_commit');
+    let checks = 0;
+    const commits = await Promise.all(Array.from({length: 12}, (_, i) =>
+      [first, second][i % 2].commitAuditDraft(scope, current.id, async () => { checks++; })));
+    assert.equal(checks, 1);
+    assert.deepEqual([...new Set(commits)], [current.id]);
+    assert.equal((await first.history()).items.length, 1);
+    assert.deepEqual((await first.get(current.id, scope.owner)).prediction, current.result.prediction);
+    assert.deepEqual((await first.get(current.id, scope.owner)).trace, current.result.trace);
+    const restarted = new PgRuns(undefined, settings);
+    try {
+      assert.equal(await restarted.commitAuditDraft(scope, current.id, async () => assert.fail('unexpected replay')), current.id);
+      await assert.rejects(restarted.saveAuditDraft(scope, initial.saved, initial.result, current.id), {code: 'revision_conflict'});
+    } finally { await restarted.close(); }
+    const another = fixture(undefined, true);
+    another.saved.material_revision = null;
+    const independent = {...scope, issue: 'second'};
+    await second.saveAuditDraft(independent, another.saved, another.result);
+    await first.commitAuditDraft(independent, another.id, validate);
+    assert.equal((await first.auditDrafts(scope.owner, scope.conversation, scope.turn)).length, 2);
+    assert.deepEqual(await first.auditDrafts(randomUUID(), scope.conversation, scope.turn), []);
+    const {rows: [snapshot]} = await db.query('SELECT audit_receipts FROM o2_chat_turns WHERE id=$1', [scope.turn]);
+    await chat.checkpoint(scope.turn, [snapshot.audit_receipts[0].step]);
+    await db.query('UPDATE o2_chat_turns SET deadline=now() WHERE id=$1', [scope.turn]);
+    const recovered = (await chat.detail(scope.owner, scope.conversation)).turns[0];
+    assert.equal(recovered.state, 'completed');
+    assert.equal(recovered.error, null);
+    assert.equal(recovered.steps.length, 2);
+    assert.deepEqual(recovered.steps.map(step => JSON.parse(step.detail!).run_id), [current.id, another.id]);
+    assert.match(recovered.answer, /通过\n信息一致/);
+    assert.equal(await first.commitAuditDraft(scope, current.id, validate), current.id);
+    await assert.rejects(first.saveAuditDraft({...scope, issue: 'late'}, forged.saved, forged.result), {code: 'revision_conflict'});
+    const retry = fixture();
+    retry.saved.retry_of = current.id;
+    const stranger = await begin();
+    await first.saveAuditDraft(stranger, retry.saved, retry.result);
+    await assert.rejects(first.commitAuditDraft(stranger, retry.id, validate), {code: 'run_missing'});
+    const followUp = await begin(scope.owner);
+    const revised = fixture();
+    revised.saved.retry_of = current.id;
+    await first.saveAuditDraft(followUp, revised.saved, revised.result);
+    await first.commitAuditDraft(followUp, revised.id, validate);
+    assert.equal((await first.get(revised.id, scope.owner)).chat_task.retry_of, current.id);
+    const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)'], {windowsHide: true});
+    assert.equal(exited.status, 0);
+    await db.query('UPDATE o2_chat_turns SET worker_pid=$2 WHERE id=$1', [followUp.turn, exited.pid]);
+    await chat.recoverLocal();
+    const afterRestart = (await chat.detail(followUp.owner, followUp.conversation)).turns[0];
+    assert.equal(afterRestart.state, 'completed');
+    assert.equal(JSON.parse(afterRestart.steps[0].detail!).run_id, revised.id);
+    const stale = fixture(undefined, true);
+    stale.saved.material_revision = null;
+    const updated = await begin(scope.owner);
+    await first.saveAuditDraft(updated, stale.saved, stale.result);
+    await db.query('INSERT INTO o2_product_material_heads(owner,product_unit,revision) VALUES ($1,$2,$3)',
+      [scope.owner, stale.saved.task.audit_unit_id, randomUUID()]);
+    await assert.rejects(first.commitAuditDraft(updated, stale.id, validate), {code: 'revision_conflict'});
+    assert.equal(await first.get(stale.id, scope.owner), null);
+    await chat.cancelInterrupted(updated.turn);
+    const cancelledTurn = (await chat.detail(updated.owner, updated.conversation)).turns[0];
+    assert.equal(cancelledTurn.state, 'cancelled');
+    assert.equal(cancelledTurn.steps.length, 0);
+    const changed = await begin(scope.owner);
+    const pending = fixture();
+    await first.saveAuditDraft(changed, pending.saved, pending.result);
+    const active = (await chat.detail(changed.owner, changed.conversation)).turns[0];
+    await chat.supplement(changed.owner, changed.conversation, active, '请改用昨天的审核日期。', []);
+    await assert.rejects(first.commitAuditDraft(changed, pending.id, validate), {code: 'revision_conflict'});
+    assert.equal((await first.auditDraft(changed))?.committed, false);
+    assert.equal(await first.get(pending.id, scope.owner), null);
+    assert.equal((await first.history()).items.length, 3);
+    assert.equal((await db.query('SELECT count(*)::int AS count FROM o2_audit_drafts')).rows[0].count, 7);
+
+    // Finish can run after COMMIT but before the card has arrived, or after a later model failure.
+    for (const state of ['completed', 'error', 'cancelled'] as const) {
+      const delivered = await begin(scope.owner);
+      const chosen = fixture();
+      await first.saveAuditDraft(delivered, chosen.saved, chosen.result);
+      await first.commitAuditDraft(delivered, chosen.id, validate);
+      const {rows: [row]} = await db.query('SELECT audit_receipts FROM o2_chat_turns WHERE id=$1', [delivered.turn]);
+      const visible = row.audit_receipts[0].step;
+      const another = fixture();
+      if (state === 'completed') {
+        const extra = {...delivered, issue: 'another'};
+        await first.saveAuditDraft(extra, another.saved, another.result);
+        await first.commitAuditDraft(extra, another.id, validate);
+      }
+      const finished = await chat.finish(delivered.turn, state, '未提交。', [visible], state === 'completed' ? null : '中途断开');
+      assert.equal(finished?.state, 'completed');
+      assert.equal(finished.error, null);
+      assert.match(finished.answer, /通过\n信息一致/);
+      assert.doesNotMatch(finished.answer, /未提交/);
+      assert.deepEqual(finished.steps.map(step => JSON.parse(step.detail!).run_id),
+        state === 'completed' ? [chosen.id, another.id] : [chosen.id]);
+      assert.equal(await chat.finish(delivered.turn, 'error', '', [], '迟到的错误'), undefined);
+    }
+    const normal = await begin(scope.owner);
+    const accepted = fixture();
+    await first.saveAuditDraft(normal, accepted.saved, accepted.result);
+    await first.commitAuditDraft(normal, accepted.id, validate);
+    const {rows: [stored]} = await db.query('SELECT audit_receipts FROM o2_chat_turns WHERE id=$1', [normal.turn]);
+    const natural = '本次审核通过，材料与申报信息一致。';
+    const finished = await chat.finish(normal.turn, 'completed', natural, [stored.audit_receipts[0].step], null);
+    assert.equal(finished?.answer, natural);
+    assert.equal(finished.steps.length, 1);
+  } finally {
+    await Promise.all([first.close(), second.close(), chat.close(), db.end()]);
+    try { await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); } finally { await admin.end(); }
+  }
+});

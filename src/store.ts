@@ -8,11 +8,12 @@ import type { BuildExecutor, Rule } from './artifacts.ts';
 import type { Capability } from './rule-plan.ts';
 import { pageWindow, type PageRequest } from './pagination.ts';
 import { pgTransaction, poolOptions } from './postgres.ts';
+import { auditDraftSchema, commitDraft, latestDraft, latestDrafts, saveDraft, type AuditDraft, type AuditScope } from './agent/audit-draft.ts';
 
 type RuleSource = { version: string; artifact: string };
 export type ReceiptReview = { id: string; revision: number; product: string; base: string | null };
 export type SavedAuditTask = { task: Task; artifact: string; receipt?: ReceiptReview; product?: string;
-  visual?: boolean; material_revision?: string|null; retry_of?: string };
+  visual?: boolean; material_revision?: string|null; retry_of?: string; contextDigest?: string };
 export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review'; executor?:'pi-agent-1'|'pi-agent-2'|'pi-visual-18'|null };
 export type ManualReviewDecision = 'pass' | 'reject' | 'ambiguous' | 'return_for_supplement';
 export type AuditRunReview = {
@@ -110,6 +111,7 @@ export class PgRuns {
     CREATE INDEX IF NOT EXISTS audit_runs_actor_created_idx ON audit_runs (actor, created_at DESC);
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS test_run boolean NOT NULL DEFAULT false;
     ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+    ${auditDraftSchema}
     CREATE TABLE IF NOT EXISTS telemetry_events (
       id uuid PRIMARY KEY,event_time timestamptz NOT NULL,trace_id text,event jsonb NOT NULL,workspace text NOT NULL DEFAULT ''
     );
@@ -210,6 +212,26 @@ export class PgRuns {
       throw new AuditError('postgres_unavailable', '审单记录暂时无法读取，请检查数据库连接。');
     });
     await this.ready;
+  }
+
+  async auditDraft(scope: AuditScope) {
+    await this.ensureTable();
+    return latestDraft(this.pool, scope);
+  }
+
+  async auditDrafts(owner: string, conversation: string, turn: string) {
+    await this.ensureTable();
+    return latestDrafts(this.pool, {owner, conversation, turn});
+  }
+
+  async saveAuditDraft(scope: AuditScope, saved: SavedAuditTask, result: AuditDraft['result'], expected?: string, signal?: AbortSignal) {
+    await this.ensureTable();
+    return saveDraft(this.pool, scope, saved, result, expected, signal);
+  }
+
+  async commitAuditDraft(scope: AuditScope, id: string, validate: (draft: AuditDraft) => Promise<void>, signal?: AbortSignal) {
+    await this.ensureTable();
+    return commitDraft(this.pool, scope, id, validate, signal);
   }
 
   async chatTask(unit: string, actor: string) {
