@@ -2,6 +2,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {AuditError} from '../config.ts';
 import {sha256, type Task} from '../protocol.ts';
 import {attachmentRef, type TaskContext} from './task-context.ts';
+import {taskContract} from './task-contract.ts';
 import type {userLimits} from '../chat-intent.ts';
 
 export type Choice = {
@@ -14,13 +15,23 @@ export type Choice = {
 
 /** A turn-local, read-only description. No grant, proposed verdict or evidence IDs from a previous run. */
 export function captureHandoff(task:TaskContext, issue:string, choice:Choice, limits:ReturnType<typeof userLimits>) {
+  task=task.forIssue(issue);
   const state=task.snapshot();
+  const contract=taskContract(task,issue,limits);
   const source=(id:string)=>id==='message'?id:task.aliasOf(id);
   const declarations=task.declared.map(({ref,key,spans,raw,value,unit,original_unit,replaces})=>
     ({ref,key,spans:spans.map(s=>({...s,source:source(s.source)})),raw,value,unit,original_unit,replaces}));
+  const request_refs=task.requestRefs;
+  // Resolve explicit references to earlier user turns and read declarations
+  // without copying the conversation or unrelated attachments into the prompt.
+  const cited=new Set(choice.supporting);
+  const supporting_sources=state.sources.filter(s=>cited.has(s.ref)&&!request_refs.includes(s.ref)&&s.excerpt&&
+    (s.kind==='message'||!limits.noFiles)).map(({ref,kind,excerpt,length})=>({ref,kind,excerpt,length}));
   return structuredClone({
     issue:state.issues.find(i=>i.id===issue)!,
-    requests:task.messages, effective_date:state.review_date,source_refs:state.sources.map(s=>s.ref), ...task.objective, revision:state.revision, intent:task.intent,
+    digests:contract.digests,output_format:contract.output_contract?.format,
+    requests:task.messages,request_refs,...(supporting_sources.length&&{supporting_sources}),
+    effective_date:state.review_date,source_refs:state.sources.map(s=>s.ref), ...task.objective, revision:state.revision, intent:task.intent,
     constraints:limits, date_source:source(state.date_source), declarations,
     interpretations:task.readings.map(r=>({...r,spans:r.spans.map(s=>({...s,source:source(s.source)}))})), hypotheses:task.hypotheses.filter(h=>h.status!=='discarded'),
     observations:state.observations, available:state.attachments, retired:state.retired_files,
@@ -31,6 +42,7 @@ export type TaskHandoff=ReturnType<typeof captureHandoff>;
 export type AuditHandoff=TaskHandoff & {
   materials:{id:string; page:number; role:string; origin:'catalog'|'selection'; ref?:string}[];
   role_differences?:{id:string;page:number;selected:string;alternatives:string[]}[];
+  recheck?:{pages:[string,number][];operations:string[];regions:import('./incremental-verification.ts').ReviewRegion[]};
   prior?:{questions:string[]; uncovered:string[]};
 };
 
@@ -70,9 +82,12 @@ export function forSpecialist(snapshot:TaskHandoff, task:Task, catalog:boolean, 
     return alternatives.length?[{id:m.id,page:m.page,selected:m.role,alternatives}]:[];
   });
   const date_source=catalog&&snapshot.date_source==='平台日期'?'商品记录':snapshot.date_source;
-  const valid=new Set([...refs,...interpretations.map(r=>r.ref),...snapshot.declarations.map(d=>d.ref)]);
+  const valid=new Set([...snapshot.source_refs,...refs,...interpretations.map(r=>r.ref),...snapshot.declarations.map(d=>d.ref)]);
+  // A lookup may have relied on an unselected page. It remains in the
+  // selection trace, but must not appear as a specialist's observation.
+  const selection={...snapshot.selection,supporting:snapshot.selection.supporting?.filter(ref=>valid.has(ref))};
   const hypotheses=snapshot.hypotheses.filter(h=>h.refs.every(ref=>valid.has(ref)));
-  return {...snapshot,date_source,materials,prior,observations,interpretations,role_differences,hypotheses,
+  return {...snapshot,date_source,materials,prior,observations,interpretations,role_differences,hypotheses,selection,
     effective_date:task.review_date};
 }
 
@@ -80,8 +95,10 @@ export function forSpecialist(snapshot:TaskHandoff, task:Task, catalog:boolean, 
 export function specialistView(h:AuditHandoff) {
   const {issue,revision,goal,requested_scope,constraints,selection,materials,prior,questions,date_source}=h;
   return {issue,revision,goal,requested_scope,constraints,selection,materials,prior,questions,date_source,review_date:h.effective_date,
+    scope_origin:'model_interpretation',output_format:h.output_format,recheck:h.recheck,
+    request_refs:h.request_refs,...(h.supporting_sources&&{supporting_sources:h.supporting_sources}),
     requests:h.requests.map((text,index)=>({index,text:text.slice(0,1200),more:text.length>1200})),
-    declarations:h.declarations.map(({ref,key,spans,original_unit})=>({ref,key,original_unit,
+    declarations:h.declarations.map(({ref,key,value,unit,spans,original_unit,replaces})=>({ref,key,value,unit,original_unit,replaces,
       origin:spans[0].source,excerpt:spans[0].quote.slice(0,140),parts:spans.length})),
     interpretations:h.interpretations.map(({ref,key,meaning,rationale,spans,file,page,role,observation_refs,related_files,uncertain})=>
       ({ref,key,meaning,rationale,quotes:spans.map(s=>s.quote.slice(0,160)),origins:spans.map(s=>s.source),

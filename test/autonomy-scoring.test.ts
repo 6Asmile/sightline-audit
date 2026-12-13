@@ -213,3 +213,38 @@ test('turns, error roots, attempted repair and validated repairs have distinct d
   assert.equal(s.change_success.rate,null);
   assert.equal(s.elapsed_ms.p95,null);
 });
+
+test('a previous failure and resumed receipt produce one result with distinct retry and repair counts',()=>{
+  const row=trajectory(alternate,primary);
+  row.steps.unshift(step('model_retry'),step('draft_checkpoint'),step('task_ended',{state:'error',receipts:[],elapsed_ms:91}),
+    step('draft_resumed'),step('verdict_repair',{code:'evidence_scope_mismatch',change:'first',repeated:1}),
+    step('verdict_repair',{code:'evidence_scope_mismatch',change:'same_support',repeated:2}),
+    step('verdict_repair',{code:'accepted',change:'new_evidence'}));
+  const outcome=measure(row,{...reference,checkedEvidence:true});
+  assert.equal(outcome.submitted,true);
+  assert.equal(outcome.inconsistent,false);
+  assert.equal(outcome.verdict_returns,2);
+  assert.equal(outcome.repeated_verdict,1);
+  assert.equal(outcome.verdict_repaired,1);
+  assert.equal(outcome.retries,1);
+  assert.equal(outcome.resumes,1);
+  assert.equal(outcome.checkpoints,1);
+  assert.equal(outcome.elapsed_ms,216);
+  assert.deepEqual(outcome.support_changes,{first:1,same_support:1,new_evidence:1});
+  assert.equal(summarize([outcome]).all_receipts,1);
+});
+
+test('an interrupted attempt and its continuation count elapsed time and turns independently, with only one final state',()=>{
+  for(const kind of ['task_ended','attempt_ended']){
+    const row=trajectory(alternate,primary);
+    row.steps.unshift(step('no_progress_detected',{turn:1}),step('draft_checkpoint'),
+      step(kind,{state:'error',receipts:[],elapsed_ms:40}),
+      step('draft_resumed'),step('progress_detected',{turn:1}));
+    const r=measure(row,{...reference,checkedEvidence:true});
+    assert.equal(r.inconsistent,false);
+    assert.equal(r.strict,true);
+    assert.equal(r.elapsed_ms,165);
+    assert.equal(r.idle,1);
+    assert.equal(r.turns,2);
+  }
+});

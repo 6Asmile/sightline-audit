@@ -85,6 +85,22 @@ test('decision trace scopes roles to a viewed page and accounts for withdrawn or
   assert.doesNotMatch(detail,/private|demo@|reasoning_content/);
 });
 
+test('trace identifiers survive phone-shaped digits without exempting secrets or user prose',()=>{
+  const digits='1'+'7'.repeat(10);
+  const hash='a'.repeat(21)+digits+'c'.repeat(32);
+  const id='aaaaaaaa-bbbb-4ccc-8ddd-e'+digits;
+  const ref='Fabcde'+digits;
+  const identifiers={context:hash,requests:[hash],sources:[['entry',2,hash]],run:id,receipts:[id],
+    written:[[ref,'width']],drafts:[id],read:[{text_sha256:hash}],audit:{digest:hash,ref}};
+  const decoded=JSON.parse(traceJson({...identifiers,note:hash,other:[hash],comment:'请联系'+digits,
+    phone:digits,invalid:{context:hash+'!',ref:digits,requests:[digits],digest:'密钥：'+hash},api_key:hash}));
+  const {note,other,comment,phone,invalid,...actual}=decoded;
+  assert.deepEqual(actual,identifiers);
+  assert.equal(comment,'请联系[已隐去]');
+  assert.equal(phone,'[已隐去]');
+  assert.ok(!JSON.stringify([note,other,invalid]).includes(digits));
+});
+
 test('literal leaves can use separate declarations, semantic readings never masquerade as supplied attributes',()=>{
   const paper=file(),pic=file();
   const t=new TaskContext(randomUUID(),'这批样机只供室外展览。配件包括曲柄和单簧管，单簧管 3 支。',[pic,paper]);
@@ -142,4 +158,64 @@ test('handoff preserves user goals and page roles across amendments. Inactive fa
   assert.equal(t.readings.length,0);
   assert.equal(snapshot.interpretations.length,1);
   assert.throws(()=>t.update({hypotheses:[{topic:'旧材料',refs:['first'],status:'open'}]}));
+});
+
+test('source options preserve message order, scope observations to chosen pages and never turn rule pointers into facts',()=>{
+  const a=file(),b=file(),t=new TaskContext(randomUUID(),'工坊在东馆。',[a,b]);
+  const first=t.messageRef;
+  t.addSource(a.id+':0','凭条序号为唐。');
+  t.addMessage('更正为西馆，请查看说明。',[]);
+  t.update({declarations:{studio:'西馆'}});
+  const second=t.messageRef;
+  const facts=t.declared.map(f=>f.ref);
+  const [front,other]=[randomUUID(),randomUUID()];
+  t.observe(front,{observation:front,page:1,file:a.id,summary:'入场凭条'});
+  t.observe(other,{observation:other,page:2,file:b.id,summary:'登记资料'});
+  const hypothesis={topic:'复核地点',refs:[first,second],status:'open' as const};
+  t.update({hypotheses:[hypothesis],interpretations:[{key:'sheet',meaning:'这是登记资料',rationale:'页首文字',observation_refs:[other]}]});
+  const options=t.factOptions();
+  assert.deepEqual(options.messages,[first,second]);
+  assert.deepEqual(options.declarations,facts);
+  assert.deepEqual(options.observations,[front,other]);
+  assert.deepEqual(options.interpretations,[t.readings[0].ref]);
+  assert.equal(t.resolveRefs([first,second])[0].text,'工坊在东馆。');
+  const rule=randomUUID();
+  assert.throws(()=>t.resolveRefs([first,rule,'unknown'],false,'supporting',id=>id===rule),(e:unknown)=>{
+    const {issues}=e as {issues:{field_path:string;cause:string;available_refs:string[]}[]};
+    assert.deepEqual(issues.map(v=>[v.field_path,v.cause]),[['supporting.1','reference_kind'],['supporting.2','source_missing']]);
+    assert.ok(issues.every(i=>i.available_refs.includes(front)&&!i.available_refs.includes(rule)));
+    return true;
+  });
+  assert.ok(!t.factOptions(false).observations);
+  assert.throws(()=>t.resolveRefs([options.documents[0]],true,'fact_refs',undefined,false),{code:'permission_denied'});
+  const h=captureHandoff(t,'single',{supporting:[first,second,front,other,...facts,t.readings[0].ref]},userLimits(''));
+  const selected={metadata:t.metadata,review_date:t.date,materials:[{material_id:a.id,page_index:1,role:'certificate_pages'}]} as Task;
+  const view=specialistView(forSpecialist(h,selected,false));
+  assert.deepEqual(view.request_refs,[first,second]);
+  assert.deepEqual(view.selection.supporting,[first,second,front,...facts]);
+  assert.deepEqual(view.observations.map(x=>x.observation),[front]);
+  assert.equal(view.interpretations.length,0);
+  assert.deepEqual(view.hypotheses,[hypothesis]);
+  assert.ok(h.selection.supporting?.includes(other));
+  t.restrictViews(false,1);
+  assert.throws(()=>t.resolveRefs([other]));
+  assert.deepEqual(t.factOptions().observations,[front]);
+});
+
+test('an active message stays selectable after history loading and only cited excerpts travel with the assignment',()=>{
+  const a=file(),t=new TaskContext(randomUUID(),'请核对这份登记资料。',[a]);
+  for(let i=0;i<10;i++) t.addSource('turn:'+randomUUID(),'先前的说明 '+i);
+  t.addSource(a.id+':0','本次登记要求。');
+  t.addSource(a.id+':1','另一处未引用的说明。');
+  const {messages,documents}=t.factOptions();
+  assert.equal(messages.length,6);
+  assert.equal(messages.at(-1),t.messageRef);
+  const supporting=[t.messageRef,documents[0],messages[0]];
+  const h=captureHandoff(t,'single',{supporting},userLimits(''));
+  const selected={metadata:t.metadata,review_date:t.date,materials:[{material_id:a.id,page_index:1,role:'certificate_pages'}]} as Task;
+  const view=specialistView(forSpecialist(h,selected,false));
+  assert.deepEqual(view.supporting_sources?.map(s=>s.ref).sort(),[documents[0],messages[0]].sort());
+  assert.equal(view.supporting_sources?.find(s=>s.kind==='declaration')?.excerpt,'本次登记要求。');
+  assert.ok(!JSON.stringify(view).includes('另一处未引用的说明'));
+  assert.deepEqual(view.request_refs,[t.messageRef]);
 });

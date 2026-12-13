@@ -7,12 +7,50 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Pool } from 'pg';
 import { build } from '../src/artifacts.ts';
+import { Releases } from '../src/releases.ts';
 import { config } from '../src/config.ts';
 import { auditInputs } from '../src/operations.ts';
 import { atomicWrite, official, packagePath } from '../src/protocol.ts';
 import { startWorkbench } from '../src/workbench.ts';
 import { adminPath, authPayload, testCaptcha } from './auth-fixture.ts';
 import { WorkbenchAuth } from '../src/auth.ts';
+
+test('release polling exposes a finished check only after the matching worker unlocks switching', { timeout: 5000 }, async () => {
+  const finishing = Promise.withResolvers<void>();
+  const unlock = Promise.withResolvers<void>();
+  const checked = Promise.withResolvers<void>();
+  const job = { id: randomUUID(), version: randomUUID(), scope: 'focused', state: 'running' as const };
+  let saved = false;
+  let delayed = false;
+  const store = {
+    async releaseState() {
+      // Pause only the final telemetry read, after the transaction is visible to a poller.
+      if (saved && !delayed) {
+        delayed = true;
+        finishing.resolve();
+        await unlock.promise;
+      }
+      return { revision: 2, state: { candidates: [], switches: [], job: { ...job, state: saved ? 'done' : 'running' } } };
+    },
+  };
+  const releases = new Releases(config(), undefined, '.', {} as never, [], store as never, { record() {} } as never);
+  releases['runCheck'] = async () => { await checked.promise; saved = true; };
+  releases['launch'](config(), job, {} as never, {} as never, {} as never, {} as never);
+  try {
+    assert.equal((await releases.list()).job?.state, 'running');
+    checked.resolve();
+    await finishing.promise;
+    await assert.rejects(releases.switch(job.version), { code: 'check_busy' });
+    const poll = releases.list().then(result => ({ state: result.job?.state, busy: releases.busy }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    unlock.resolve();
+    assert.deepEqual(await poll, { state: 'done', busy: false });
+  } finally {
+    checked.resolve();
+    unlock.resolve();
+    await releases.close();
+  }
+});
 
 const real = process.env.AUDIT_PRODUCT_REAL === '1';
 test('public release lifecycle with live inference', { skip: !real, timeout: 300_000 }, async () => {

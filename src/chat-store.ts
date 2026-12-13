@@ -1,3 +1,4 @@
+import {traceJson} from './agent/decision-trace.ts';
 import { actionId } from './action-id.ts';
 import { workerHost, exitedWorkers } from './worker-owner.ts';
 import type { IntakeFile } from './chat-intake.ts';
@@ -10,6 +11,8 @@ import { pgTransaction, poolOptions } from './postgres.ts';
 export type ChatMode = 'full' | 'llm' | 'manual' | 'dialogue';
 export type ChatFile = { id: string; name: string; media_type: string; size: number; pages?: number };
 export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string; cancelled?: true };
+type TurnEnd={intent?:string;clarification:boolean;refused:string[];elapsed_ms:number;
+  pending_issues?:string[];failure_code?:string};
 type AuditReceipt = {run: string; answer: string; step: ChatStep};
 export type ApprovalPreview = { target: string; current_state: string; after_state: string; risk?: string };
 export type ChatApproval = { id: string; tool: string; detail: string; preview?: ApprovalPreview };
@@ -171,6 +174,8 @@ export class ChatStore {
       ALTER TABLE o2_chat_turns ADD COLUMN IF NOT EXISTS worker_host text, ADD COLUMN IF NOT EXISTS worker_pid integer,
         ADD COLUMN IF NOT EXISTS replaced_by uuid, ADD COLUMN IF NOT EXISTS product_ref text;
       ALTER TABLE o2_chat_turns ADD COLUMN IF NOT EXISTS audit_receipts jsonb NOT NULL DEFAULT '[]';
+      ALTER TABLE o2_chat_turns ADD COLUMN IF NOT EXISTS audit_resume text,
+        ADD COLUMN IF NOT EXISTS resume_ids uuid[] NOT NULL DEFAULT '{}';
       CREATE TABLE IF NOT EXISTS o2_chat_approvals (
         turn_id uuid NOT NULL REFERENCES o2_chat_turns(id), request_id text NOT NULL,
         tool text NOT NULL, detail text NOT NULL, rememberable boolean NOT NULL,
@@ -621,6 +626,14 @@ export class ChatStore {
       if (!session) throw missing();
       await this.reconcile(client, id);
       const { prompt } = submission;
+      const {rows:[retried]}=await client.query<ChatTurn>(
+        `SELECT ${turnFields} FROM o2_chat_turns WHERE session_id=$1 AND $2=ANY(resume_ids) AND replaced_by IS NULL`,
+        [id,turnId]);
+      if(retried){
+        if(submission.kind!=='replace'||retried.id!==submission.target||retried.prompt!==prompt)
+          throw new AuditError('revision_conflict','这条消息已更新，请刷新后再试。');
+        return {turn:retried};
+      }
       const { rows: [previous] } = await client.query<ChatTurn & { replaced_by: string | null }>(
         `SELECT ${turnFields},replaced_by FROM o2_chat_turns WHERE session_id=$1 AND id=$2`, [id, turnId]);
       const stale = () => new AuditError('revision_conflict', '这条消息已更新，请刷新后再试。');
@@ -636,17 +649,26 @@ export class ChatStore {
       if ((await client.query("SELECT 1 FROM o2_chat_turns WHERE session_id=$1 AND state='running'", [id])).rowCount)
         throw new AuditError('chat_busy', '此会话已有回复在运行。');
 
+      let resume:string|undefined;
       let seq: string | null = null;
       let files: ChatFile[];
       let mode: ChatMode, model: string, product: string | null;
       if (submission.kind === 'replace') {
         const { rows: [original] } = await client.query<Pick<ChatTurn,'mode'|'model'|'files'> & {
-          seq: string; replaced_by: string | null; product_ref: string | null;
-        }>('SELECT seq,files,mode,model,product_ref,replaced_by FROM o2_chat_turns WHERE session_id=$1 AND id=$2',
-          [id, submission.target]);
+          seq: string; replaced_by: string | null; product_ref: string | null; checkpoint:string|null;
+        }>(`SELECT seq,files,mode,model,product_ref,replaced_by,
+          CASE WHEN state='error' AND prompt=$3 AND audit_receipts='[]' THEN audit_resume END AS checkpoint
+          FROM o2_chat_turns WHERE session_id=$1 AND id=$2 FOR UPDATE`,
+          [id, submission.target,prompt]);
         if (!original) throw new AuditError('chat_missing', '找不到这条消息。');
         if (original.replaced_by) throw stale();
         ({ seq, files, mode, model, product_ref:product } = original);
+        if(original.checkpoint) {
+          if(session.archived_at||session.mode!==mode||session.model!==model||
+             (await client.query('SELECT 1 FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL AND seq>$2 LIMIT 1',[id,seq])).rowCount)
+            throw stale();
+          resume=original.checkpoint;
+        }
       } else {
         const { rows: found } = await client.query<ChatFile>(`WITH locked AS (
           SELECT f.id FROM o2_chat_files f WHERE f.owner=$1 AND f.id=ANY($2::uuid[])
@@ -666,7 +688,17 @@ export class ChatStore {
       const { rows: prior } = await client.query<ChatTurn & {product_ref:string|null}>(
         `SELECT ${turnFields},product_ref FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL
          AND ($2::bigint IS NULL OR seq<$2) ORDER BY seq DESC LIMIT 25`, [id, seq]);
-      const { rows: [turn] } = await client.query<ChatTurn>(
+      // Keep the original task ID and budget. The retry ID deduplicates browser
+      // retransmissions, including a response lost after this transaction commits.
+      const { rows: [turn] } = resume&&submission.kind==='replace'
+        ?await client.query<ChatTurn>(`UPDATE o2_chat_turns SET state='running',answer='',error=NULL,finished_at=NULL,
+           deadline=now()+$4*interval '1 millisecond',worker_host=$5,worker_pid=$6,
+           steps=CASE WHEN steps->-1->>'kind'='task_ended'
+             THEN jsonb_set(steps,'{-1,kind}','"attempt_ended"') ELSE steps END,
+           resume_ids=array_append(resume_ids,$3::uuid),audit_resume=NULL
+           WHERE session_id=$1 AND id=$2 AND state='error' AND replaced_by IS NULL AND audit_receipts='[]'
+           RETURNING ${turnFields}`,[id,submission.target,turnId,lease,workerHost,process.pid])
+        :await client.query<ChatTurn>(
         `INSERT INTO o2_chat_turns(id,session_id,prompt,files,mode,model,state,deadline,product_ref,seq,worker_host,worker_pid)
          VALUES ($1,$2,$3,$4,$5,$6,'running',now()+$7*interval '1 millisecond',$8,
            COALESCE($9::bigint,nextval(pg_get_serial_sequence('o2_chat_turns','seq'))),$10,$11)
@@ -674,7 +706,7 @@ export class ChatStore {
         [turnId,id,prompt,JSON.stringify(files),mode,model,lease,product,seq,workerHost,process.pid]);
       if (!turn) throw new AuditError('bad_request', '消息标识已被使用。');
       if (submission.kind === 'replace') {
-        await client.query('UPDATE o2_chat_turns SET replaced_by=$1 WHERE session_id=$2 AND id=$3', [turnId,id,submission.target]);
+        if(!resume) await client.query('UPDATE o2_chat_turns SET replaced_by=$1,audit_resume=NULL WHERE session_id=$2 AND id=$3', [turnId,id,submission.target]);
         await client.query('UPDATE o2_chat_sessions SET updated_at=now() WHERE id=$1', [id]);
       } else {
         const draft = !prior.length && !session.fork_id && titleParts(session.title).base === '新会话';
@@ -686,7 +718,7 @@ export class ChatStore {
       const selected = product ?? prior.find(row=>row.product_ref)?.product_ref;
       const change = prior.findIndex(row=>row.product_ref && row.product_ref!==selected);
       const context = change<0 ? prior : prior.slice(0,change);
-      return { turn, prior:context.reverse(), product:product ?? undefined, grants:mode === 'manual' ? session.read_grants : [] };
+      return { turn, resume, prior:context.reverse(), product:product ?? undefined, grants:!resume&&mode === 'manual' ? session.read_grants : [] };
     });
   }
 
@@ -751,12 +783,13 @@ export class ChatStore {
     await this.pool.query("UPDATE o2_chat_turns SET steps=$2 WHERE id=$1 AND jsonb_array_length(steps)<=jsonb_array_length($2::jsonb) AND state='running'",[id,JSON.stringify(steps)]);
   }
 
-  async finish(id: string, state: ChatTurn['state'], answer: string, steps: ChatStep[], error: string | null) {
+  async finish(id: string, state: ChatTurn['state'], answer: string, steps: ChatStep[], error: string | null, resume?:string, end?:TurnEnd) {
     return this.transaction(async client => {
       // Lock the same row as commitDraft. A lost tool response must not hide or contradict an accepted audit.
       const {rows: [live]} = await client.query<{audit_receipts: AuditReceipt[]}>(
         "SELECT audit_receipts FROM o2_chat_turns WHERE id=$1 AND state='running' FOR UPDATE", [id]);
       if (!live) return undefined;
+      const attempted = state;
       const receipts = live.audit_receipts;
       if (receipts.length) {
         const missing = new Map(receipts.map(r => [r.run, r.step]));
@@ -771,9 +804,22 @@ export class ChatStore {
         state = 'completed';
         error = null;
       }
+      if(end) {
+        // Derive the final event under the receipt lock, after restoring any
+        // cards lost on the way back from the tool. Include non-draft reviews.
+        const runs=new Set(receipts.map(r=>r.run));
+        for(const step of steps) if(step.kind==='audit_result'&&step.ok&&step.detail) {
+          try {
+            const id=JSON.parse(step.detail).run_id;
+            if(typeof id==='string'&&id) runs.add(id);
+          } catch { /* A malformed card does not create a receipt. */ }
+        }
+        steps=[...steps,{kind:'task_ended',at:new Date().toISOString(),ok:state==='completed',
+          detail:traceJson({...end,state,receipts:[...runs],...(attempted!==state&&{attempted_state:attempted})})}];
+      }
       const {rows: [turn]} = await client.query<ChatTurn>(
-        `UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now()
-         WHERE id=$1 AND state='running' RETURNING ${turnFields}`, [id, state, answer, JSON.stringify(steps), error]);
+        `UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now(),audit_resume=$6
+         WHERE id=$1 AND state='running' RETURNING ${turnFields}`, [id, state, answer, JSON.stringify(steps), error,state==='error'?resume??null:null]);
       return turn;
     });
   }

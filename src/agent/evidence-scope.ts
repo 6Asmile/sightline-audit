@@ -5,7 +5,7 @@ import type {AuditHandoff} from './audit-handoff.ts';
 
 type Page={material_id:string;page_index:number};
 type Kind='observed'|'absent'|'exclusive'|'consistent'|'attribution'|'uncertain';
-type Extent='region'|'page'|'pages'|'material'|'role'|'all';
+export type Extent='region'|'page'|'pages'|'material'|'role'|'all';
 export type EvidenceClaim={
   kind:Kind;extent:Extent;subject:string;source_ids:string[];
   pages?:Page[];role?:string;bbox?:number[];
@@ -38,6 +38,27 @@ const scopes=new Map<Extent,Resolve>([
   ['all',(_,__,t)=>t.materials],
 ]);
 
+// The provider schema, local shape check and correction message share this map.
+export const scopeFields=new Map<Extent,'bbox'|'pages'|'role'|null>([
+  ['region','bbox'],['page',null],['pages','pages'],['material',null],['role','role'],['all',null],
+]);
+export function scopeShape(c:Partial<EvidenceClaim>) {
+  const required=c.extent&&scopeFields.get(c.extent);
+  if(required===undefined) return 'Choose an extent: '+[...scopeFields.keys()].join(', ')+'.';
+  const extra=(['bbox','pages','role'] as const).filter(k=>Object.hasOwn(c,k)&&k!==required);
+  const missing=required&&!Object.hasOwn(c,required);
+  if(extra.length||missing) return [extra.length?'Remove '+extra.join(', '):'',missing?'Supply '+required:'']
+    .filter(Boolean).join('. ')+'. Keep the extent consistent with the area actually checked.';
+}
+export function claimSchema(common:Record<string,unknown>,selectors:Record<'bbox'|'pages'|'role',unknown>) {
+  return {anyOf:[...new Set(scopeFields.values())].map(field=>({
+    type:'object',additionalProperties:false,
+    properties:{...common,extent:{type:'string',enum:[...scopeFields].filter(([,f])=>f===field).map(([e])=>e)},
+      ...(field&&{[field]:selectors[field]})},
+    required:[...Object.keys(common),'extent',...(field?[field]:[])],
+  }))};
+}
+
 type ScopeCheck=(rows:ImageSource[],area:number[],all:ImageSource[])=>boolean;
 const clear=(s:ImageSource)=>s.state==='readable';
 const visible=(s:ImageSource)=>clear(s)||s.state==='absent';
@@ -56,8 +77,10 @@ export function validateClaims(task:Task,cited:ImageSource[],claims:EvidenceClai
   const checked=claims.map(claim=>{
     const {kind,extent}=claim;
     if(!claim.subject.trim()||!claim.source_ids.length) fail('Name the object checked and its sources.');
-    if((claim.pages&&extent!=='pages')||(claim.bbox&&extent!=='region')||(claim.role&&extent!=='role'))
-      fail('Use only the page list, role or box belonging to the stated extent.');
+    const mismatch=scopeShape(claim);
+    if(mismatch) fail(mismatch);
+    if(!evidenceTests.has(kind)||new Set(claim.source_ids).size!==claim.source_ids.length)
+      fail('Choose a valid claim kind and distinct sources.');
     const rows=claim.source_ids.map(id=>sources.get(id)??fail(id+' is not cited by this verdict.'));
     const required=scopes.get(extent)!(claim,rows,task);
     if(!required.length||rows.some(s=>!required.some(p=>same(p,s)))) fail('Cited source is outside the stated material scope.');

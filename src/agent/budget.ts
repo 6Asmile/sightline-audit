@@ -11,7 +11,7 @@ type Part = ImageContent | TextContent;
 type Receipt = {text:string; confirm:()=>void; covered:Map<number,number>; done:boolean};
 type Metered = Pick<Usage, 'input' | 'output'> & Partial<Usage>;
 type Limits = {window:number; output:number; timeout:number; maxTokens?:number; maxToolCalls?:number; traceId?:string; costRates?:string; reserveReview?:boolean;
-  maxTurns?:number;kind?:string;pool?:RequestPool;onRequest?:(event:WireEvent)=>void;observeRequest?:(body:string)=>void};
+  reservePolicy?:Partial<import('./budget-policy.ts').ReviewPolicy>;previousUsage?:PreviousUsage;maxTurns?:number;kind?:string;pool?:RequestPool;onRequest?:(event:WireEvent)=>void;observeRequest?:(body:string)=>void};
 const active = new AsyncLocalStorage<RunBudget>();
 
 // Pi accounts for images separately. Its text heuristic assumes mostly ASCII.
@@ -38,12 +38,14 @@ export class ContextPages {
   private seen = new Set<string>();
   private revoked = new Set<string>();
   private tracked = new WeakMap<TextContent,Receipt>();
+  private images = new WeakMap<ImageContent,{digest:string;confirm:()=>void}>();
   private fragments = new WeakMap<TextContent,{receipt:Receipt;text:string;offset:number;end:number}>();
   get size() { return this.parts.size; }
   clear() { this.invalidate(); this.seen.clear(); this.revoked.clear(); }
   invalidate() {
     this.parts.clear();
     this.tracked = new WeakMap();
+    this.images = new WeakMap();
     this.fragments = new WeakMap();
     for (const id of this.seen) this.revoked.add(id);
   }
@@ -51,10 +53,20 @@ export class ContextPages {
   track(part:TextContent, confirm:()=>void) {
     this.tracked.set(part,{text:part.text,confirm,covered:new Map(),done:false});
   }
+  trackImage(part:ImageContent,confirm:()=>void) {
+    this.images.set(part,{digest:createHash('sha256').update(part.mimeType+':'+part.data).digest('hex'),confirm});
+  }
   delivered(id:string, content:Part[]) {
     if (this.revoked.has(id)) return;
     for (const part of content) {
-      if (part.type!=='text') continue;
+      if (part.type==='image') {
+        const tracker=this.images.get(part);
+        if(tracker&&tracker.digest===createHash('sha256').update(part.mimeType+':'+part.data).digest('hex')){
+          this.images.delete(part);
+          tracker.confirm();
+        }
+        continue;
+      }
       const fragment=this.fragments.get(part);
       const receipt=fragment?.receipt ?? this.tracked.get(part);
       if (!receipt || receipt.done || part.text!==(fragment?.text ?? receipt.text)) continue;
@@ -129,17 +141,11 @@ class Totals {
   cache_write = 0;
   output = 0;
   reasoning:number|null = null;
-  unmetered_calls = 0;
   cost_units:number|null = null;
   private unpriced = false;
   private unknownReasoning = false;
   private rate?:string;
   get consumed() { return this.uncached_input + this.cache_write + this.output; }
-  markUnmetered() {
-    this.unmetered_calls++;
-    this.unpriced=this.unknownReasoning=true;
-    this.cost_units=this.reasoning=null;
-  }
   add(model:string, usage:Metered, rates?:string) {
     const {input,output,cacheRead=0,cacheWrite=0,reasoning}=usage;
     this.input += input + cacheRead + cacheWrite;
@@ -156,11 +162,33 @@ class Totals {
     this.rate = rate;
     this.cost_units = this.unpriced || !price ? null : (this.cost_units ?? 0) + price.units;
   }
-  snapshot() {
-    const {input,uncached_input,cache_read,cache_write,output,reasoning,consumed,cost_units}=this;
-    return {input,uncached_input,cache_read,cache_write,output,reasoning,consumed,cost_units,unmetered_calls:this.unmetered_calls,
+  snapshot(unmetered_calls:number) {
+    const {input,uncached_input,cache_read,cache_write,output,consumed}=this;
+    const cost_units=unmetered_calls?null:this.cost_units;
+    const reasoning=unmetered_calls?null:this.reasoning;
+    return {input,uncached_input,cache_read,cache_write,output,reasoning,consumed,cost_units,unmetered_calls,
       ...(cost_units !== null && {rate:this.rate})};
   }
+}
+
+type UsageTotals=ReturnType<Totals['snapshot']>;
+export type PreviousUsage={task:UsageTotals;requests:Pick<ReturnType<RequestMeter['snapshot']>,'sent'|'unknown_usage'|'blocked'>};
+
+// A retry is given only the unused budget. Earlier usage is added for reporting
+// alone, never subtracted again, and never attributed to this new local run.
+function cumulative(current:UsageTotals,prior?:PreviousUsage) {
+  if(!prior||!prior.requests.sent) return current;
+  const previous=prior.task;
+  const compatible=previous.rate===current.rate&&previous.cost_units!==null&&current.cost_units!==null;
+  return {
+    input:previous.input+current.input,output:previous.output+current.output,
+    uncached_input:previous.uncached_input+current.uncached_input,
+    cache_read:previous.cache_read+current.cache_read,cache_write:previous.cache_write+current.cache_write,
+    consumed:previous.consumed+current.consumed,
+    unmetered_calls:previous.unmetered_calls+current.unmetered_calls,
+    reasoning:previous.reasoning===null||current.reasoning===null?null:previous.reasoning+current.reasoning,
+    cost_units:compatible?previous.cost_units!+current.cost_units!:null,...(compatible&&{rate:current.rate}),
+  };
 }
 
 /** One execution has a local meter, while descendants share a cumulative task budget. */
@@ -179,11 +207,20 @@ export class RunBudget {
   calls = 0;
   request = 0;
   private pendingResults = 0;
+  private readonly holds=new Map<symbol,{tokens:number;ms:number}>();
+  private get protectedTime(){return Math.max(0,...[...this.holds.values()].map(r=>r.ms));}
+  protect(requests:number,tokens:number,ms:number) {
+    const release=this.meter.protect(requests);
+    const tag=Symbol();
+    this.holds.set(tag,{tokens,ms});
+    return ()=>{this.holds.delete(tag);release();};
+  }
   constructor(limits:Limits) {
     const parent=this.parent=active.getStore();
-    this.limits={...limits,costRates:limits.costRates ?? parent?.limits.costRates};
+    this.limits={...limits,costRates:limits.costRates ?? parent?.limits.costRates,
+      previousUsage:parent?.limits.previousUsage??limits.previousUsage};
     this.task=parent?.task ?? new Totals();
-    this.end=Math.min(parent?.end ?? Infinity,Date.now()+limits.timeout);
+    this.end=Math.min(parent?parent.end-parent.protectedTime:Infinity,Date.now()+limits.timeout);
     const run_id=randomUUID();
     this.ids={run_id,trace_id:parent?.ids.trace_id ?? limits.traceId ?? run_id,...(parent && {parent_id:parent.ids.run_id})};
     const caller=activeMeter();
@@ -203,7 +240,6 @@ export class RunBudget {
     this.pages.delivered(id,delivered);
     return delivered;
   }
-  markUnmetered() { this.local.markUnmetered();this.task.markUnmetered(); }
   add(model:string,usage:Metered) {
     this.local.add(model,usage,this.limits.costRates);
     this.task.add(model,usage,this.limits.costRates);
@@ -214,7 +250,7 @@ export class RunBudget {
     if(!this.limits.reserveReview||!Number.isFinite(this.remaining)) return next;
     // Leave room to reconsider and come back from a commit without starving the first trial.
     const slack=Math.max(0,this.remaining-next-this.reserve);
-    return next+Math.min(next,Math.floor(slack/4));
+    return Math.max(next+Math.min(next,Math.floor(slack/4)),...[...this.holds.values()].map(r=>r.tokens));
   }
   canReconsider() {
     return this.meter.available>0&&this.remaining>=this.request+this.reserve*2 && this.end-Date.now()>=2000 &&
@@ -230,10 +266,20 @@ export class RunBudget {
     return Math.min(this.limits.window - this.limits.output, this.remaining - this.reserve);
   }
   snapshot() {
+    // One source of truth for missing usage: actual sends minus received
+    // usage. A blocked turn is free; an interrupted send before a retry is not.
+    const previous=this.limits.previousUsage;
+    const requests=this.meter.snapshot();
+    const task=cumulative(this.task.snapshot(requests.unknown_usage),previous);
+    if(previous){
+      requests.sent+=previous.requests.sent;
+      requests.unknown_usage+=previous.requests.unknown_usage;
+      requests.blocked+=previous.requests.blocked;
+    }
     return {
-      requests:this.meter.snapshot(),remaining_turns:this.limits.maxTurns===undefined?null:Math.max(0,this.limits.maxTurns-this.turns),
+      requests,remaining_turns:this.limits.maxTurns===undefined?null:Math.max(0,this.limits.maxTurns-this.turns),
       request_tokens:this.request, window:this.limits.window, window_left:this.limits.window-this.request,
-      local:this.local.snapshot(),task:this.task.snapshot(),remaining_ms:Math.max(0,this.end-Date.now()),
+      local:this.local.snapshot(this.meter.localUnknown),task,remaining_ms:Math.max(0,this.end-Date.now()),
       remaining_calls:this.limits.maxToolCalls === undefined ? null : Math.max(0,this.limits.maxToolCalls-this.calls),
       remaining_tokens:Number.isFinite(this.remaining) ? this.remaining : null, reserved_output:this.reserve,
       reserved_continuation:this.continuationReserve,
@@ -266,6 +312,6 @@ export function assertActionBudget(kind:'audit'|'commit') {
     throw new AuditError('agent_tool_budget','剩余操作次数不足以完成审核和提交。');
   if (state.remaining_ms < (kind==='audit' ? 5000 : 1000))
     throw new AuditError('session_timeout','剩余时间不足以完成这次操作。');
-  if (budget.remaining < budget.continuationReserve + budget.reserve*reserveCall)
+  if (kind==='audit'&&budget.remaining < budget.continuationReserve + budget.reserve*reserveCall)
     throw new AuditError('agent_token_budget','剩余用量不足以完成这次操作和回复。');
 }

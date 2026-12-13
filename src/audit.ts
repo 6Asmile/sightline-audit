@@ -45,7 +45,7 @@ export async function auditUnit(cfg: Config, task: Task, visualRequired: boolean
     const modelCfg = auditModels(cfg, artifact.policy.models);
     modelId = modelCfg.model.vision;
     try {
-      const result = await runReactAuditAgent({ cfg: modelCfg, task, policy: artifact.policy, frozenPlan: artifact.plan, dependencies, visualRequired, base,
+      const result = await runReactAuditAgent({ cfg: modelCfg, task, policy: artifact.policy, artifactHash:artifactSha, frozenPlan: artifact.plan, dependencies, visualRequired, base,
         image: material => tracking?.image ? tracking.image(material) : readImage(inputRoot, material),
         signal, onEvent: report, onState: value => { state = value; }, ...tracking?.react });
       prediction = { ...result.verdict, ...base(), execution_status: 'completed' };

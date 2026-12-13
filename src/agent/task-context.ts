@@ -1,3 +1,4 @@
+import { requestOutput,strictOutput,type OutputContract,type OutputRequest,type TextSource } from './output-contract.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { ValidationError, invalid, issuesOf, problem, type Problem } from './tool-problems.ts';
 import { AuditError } from '../config.ts';
@@ -22,13 +23,17 @@ export type Amendment = {
   goal?:string; requested_scope?:string; unresolved?:string[]; plan?:string[];
   use_default_date?:boolean; declarations?:Data; sources?:Record<string,FactSource>; review_date?:string; remove?:string[];
   interpretations?:Interpretation[]; hypotheses?:Inquiry[]; intent?:Intent; clarification?:string;
-  retire_files?:string[]; gap?:Gap;
+  retire_files?:string[]; gap?:Gap; output?:OutputRequest; withdraw_readings?:string[];
 };
 export type Declaration = Span & {
   ref:string; spans:Span[]; replaces?:string; original_unit?:string;
   key:string; raw:unknown; value:unknown; at:string; active:boolean; unit?:string;
 };
 export type Reading = Omit<Interpretation,'citations'> & {ref:string; spans:Span[]};
+type IssueFrame={
+  facts:Declaration[];readings:Reading[];hypotheses:Inquiry[];intent?:Intent;clarification?:string;gap?:Gap;
+  goal:string;requestedScope:string;plan:string[];unresolved:string[];
+};
 export type Issue = {id:string; title:string};
 const fail=(message:string):never=>{throw new AuditError('task_fact_invalid',message);};
 const calendar = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
@@ -134,6 +139,12 @@ export class TaskContext {
   readonly selections=new Map<string,Data>();
   readonly drafts=new Map<string,Data>();
   readonly committed=new Map<string,string>();
+  readonly outputs=new Map<string,OutputContract>();
+  private readonly partial=new Map<string,string>();
+  readonly readOnly=new Set<string>();
+  readonly explorations=new Map<string,import('./draft-branch.ts').Proposal>();
+  private readonly frames=new Map<string,IssueFrame>();
+  private focus='single';
   readings:Reading[]=[];
   hypotheses:Inquiry[]=[];
   intent?:Intent;
@@ -156,14 +167,29 @@ export class TaskContext {
     this.defaultDate=calendar.format(now);
     this.addMessage(prompt,files);
   }
+  private retireReviews() {
+    // Preserve identity for history and re-selection, not stale observations.
+    for(const [issue,{id,revision,rule,version}] of this.drafts)
+      this.drafts.set(issue,{id,revision,issue,rule,version,current:false});
+  }
   addMessage(prompt:string,files:ChatFile[]) {
     if(this.revision) {
+      this.retireReviews();
       const ref='turn:'+this.turn+':'+this.revision;
       this.sources.set(ref,this.sources.get('message')!);
       for(const [alias,id] of this.aliases) if(id==='message') this.aliases.set(alias,ref);
       for(const fact of this.facts) if(fact.source==='message') fact.source=ref;
       for(const row of [...this.facts,...this.readings]) {
         for(const span of row.spans) if(span.source==='message') span.source=ref;
+      }
+      this.outputs.clear();
+      this.readOnly.clear();
+      this.explorations.clear();
+      for(const frame of this.frames.values()){
+        for(const fact of frame.facts) if(fact.source==='message') fact.source=ref;
+        for(const row of [...frame.facts,...frame.readings])
+          for(const span of row.spans) if(span.source==='message') span.source=ref;
+        Object.assign(frame,{intent:undefined,clarification:undefined,gap:undefined,plan:[],hypotheses:[],unresolved:[]});
       }
       this.intent=undefined;
       this.clarification=undefined;
@@ -209,14 +235,61 @@ export class TaskContext {
     }
   }
   private dateProblem=false;
-  addSource(ref:string,text:string) {
+  addSource(ref:string,text:string,nextOffset?:number|null) {
     if(this.retired.has(ref.split(':')[0])||ref==='message'||this.aliases.has(ref)) return;
     const old=this.sources.get(ref);
     if(old!==undefined&&old!==text) return invalid('source_retired','来源内容已变化，请重新读取。','sources');
+    if(typeof nextOffset==='number'&&Number.isSafeInteger(nextOffset)&&nextOffset>=0)
+      this.partial.set(ref,ref.split(':')[0]+':'+nextOffset);
     this.sources.set(ref,text);
     this.epoch++;
     const kind=ref.startsWith('turn:')?'M':'D';
     this.aliases.set(kind+digest([this.turn,ref]),ref);
+  }
+  // Only server-created state is accepted. Keep the maps explicit so a new
+  // cache, permission or service handle can never become durable accidentally.
+  checkpoint() {
+    return {turn:this.turn,defaultDate:this.defaultDate,revision:this.revision,
+      requests:this.messages,dateCandidates:this.dateCandidates,unclassifiedDates:this.unclassifiedDates,
+      dateLocked:this.dateLocked,dateProblem:this.dateProblem,goal:this.goal,requestedScope:this.requestedScope,
+      intent:this.intent,clarification:this.clarification,gap:this.gap,plan:this.plan,unresolved:this.unresolved,
+      facts:this.facts,issues:this.issues,readings:this.readings,hypotheses:this.hypotheses,
+      sources:[...this.sources],aliases:[...this.aliases],retired:[...this.retired],addedAt:[...this.addedAt],
+      observations:[...this.observations],searchText:[...this.searchText],candidates:[...this.candidates],
+      partial:[...this.partial],readOnly:[...this.readOnly],
+      selections:[...this.selections],drafts:[...this.drafts],frames:[...this.frames],outputs:[...this.outputs],explorations:[...this.explorations]};
+  }
+  restore(saved:ReturnType<TaskContext['checkpoint']>) {
+    if(this.turn!==saved.turn||this.revision!==1||saved.requests.length!==saved.revision||
+        saved.requests.filter(Boolean).join('\n\n')!==this.requests[0]||
+        saved.addedAt.some(([id])=>!this.files.has(id))) throw new AuditError('revision_conflict','原消息或材料已更新。');
+    Object.assign(this,{defaultDate:saved.defaultDate,revision:saved.revision,requests:saved.requests,
+      dateCandidates:saved.dateCandidates,unclassifiedDates:saved.unclassifiedDates,dateLocked:saved.dateLocked,
+      dateProblem:saved.dateProblem,goal:saved.goal,requestedScope:saved.requestedScope,intent:saved.intent,
+      clarification:saved.clarification,gap:saved.gap,plan:saved.plan,unresolved:saved.unresolved,
+      facts:saved.facts,issues:saved.issues,readings:saved.readings,hypotheses:saved.hypotheses,
+      sources:new Map(saved.sources),aliases:new Map(saved.aliases),retired:new Set(saved.retired),
+      addedAt:new Map(saved.addedAt),observations:new Map(saved.observations),
+      searchText:new Map(saved.searchText),candidates:new Set(saved.candidates),
+      partial:new Map(saved.partial??[]),readOnly:new Set(saved.readOnly??[]),
+      selections:new Map(saved.selections),drafts:new Map(saved.drafts),frames:new Map(saved.frames??[]),outputs:new Map(saved.outputs??[]),explorations:new Map(saved.explorations??[])});
+    this.epoch++;
+  }
+  textSource(ref:string):TextSource|undefined {
+    const o=this.observations.get(ref);
+    if(o){
+      if(!o.file||!this.files.has(String(o.file))||this.retired.has(String(o.file))) return;
+      const text=this.searchText.get(ref);
+      if(text!==undefined&&secret.test(text)) return;
+      if(o.view==='image'||text!==undefined)
+        return {kind:o.view==='image'?'image':'ocr',text,page:Number(o.page),file:String(o.file),crop:o.crop};
+      return;
+    }
+    const id=this.aliases.get(ref)??ref;
+    const text=this.sources.get(id);
+    if(!text||secret.test(text)||this.retired.has(id.split(':')[0])) return;
+    if(id==='message'||id.startsWith('turn:')) return {kind:'message',text};
+    if(this.files.has(id.split(':')[0])) return {kind:'document',text,file:id.split(':')[0],id,next:this.partial.get(id)};
   }
   get version(){return this.revision;}
   get messageRef(){return this.aliasOf('message');}
@@ -235,15 +308,39 @@ export class TaskContext {
       .map(([ref])=>ref).reverse();
   }
   // Work on a private snapshot. The caller publishes only after cross-tool checks succeed.
-  stage(patch:Amendment) {
+  private frame():IssueFrame {
+    return {facts:this.facts,readings:this.readings,hypotheses:this.hypotheses,intent:this.intent,goal:this.goal,
+      requestedScope:this.requestedScope,plan:this.plan,clarification:this.clarification,gap:this.gap,unresolved:this.unresolved};
+  }
+  // Independent matters share the signed requests, material directory and review clock only.
+  // Local declarations and model interpretations never bleed into a sibling issue.
+  forIssue(issue='single'):TaskContext {
+    if(this.focus===issue) return this;
+    if(this.focus!=='single'||!this.issues.some(i=>i.id===issue)) throw new AuditError('invalid_scope','请核对事项引用。');
+    const view:TaskContext=Object.assign(Object.create(TaskContext.prototype),structuredClone(this));
+    const frame=view.frames.get(issue)??{facts:[],readings:[],hypotheses:[],goal:'',requestedScope:'',
+      plan:[],unresolved:[],intent:undefined,clarification:undefined,gap:undefined};
+    Object.assign(view,frame,{focus:issue,facts:[...view.facts.filter(f=>f.key==='review_date'),...frame.facts]});
+    return view;
+  }
+  stage(patch:Amendment,issue='single',earlier:readonly Amendment[]=[]) {
     const epoch=this.epoch;
-    const state:TaskContext=Object.assign(Object.create(TaskContext.prototype),structuredClone(this));
+    if(issue!=='single'&&[patch,...earlier].some(p=>p.review_date!==undefined||p.use_default_date||p.retire_files?.length))
+      throw new AuditError('invalid_scope','请在主事项统一更新日期和材料。');
+    const state:TaskContext=issue==='single'?Object.assign(Object.create(TaskContext.prototype),structuredClone(this)):this.forIssue(issue);
+    for(const amendment of earlier) state.update(amendment);
     state.update(patch);
     let applied=false;
-    return {state,apply:()=>{
-      if(applied||this.epoch!==epoch) throw new AuditError('revision_conflict','原要求已更新。');
+    const current=()=>!applied&&this.epoch===epoch;
+    return {state,current,apply:()=>{
+      if(!current()) throw new AuditError('revision_conflict','原要求已更新。');
       applied=true;
-      Object.assign(this,state);
+      if(issue==='single') Object.assign(this,state);
+      else {
+        this.frames.set(issue,{...state.frame(),facts:state.facts.filter(f=>f.key!=='review_date')});
+        Object.assign(this,{outputs:state.outputs,readOnly:state.readOnly,selections:state.selections,explorations:state.explorations});
+        this.epoch++;
+      }
     }};
   }
   file(id:string) {
@@ -268,11 +365,27 @@ export class TaskContext {
     this.observations.set(id,row);
     if(text!==undefined) this.searchText.set(id,text);
     this.readings=this.readings.filter(r=>r.observation_refs?.every(ref=>this.observations.has(ref))!==false);
+    this.pruneFrames();
     this.hypotheses=this.supported(this.hypotheses);
+  }
+  private pruneFrames(){
+    for(const [issue,frame] of this.frames) {
+      for(const f of frame.facts) if(f.spans.some(s=>!this.sources.has(s.source)||this.retired.has(s.source.split(':')[0]))||
+        [...this.retired].some(id=>f.key.startsWith('material_context.'+id+'.')||JSON.stringify(f.value).includes(id))) f.active=false;
+      frame.readings=frame.readings.filter(r=>(!r.file||!this.retired.has(r.file))&&
+        !r.related_files?.some(id=>this.retired.has(id))&&r.spans.every(s=>this.sources.has(s.source)&&!this.retired.has(s.source.split(':')[0]))&&
+        !r.observation_refs?.some(ref=>!this.observations.has(ref)));
+      frame.hypotheses=this.forIssue(issue).supported(frame.hypotheses);
+    }
   }
   // Restrictions apply to cached views and declaration spans, not just future reads.
   restrictViews(denyFiles:boolean,page?:number) {
     if(!denyFiles&&page===undefined) return;
+    this.outputs.clear();
+    for(const frame of this.frames.values()){
+      frame.readings=frame.readings.filter(r=>!r.file&&!r.related_files?.length&&!r.observation_refs?.length);
+      for(const f of frame.facts) if(f.key.startsWith('material_context.')) f.active=false;
+    }
     this.epoch++;
     const restricted=(id:string)=>this.files.has(id.split(':')[0]);
     for(const [id,observation] of this.observations) if(denyFiles||observation.page!==page){
@@ -280,6 +393,7 @@ export class TaskContext {
       this.searchText.delete(id);
     }
     for(const id of this.sources.keys()) if(restricted(id)) this.sources.delete(id);
+    this.pruneFrames();
     for(const fact of this.facts) if(fact.spans.some(s=>restricted(s.source))||
       denyFiles&&fact.key.startsWith('material_context.')) fact.active=false;
     this.readings=this.readings.filter(row=>!row.spans.some(s=>restricted(s.source))&&
@@ -287,10 +401,13 @@ export class TaskContext {
     this.hypotheses=this.supported(this.hypotheses);
   }
   private supported(rows:Inquiry[]) {
-    const refs=new Set([...this.observations.keys(),...this.readings.map(r=>r.ref),...this.declared.map(f=>f.ref)]);
+    const refs=new Set([...this.sourceDirectory().map(s=>s.ref),...this.observations.keys(),...this.readings.map(r=>r.ref),...this.declared.map(f=>f.ref)]);
     return rows.filter(h=>h.refs.every(ref=>refs.has(ref)));
   }
   get messages() {return [...this.requests];}
+  get requestRefs() {
+    return this.requests.map((_,i)=>this.aliasOf(i===this.revision-1?'message':'turn:'+this.turn+':'+(i+1)));
+  }
   get declared() {return this.facts.filter(f=>f.active);}
   get objective() {return {goal:this.goal,requested_scope:this.requestedScope};}
   /** Only associate a role with a view of the same attachment and page.
@@ -321,7 +438,32 @@ export class TaskContext {
     }
     return {source,quote,offset};
   }
-  resolveRefs(refs:string[],fullText=false) {
+  /** Active ids grouped by their actual origin. Never infer the type from a
+   * hash length or substitute a nearby id for a mistyped reference. */
+  declarationRefs(allowFiles:boolean) {
+    return this.declared.filter(d=>allowFiles||d.spans.every(s=>s.source==='message'||s.source.startsWith('turn:'))).map(d=>d.ref);
+  }
+  private factGroups(allowFiles:boolean) {
+    const sources=this.sourceDirectory();
+    return {
+      // History can be registered after the active message. Always expose the
+      // current request at the end of a bounded list of source options.
+      messages:sources.filter(r=>r.kind==='message').sort((a,b)=>Number(a.current)-Number(b.current)).map(r=>r.ref),
+      documents:allowFiles?sources.filter(r=>r.kind==='declaration').map(r=>r.ref):[],
+      declarations:this.declarationRefs(allowFiles),
+      observations:allowFiles?[...this.observations.keys()]:[],
+      interpretations:allowFiles?this.readings.map(r=>r.ref):[],
+    };
+  }
+  factOptions(allowFiles=true) {
+    return Object.fromEntries(Object.entries(this.factGroups(allowFiles)).filter(([,ids])=>ids.length).map(([k,ids])=>[k,ids.slice(-6)]));
+  }
+  resolveRefs(refs:string[],fullText=false,path='fact_refs',isRule?:(ref:string)=>boolean,allowFiles=true) {
+    if(!refs.length) return [];
+    if(!allowFiles) {
+      const allowed=new Set(Object.values(this.factGroups(false)).flat());
+      if(refs.some(ref=>!allowed.has(ref))) throw new AuditError('permission_denied','请按本次允许的资料范围核对。');
+    }
     const index=new Map<string,{key?:string; text:string; role?:string}>();
     for(const item of this.sourceDirectory()) {
       const source=this.sources.get(this.aliases.get(item.ref)!)!;
@@ -334,7 +476,22 @@ export class TaskContext {
       const related=[...new Set(roles.filter(r=>r.ref===ref).map(r=>r.role))];
       index.set(ref,{text:String((fullText?this.searchText.get(ref):undefined)??item.summary??''),role:related.length===1?related[0]:undefined});
     }
-    return [...new Set(refs)].map(ref=>index.get(ref)??invalid('source_retired','资料已更新，请使用当前任务中仍有效的引用。','fact_refs',undefined,[...index.keys()]));
+    const issues:Problem[]=[];
+    let available:string[]|undefined;
+    const rows=refs.flatMap((ref,i)=>{
+      const row=index.get(ref);
+      if(row) return [row];
+      const wrong=isRule?.(ref)||this.candidates.has(ref)||[...this.files.keys()].some(id=>id===ref||attachmentRef(id)===ref);
+      const retired=this.facts.some(f=>f.ref===ref&&!f.active)||this.aliases.has(ref);
+      if(!available) {
+        const options=Object.values(this.factOptions(allowFiles));
+        available=Array.from({length:6},(_,i)=>options.flatMap(ids=>ids.at(-i-1)??[])).flat();
+      }
+      issues.push(problem(wrong?'reference_kind':retired?'source_retired':'source_missing',path+'.'+i,undefined,available));
+      return [];
+    });
+    if(issues.length) throw new ValidationError('请从当前任务的有效来源中选择引用。',issues);
+    return [...new Set(rows)];
   }
   get date() {
     if(this.dateProblem) return invalid('date_unresolved','审核日期不明确，请确认本次核验使用哪一天。','review_date');
@@ -351,6 +508,11 @@ export class TaskContext {
     return result;
   }
   update(patch:Amendment) {
+    if(patch.intent&&patch.intent!==this.intent&&(this.intent==='consult'||this.intent==='preview'&&patch.intent==='audit'))
+      throw new AuditError('permission_denied','该事项的操作范围已限定，请先确认新的要求。');
+    const delivery=patch.output&&requestOutput(this,patch.output,this.focus,patch.intent??this.intent);
+    const withdrawn=new Set(patch.withdraw_readings);
+    for(const ref of withdrawn) if(!this.readings.some(r=>r.ref===ref)) return invalid('source_retired','请核对要撤销的解释。','withdraw_readings');
     if(patch.remove?.includes('review_date')) return fail('更改审核日期时请提供新的日期。');
     const updates=fields(patch.declarations??{});
     if(updates.some(([key])=>key==='review_date'))
@@ -367,9 +529,10 @@ export class TaskContext {
     // Accept only an unambiguous tool envelope. Never infer aliases for business fields.
     const belongs=(path:string)=>updates.some(([k])=>path===k||path.startsWith(k+'.'));
     const refs:Record<string,FactSource>=Object.create(null);
+    const standalone=new Set(['goal','requested_scope','plan','intent','clarification','unresolved']);
     for(const [path,citation] of Object.entries(patch.sources??{})){
       const short=path.replace(/^(?:declarations|metadata)\./,'');
-      const key=!belongs(path)&&belongs(short)?short:path;
+      const key=belongs(path)?path:short;
       if(Object.hasOwn(refs,key)) return invalid('fact_conflict','同一字段存在多份来源说明。',key);
       refs[key]=citation;
     }
@@ -480,48 +643,87 @@ export class TaskContext {
       }
     }
     for(const [path,source] of Object.entries(refs)) if(!usedSources.has(path)){
-      // A source-only lookup can verify a quote but never creates a declaration.
-      try {
-        spansFor(source);
-        if(belongs(path)&&!errors.length) invalid('fact_conflict','该出处没有对应的申报内容。',path);
-      }
+      // A goal may cite the request. An unpaired field citation must never look
+      // like a successful update. Do not invent a value by parsing the quote.
+      try {spansFor(source);}
       catch(e) {collect(e,path);}
+      if(belongs(path)) {
+        if(!errors.some(e=>e.field_path===path)) errors.push(problem('fact_conflict',path));
+      } else if(!standalone.has(path)||Object.hasOwn(patch.sources??{},'declarations.'+path)||
+          Object.hasOwn(patch.sources??{},'metadata.'+path)) {
+        errors.push(problem('declaration_missing',path,this.aliasOf(source.source)));
+      }
     }
-    if(errors.length) throw new ValidationError(first?.message??'请核对字段对应的来源。',errors,first?.code);
+    if(errors.length) throw new ValidationError(first?.message??(errors.some(e=>e.cause==='declaration_missing')?'申报有出处但缺少值，请同时提供字段值和原话。':'请核对字段对应的来源。'),errors,first?.code);
     // Semantics are hypotheses grounded in literal spans, never a shortcut into declared metadata.
-    const interpretations=patch.interpretations?.map(({key,meaning,rationale,citations,file,page,role,observation_refs,related_files,uncertain})=>{
-      const spans=(citations??[]).map(c=>this.locate(c,retired));
-      const attachment=file?this.file(file):undefined;
-      const related=related_files?.map(ref=>this.file(ref).id);
-      if(observation_refs?.some(ref=>{
+    const interpretations=patch.interpretations?.map(({key,meaning,rationale,citations,file,page,role,observation_refs,related_files,uncertain},i)=>{
+      const path='interpretations.'+i+'.';
+      const spans=(citations??[]).map((c,j)=>{
+        try {return this.locate(c,retired);}
+        catch(e) {throw new ValidationError('请核对材料理解的出处。',issuesOf(e,path+'citations.'+j));}
+      });
+      const live=[...this.files.values()].filter(f=>!this.retired.has(f.id)&&!retired.includes(f.id));
+      const resolve=(id:string,field:string)=>live.find(f=>f.id===id||attachmentRef(f.id)===id)??
+        invalid('material_changed','请选择当前任务中的附件。',path+field,undefined,live.map(f=>attachmentRef(f.id)));
+      let attachment=file?resolve(file,'file'):undefined;
+      const related=related_files?.map((ref,j)=>resolve(ref,'related_files.'+j).id);
+      const available=()=>[...this.observations].filter(([,o])=>live.some(f=>f.id===o.file)&&
+        (!attachment||o.file===attachment.id)&&(page==null||o.page===page)).map(([ref])=>ref);
+      if(!spans.length&&!observation_refs?.length) return invalid('observation_missing',
+        '请引用原话或这页已读的观察记录。',path+'observation_refs',undefined,available());
+      for(const [j,ref] of (observation_refs??[]).entries()){
         const row=this.observations.get(ref);
-        return !row||!attachment||row.file!==attachment.id||(page!==undefined&&row.page!==page);
-      })) return fail('观察引用应来自当前指定的附件与页面。');
-      if((!spans.length&&!observation_refs?.length)||!meaning.trim()||!rationale.trim()||secret.test(meaning+rationale)||
-        (related?.some(id=>retired.includes(id)||id===attachment?.id))||
-        (attachment&&retired.includes(attachment.id))||(page!=null&&(!attachment||page<1||page>(attachment.pages??Infinity))))
-        return fail('请核对原话、对应材料和页码。');
+        const record=live.find(f=>f.id===row?.file);
+        const at=path+'observation_refs.'+j;
+        if(!record||!row||typeof row.page!=='number'||!Number.isSafeInteger(row.page))
+          return invalid('observation_missing','观察记录不可用，请核对来源。',at,undefined,available());
+        if(attachment&&record.id!==attachment.id)
+          return invalid('observation_mismatch','不同附件请分开记录。',file?path+'file':at,ref,
+            file?[attachmentRef(record.id)]:available());
+        if(page!==undefined&&row.page!==page)
+          return invalid('observation_mismatch','每条理解只能引用同一页的观察。',j===0?path+'page':at,ref,
+            j===0?[String(row.page)]:available());
+        attachment=record;
+        page=row.page;
+      }
+      if(page!=null&&(!attachment||!Number.isSafeInteger(page)||page<1||page>(attachment.pages??Infinity)))
+        return invalid('observation_mismatch','请核对附件和页码。',path+'page',undefined,available());
+      if(related?.includes(attachment?.id??'')) return invalid('observation_mismatch','关联材料请选另一份附件。',path+'related_files');
+      if(!meaning.trim()||!rationale.trim()||secret.test(meaning+rationale))
+        return invalid('argument_invalid','请核对材料理解和依据。',path+'meaning');
       const row={key,meaning,rationale,spans,file:attachment?.id,page,role,observation_refs,related_files:related,uncertain};
       // A different justification does not change the identity of an interpretation.
       const identity=[key,meaning,spans,attachment?.id,page,role,observation_refs?.slice().sort(),related?.slice().sort(),uncertain];
       return {...row,ref:'I'+digest([this.turn,this.revision,identity])};
     });
-    if(patch.gap?.checked) this.resolveRefs(patch.gap.checked);
-    for(const item of patch.hypotheses??[]) this.resolveRefs(item.refs);
+    if(patch.gap?.checked) this.resolveRefs(patch.gap.checked,false,'gap.checked');
+    patch.hypotheses?.forEach((item,i)=>this.resolveRefs(item.refs,false,'hypotheses.'+i+'.refs'));
     const changed=new Set([...next.filter(f=>!this.declared.includes(f)).map(f=>f.key),...removed]);
+    const slot=(r:Reading)=>JSON.stringify([r.key,r.file,r.page]);
+    const updated=new Set(interpretations?.map(slot));
+    const topics=new Set(patch.hypotheses?.map(h=>h.topic));
+    if((interpretations?.length===0?0:this.readings.filter(r=>!withdrawn.has(r.ref)&&!updated.has(slot(r))&&!changed.has(r.key)).length)+
+        (interpretations?.length??0)>64||
+      (patch.hypotheses?.length===0?0:this.hypotheses.filter(h=>!topics.has(h.topic)).length)+(patch.hypotheses?.length??0)>32)
+      return invalid('argument_invalid','请先撤销过时的理解或假设。');
     const keys=[...this.facts.filter(f=>f.active&&!changed.has(f.key)),...next.filter(f=>!this.declared.includes(f))].map(f=>f.key);
     if(keys.length>128||new Set(keys).size!==keys.length||keys.some(k=>keys.some(p=>k.startsWith(p+'.'))))
       return invalid('fact_conflict','申报项重复或字段层级冲突。','declarations');
     if(next.some(f=>f.key==='review_date')||patch.use_default_date) {this.dateProblem=false;this.unclassifiedDates=[];}
+    if(retired.length) this.retireReviews();
     for(const id of retired) {
       this.retired.add(id);
       for(const [k,o] of this.observations) if(o.file===id) {this.observations.delete(k);this.searchText.delete(k);}
     }
     for(const f of this.facts) if((changed.has(f.key)&&!next.some(n=>n.ref===f.ref))||f.spans.some(s=>this.retired.has(s.source.split(':')[0]))||retired.some(id=>f.key.startsWith('material_context.'+id+'.')||JSON.stringify(f.value).includes(id))) f.active=false;
     this.facts.push(...next.filter(n=>!this.facts.some(f=>f.ref===n.ref)));
-    this.readings=interpretations??this.readings.filter(r=>!changed.has(r.key)&&(!r.file||!this.retired.has(r.file))&&
-      !r.related_files?.some(id=>this.retired.has(id))&&r.spans.every(s=>!this.retired.has(s.source.split(':')[0])));
-    this.hypotheses=this.supported(patch.hypotheses??this.hypotheses);
+    this.readings=[...(interpretations?.length===0?[]:this.readings.filter(r=>!updated.has(slot(r))&&!withdrawn.has(r.ref)&&
+      !changed.has(r.key)&&(!r.file||!this.retired.has(r.file))&&!r.related_files?.some(id=>this.retired.has(id))&&
+      r.spans.every(s=>!this.retired.has(s.source.split(':')[0])))),...interpretations??[]];
+    if(retired.length) this.pruneFrames();
+    this.hypotheses=this.supported([...(patch.hypotheses?.length===0?[]:this.hypotheses.filter(h=>!topics.has(h.topic))),...patch.hypotheses??[]]);
+    if(delivery) this.outputs.set(this.focus,delivery);
+    if(strictOutput(delivery)||patch.intent==='consult') this.readOnly.add(this.focus);
     this.intent=patch.intent??this.intent;
     this.gap=patch.gap??(patch.clarification!==undefined?undefined:this.gap);
     this.clarification=patch.clarification?.trim()??this.clarification;
@@ -537,6 +739,7 @@ export class TaskContext {
   }
   snapshot(){
     return {task:this.turn,goal:this.goal,requested_scope:this.requestedScope,plan:this.plan,unresolved:this.unresolved,
+      ...(this.outputs.size&&{deliveries:[...this.outputs.values()]}),
       sources:this.sourceDirectory(),revision:this.revision,intent:this.intent,gap:this.gap,clarification:this.clarification,interpretations:this.readings,hypotheses:this.hypotheses,
       ...(this.dateProblem?{review_date:null,date_source:'需确认',date_candidates:this.unclassifiedDates.length?this.unclassifiedDates:this.dateCandidates}:{review_date:this.date,date_source:this.aliasOf(this.facts.find(f=>f.active&&f.key==='review_date')?.source??'平台日期')}),
       declarations:this.declared.map(({ref,key,value,source})=>({ref,key,value,source:source==='message'?source:this.aliasOf(source),source_ref:this.aliasOf(source)})),issues:this.issues,

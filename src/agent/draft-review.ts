@@ -8,14 +8,18 @@ import {canonicalJson} from '../react-tool-registry.ts';
 
 // Self-report and machine-observed references are separate. Neither can authorize a submission.
 export type ReviewNote={
+  revision_reason?:string;
   examined?:string;
   fact_refs?:string[];
   questions?:string[];
   conflicts?:string[];
 };
-export type Findings={note:ReviewNote; evidence:EvidenceRef[]; claims?:VerifiedClaim[]};
+export type Findings={range_withdrawals?:import('./range-repairs.ts').Withdrawal[];note:ReviewNote; evidence:EvidenceRef[]; claims?:VerifiedClaim[]};
+export function noteReferences(h?:AuditHandoff) {
+  return new Set([...(h?.declarations??[]),...(h?.interpretations??[])].map(item=>item.ref));
+}
 export function checkNote(h:AuditHandoff|undefined,note:ReviewNote) {
-  const valid=new Set([...(h?.declarations??[]),...(h?.interpretations??[])].map(item=>item.ref));
+  const valid=noteReferences(h);
   for(const ref of note.fact_refs??[]) if(!valid.has(ref))
     throw new AuditError('fact_reference_invalid','Use a current declaration or interpretation reference from the assignment.');
 }
@@ -23,6 +27,7 @@ export function checkNote(h:AuditHandoff|undefined,note:ReviewNote) {
 type Previous={id:string;revision:number;rule:string;version:string;examined?:string;citations:number;pages:string[]};
 type Revision=Previous & {digest:string};
 export type DraftReview={
+  dependencies?:import('./audit-dependencies.ts').DependencyRecord;
   date_source?:string;
   goal:string; scope:string; examined?:string; title:string; rule:string; version:string;
   facts:{received:string[]; computed:string[]; mentioned:string[]; unused:string[]; missing_fields:string[]; catalog_keys:string[]};
@@ -33,6 +38,9 @@ export type DraftReview={
   clauses:EvidenceRef[]; claims:VerifiedClaim[];
   questions:string[]; conflicts:string[]; hypotheses:string[];
   previous?:Previous; attempts:Revision[];
+  changes?:ReturnType<typeof inputChanges>;
+  calculations?:ReturnType<typeof calculations>;
+  range_withdrawals?:Findings['range_withdrawals'];
 };
 
 function priorRevision(draft:AuditDraft):Revision {
@@ -53,7 +61,7 @@ export function checkProgress(previous:AuditDraft|undefined,digest:string|undefi
 }
 
 export function reviewForModel(review:DraftReview) {
-  const {attempts,...data}=review;
+  const {attempts,dependencies,...data}=review;
   return {...data,history:attempts.map(({revision,rule,version})=>({revision,rule,version}))};
 }
 
@@ -66,10 +74,37 @@ export function carryForward(previous:AuditDraft|undefined,h:AuditHandoff) {
     uncovered:review.facts.unused.filter(ref=>active.has(ref))};
 }
 
+// Compare the actual input pages and their roles. Reordering, narration and
+// new trace IDs do not turn a material correction into a change of rule.
+function inputChanges(before:Task,after:Task) {
+  const pages=(task:Task)=>new Map(task.materials.map(m=>[JSON.stringify([m.material_id,m.page_index]),m.role]));
+  const a=pages(before),b=pages(after);
+  return {
+    rule:before.rule_id!==after.rule_id,version:before.rule_version!==after.rule_version,
+    date:before.review_date!==after.review_date,
+    declarations:revisionDigest(before.metadata)!==revisionDigest(after.metadata),
+    pages:a.size!==b.size||[...a.keys()].some(id=>!b.has(id)),
+    roles:[...a].some(([id,role])=>b.has(id)&&b.get(id)!==role),
+  };
+}
+
+// The specialist owns the calculation. Carry its operands back to the reviewer
+// without handing a subsequent specialist an earlier rule's evidence IDs.
+function calculations(checks:AuditDraft['result']['trace']['checks']) {
+  return checks.filter(c=>c.name==='check_unit_math'&&c.result.operands&&typeof c.result.passed==='boolean')
+    .slice(-4).map(({id,quote_id,operation,result})=>{
+      const {values,bounds,target,threshold}=result.operands as {values:unknown[];bounds:unknown[];target?:unknown;threshold?:unknown};
+      return {id,quote_id,operation,passed:result.passed,target,threshold,bounds,
+        values:values.slice(0,8),count:values.length,normalized_bounds:result.rational_bounds,
+        normalized_values:Array.isArray(result.rational_values)?result.rational_values.slice(0,8):undefined};
+    });
+}
+
 export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDraft['result'],previous?:AuditDraft):DraftReview {
   const {trace}=result;
   const {note={},evidence=[]}=trace.fallback_used?{}:trace.findings??{};
   const checks=trace.fallback_used?[]:trace.checks.filter(c=>c.active&&c.result.ok);
+  const computedNumbers=calculations(checks);
   const keys=new Set(checks.flatMap(c=>c.fields??[]));
   const received=h.declarations.map(d=>d.ref);
   const computed=h.declarations.filter(d=>[...keys].some(key=>key===d.key||
@@ -104,6 +139,9 @@ export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDr
     questions:[...new Set([...note.questions??[],...trace.audit_plan.filter(p=>p.status!=='done').map(p=>p.note||p.description)])],
     conflicts:note.conflicts??[],hypotheses:h.hypotheses.filter(x=>x.status!=='supported').map(x=>x.topic),
     previous:previousStep,attempts,
+    ...(previous&&{changes:inputChanges(previous.saved.task,task)}),
+    ...(computedNumbers.length&&{calculations:computedNumbers}),
+    ...(!trace.fallback_used&&trace.findings?.range_withdrawals?.length&&{range_withdrawals:trace.findings.range_withdrawals}),
   };
 }
 

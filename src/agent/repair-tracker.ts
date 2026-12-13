@@ -7,7 +7,7 @@ export type ProgressState={
   tokens:string[]; rules:string[]; materials:string[];
 };
 type Failure=Problem & {code:string;operation:string;task_revision:number;error_id:string;signature:string;attempts:number;issue:string};
-type Entry={issue:Failure;input:string;module:string;fact?:string};
+type Entry={issue:Failure;input:string;module:string;fact?:string;subject?:unknown};
 type Report=(type:string,tool:string,detail:Record<string,unknown>)=>void;
 const stable=(v:unknown):string=>Array.isArray(v)?'['+v.map(stable).join(',')+']':v&&typeof v==='object'?
   JSON.stringify(Object.entries(v).sort(([a],[b])=>a.localeCompare(b)).map(([k,p])=>[k,stable(p)])):JSON.stringify(v)??'null';
@@ -20,9 +20,10 @@ const fields=new Map([['update_audit_task','declarations'],['audit_uploaded_prod
 const taskField=(a:ToolArgs,tool:string,path:string)=>{
   const base=a[fields.get(tool)??''];
   const value=path==='review_date'?a.review_date:at(base,path);
-  const source=at(a.sources,path)??at(a.sources,(fields.get(tool)??'')+'.'+path);
-  return {value,source,removed:Array.isArray(a.remove)&&a.remove.includes(path)};
+  const source=at(a.sources,path)??at(a.sources,'declarations.'+path)??at(a.sources,'metadata.'+path);
+  return {value,source,defaultDate:path==='review_date'&&a.use_default_date===true,removed:Array.isArray(a.remove)&&a.remove.includes(path)};
 };
+const interpretation=(args:ToolArgs,path:string)=>at(args,path.split('.').slice(0,2).join('.')) as ToolArgs|undefined;
 const issueOf=(args:ToolArgs)=>String(args.issue??'single');
 const family=(path:string)=>path.split(/\.\d+(?:\.|$)/u,1)[0];
 const factCodes=new Set(['task_fact_invalid','fact_reference_invalid']);
@@ -32,6 +33,9 @@ const defaultPolicy={warn:2,pause:3,review:4};
 /** One per Pi task. State is observed, never used to choose a business action. */
 export class RepairTracker {
   private readonly active=new Map<string,Entry>();
+  // Keep unresolved value/source pairs across unrelated successful edits, including
+  // a second attempted repair rejected for a different reason.
+  private readonly unpaired=new Map<string,Problem>();
   private readonly history=new Set<string>();
   private readonly sample:()=>ProgressState;
   private readonly report:Report;
@@ -54,12 +58,20 @@ export class RepairTracker {
     return [...new Set(fresh)];
   }
   get unresolved() {return [...this.active.values()].map(x=>x.issue);}
+  missingValues(patch?:ToolArgs,tool='update_audit_task') {
+    return [...this.unpaired.values()].filter(p=>{
+      if(!patch) return true;
+      const field=taskField(patch,tool,p.field_path);
+      return field.value===undefined&&!field.defaultDate;
+    });
+  }
+  get stalled() {return this.idle>=this.policy.review;}
   get lastCode() {return this.unresolved.at(-1)?.code;}
   summary() {
     const errors=this.unresolved;
-    return {...(errors.length&&{problems:errors.slice(-5).map(({error_id,field_path,cause,repair_options,attempts,source_ref})=>
-        ({error_id,field_path,cause,repair_options,attempts,source_ref})),problem_count:errors.length}),
-      ...(this.idle>=this.policy.review&&{no_progress:{count:this.idle,tools:this.last.slice(-5)}})};
+    return {...(errors.length&&{problems:errors.slice(-5).map(({error_id,field_path,cause,repair_options,attempts,source_ref,available_refs})=>
+        ({error_id,field_path,cause,repair_options,attempts,source_ref,available_refs})),problem_count:errors.length}),
+      ...(this.stalled&&{no_progress:{count:this.idle,tools:this.last.slice(-5)}})};
   }
   private resolve(entry:Entry,tool:string,reason:string) {
     this.active.delete(entry.issue.signature);
@@ -71,8 +83,10 @@ export class RepairTracker {
     for(const entry of this.active.values()) {
       if(entry.issue.task_revision===state.revision) continue;
       const field=family(entry.issue.field_path);
-      if(entry.module==='fact'&&state.facts[field]!==entry.fact)
+      if(entry.module==='fact'&&state.facts[field]!==entry.fact) {
+        if(state.facts[field]!==undefined) this.unpaired.delete(field);
         this.resolve(entry,'steer','new_source');
+      }
       else if(entry.module!=='fact') this.resolve(entry,'steer','new_request');
     }
     this.idle=0;
@@ -80,6 +94,7 @@ export class RepairTracker {
   }
   private relevant(entry:Entry,tool:string,args:ToolArgs) {
     if(entry.issue.issue!==issueOf(args)) return false;
+    if(entry.module==='interpretation') return fields.has(tool)&&Array.isArray(args.interpretations);
     if(entry.module!=='fact') {
       if(entry.module!==tool) return false;
       // A state read or a successful edit to a different field did not repair a malformed value.
@@ -94,6 +109,12 @@ export class RepairTracker {
   }
   // Only the failing input belongs here, never the prose accompanying an unrelated choice.
   private input(module:string,path:string,tool:string,args:ToolArgs,state:ProgressState) {
+    if(module==='interpretation') {
+      const row=interpretation(args,path);
+      const views=Array.isArray(row?.observation_refs)?row.observation_refs.filter(r=>typeof r==='string').sort():[];
+      return key(row?.file,row?.page,views,views.map(r=>state.tokens.includes('observation:'+r)),
+        row?.citations,row?.related_files,state.materials,state.sources);
+    }
     if(module!=='fact') return key(args);
     const field=taskField(args,tool,path);
     const source=at(field.source,'source');
@@ -109,8 +130,8 @@ export class RepairTracker {
       const unchanged=entry.input===this.input(entry.module,f.field_path,tool,args,state)&&
         f.task_revision===state.revision&&this.signature(state,entry.module,f,f.issue)===f.signature;
       this.report('repair_attempted',tool,{error_id:f.error_id,signature:f.signature,field_path:f.field_path,unchanged});
-      if(unchanged&&entry.module==='fact'&&f.retryable&&f.attempts>=this.policy.pause-1&&
-         taskField(args,tool,f.field_path).value!==undefined) blocked.push(f);
+      if(unchanged&&f.retryable&&f.attempts>=this.policy.pause-1&&
+         (entry.module==='interpretation'||entry.module==='fact'&&(taskField(args,tool,f.field_path).value!==undefined||f.cause==='declaration_missing'))) blocked.push(f);
     }
     if(blocked.length) return {ok:false,error_code:'task_fact_invalid',issues:blocked,
       message:'相同字段与出处仍未更正，请检查该项或沿用已确认的信息。',paused:true} as ToolResult;
@@ -126,19 +147,30 @@ export class RepairTracker {
     const code=String(result.error_code??'tool_error');
     let excluded=false;
     if(result.ok) {
+      if(fields.has(tool)) for(const path of this.unpaired.keys()) {
+        const field=taskField(args,tool,path);
+        if(field.value!==undefined||field.removed||field.defaultDate&&s.date) this.unpaired.delete(path);
+      }
       for(const entry of this.active.values()) {
         if(this.relevant(entry,tool,args)) {
           const path=entry.issue.field_path;
           const field=taskField(args,tool,path);
           if(entry.module==='fact'&&!field.removed&&field.value===undefined&&!(path==='review_date'&&s.date)) continue;
-          this.resolve(entry,tool,field.removed?'withdrawn':'validated');
-          added.push('resolved');
+          // An interpretations patch replaces the list. Omitting a failed item
+          // withdraws it; validating a different item does not repair the first.
+          const withdrawn=field.removed||entry.module==='interpretation'&&Array.isArray(args.interpretations)&&
+            !args.interpretations.some(row=>row?.key===entry.subject);
+          this.resolve(entry,tool,withdrawn?'withdrawn':'validated');
+          if(!withdrawn) added.push('resolved');
         }
       }
     } else {
       const sourceIssues=(result.issues as Problem[]|undefined)??[];
+      for(const p of sourceIssues) if(p.cause==='declaration_missing') this.unpaired.set(p.field_path,p);
       const issues=(sourceIssues.length?sourceIssues:[problem(causeFor(code),tool)]).map((p):Failure=>{
-        const module=factCodes.has(code)&&fields.has(tool)?'fact':tool;
+        const module=fields.has(tool)&&p.field_path.startsWith('interpretations.')&&p.cause!=='argument_invalid'
+          ?'interpretation':factCodes.has(code)&&fields.has(tool)&&
+            !/^(supporting|gap\.checked|hypotheses|fact_refs)\./.test(p.field_path)?'fact':tool;
         const issue=issueOf(args);
         const signature=this.signature(s,module,p,issue);
         const input=this.input(module,p.field_path,tool,args,s);
@@ -153,7 +185,8 @@ export class RepairTracker {
           // Retain independent errors. A later validation of the same field can refine the cause.
           for(const [id,entry] of this.active) if(entry.module===module&&entry.issue.field_path===p.field_path&&
             entry.issue.issue===issue&&id!==signature) this.active.delete(id);
-          this.active.set(signature,{issue:f,input,module,fact:s.facts[family(f.field_path)]});
+          this.active.set(signature,{issue:f,input,module,fact:s.facts[family(f.field_path)],
+            ...(module==='interpretation'&&{subject:interpretation(args,f.field_path)?.key})});
           if(attempts>=this.policy.warn) {
             this.report('loop_guard_triggered',tool,{signature,attempts,field_path:p.field_path,paused:!!result.paused});
             result.correction='该项仍未变化，请核对来源或采用其他可行方式。';

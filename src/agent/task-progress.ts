@@ -1,3 +1,4 @@
+import {proposalView} from './draft-branch.ts';
 import {sha256} from '../protocol.ts';
 import type {RepairTracker,ProgressState} from './repair-tracker.ts';
 import type {TaskContext} from './task-context.ts';
@@ -9,9 +10,24 @@ import type {AgentMessage} from '@earendil-works/pi-agent-core';
 export type CompletionState={
   intent?:'audit'|'preview'|'consult'; clarification?:string;
   refused:boolean; restricted:boolean; changing:boolean; completed:boolean;
+  receiptReady?:boolean; finishRequested?:boolean; checkpointable?:boolean; stalled?:boolean;
   reconsider?:boolean; draft:boolean; material:boolean; candidates:boolean; issue:boolean; error?:string;
 };
 export type CompletionCheck=()=>CompletionState;
+
+// Leave room to inspect a saved draft, reopen its current rule and decide. No
+// budget is added on resume and no tool is selected or executed by this check.
+const reviewAllowance=3;
+export function reviewBoundary(s:CompletionState,meter:ReturnType<RunBudget['snapshot']>) {
+  if(s.changing) return;
+  const available=Math.min(meter.remaining_turns??Infinity,meter.remaining_calls??Infinity,meter.requests.remaining??Infinity);
+  // Older clients omit finish_task. Leave the next decision to Pi if there is
+  // still room to perform it, including follow-ups after the audit itself.
+  if(s.completed) return s.receiptReady&&(s.finishRequested||available===0)?'receipt':undefined;
+  if(s.intent!=='audit'||!s.draft||!s.stalled||!s.checkpointable||s.refused||s.restricted||s.clarification) return;
+  if(available>0&&available<=reviewAllowance&&meter.remaining_ms>0&&
+     (meter.remaining_tokens??Infinity)>=meter.reserved_continuation) return 'pause';
+}
 
 // Only model-declared audit intent can make an unfinished task eligible. Never parse the reply.
 export function reviewOpportunity(s:CompletionState) {
@@ -31,6 +47,9 @@ export function progressState(task:TaskContext,bindings:RuleBindings,grants:Set<
     facts,materials,sources,rules,tokens:[
       'message:'+s.revision,...sources.map(r=>'source:'+r),...materials.map(r=>'file:'+r),
       ...s.observations.map(o=>'observation:'+o.observation),...s.declarations.map(f=>'fact:'+f.ref),
+      // A new grounded association advances exploration. Rewording it does not.
+      ...s.interpretations.map(r=>'interpretation:'+sha256(JSON.stringify([r.file,r.page,r.role,
+        r.observation_refs?.slice().sort(),r.spans.map(p=>[p.source,p.offset,p.quote]).sort()]))),
       ...s.candidate_rules.map(k=>'candidate:'+k),...rules.map(k=>'read:'+k),
       ...bindings.progress(),...s.hypotheses.filter(h=>h.status==='conflict').map(h=>'conflict:'+h.refs.slice().sort().join(',')),
       ...s.drafts.map(d=>'draft:'+d.id),...Object.values(s.committed).map(id=>'receipt:'+id),
@@ -39,12 +58,25 @@ export function progressState(task:TaskContext,bindings:RuleBindings,grants:Set<
 }
 const short=(v:unknown,n=120)=>typeof v==='string'?v.slice(0,n):undefined;
 
+// Keep unresolved questions available even after earlier tool results are folded.
+// Missing coverage is context for the model, never an instruction to switch rules.
+function openReview(d:Record<string,unknown>) {
+  const items=(v:unknown,n=4)=>Array.isArray(v)&&v.length?v.slice(0,n).map(x=>short(x,100)):undefined;
+  const coverage=d.uncovered as Record<string,unknown>|undefined;
+  const roles=Array.isArray(d.role_differences)?d.role_differences.slice(0,3):undefined;
+  return {previous:d.previous,changes:d.changes,calculations:d.calculations,conclusion:d.conclusion,reason:short(d.reason,180),applicability:d.applicability,questions:items(d.questions),conflicts:items(d.conflicts),missing:items(d.missing),
+    unselected:items(d.unselected),role_differences:roles,uncited:items(coverage?.uncited),unobserved:items(coverage?.unobserved),
+    unconfirmed:items(coverage?.unconfirmed),remaining_questions:items(coverage?.remaining_questions)};
+}
+
 export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnType<typeof userLimits>,
   refused:Set<string>,current:(id:string)=>boolean,tracker:RepairTracker) {
   const s=task.snapshot();
   return {
     revision:s.revision,current_message:task.messageRef,date_source:s.date_source,
-    source_refs:s.sources.slice(-10).map(r=>r.ref),...tracker.summary(),
+    ...(s.deliveries&&{deliveries:s.deliveries.map(v=>[v.issue,v.format,v.parts?.map(p=>p.ref)])}),
+    ...(task.explorations.size&&{proposals:[...task.explorations.values()].map(proposalView)}),
+    source_refs:s.sources.slice(-10).map(r=>r.ref),fact_options:task.factOptions(!limits.noFiles),...tracker.summary(),
     intent:s.intent, goal:short(s.goal), scope:short(s.requested_scope),
     issues:s.issues.slice(-5),date:s.review_date,restricted:Object.keys(limits).filter(k=>limits[k as keyof typeof limits]),
     permitted_page:limits.page,refused:[...refused],
@@ -54,12 +86,25 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
     materials:s.attachments.slice(-10).map(a=>[a.ref,a.pages]),available:s.attachments.length,
     views:s.observations.slice(-6).map(o=>[o.observation,o.file,o.page,o.view,o.crop]),
     candidates:s.candidate_rules.slice(-8),read:bindings.references().slice(-6),
+    choice_context:bindings.decisionContext(s.selected_rules.map(r=>String(r.ref)),task.metadata,s.review_date??undefined),
     selections:s.selected_rules.slice(-3).map(r=>[r.ref,short(r.basis),short(r.open_question)]),
+    alternatives:s.selected_rules.slice(-3).flatMap(r=>Array.isArray(r.alternatives)?
+      r.alternatives.slice(0,4).map(a=>[r.ref,a.ref,short(a.difference,90)]):[]),
     hypotheses:s.hypotheses.filter(h=>h.status!=='discarded').slice(-3).map(h=>[short(h.topic),h.status]),
     questions:s.unresolved.slice(0,4).map(x=>short(x)),clarification:short(s.clarification),gap:s.gap,
     plan:s.plan.slice(0,4).map(x=>short(x)),
-    drafts:s.drafts.slice(-4).map(d=>({id:d.id,issue:d.issue,revision:d.revision,current:!!s.review_date&&current(String(d.id)),
-      rule:d.rule,version:d.version,review_date:d.review_date,date_source:d.date_source,examined:short(d.examined),unused:(d.unused as string[]|undefined)?.slice(0,8)})),
+    drafts:s.drafts.slice(-4).map(d=>{
+      const live=d.current!==false&&!!s.review_date&&current(String(d.id));
+      const unused=new Set((d.unused as string[]|undefined)??[]);
+      const choice=task.selections.get(String(d.issue));
+      const review=live&&!task.committed.has(String(d.issue))&&choice&&choice.rule===d.rule&&choice.version===d.version&&
+        bindings.hasRead(String(choice.ref))?bindings.reviewContext(d.rule+'@'+d.version,s.declarations.filter(f=>unused.has(f.ref))):undefined;
+      return {id:d.id,issue:d.issue,revision:d.revision,current:live,rule:d.rule,version:d.version,
+        ...(d.disputed?{disputed:true}:{}),
+        ...(review&&{review_candidates:review}),
+        ...(live&&{...openReview(d),review_date:d.review_date,date_source:d.date_source,examined:short(d.examined),
+          unused:(d.unused as string[]|undefined)?.slice(0,8)})};
+    }),
     committed:s.committed,
   };
 }
@@ -69,7 +114,11 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
 export function projectTask(messages:AgentMessage[],brief:unknown,budget:RunBudget,turnsLeft:number,reconsider:boolean) {
   if(!brief&&!reconsider) return messages;
   const {remaining_calls,remaining_tokens,remaining_ms,window_left,requests,reserved_continuation}=budget.snapshot();
-  const task_state={...brief as object,turns_left:turnsLeft,remaining_calls,window_left,requests_left:requests.remaining,reserved_continuation,
+  const task_state={...brief as object,turns_left:turnsLeft,
+    ...((brief as {drafts?:{current:boolean}[]}|undefined)?.drafts?.some(d=>d.current)&&
+      Math.min(turnsLeft+1,requests.remaining===null?Infinity:requests.remaining+1,remaining_calls??Infinity)<=reviewAllowance&&
+      {review_window:{including_current:turnsLeft+1,needs_decision:true}}),
+    remaining_calls,window_left,requests_left:requests.remaining,reserved_continuation,
     remaining_tokens:remaining_tokens===null?null:Math.floor(remaining_tokens/1000)*1000,
     seconds_left:Math.floor(remaining_ms/1000),...(reconsider&&{review_open_request:true})};
   const supplement={type:'text' as const,text:JSON.stringify({task_state})};

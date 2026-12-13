@@ -270,3 +270,53 @@ test('previews and comparisons agree about missing data while retaining zero and
     assert.equal(c.known.sheets,0);
   }
 });
+
+test('the live comparison view uses delivered sources, preserves scope and never promotes a preview to a binding',()=>{
+  const data=snapshot(documents.map(({rule},i)=>({rule:{...rule,required_metadata:['owner','part_'+i]}})));
+  const bindings=new RuleBindings();
+  const rows=bindings.remember(searchRules(data,'',{full:true,limit:2}));
+  const [a,b]=rows.map(r=>r.ref!);
+  const preview=bindings.remember(searchRules(data,'',{offset:2,limit:1}))[0];
+  const context=bindings.decisionContext([a],{owner:'书社',part_0:0},'2041-01-08');
+  assert.equal(context?.read[0].ref,a);
+  assert.deepEqual(context?.read[0].missing,[]);
+  assert.deepEqual(context?.read[1].missing,['part_1']);
+  assert.equal(context?.read[1].distinct?.text,'条文1。');
+  assert.equal(context?.unread[0].key,preview.key);
+  assert.ok(!('ref' in context!.unread[0]));
+  const unused=[{ref:'unused',key:'part_1'},{ref:'separate',key:'part_2'}];
+  const initial=bindings.reviewContext(rows[0].key,unused)!;
+  assert.deepEqual(initial.alternatives.find(item=>item.key===rows[1].key)?.related_facts,['unused']);
+  assert.ok(initial.alternatives.every(item=>!item.compared));
+  assert.equal(initial.alternatives.find(item=>item.key===preview.key)?.read,false);
+  assert.equal(bindings.requireRead(a).ref,a);
+  assert.equal(bindings.progress().filter(k=>k.startsWith('comparison:')).length,0);
+  const keys=bindings.comparisonKeys([a,b]);
+  assert.deepEqual(keys,rows.map(r=>r.key));
+  bindings.remember(searchRules(data,'',{compare:keys,compact:true}));
+  assert.deepEqual(bindings.decisionContext([b],{},'2041-01-08')?.last_comparison,keys);
+  const after=bindings.reviewContext(rows[0].key,unused)!;
+  assert.deepEqual(after.alternatives.filter(x=>x.compared).map(x=>x.key),[rows[1].key]);
+  assert.equal(bindings.reviewContext(preview.key,unused)!.alternatives.some(x=>x.compared),false);
+  assert.equal(bindings.progress().filter(k=>k.startsWith('comparison:')).length,1);
+  bindings.clear();
+  assert.equal(bindings.decisionContext([a],{},'2041-01-08'),undefined);
+  assert.equal(bindings.reviewContext(rows[0].key,unused),undefined);
+  assert.throws(()=>bindings.requireRead(a));
+});
+
+test('a new page cannot hide earlier links to uncovered declarations or silently promote their previews',()=>{
+  const data=snapshot(Array.from({length:10},(_,i)=>({
+    rule:{rule_id:randomUUID(),version:'1',title:'归档材料'+i,rule_text:'核实登记资料。',required_metadata:['item_'+i]},
+  })));
+  const bindings=new RuleBindings();
+  const earlier=bindings.remember(searchRules(data,'登记资料',{limit:2}));
+  const recent=bindings.remember(searchRules(data,'登记资料',{offset:2,limit:6,full:true}));
+  const field=earlier[0].preview!.required[0];
+  const refs=[{key:field,ref:randomUUID()}];
+  const review=bindings.reviewContext(recent[0].key,refs)!;
+  assert.deepEqual(review.alternatives.map(a=>a.key),recent.slice(1,5).map(r=>r.key));
+  assert.deepEqual(review.other_links,[{key:earlier[0].key,read:false,compared:false,related_facts:[refs[0].ref]}]);
+  assert.ok(!bindings.reviewContext(recent[0].key,[])?.other_links);
+  assert.equal(bindings.progress().filter(s=>s.startsWith('comparison:')).length,0);
+});

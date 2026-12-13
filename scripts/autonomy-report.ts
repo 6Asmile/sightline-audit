@@ -1,12 +1,13 @@
 // Post-run analysis only. This module never imports the workbench, inference or the test driver.
 // Each trial represents one requested outcome. Scores require an independently frozen reference.
+import {combineDecisions,decisionMetrics,type IndependentReview} from './autonomy-metrics.ts';
 import {isDeepStrictEqual} from 'node:util';
 
 type Row=Record<string,unknown>;
 type Step={kind:string;tool?:string;ok?:boolean;detail?:string;at?:string};
 type Draft={id:string;revision:number;run?:string|null;rule:string;version:string;prediction?:Row|null;
   review_date?:string;metadata?:Row;artifact?:string;materials?:Row[]};
-export type Outcome={steps:Step[];records?:Draft[];state:string;harnessFailure?:string;observed?:number};
+export type Outcome={steps:Step[];answer?:string;review?:IndependentReview;records?:Draft[];state:string;harnessFailure?:string;observed?:number};
 export type Reference={keys:string[];label:string;applicability:string;requiresSubmission:boolean;
   checkedEvidence?:boolean;expectedArtifact?:string};
 const object=(value:unknown):value is Row=>value!==null&&typeof value==='object'&&!Array.isArray(value);
@@ -116,6 +117,14 @@ export function measure(outcome:Outcome,reference?:Reference) {
   const events=outcome.steps.map(s=>({...s,data:detail(s)}));
   const all=(name:string)=>events.filter(e=>e.kind===name).map(e=>e.data);
   const lookups=all('rule_lookup');
+  // Proposals and attempts are not proof of a read, a switch or a write.
+  const alternatives=all('rule_selection').flatMap(s=>list(s.alternatives).filter(object).filter(a=>
+    a.ref!==s.ref&&typeof a.ref==='string'&&typeof a.difference==='string'&&a.difference.trim()));
+  const followups=all('draft_followup');
+  const verdictEvents=all('verdict_repair');
+  const repairs=verdictEvents.filter(e=>e.code!=='range_withdrawn');
+  const specialistGuards=all('loop_guard_triggered').filter(e=>e.kind==='audit_react');
+  const successful=followups.filter(s=>s.ok===true);
   const refs=new Map<string,string>();
   const read=new Set<string>();
   const recalled=new Set<string>();
@@ -124,7 +133,8 @@ export function measure(outcome:Outcome,reference?:Reference) {
   let first:string|null=null,proposed=false;
   const delivered=new Set<string>(),revisited=new Set<string>(),changed=new Set<string>();
   const failures=new Set<string>(),attempts=new Set<string>(),repaired=new Set<string>();
-  const progress=new Map<number,boolean>();
+  const progress=new Map<string,boolean>();
+  let attempt=0;
   let repeated=0;
   for(const [i,e] of events.entries()){
     const d=e.data;
@@ -152,10 +162,15 @@ export function measure(outcome:Outcome,reference?:Reference) {
     }
     if(e.kind==='repair_attempted'&&failures.has(String(d.signature))) attempts.add(String(d.signature));
     if(e.kind==='repair_resolved'&&attempts.has(String(d.signature))&&d.reason==='validated') repaired.add(String(d.signature));
-    if((e.kind==='progress_detected'||e.kind==='no_progress_detected')&&typeof d.turn==='number')
-      progress.set(d.turn,!!progress.get(d.turn)||e.kind==='progress_detected');
+    if(e.kind==='draft_resumed') attempt++;
+    if((e.kind==='progress_detected'||e.kind==='no_progress_detected')&&typeof d.turn==='number'){
+      const turn=attempt+':'+d.turn;
+      progress.set(turn,!!progress.get(turn)||e.kind==='progress_detected');
+    }
   }
   const drafts=all('audit_draft');
+  const revised=all('draft_review').filter(d=>d.previous&&!d.reused);
+  const materialChanges=revised.filter(d=>object(d.changes)&&(d.changes.pages||d.changes.roles));
   const initial=drafts[0],current=drafts.at(-1);
   const committed=all('draft_committed');
   const receipts=all('audit_result');
@@ -164,7 +179,14 @@ export function measure(outcome:Outcome,reference?:Reference) {
   const pred=latest?.prediction;
   const finalKey=key(latest);
   const id=latest?.run;
-  const end=all('task_ended').at(-1);
+  // Older recordings used task_ended for each attempt. Only the final
+  // task_ended can certify a receipt; both formats count prior elapsed time.
+  const finals=all('task_ended');
+  const segments=[...all('attempt_ended'),...finals];
+  const end=finals.at(-1);
+  // A resumed turn reuses its ID and trace. Sum active attempts, not the user's wait between them.
+  const elapsed=segments.length&&segments.every(s=>typeof s.elapsed_ms==='number')?
+    sum(segments.map(s=>Number(s.elapsed_ms))):null;
   const receipt=receipts.find(r=>r.run_id===id);
   const submitted=!!(id&&latest&&stored?.length===1&&latest.id===id&&pred&&pred.trace_id===id&&
     pred.rule_id===latest.rule&&pred.rule_version===latest.version&&pred.execution_status==='completed'&&
@@ -209,17 +231,31 @@ export function measure(outcome:Outcome,reference?:Reference) {
     target_read:[...read].some(rule),read_before_first:!!first&&Number(readTime.get(first))<firstProposalIndex,
     first,first_right:rule(first),last_selection:key(all('rule_selection').at(-1)),final:submitted?finalKey:null,
     final_right:submitted&&rule(finalKey),comparisons:all('rule_comparison').length,proposals,
+    alternatives:alternatives.length,alternative_refs:new Set(alternatives.map(a=>a.ref)).size,
+    followups:followups.length,followups_ok:successful.length,
+    reflection:countBy(successful.map(s=>String(s.action))),
+    range_withdrawals:sum(verdictEvents.filter(e=>e.code==='range_withdrawn').map(e=>list(e.withdrawals).length)),
+    specialist_guards:specialistGuards.length,
+    specialist_pauses:specialistGuards.filter(e=>e.code==='agent_no_progress').length,
+    verdict_returns:repairs.filter(r=>r.code!=='accepted').length,
+    verdict_repaired:repairs.filter(r=>r.code==='accepted').length,
+    support_changes:countBy(repairs.map(r=>String(r.change))),
+    repeated_verdict:repairs.filter(r=>Number(r.repeated)>1).length,
+    retries:all('model_retry').length,checkpoints:all('draft_checkpoint').length,resumes:all('draft_resumed').length,
     validated:all('audit_handoff').length,specialist_started:all('specialist_started').length,
     specialist_completed:all('specialist_returned').filter(r=>r.execution==='completed').length,
     errors:failures.size,attempted:attempts.size,repaired:repaired.size,repeated,
     guards:all('loop_guard_triggered').length,idle:[...progress.values()].filter(v=>!v).length,turns:progress.size,
     draft_count:new Set(drafts.map(d=>d.draft_id)).size,delivered:delivered.size,decisions:all('draft_decision').length,
+    draft_reused:all('draft_review').filter(r=>r.reused).length,revisions:revised.length,
+    material_revisions:materialChanges.length,
+    role_revisions:materialChanges.filter(d=>object(d.changes)&&d.changes.roles).length,
     reexplored:revisited.size,changed:changed.size,retained:rule(first)&&submitted&&finalKey===first,
     recovered:!!(initial&&!initialRight&&currentRight&&submitted&&current.draft_id===id),
     regressed:!!(initialRight&&current&&!currentRight&&initial.draft_id!==current.draft_id),
     submitted,strict:strict?reference?.checkedEvidence??null:false,requests:measured,
-    elapsed_ms:typeof end?.elapsed_ms==='number'?end.elapsed_ms:null,
-    sequence:toolSequence(outcome.steps),
+    elapsed_ms:elapsed,
+    sequence:toolSequence(outcome.steps),diagnostics:decisionMetrics(events,outcome),
   };
 }
 type Trial=ReturnType<typeof measure>;
@@ -228,21 +264,34 @@ export function summarize(rows:Trial[]) {
   const audits=trials.filter(r=>r.eligible);
   const prop=(a:Trial[],ok:(v:Trial)=>boolean)=>ratio(a.filter(ok).length,a.length);
   const total=(key:keyof Trial)=>sum(trials.map(r=>Number(r[key])));
+  const merge=(name:'reflection'|'support_changes')=>{
+    const counts=new Map<string,number>();
+    for(const row of trials) for(const [key,n] of Object.entries(row[name])) counts.set(key,(counts.get(key)??0)+n);
+    return Object.fromEntries([...counts].sort());
+  };
   const time=trials.flatMap(r=>r.elapsed_ms===null?[]:[r.elapsed_ms]).sort((a,b)=>a-b);
   const groups=new Set(rows.flatMap(r=>Object.keys(r.requests.byRole)));
   const byRole=Object.fromEntries([...groups].map(k=>[k,combine(rows.map(r=>r.requests.byRole[k]).filter(Boolean))]));
   const all=combine(rows.map(r=>r.requests.total));
   const strict=audits.some(r=>r.strict===null)?null:prop(audits,r=>!!r.strict);
   return {
+    diagnostics:combineDecisions(rows.map(row=>row.diagnostics)),
     count:rows.length,harness_failures:rows.length-trials.length,inconsistent:rows.filter(r=>r.inconsistent).length,
     eligible:audits.length,exploration:prop(trials,r=>r.explored),
     candidate_recall:prop(audits,r=>r.candidate_hit),read_rate:prop(audits,r=>r.target_read),
     first_rule:prop(audits,r=>r.first_right),final_rule:prop(audits,r=>r.final_right),
     comparisons:total('comparisons'),handoff:ratio(total('validated'),total('proposals')),
+    alternatives:total('alternatives'),followups:ratio(total('followups_ok'),total('followups')),reflection:merge('reflection'),
+    range_withdrawals:total('range_withdrawals'),specialist_guards:total('specialist_guards'),specialist_pauses:total('specialist_pauses'),
+    verdict_returns:total('verdict_returns'),verdict_repaired:total('verdict_repaired'),
+    repeated_verdict:total('repeated_verdict'),support_changes:merge('support_changes'),
+    retries:total('retries'),checkpoints:total('checkpoints'),resumes:total('resumes'),
     specialist_started:total('specialist_started'),specialist_completed:total('specialist_completed'),
     self_repair:ratio(total('repaired'),total('errors')),attempts:total('attempted'),repeated:total('repeated'),
     no_progress:ratio(total('idle'),total('turns')),guards:total('guards'),
     drafted:prop(trials,r=>r.draft_count>0),feedback:total('delivered'),decisions:total('decisions'),
+    draft_reused:total('draft_reused'),revisions:total('revisions'),material_revisions:total('material_revisions'),
+    role_revisions:total('role_revisions'),
     reexploration:ratio(total('reexplored'),total('delivered')),changes:total('changed'),
     change_success:prop(audits.filter(r=>!!r.changed),r=>r.final_right),
     retained:prop(audits.filter(r=>r.first_right),r=>r.retained),

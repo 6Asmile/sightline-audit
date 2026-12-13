@@ -58,6 +58,18 @@ test('review separates actual checks, cited interpretations and unused facts wit
   assert.deepEqual(r.facts,{received:[used,other],computed:[used],mentioned:[t.readings[0].ref],unused:[other],missing_fields:[],catalog_keys:[]});
   assert.equal(r.goal,'核实座位安排');
   assert.equal(r.examined,'楼层');
+  const source={source_id:'V1',index:1,value:'3'};
+  const numeric={id:'C3',name:'check_unit_math',active:true,operation:'value_in_range',quote_id:'Q1',
+    fields:['level'],source_ids:['V1'],result:{ok:true,passed:true,operands:{values:[source],bounds:[{literal:'2'},{literal:'5'}]},
+      rational_values:[{numerator:'3',denominator:'1'}]}};
+  const withNumbers=structuredClone(result);
+  withNumbers.trace.checks.push(numeric,{...numeric,active:false,id:'C4'});
+  const updated=buildReview(h,saved.task,'楼层',withNumbers);
+  assert.deepEqual(updated.calculations?.map(c=>c.id),['C3']);
+  assert.deepEqual(updated.calculations?.[0].values,[source]);
+  assert.deepEqual(updated.calculations?.[0].normalized_values,numeric.result.rational_values);
+  withNumbers.trace.fallback_used=true;
+  assert.equal(buildReview(h,saved.task,'楼层',withNumbers).calculations,undefined);
   assert.deepEqual(r.materials[0].cited,['V1']);
   const draft={result,saved:{...saved,review:r},id,issue:'single',revision:1,committed:false};
   assert.deepEqual(carryForward(draft,h),{questions:['座位排数'],uncovered:[other]});
@@ -286,6 +298,20 @@ test('draft revision races, rollback, commit recovery and explicit re-audit are 
         state === 'completed' ? [chosen.id, another.id] : [chosen.id]);
       assert.equal(await chat.finish(delivered.turn, 'error', '', [], '迟到的错误'), undefined);
     }
+    // The tool response was lost after the transaction committed, before the in-memory
+    // session received the result. The consumer and the database see the same receipt.
+    const lost = await begin(scope.owner);
+    const committed = fixture();
+    await first.saveAuditDraft(lost, committed.saved, committed.result);
+    await first.commitAuditDraft(lost, committed.id, validate);
+    const settledReceipt = await chat.finish(lost.turn, 'error', '', [], '连接中断', undefined,
+      {intent:'audit',refused:[],elapsed_ms:201,clarification:false,failure_code:'model_failed'});
+    assert.equal(settledReceipt?.state,'completed');
+    assert.equal(settledReceipt.error,null);
+    assert.deepEqual(settledReceipt.steps.map(s=>s.kind),['audit_result','task_ended']);
+    assert.equal(settledReceipt.steps.at(-1)?.ok,true);
+    assert.deepEqual(JSON.parse(settledReceipt.steps.at(-1)!.detail!),{intent:'audit',refused:[],elapsed_ms:201,
+      clarification:false,failure_code:'model_failed',state:settledReceipt.state,attempted_state:'error',receipts:[committed.id]});
     const normal = await begin(scope.owner);
     const accepted = fixture();
     await first.saveAuditDraft(normal, accepted.saved, accepted.result);

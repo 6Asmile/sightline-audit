@@ -191,6 +191,62 @@ export class RuleBindings {
   private readonly read=new Map<string,ReadProof>();
   private readonly parts=new Map<string,Set<number>>();
   private readonly comparisons=new Set<string>();
+  private readonly titles=new Map<string,string>();
+  private readonly previewFields=new Map<string,string[]>();
+  private readonly compared=new Map<string,Set<string>>();
+  private lastComparison?:string[];
+  comparisonKeys(items:string[]) {
+    return items.map(value=>{
+      const hit=this.read.get(value);
+      return hit?hit.rule+'@'+hit.version:value;
+    });
+  }
+  /** Project only material actually delivered in this session. A title, a
+   * preview, and a fully read rule grant different abilities. This view cannot
+   * record a comparison, choose a candidate, or grant a read proof. */
+  decisionContext(selected:string[],metadata:Record<string,unknown>,date?:string) {
+    if(!this.titles.size) return;
+    const seen=new Set(this.comparisonKeys([...this.read.keys()]));
+    const unread=[...this.titles].filter(([key])=>!seen.has(key)).slice(0,4)
+      .map(([key,title])=>({key,title:title.slice(0,72)}));
+    const hits=[...new Set([...selected,...[...this.read.keys()].reverse()])]
+      .flatMap(ref=>this.read.get(ref)??[]).slice(0,4);
+    const clauses=hits.map(hit=>new Set(hit.clauses.map(text=>text.trim())));
+    const read=hits.map((hit,i)=>{
+      const {rule,version,ref,fields,roles}=hit;
+      const key=rule+'@'+version;
+      const at=hit.clauses.findIndex(part=>part.trim()&&clauses.some((others,j)=>i!==j&&!others.has(part.trim())));
+      const missing=fields.filter(field=>{
+        const value=provided(metadata,field);
+        return value==null||value==='';
+      });
+      return {key,ref,title:this.titles.get(key)?.slice(0,72),missing:missing.slice(0,12),roles:roles.slice(0,8),
+        version_confirmed:this.versionBasis(ref,date).confirmed,
+        distinct:at<0?undefined:{at:at+1,text:hit.clauses[at].trim().slice(0,120)}};
+    });
+    return {read,unread,last_comparison:this.lastComparison?.slice()};
+  }
+  /** Give Pi the questions it can actually investigate after a draft. A field
+   * seen in another candidate is a lead, never a score or a rule selection. */
+  reviewContext(key:string,unexamined:{ref:string;key:string}[]) {
+    if(!this.titles.has(key)) return;
+    const read=new Set(this.comparisonKeys([...this.read.keys()]));
+    const compared=this.compared.get(key);
+    const candidates=[...this.titles.keys()].filter(other=>other!==key);
+    if(!candidates.length) return;
+    const alternatives=candidates.map(other=>{
+      const fields=this.previewFields.get(other);
+      const links=unexamined.filter(f=>fields?.some(name=>name===f.key||name.startsWith(f.key+'.')||f.key.startsWith(name+'.')));
+      return {key:other,read:read.has(other),compared:!!compared?.has(other),
+        ...(links.length&&{related_facts:links.slice(0,6).map(f=>f.ref)})};
+    });
+    // Preserve retrieval order. A later page can hold a still-unexamined
+    // field, even if all of the first four candidates came from a new query.
+    const more=alternatives.slice(4);
+    const other_links=more.filter(row=>row.related_facts?.length).slice(0,4);
+    return {selected:key,alternatives:alternatives.slice(0,4),others:more.length,
+      ...(other_links.length&&{other_links})};
+  }
   progress() {
     return [...this.parts].map(([ref,parts])=>'clauses:'+ref+':'+parts.size)
       .concat([...this.comparisons].map(k=>'comparison:'+k));
@@ -202,7 +258,26 @@ export class RuleBindings {
   remember(rows:RuleHit[]) {
     const page=pages.get(rows);
     if(page) this.scope(page.snapshot);
-    if(page?.compare&&rows.length>1) this.comparisons.add(rows.map(row=>row.ref??row.rule+'@'+row.version).sort().join('|'));
+    if(page?.compare&&rows.length>1) {
+      this.lastComparison=rows.map(row=>row.key);
+      this.comparisons.add(JSON.stringify(this.lastComparison.slice().sort()));
+      for(const key of this.lastComparison) {
+        const related=this.compared.get(key)??new Set<string>();
+        for(const other of this.lastComparison) if(other!==key) related.add(other);
+        this.compared.set(key,related);
+      }
+    }
+    if(page) {
+      // The first matches of the latest query stay accessible after folding.
+      const older=[...this.titles];
+      this.titles.clear();
+      for(const row of rows) {
+        this.titles.set(row.key,row.title);
+        const fields=row.required_metadata??row.preview?.required;
+        if(fields) this.previewFields.set(row.key,[...fields]);
+      }
+      for(const [key,title] of older) if(!this.titles.has(key)) this.titles.set(key,title);
+    }
     for(const row of rows) {
       const hit=proof.get(row);
       if(!hit||hit.ref!==row.ref||!row.text) continue;
@@ -217,8 +292,22 @@ export class RuleBindings {
     }
     return rows;
   }
+  knows(ref:string) {return this.titles.has(ref)||this.parts.has(ref)||this.read.has(ref);}
   hasRead(ref:string) {return this.read.has(ref);}
   references() {return [...this.read.values()].map(({ref,rule,version})=>({ref,rule,version}));}
+  verifyAlternatives(ref:string,others:readonly {ref:string;difference:string}[]) {
+    const identity=(value:string)=>{
+      const {rule,version}=this.requireRead(value);
+      return JSON.stringify([rule,version]);
+    };
+    const seen=new Set([identity(ref)]);
+    for(const entry of others) {
+      const key=identity(entry.ref);
+      if(seen.has(key)||!entry.difference.trim())
+        throw new AuditError('rule_comparison_invalid','请只列其他已读的候选，每个版本列一次，写明具体差异。');
+      seen.add(key);
+    }
+  }
   verifyClauses(ref:string,parts:number[]) {
     const {clauses}=this.requireRead(ref);
     for(const part of parts) if(!Number.isInteger(part)||!clauses[part-1]?.trim())
@@ -257,5 +346,5 @@ export class RuleBindings {
     if(!basis.confirmed) throw new AuditError('rule_version_unresolved',
       '当前版本缺少唯一的生效依据或与指定版本冲突。请核对发布信息、审核时间或用户原话。');
   }
-  clear() { this.read.clear();this.parts.clear();this.comparisons.clear();this.snapshot=undefined; }
+  clear() { this.read.clear();this.parts.clear();this.comparisons.clear();this.titles.clear();this.previewFields.clear();this.compared.clear();this.lastComparison=undefined;this.snapshot=undefined; }
 }

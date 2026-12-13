@@ -10,12 +10,13 @@ import { runAgent } from './runtime.ts';
 import {specialistView} from './agent/audit-handoff.ts';
 export interface ReactDependencies {
   handoff?: ReactToolDependencies['handoff'];
+  refresh?:ReactToolDependencies['refresh'];
   materialCache?: ReactToolDependencies['materialCache'];
   toolRegistry?: ToolRegistry; contextCompactor?: ContextCompactor; memoryProvider?: MemoryProvider;
   memoryScope?: MemoryScope; sessionManager?: SessionManager; runner?: typeof runAgent;
 }
 export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDependencies & { signal?: AbortSignal; onState?: (state: ReactToolState) => void }) {
-  const { registry, state } = createReactTools(deps, deps.toolRegistry);
+  const { registry, state, repair, pendingRanges, rangeRepairs, progress } = createReactTools(deps, deps.toolRegistry);
   deps.onState?.(state);
   const { general, supplement, rule } = deps.policy;
   const assignment=deps.handoff&&specialistView(deps.handoff);
@@ -31,10 +32,14 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
     prompt: JSON.stringify({ rule_text: rule.rule_text, task: deps.task, assignment,
       quotes: state.evidence.context().quotes, focus_quotes: deps.policy.clarifications?.map(item => item.quote) ?? [],
       ...(deps.frozenPlan && { frozen_applicability: deps.frozenPlan.applicability, frozen_carrier_limit: deps.frozenPlan.structured_checks?.carrier }) }),
-    toolRegistry: registry, terminalTool: { required:true, finalTurns:2, name: 'submit_verdict', accepted: () => Boolean(state.verdict) },
+    toolRegistry: registry, terminalTool: { required:true, finalTurns:2, name: 'submit_verdict', accepted: () => Boolean(state.verdict),
+      afterTurn:budget=>progress.afterTurn(budget) },
     contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
     pinned: () => ({ system, documents, task:assignment,
-      quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks }),
+      quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks,
+      ...((repair.snapshot||pendingRanges.size||progress.snapshot)&&{repair:{...repair.snapshot,
+        ...(progress.snapshot&&{recovery:progress.snapshot}),
+        ...(pendingRanges.size&&{unresolved_ranges:rangeRepairs.snapshot})}}) }),
     memoryProvider: memory, memoryScope: scope,
     memoryEpisode: () => ({ audit_unit_id: deps.task.audit_unit_id, summary: state.verdict?.reason ?? '', outcome: state.verdict?.label ?? 'error', tools_used: registry.calls.map(call => call.name) }),
     sessionManager: deps.sessionManager, onTurnBeforeModel: budgetReminder, signal: deps.signal, onEvent: deps.onEvent,

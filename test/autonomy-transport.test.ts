@@ -7,6 +7,9 @@ import {RequestPool,RequestMeter,activeMeter,type WireEvent} from '../src/agent/
 import {RunBudget,assertActionBudget} from '../src/agent/budget.ts';
 import {modelFetch,type Transport} from '../src/models/transport.ts';
 import {ModelSlots} from '../src/model-slots.ts';
+import {createAssistantMessageEventStream,normalizeContext,type AssistantMessage} from '@earendil-works/pi-ai';
+import type {StreamFn} from '@earendil-works/pi-agent-core';
+import {resilientStream,transientRequest} from '../src/runtime-transport.ts';
 import {DraftFeedback} from '../src/agent/draft-feedback.ts';
 
 async function gateway(t:TestContext) {
@@ -53,6 +56,11 @@ test('post-queue wire counts cover nested retries, reserve a return request and 
     parent.meter.record({input:63,output:5});
     assert.throws(()=>parent.checkRequest(1),{code:'agent_request_budget'});
     assert.equal(parent.snapshot().requests.unknown_usage,1);
+    assert.equal(parent.snapshot().task.unmetered_calls,1);
+    assert.equal(parent.snapshot().local.unmetered_calls,0);
+    assert.equal(child.snapshot().local.unmetered_calls,1);
+    assert.equal(child.snapshot().task.unmetered_calls,1);
+    assert.equal(parent.snapshot().task.cost_units,null);
   });
   assert.deepEqual(g.paths,['/agent','/retry','/recheck','/return']);
   assert.equal(pool.used(id),4);
@@ -127,4 +135,74 @@ test('only a full matching draft returned in a provider tool result acknowledges
   const next={...d,draft_id:randomUUID(),revision:6};
   f.expect(next);f.clear();f.sent(result(next));
   assert.equal(events.length,2);
+});
+
+test('resume preserves the wire sequence and both ceilings without charging a live task twice',()=>{
+  const pool=new RequestPool(12,6);
+  const id=randomUUID();
+  pool.restore(id,3,2,9);
+  pool.restore(id,3,2,9);
+  assert.equal(pool.total,9);
+  assert.equal(pool.left(id),2);
+  assert.equal(pool.reserve(id),10);
+  pool.restore(id,3,4,9);
+  assert.equal(pool.left(id),1);
+  assert.equal(pool.reserve(id),11);
+  assert.throws(()=>pool.reserve(id),{code:'agent_request_budget'});
+  assert.equal(pool.reserve('other'),12);
+  assert.throws(()=>pool.reserve('other'),{code:'agent_request_budget'});
+  assert.throws(()=>new RequestPool(4,2).restore(id,3,1,3),{code:'agent_request_budget'});
+  assert.throws(()=>new RequestPool().restore(id,3,1,2),{code:'agent_request_budget'});
+});
+
+const mockModel={id:'local',api:'openai-responses',provider:'local'} as Parameters<StreamFn>[0];
+const interrupted=():AssistantMessage=>({role:'assistant',content:[],api:mockModel.api,provider:mockModel.provider,model:mockModel.id,
+  stopReason:'error',timestamp:Date.now(),errorMessage:'connection lost',
+  usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}});
+
+test('partial SSE text is delivered before failure and neither text nor a tool stream is replayed',{timeout:4000},async()=>{
+  for(const mode of ['text','tool'] as const) {
+    let calls=0;
+    const output=createAssistantMessageEventStream();
+    const raw=interrupted();
+    const start=resilientStream(()=>{calls++;return output;},2000);
+    const stream=await start(mockModel,normalizeContext({messages:[]}));
+    const it=stream[Symbol.asyncIterator]();
+    output.push({type:'start',partial:raw});
+    if(mode==='text') {
+      output.push({type:'text_start',contentIndex:0,partial:raw});
+      output.push({type:'text_delta',contentIndex:0,delta:'正在核对',partial:raw});
+    } else output.push({type:'toolcall_start',contentIndex:0,partial:raw});
+    assert.equal((await it.next()).value.type,'start');
+    if(mode==='text') assert.equal((await it.next()).value.type,'text_start');
+    assert.equal((await it.next()).value.type,mode==='text'?'text_delta':'toolcall_start');
+    output.push({type:'error',reason:'error',error:raw});
+    assert.equal((await it.next()).value.type,'error');
+    assert.ok((await it.next()).done);
+    assert.equal(calls,1);
+  }
+});
+
+test('cancellation, queued correction, reported usage and exhausted budget stop automatic replay',{timeout:4500},async()=>{
+  for(const mode of ['cancel','steer','used','cached','budget']) {
+    const abort=new AbortController();
+    let calls=0,queued=false;
+    const start=resilientStream(()=>{
+      calls++;
+      const raw=interrupted();
+      const stream=createAssistantMessageEventStream();
+      if(mode==='used') raw.usage.input=2;
+      if(mode==='cached') raw.usage.cacheRead=26;
+      stream.push({type:'error',reason:'error',error:raw});
+      if(mode==='cancel') setTimeout(()=>abort.abort(),10);
+      if(mode==='steer') setTimeout(()=>{queued=true;},10);
+      return stream;
+    },2000,()=>assert.fail('unexpected replay'),()=>!queued&&mode!=='budget');
+    const stream=await start(mockModel,normalizeContext({messages:[]}),{signal:abort.signal});
+    assert.equal((await stream.result()).stopReason,mode==='cancel'?'aborted':'error');
+    assert.equal(calls,1);
+  }
+  for(const status of [400,401,402,403,404,422]) assert.equal(transientRequest('Provider API error ('+status+'): network error'),false);
+  for(const status of [408,429,502,503]) assert.equal(transientRequest('Provider API error ('+status+'): offline'),true);
+  assert.equal(transientRequest('Provider API error (429): insufficient_quota'),false);
 });

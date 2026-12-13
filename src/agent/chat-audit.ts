@@ -1,4 +1,7 @@
-import {invalid} from './tool-problems.ts';
+import {protectReview} from './budget-policy.ts';
+import {refreshScope} from './incremental-verification.ts';
+import {AuditDependencyGraph,buildDependencies,pageRef} from './audit-dependencies.ts';
+import {invalid,problem,ValidationError} from './tool-problems.ts';
 import {availability,versionWindow,type VersionWindow} from './rule-versions.ts';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
@@ -14,13 +17,14 @@ import type {ImageContent} from '@earendil-works/pi-ai';
 import {assertActionBudget} from './budget.ts';
 import type {AuditDraft, AuditScope} from './audit-draft.ts';
 import type {MaterialCache} from './material-cache.ts';
-import {forSpecialist,handoffKey,recordedFacts,type TaskHandoff} from './audit-handoff.ts';
+import {forSpecialist,handoffKey,recordedFacts,type TaskHandoff,type AuditHandoff} from './audit-handoff.ts';
 import {buildReview,carryForward,checkProgress,revisionDigest} from './draft-review.ts';
 
 type Snapshot=ReturnType<typeof loadArtifacts>;
 export type DraftInput = {
   handoff?:TaskHandoff;
   promptDigest?:string;
+  verify?:{parent:string;refs:string[]};
   scope:AuditScope; context:string; date?:string; metadata:Task['metadata']; retryOf?:string;
   target:{unit:string}|{rule:string;version:string;artifact:string;ref:string;files:Selection[]};
 };
@@ -46,6 +50,12 @@ function stale():never {throw new AuditError('revision_conflict','规则、材�
 
 export function chatAudits(deps:Dependencies) {
   const {store}=deps;
+  // A cache belongs to exactly one live turn. Do not carry a blocked attempt
+  // across users, turns, changed evidence or a genuinely different selection.
+  const paused=new WeakMap<MaterialCache,Map<string,string>>();
+  const stopped=(detail:string)=>new ValidationError('本次核验停在同一问题。请先核实新依据。',[
+    problem('specialist_stalled',detail)
+  ],'agent_no_progress');
   async function resolve(input:DraftInput,id:string,signal?:AbortSignal,cache?:MaterialCache) {
     const {target,scope:{owner}}=input;
     if(!await deps.enabled(owner)) throw new AuditError('access_denied','当前账号已停用。');
@@ -92,7 +102,13 @@ export function chatAudits(deps:Dependencies) {
       ordered(hashes),entry.sha256,material_revision,handoffKey(input.handoff,task.materials)]);
     signal?.throwIfAborted();
     const saved:SavedAuditTask={task,product,artifact:entry.artifact_version,visual,material_revision,contextDigest,requestHash:input.promptDigest,retry_of:input.retryOf};
-    return {saved,snapshot,pages};
+    const retryKey=revisionDigest([input.scope,input.handoff?.requests,identity,entry.sha256,task.metadata,
+      task.review_date,ordered(hashes),material_revision,handoffKey(input.handoff,task.materials)]);
+    const pageHashes=new Map(hashes.map(([m,p,,,digest])=>[pageRef(String(m),Number(p)),String(digest)]));
+    const dependencies=(handoff:AuditHandoff,result:AuditDraft['result'],previous?:string)=>
+      buildDependencies(revisionDigest([input.scope,saved.contextDigest]),task,handoff,result,
+        [policy.rule.rule_text,policy.general,policy.supplement],pageHashes,previous);
+    return {saved,snapshot,pages,retryKey,dependencies};
   }
   async function validateRule(draft:AuditDraft,target:DraftInput['target']) {
     const active=await deps.active();
@@ -106,14 +122,32 @@ export function chatAudits(deps:Dependencies) {
         throw new AuditError('evidence_invalid','引用内容与生效规则不一致，请核对原文。');
     }
   }
+  async function current(input:DraftInput,id:string,signal?:AbortSignal) {
+    const draft=await store.auditDraft(input.scope);
+    if(!draft||draft.id!==id||draft.committed) stale();
+    const current=await resolve(input,id,signal);
+    if(current.saved.contextDigest!==draft.saved.contextDigest||
+       !isDeepStrictEqual(JSON.parse(JSON.stringify(current.saved.task)),draft.saved.task)) stale();
+    const graph=draft.saved.review?.dependencies;
+    if(graph) {
+      if(!input.handoff) return stale();
+      const h=forSpecialist(input.handoff,current.saved.task,'unit' in input.target);
+      const rebuilt=current.dependencies(h,draft.result,draft.saved.review?.previous?.id);
+      AuditDependencyGraph.read(graph,rebuilt.scope);
+      if(rebuilt.digest!==graph.digest) stale();
+    }
+    await validateRule(draft,input.target);
+    return draft;
+  }
   return {
+    current,
     async prepare(cfg:Config,input:DraftInput,cache:MaterialCache,progress:(e:RunEvent)=>void,signal?:AbortSignal,
-      lifecycle?:(phase:'validated'|'specialist_started'|'specialist_returned',detail:Record<string,unknown>)=>void) {
+      lifecycle?:(phase:'validated'|'specialist_started'|'specialist_returned'|'budget_reserved'|'budget_released'|'action_cost_estimated'|'action_budget_rejected'|'before_publish',detail:Record<string,unknown>)=>void) {
       const {scope}=input;
       const previous=await store.auditDraft(scope);
       if(previous?.committed) throw new AuditError('already_committed','此事项已提交，请查看正式记录。');
       const id=previous?.id??randomUUID();
-      const {saved,snapshot,pages}=await resolve(input,id,signal,cache);
+      const {saved,snapshot,pages,retryKey,dependencies}=await resolve(input,id,signal,cache);
       const {task}=saved;
       const handoff=input.handoff&&forSpecialist(input.handoff,task,'unit' in input.target);
       if(handoff) handoff.prior=carryForward(previous,handoff);
@@ -121,26 +155,58 @@ export function chatAudits(deps:Dependencies) {
         rule:task.rule_id,version:task.rule_version,artifact:saved.artifact,materials:handoff?.materials,
         fields:Object.keys(task.metadata),revision:handoff?.revision,context:saved.contextDigest,
         observations:handoff?.observations.map(o=>o.observation),interpretations:handoff?.interpretations.map(r=>r.ref),
-        source_refs:handoff?.source_refs,received:recordedFacts(handoff,task),reuse:previous?.saved.contextDigest===saved.contextDigest});
-      if(previous&&previous.saved.contextDigest===saved.contextDigest) return previous;
+        source_refs:handoff?.source_refs,received:recordedFacts(handoff,task),reuse:!input.verify&&previous?.saved.contextDigest===saved.contextDigest});
+      if(!input.verify&&previous&&previous.saved.contextDigest===saved.contextDigest) return previous;
+      if(input.verify&&input.verify.parent!==previous?.id) stale();
+      const refresh=refreshScope(previous,input.verify?.refs);
+      if(refresh&&handoff){
+        const required=new Set(refresh.pages);
+        const pagesToCheck=task.materials.filter(m=>required.delete(pageRef(m.material_id,m.page_index)));
+        if(required.size||!previous||previous.result.trace.artifact_sha256!==snapshot.resolve(task.rule_id,task.rule_version).entry.sha256)
+          return stale();
+        handoff.recheck={pages:pagesToCheck.map(m=>[m.material_id,m.page_index]),operations:refresh.checks,regions:refresh.regions};
+      }
       checkProgress(previous,saved.contextDigest);
+      const priorStop=paused.get(cache)?.get(retryKey);
+      if(priorStop) throw stopped(priorStop);
       const traceId=previous ? randomUUID() : id;
       if(traceId!==id&&saved.task.audit_unit_id==='chat-'+id) {
         saved.task.audit_unit_id='chat-'+traceId;
         if(saved.task.sample_id===id) saved.task.sample_id=traceId;
       }
-      assertActionBudget('audit');
       signal?.throwIfAborted();
-      lifecycle?.('specialist_started',{traceId,revision:handoff?.revision,parent:previous?.id});
-      const result=await auditUnit(cfg,task,saved.visual??true,'',snapshot,signal,{
+      const observed=new Set(previous?.saved.review?.materials.filter(m=>m.observed.length).map(m=>pageRef(m.id,m.page)));
+      const uncovered=task.materials.filter(m=>!observed.has(pageRef(m.material_id,m.page_index))||
+        refresh?.pages.includes(pageRef(m.material_id,m.page_index))).length;
+      const work={pages:task.materials.length,uncovered,cached:task.materials.length-uncovered,
+        review:(saved.visual??true)?Math.max(1,uncovered):0,stable:!!previous,repair:!!handoff?.prior?.questions.length,
+        approval:handoff?.constraints.confirm};
+      const result=await protectReview(previous?'incremental':'audit',work,
+        (phase,detail)=>lifecycle?.(phase,{traceId,...detail}),async()=>{
+        lifecycle?.('specialist_started',{traceId,revision:handoff?.revision,parent:previous?.id});
+        return auditUnit(cfg,task,saved.visual??true,'',snapshot,signal,{
         traceId,image:async m=>pages.get(JSON.stringify([m.material_id,m.page_index]))??stale(),
-        react:{handoff,materialCache:cache,memoryScope:{mode:'workbench',tenant:scope.owner,session_id:scope.turn,
+        react:{handoff,refresh,materialCache:cache,memoryScope:{mode:'workbench',tenant:scope.owner,session_id:scope.turn,
           rule_id:task.rule_id,rule_version:task.rule_version}},
         onEvent:event=>{deps.progress(traceId,event);progress(event);},
+        });
       });
       signal?.throwIfAborted();
-      lifecycle?.('specialist_returned',{traceId,revision:handoff?.revision,execution:result.prediction.execution_status});
-      if(handoff) saved.review=buildReview(handoff,task,snapshot.resolve(task.rule_id,task.rule_version).policy.rule.title,result,previous);
+      lifecycle?.('specialist_returned',{traceId,revision:handoff?.revision,execution:result.prediction.execution_status,
+        ...(result.prediction.error_code&&{code:result.prediction.error_code})});
+      if(result.prediction.error_code==='agent_no_progress') {
+        const cause=result.trace.events.findLast(e=>e.type==='loop_guard_triggered'&&e.code==='agent_no_progress');
+        const detail='specialist.'+(cause?.tool??'review')+'.'+String((cause?.output as {code?:string})?.code??'unresolved');
+        const stops=paused.get(cache)??new Map<string,string>();
+        stops.set(retryKey,detail);
+        paused.set(cache,stops);
+        throw stopped(detail);
+      }
+      if(handoff) {
+        saved.review=buildReview(handoff,task,snapshot.resolve(task.rule_id,task.rule_version).policy.rule.title,result,previous);
+        if(result.prediction.execution_status==='completed') saved.review.dependencies=dependencies(handoff,result,previous?.id);
+      }
+      lifecycle?.('before_publish',{traceId});
       return store.saveAuditDraft(scope,saved,result,previous?.id,signal);
     },
     list:(scope:AuditScope)=>store.auditDrafts(scope.owner,scope.conversation,scope.turn),
@@ -151,11 +217,10 @@ export function chatAudits(deps:Dependencies) {
       if(!draft||draft.id!==id||!authorize()) stale();
       if(!draft.committed){
         assertActionBudget('commit');
-        const current=await resolve(input,id,signal);
-        if(current.saved.contextDigest!==draft.saved.contextDigest||!isDeepStrictEqual(JSON.parse(JSON.stringify(current.saved.task)),draft.saved.task)) stale();
+        const verified=await current(input,id,signal);
         await store.commitAuditDraft(scope,id,async locked=>{
           await validateRule(locked,input.target);
-          if(!await deps.enabled(scope.owner)||!authorize()||locked.saved.contextDigest!==current.saved.contextDigest) stale();
+          if(!await deps.enabled(scope.owner)||!authorize()||locked.saved.contextDigest!==verified.saved.contextDigest) stale();
         },signal);
       }
       const row=await store.get(id,scope.owner);

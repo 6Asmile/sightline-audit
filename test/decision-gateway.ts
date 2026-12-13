@@ -108,6 +108,8 @@ export type LabOptions={
   script?:(cases:Rules)=>Script; pool?:import('../src/agent/request-meter.ts').RequestPool;
   preparePool?:(url:string)=>import('../src/agent/request-meter.ts').RequestPool;
   standardLimits?:boolean;
+  beforeReply?:(driver:Script)=>Promise<void>|undefined;
+  fault?:(packet:Packet)=>number|'disconnect'|undefined;
   usage?:{input_tokens:number;output_tokens:number;total_tokens:number;input_tokens_details:{cached_tokens:number}};
 };
 export async function startLab(compactor='sliding',options:LabOptions={}) {
@@ -127,6 +129,13 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
       assert.equal(req.url,'/v1/responses');
       const packet=JSON.parse(Buffer.concat(chunks).toString());
       streaming=packet.stream!==false&&packet.stream!==undefined;
+      const status=options.fault?.(packet);
+      if(status==='disconnect'){res.destroy();return;}
+      if(status) {
+        res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify({error:{message:'local failure',code:'offline_fixture'}}));
+        return;
+      }
+      if(options.beforeReply) await options.beforeReply(script);
       result=script.respond(packet);
     } catch(error) {
       script.error??=error;

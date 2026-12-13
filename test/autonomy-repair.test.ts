@@ -21,8 +21,8 @@ function session(text:string) {
   let entries=0;
   for(const name of ['update_audit_task','audit_uploaded_product','read_file','find_audit_rules','permission']) {
     registry.register({name,idempotent:false,timeoutMs:1000,description:'test',
-      parameters:{type:'object',properties:{basis:{type:'string'},declarations:{type:'object'},metadata:{type:'object'},
-        remove:{type:'array'},sources:{type:'object'},review_date:{type:'string'},ref:{type:'string'}},additionalProperties:false},
+      parameters:{type:'object',properties:{basis:{type:'string'},interpretations:{type:'array'},declarations:{type:'object'},metadata:{type:'object'},
+        remove:{type:'array'},sources:{type:'object'},review_date:{type:'string'},use_default_date:{type:'boolean'},ref:{type:'string'}},additionalProperties:false},
       async execute(a) {
         entries++;
         if(name==='permission') throw new AuditError('denied','declined');
@@ -177,4 +177,159 @@ test('all result forms and steering carry a current projection with no extra con
   assert.equal(updated.length,2);
   assert.ok(JSON.stringify(updated[1]).includes(t.messageRef));
   assert.equal(steer.content,'补充新要求。');
+});
+
+test('source-only edits require typed values before handoff and cannot silently retain superseded facts',async()=>{
+  for(const wrapper of ['metadata.','declarations.','']) {
+    const field='room_'+randomUUID().slice(0,7);
+    const {t,tracker,registry}=session('房间 西厅');
+    t.update({declarations:{[field]:'西厅'}});
+    const previous=t.declared[0].ref;
+    t.addMessage('改为北厅，新层级为二层',[]);
+    tracker.changed();
+    const before=t.fingerprint();
+    const fields={[wrapper+field]:{source:t.messageRef,quote:'北厅'},[wrapper+'building.floor']:{source:'message',quote:'二层'}};
+    const result=await registry.dispatch('update_audit_task',{sources:fields,declarations:{stage:'北厅'}});
+    assert.equal(result.ok,false);
+    assert.deepEqual(tracker.missingValues().map(p=>[p.field_path,p.cause]),[[field,'declaration_missing'],['building.floor','declaration_missing']]);
+    assert.equal(t.fingerprint(),before);
+    assert.equal(t.metadata.stage,undefined);
+    assert.equal(tracker.missingValues({metadata:{[field]:'北厅'}},'audit_uploaded_product').length,1);
+    assert.equal((await registry.dispatch('update_audit_task',{declarations:{[field]:'南厅'}})).ok,false);
+    assert.equal(tracker.missingValues().length,2);
+    assert.equal((await registry.dispatch('update_audit_task',{sources:fields,declarations:{building:{floor:'二层'},[field]:'北厅'}})).ok,true);
+    assert.equal(tracker.missingValues().length,0);
+    assert.deepEqual(t.metadata,{building:{floor:'二层'},[field]:'北厅'});
+    assert.equal(t.declared.find(f=>f.key===field)?.replaces,previous);
+  }
+});
+test('intent sources may be verified independently and a spurious proposed field can be withdrawn',async()=>{
+  const {t,registry,tracker}=session('只核对场地');
+  const citation={source:'message',quote:'场地'};
+  assert.equal((await registry.dispatch('update_audit_task',{sources:{goal:citation,requested_scope:citation}})).ok,true);
+  assert.equal((await registry.dispatch('update_audit_task',{sources:{'metadata.goal':citation}})).ok,false);
+  assert.equal(tracker.missingValues().length,1);
+  assert.equal((await registry.dispatch('update_audit_task',{remove:['goal']})).ok,true);
+  assert.equal(tracker.missingValues().length,0);
+  assert.deepEqual(t.metadata,{});
+});
+
+test('an invalid citation does not hide a missing value, and an explicit date choice can close a date-only repair',async()=>{
+  const {registry,tracker,t}=session('本次使用平台日期。');
+  const src=(quote:string)=>({source:'message',quote});
+  const bad=await registry.dispatch('update_audit_task',{sources:{review_date:src('无此引文')}});
+  assert.equal(bad.ok,false);
+  assert.equal(tracker.missingValues().length,1);
+  assert.equal(tracker.missingValues({use_default_date:true}).length,0);
+  assert.ok((await registry.dispatch('update_audit_task',{use_default_date:true})).ok);
+  assert.equal(tracker.missingValues().length,0);
+  assert.equal(t.snapshot().date_source,'平台日期');
+  await registry.dispatch('update_audit_task',{sources:{review_date:src('平台日期')}});
+  t.addMessage('审核日期为 2029-02-21',[]);
+  tracker.changed();
+  assert.equal(t.date,'2029-02-21');
+  assert.equal(tracker.missingValues().length,0);
+});
+test('restoring a checkpoint preserves source spans, searchable observations and candidates but never a read grant',()=>{
+  const id=randomUUID();
+  const file={id:randomUUID(),name:'view.png',media_type:'image/png',size:123,pages:1};
+  const t=new TaskContext(id,'北区', [file]);
+  t.update({declarations:{region:'北区'}});
+  t.observe('view',{file:file.id,observation:'view',page:1,summary:'标题'},'标题及其余字段');
+  t.candidates.add('catalog-item');
+  t.addMessage('更正为东区',[]);
+  t.update({declarations:{region:'东区'}});
+  t.candidates.add('new-item');
+  const saved=JSON.parse(JSON.stringify(t.checkpoint()));
+  const input=t.messages.join('\n\n');
+  const restored=new TaskContext(id,input,[file]);
+  restored.restore(saved);
+  assert.equal(restored.fingerprint(),t.fingerprint());
+  assert.deepEqual(restored.resolveRefs(['view'],true),t.resolveRefs(['view'],true));
+  assert.deepEqual(restored.sourceDirectory(),t.sourceDirectory());
+  assert.deepEqual(restored.metadata,{region:'东区'});
+  assert.deepEqual([...restored.candidates],['new-item']);
+  assert.equal(restored.selections.size,0);
+  assert.ok(!('grants' in saved)&&!('read_grants' in saved));
+  for(const other of [new TaskContext(id,input,[]),new TaskContext(id,input+'!', [file]),new TaskContext(randomUUID(),input,[file])])
+    assert.throws(()=>other.restore(saved),{code:'revision_conflict'});
+});
+
+test('obsolete drafts expose no withdrawn observations when a new request or retirement invalidates their review',()=>{
+  for(const amend of [true,false]){
+    const file={id:randomUUID(),name:'view.png',media_type:'image/png',size:123,pages:1};
+    const t=new TaskContext(randomUUID(),'请查阅材料',[file]);
+    const id=randomUUID();
+    t.drafts.set('single',{id,issue:'single',revision:1,rule:'archive',version:'1',examined:'withdrawn',questions:['withdrawn']});
+    if(amend) t.addMessage('以新要求为准',[]);
+    else t.stage({retire_files:[file.id]}).apply();
+    const [old]=t.snapshot().drafts;
+    assert.equal(old.id,id);
+    assert.equal(old.current,false);
+    assert.ok(!JSON.stringify(old).includes('withdrawn'));
+  }
+});
+
+test('page observations bind to one live page; wrong or missing provenance is repairable without repeating dispatch',async()=>{
+  const {t,tracker,registry,entries,events,brief}=session('请核对展馆分区。');
+  const file={id:randomUUID(),name:'导览表',media_type:'application/pdf',size:86,pages:4};
+  t.include(file);
+  const [front,back,detail]=[1,4,1].map((page,i)=>{
+    const id=randomUUID();
+    t.observe(id,{observation:id,file:file.id,page,scope:'tile'+i,summary:'分区'});
+    return id;
+  });
+  const row={key:'area',meaning:'区域名称',rationale:'名称栏',role:'other'};
+  const update=(p:object)=>registry.dispatch('update_audit_task',{interpretations:[{...row,...p}]});
+  const none=await update({file:file.id,page:1});
+  assert.equal(none.error_code,'task_fact_invalid');
+  assert.equal(tracker.unresolved[0].field_path,'interpretations.0.observation_refs');
+  assert.deepEqual(tracker.unresolved[0].available_refs,[front,detail]);
+  const bad={observation_refs:[front],page:4};
+  await update(bad);
+  assert.equal(tracker.unresolved.at(-1)?.field_path,'interpretations.0.page');
+  assert.deepEqual(tracker.unresolved.at(-1)?.available_refs,['1']);
+  assert.equal((await registry.dispatch('update_audit_task',{})).ok,true);
+  assert.ok(tracker.unresolved.length);
+  await update({...bad,rationale:'换种说法'});
+  const count=entries();
+  assert.equal((await update(bad)).paused,true);
+  assert.equal(entries(),count);
+  assert.equal((await update({observation_refs:[front,back]})).ok,false);
+  assert.equal(t.readings.length,0);
+  assert.equal((await update({observation_refs:[front,detail]})).ok,true);
+  assert.equal(tracker.unresolved.length,0);
+  assert.equal(t.readings[0].page,1);
+  assert.equal(t.readings[0].file,file.id);
+  assert.equal(t.declared.length,0);
+  assert.ok(events.some(e=>e.name==='progress_detected'&&JSON.stringify(e.detail).includes('interpretation')));
+  await update({observation_refs:[detail,front],meaning:'分区标题'});
+  assert.equal(events.at(-1)?.name,'no_progress_detected');
+  t.observe('fresh',{observation:'fresh',scope:'tile0',file:file.id,page:1});
+  assert.equal(t.readings.length,0);
+  assert.equal((await update({observation_refs:[front]})).ok,false);
+  assert.equal(brief().problems?.[0]?.cause,'observation_missing');
+  assert.equal((await update({observation_refs:['fresh']})).ok,true);
+  assert.equal(tracker.unresolved.length,0);
+  assert.throws(()=>t.update({retire_files:[file.id],interpretations:[{...row,observation_refs:['fresh']}]}));
+  assert.equal(t.file(file.id).id,file.id);
+});
+
+test('withdrawn interpretations do not earn repair credit, validation of another field is independent',async()=>{
+  for(const withdraw of [true,false]) {
+    const {t,registry,tracker,events}=session('入口分区已标在图上');
+    const file={id:randomUUID(),name:'分区',media_type:'image/png',size:97,pages:1};
+    t.include(file);
+    t.observe('visible',{observation:'visible',file:file.id,page:1,scope:'view'});
+    const display={key:'area',meaning:'分区图',rationale:'正面',file:file.id};
+    const edit=(items:object[])=>registry.dispatch('update_audit_task',{interpretations:items});
+    assert.equal((await edit([display])).ok,false);
+    const signature=tracker.unresolved[0].signature;
+    const newRow={...display,observation_refs:['visible'],key:'poster'};
+    assert.equal((await edit(withdraw?[]:[newRow])).ok,true);
+    assert.equal(tracker.unresolved.length,0);
+    const resolved=events.find(e=>e.name==='repair_resolved');
+    assert.deepEqual((resolved?.detail as {signature:string}).signature,signature);
+    assert.equal((resolved?.detail as {reason:string}).reason,'withdrawn');
+  }
 });

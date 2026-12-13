@@ -15,6 +15,35 @@ export class RequestPool {
   readonly maximum:number;
   readonly perTask:number;
   private count=0;
+  private readonly holds=new Map<string,Map<symbol,number>>();
+  private readonly next=new Map<string,number>();
+  continuation(id:string,n:number){
+    if(n===0) this.next.delete(id);
+    else if(Number.isSafeInteger(n)&&n>0) this.next.set(id,Math.min(this.left(id),Math.max(this.next.get(id)??0,n)));
+  }
+  queued(id:string){return this.next.get(id)??0;}
+  held(id:string){return Math.max(0,...this.holds.get(id)?.values()??[]);}
+  protectedElsewhere(id:string) {
+    let n=0;
+    for(const owner of new Set([...this.holds.keys(),...this.next.keys()]))
+      if(id!==owner) n+=Math.max(this.held(owner),this.queued(owner));
+    return n;
+  }
+  // Each task has one continuation. Concurrent/recursive children protect the
+  // maximum, not the sum. Other tasks cannot spend these batch slots.
+  protect(id:string,count:number) {
+    if(!Number.isSafeInteger(count)||count<0||this.left(id)<count)
+      throw new AuditError('agent_request_budget','剩余次数不足以保留后续操作。');
+    const token=Symbol();
+    const claims=this.holds.get(id)??new Map<symbol,number>();
+    claims.set(token,count);
+    this.holds.set(id,claims);
+    return ()=>{
+      if(!claims.delete(token)) return;
+      if(!claims.size) this.holds.delete(id);
+    };
+  }
+  private readonly restoredLimits=new Map<string,number>();
   private readonly consumed=new Map<string,number>();
   readonly inspect?:Preflight;
   constructor(maximum=Infinity,perTask=Infinity,inspect?:Preflight){
@@ -25,10 +54,30 @@ export class RequestPool {
   }
   get total(){return this.count;}
   used(id:string) {return this.consumed.get(id)??0;}
-  left(id:string) {return Math.min(this.maximum-this.count,this.perTask-this.used(id));}
-  reserve(id:string,retain=0) {
-    if(!safe(retain)||this.left(id)<=retain)
+  left(id:string) {return Math.min(this.maximum-this.count-this.protectedElsewhere(id),
+    Math.min(this.perTask,this.restoredLimits.get(id)??Infinity)-this.used(id));}
+  /** Restore the same task after a user retry, including a fresh process.
+   * A still-live pool has already charged these sends. Never charge twice. */
+  restore(id:string,used:number,remaining:number|null,batch=used) {
+    if(!Number.isSafeInteger(used)||used<0||!Number.isSafeInteger(batch)||batch<used||remaining!==null&&(!Number.isSafeInteger(remaining)||remaining<0))
+      throw new AuditError('agent_request_budget','请求用量无法核对。');
+    const delta=Math.max(0,used-this.used(id));
+    // Keep wire sequence numbers monotone when an interrupted run is restored
+    // into a new pool. A live pool has already charged the earlier sends.
+    const next=Math.max(this.count+delta,batch);
+    if(next>this.maximum||delta>this.left(id)) throw new AuditError('agent_request_budget','原任务已用完可用请求。');
+    this.count=next;
+    this.consumed.set(id,this.used(id)+delta);
+    if(remaining!==null) this.restoredLimits.set(id,Math.min(this.restoredLimits.get(id)??Infinity,used+remaining));
+    if(this.left(id)<=0) throw new AuditError('agent_request_budget','原任务已用完可用请求。');
+  }
+  reserve(id:string,retain=0,continuation=false) {
+    if(!safe(retain)||this.left(id)<=Math.max(retain,this.held(id),continuation?0:this.queued(id)))
       throw new AuditError('agent_request_budget','可用请求次数不足。');
+    if(continuation){
+      const left=this.queued(id)-1;
+      if(left>0) this.next.set(id,left); else this.next.delete(id);
+    }
     this.consumed.set(id,this.used(id)+1);
     return ++this.count;
   }
@@ -37,28 +86,39 @@ export class RequestPool {
 export class RequestMeter {
   private readonly pool:RequestPool;
   private readonly id:string;
+  private readonly parent:boolean;
   private readonly runId:string;
   private readonly kind:string;
   private readonly reserve:number;
   private readonly options:Options;
-  private readonly shared:{sent:number;reported:number;blocked:number};
+  private readonly shared:{sent:number;reported:number;blocked:number;inFlight:number};
+  // One meter is used sequentially by a model stream. Concurrent children
+  // own separate request handles. Same-run OCR contributes to the run too.
+  private readonly local:{unreported:number};
   private last?:number;
   denied?:AuditError;
   constructor(id:string,run:string,kind:string,pool=new RequestPool(),opts:Options={},parent?:RequestMeter,reserve=0) {
+    this.parent=!!parent;
     this.id=parent?.id??id;
     this.pool=parent?.pool??pool;
     this.runId=run;
     this.kind=kind;
     this.options=parent?{onEvent:parent.options.onEvent}:opts;
     this.reserve=Math.max(parent?.reserve??0,reserve);
-    this.shared=parent?.shared??{sent:0,reported:0,blocked:0};
+    this.shared=parent?.shared??{sent:0,reported:0,blocked:0,inFlight:0};
+    this.local=parent?.runId===run?parent.local:{unreported:0};
   }
   child(kind:string,run=this.runId,retain=0){return new RequestMeter(this.id,run,kind,this.pool,{},this,retain);}
   run<T>(f:()=>T) {return current.run(this,f);}
-  get available(){return Math.max(0,this.pool.left(this.id)-this.reserve);}
+  get localUnknown(){return this.local.unreported;}
+  protect(count:number){return this.pool.protect(this.id,count);}
+  continueWith(n:number){if(!this.parent) this.pool.continuation(this.id,n);}
+  get retained(){return Math.max(this.reserve,this.pool.held(this.id),this.parent?this.pool.queued(this.id):0);}
+  get available(){return Math.max(0,this.pool.left(this.id)-this.retained);}
   snapshot(){
     return {sent:this.shared.sent,task_used:this.pool.used(this.id),batch_used:this.pool.total,
-      remaining:Number.isFinite(this.available)?this.available:null,reserved:this.reserve,
+      remaining:Number.isFinite(this.available)?this.available:null,reserved:this.retained,
+      in_flight:this.shared.inFlight,continuation:this.pool.queued(this.id),batch_reserved_elsewhere:this.pool.protectedElsewhere(this.id),
       unknown_usage:this.shared.sent-this.shared.reported,blocked:this.shared.blocked};
   }
   private emit(event:Partial<WireEvent>&Pick<WireEvent,'phase'>) {
@@ -69,6 +129,7 @@ export class RequestMeter {
     const number=this.last;
     this.last=undefined;
     this.shared.reported++;
+    this.local.unreported--;
     this.emit({phase:'usage',number,usage:{input:usage.input,output:usage.output,
       cacheRead:usage.cacheRead,cacheWrite:usage.cacheWrite}});
   }
@@ -77,7 +138,7 @@ export class RequestMeter {
     // A test can reject an unfrozen input before it consumes a slot or leaves this process.
     this.pool.inspect?.({task:this.id,kind:this.kind,run:this.runId,url,body:init.body});
     let number:number;
-    try {number=this.pool.reserve(this.id,this.reserve);}
+    try {number=this.pool.reserve(this.id,this.reserve,!this.parent);}
     catch(e) {
       if(e instanceof AuditError) {
         this.denied=e;
@@ -88,6 +149,8 @@ export class RequestMeter {
     }
     this.last=number;
     this.shared.sent++;
+    this.shared.inFlight++;
+    this.local.unreported++;
     try {
       const pending=fetch(url,init);
       this.emit({phase:'sent',number});
@@ -98,7 +161,7 @@ export class RequestMeter {
     } catch(e) {
       this.emit({phase:'interrupted',number,reason:init.signal?.aborted?'aborted':'transport'});
       throw e;
-    }
+    } finally { this.shared.inFlight--; }
   }
 }
 

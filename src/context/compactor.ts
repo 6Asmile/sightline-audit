@@ -8,6 +8,7 @@ export interface PinnedState {
   evidence: readonly unknown[];
   plan: readonly unknown[];
   checks?: readonly unknown[];
+  repair?:unknown;
   /** Compact task facts, scope, revision, material references and authorizations. */
   task?: unknown;
   /** A separate projection for active turns. Never lift task data into system instructions. */

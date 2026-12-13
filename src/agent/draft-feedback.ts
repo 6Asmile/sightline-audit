@@ -1,5 +1,5 @@
 import { sha256 } from '../protocol.ts';
-import type { ToolArgs } from '../react-tool-registry.ts';
+import type { ToolArgs,ToolResult } from '../react-tool-registry.ts';
 
 type Draft={draft_id:string;issue:string;revision:number;review?:unknown};
 type Emit=(name:string,tool:string|undefined,detail:object)=>void;
@@ -42,11 +42,16 @@ function outputs(body:string):Row[] {
 export class DraftFeedback {
   private readonly awaiting=new Map<string,{issue:string;revision:number;digest:string}>();
   private readonly received=new Set<string>();
-  private readonly pending=new Map<string,string>();
+  private readonly pending=new Map<string,{id:string;actions:number}>();
   private readonly emit:Emit;
   constructor(emit:Emit){this.emit=emit;}
+  delivered(id:string) {return this.received.has(id);}
   expect(d:Draft){
-    if(d.review&&!this.received.has(d.draft_id)) this.awaiting.set(d.draft_id,
+    if(!d.review||this.received.has(d.draft_id)) return;
+    // A different revision of the same issue supersedes undelivered feedback.
+    for(const [id,entry] of this.awaiting) if(entry.issue===d.issue) this.awaiting.delete(id);
+    this.pending.delete(d.issue);
+    this.awaiting.set(d.draft_id,
       {issue:d.issue,revision:d.revision,digest:sha256(JSON.stringify(d.review))});
   }
   sent(body:string) {
@@ -54,22 +59,29 @@ export class DraftFeedback {
     for(const row of outputs(body)) {
       const id=String(row.draft_id);
       const d=this.awaiting.get(id);
-      if(!d||d.revision!==row.revision||sha256(JSON.stringify(row.review))!==d.digest) continue;
+      if(!d||d.issue!==row.issue||d.revision!==row.revision||sha256(JSON.stringify(row.review))!==d.digest) continue;
       this.received.add(id);
       this.awaiting.delete(id);
-      this.pending.set(d.issue,id);
+      this.pending.set(d.issue,{id,actions:0});
       this.emit('draft_feedback_delivered',undefined,{...d,draft:id});
     }
   }
   decision(tool:string,args:ToolArgs){
-    const action=actions.get(tool);
+    const action=tool==='find_audit_rules'&&Array.isArray(args.compare)?'compare':actions.get(tool);
     if(!action||this.pending.size>1&&!args.issue&&!args.draft_id) return;
-    for(const [issue,draft] of this.pending){
+    for(const [issue,state] of this.pending){
+      const draft=state.id;
       if(args.issue&&args.issue!==issue||args.draft_id&&args.draft_id!==draft) continue;
-      this.emit('draft_decision',tool,{draft,issue,action,basis:args.basis,supporting:args.supporting,
+      const step=++state.actions;
+      if(step===1) this.emit('draft_decision',tool,{draft,issue,action,basis:args.basis,supporting:args.supporting,
         proposed:args.ref,question:args.open_question});
-      this.pending.delete(issue);
+      // Bind the outcome to the draft the model actually saw, even if this
+      // action replaces it with another draft before the tool returns.
+      return (result:ToolResult)=>{
+        this.emit('draft_followup',tool,{draft,issue,action,step,ok:result.ok,code:result.error_code});
+        if(action==='commit'&&result.ok&&this.pending.get(issue)===state) this.pending.delete(issue);
+      };
     }
   }
-  clear(){this.pending.clear();this.awaiting.clear();}
+  clear(){this.pending.clear();this.awaiting.clear();this.received.clear();}
 }

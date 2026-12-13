@@ -20,6 +20,7 @@ import { fallbackAllowed } from '../src/react-failure.ts';
 import { budgetReminder, REACT_AUDITOR_SYSTEM } from '../src/prompts/react-auditor.ts';
 import { jsonl, official, type Task } from '../src/protocol.ts';
 import { iterate } from '../src/operations.ts';
+import {RunBudget} from '../src/agent/budget.ts';
 
 const kit = process.env.AUDIT_PACKAGE_DIR ?? resolve('../official-kit');
 const officialAvailable = (() => { try { return readFileSync(join(kit, '01_规则包/进阶规则60条.jsonl'), 'utf8'); } catch { return ''; } })();
@@ -392,6 +393,10 @@ test('actual fifty-turn exhaustion reaches the final fallback with agent_turn_li
   assert.equal(result.trace.react_turns_used, 50);
   assert.equal(result.trace.fallback_used, true);
   assert.equal(result.trace.fallback_reason, 'agent_turn_limit');
+  const started=result.trace.events.filter(e=>e.type==='model_start');
+  const ended=result.trace.events.filter(e=>e.type==='model_end');
+  assert.equal(ended.length,started.length);
+  assert.ok(ended.every(e=>(e.turn??0)<=50));
   assert.ok(result.trace.events.some(event => event.type === 'failure' && event.code === 'agent_turn_limit'));
   assert.ok(result.trace.events.some(event => event.type === 'fallback_triggered' && event.code === 'agent_turn_limit'));
   assert.equal(result.prediction.execution_status, 'completed');
@@ -600,5 +605,488 @@ test('Pi session with a registry can finish a conversation with or without a loo
     assert.equal(result.text,'已答复');
     assert.equal(packets.length,lookup ? 2 : 1);
     assert.equal(registry.calls.length,Number(lookup));
+  }
+});
+
+test('measured values stay separate from targets across unary, aggregate and binary operations',officialTest,async()=>{
+  const {registry,state,task}=fixture({general:'0 100% 75 30 1 L 1000 mL'});
+  const m=task.materials[0];
+  const source_ids=['24.25%','75.75%'].map((text,i)=>state.evidence.addOcr([{text,bbox:[.1+i/3,.1,.2+i/3,.2],material_id:m.material_id,page_index:1}],m.role)[0].id);
+  const run=(args:Record<string,unknown>)=>registry.dispatch('check_unit_math',{operation:'percent_sum_100',quote_id:'Q1',source_ids,...args});
+  const good=await run({expected:100});
+  assert.equal(good.passed,true);
+  assert.equal((good.rational_values as unknown[]).length,2);
+  assert.equal((await run({expected:'100%',source_ids:source_ids.slice().reverse()})).passed,true);
+  assert.equal((await run({expected:75})).error_code,'operator_arguments');
+  assert.equal((await run({operation:'value_in_range',minimum:0,maximum:100,expected:30})).error_code,'operator_arguments');
+  assert.equal((await run({operation:'value_in_range',minimum:0,maximum:100,selectors:[]})).ok,false);
+  task.metadata.volume='1 L';
+  const item=state.evidence.addOcr([{text:'1000 mL',bbox:[.4,.5,.6,.7],material_id:m.material_id,page_index:1}],m.role)[0].id;
+  const pair={operation:'capacity_equal',source_ids:[item],metadata_field:'volume'};
+  assert.equal((await run(pair)).passed,true);
+  assert.equal((await run({...pair,expected:'1 L'})).error_code,'operator_arguments');
+  assert.equal((await run({...pair,source_ids:[item,item]})).error_code,'operator_arguments');
+});
+
+test('Pi receives all invalid reference families and the selected scope repair in the same turn',officialTest,async t=>{
+  const {deps}=fixture();
+  const base={applicability:'applicable',label:'pass',reason:'核实了资料位置。',reason_code:'verified'};
+  const claim={kind:'attribution',extent:'page',subject:'资料位置',source_ids:['V1']};
+  const valid={...base,evidence_refs:[{source_id:'V1',quote_id:'Q1'}],claims:[claim]};
+  const malformed={...base,claims:[{...claim,role:'other',bbox:[0,0,1,1]}],
+    review:{fact_refs:['unknown']},evidence_refs:[{source_id:'C1',quote_id:'V1'}]};
+  const {cfg,packets}=await localRuntimeModel(t,(_,turn)=>turn===1?
+    {name:'inspect_image_region',args:{material_id:'page',page_index:1,question:'观察标记'}}:
+    {name:'submit_verdict',args:turn===2?malformed:valid});
+  const events:RunEvent[]=[];
+  const result=await runReactAuditAgent({...deps,cfg,onEvent:e=>events.push(e)});
+  assert.equal(packets.length,3);
+  const reply=JSON.stringify(packets[2].messages);
+  for(const term of ['review.fact_refs.0','evidence_refs.0.source_id','evidence_refs.0.quote_id','Remove bbox, role'])
+    assert.ok(reply.includes(term),term);
+  assert.equal(result.state.verdict?.label,'pass');
+  assert.deepEqual(events.filter(e=>e.type==='verdict_repair').map(e=>e.ok),[false,true]);
+});
+test('an unsupported assertion cannot be dropped or downgraded without a real revision',officialTest,async()=>{
+  const {registry,state,deps}=fixture();
+  const [v]=state.evidence.addVision({facts:[{fact:'背面标记',state:'readable',bbox_2d:[250,200,430,500]}]},deps.task.materials[0]);
+  const base={label:'pass',applicability:'applicable',reason_code:'found',reason:'确认归属。',
+    evidence_refs:[{source_id:v.id,quote_id:'Q1'}]};
+  const claim={kind:'attribution',extent:'page',subject:'背面标记',source_ids:[v.id]};
+  let calls=0;
+  deps.confirm=async()=>{calls++;return [false];};
+  for(let i=0;i<4;i++){
+    const x=await registry.dispatch('submit_verdict',{...base,reason:'确认归属。'+i,claims:[claim]});
+    assert.equal(x.error_code,'evidence_not_supported');
+  }
+  assert.equal(calls,2);
+  assert.equal((await registry.dispatch('submit_verdict',base)).error_code,'claim_revision_required');
+  assert.equal((await registry.dispatch('submit_verdict',{...base,claims:[{...claim,kind:'observed'}]})).error_code,'claim_revision_required');
+  assert.equal(state.verdict,undefined);
+  const revised={...base,label:'ambiguous',reason:'遮挡导致标记归属不明。',reason_code:'blocked',
+    review:{revision_reason:'只能确认标记存在，不能确认归属。'},claims:[{...claim,kind:'uncertain'}]};
+  deps.confirm=async()=>{calls++;return [true];};
+  assert.equal((await registry.dispatch('submit_verdict',revised)).accepted,true);
+  assert.equal(calls,3);
+  assert.equal(state.findings?.note.revision_reason,revised.review.revision_reason);
+});
+test('duplicate pairs collapse while distinct clause links retain their identity with one image verification',officialTest,async()=>{
+  const {registry,state,deps}=fixture({general:'另一条相关说明。'});
+  const [v]=state.evidence.addVision({facts:[{fact:'蓝色',state:'readable',bbox_2d:[150,100,340,500]}]},deps.task.materials[0]);
+  let count=0;
+  deps.confirm=async(_c,_i,rows)=>{count+=rows.length;return rows.map(()=>true);};
+  const result=await registry.dispatch('submit_verdict',{applicability:'applicable',label:'pass',reason_code:'verified',reason:'已核实。',
+    evidence_refs:['Q1','Q2','Q1'].map(quote_id=>({source_id:v.id,quote_id}))});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(count,1);
+  assert.equal(state.verdict?.evidence.length,2);
+  assert.deepEqual(state.findings?.evidence.map(x=>x.quote_id),['Q1','Q2']);
+});
+
+test('unsupported cited source cannot silently disappear and only new observations count as additional evidence',officialTest,async()=>{
+  const events:RunEvent[]=[];
+  const {deps}=fixture();
+  deps.onEvent=e=>events.push(e);
+  const {registry,state}=createReactTools(deps);
+  const add=(value:string)=>state.evidence.addVision({facts:[{fact:value,state:'readable',bbox_2d:[40,60,900,850]}]},deps.task.materials[0])[0];
+  const a=add('左侧印记'),b=add('右侧说明');
+  const data=(ids:string[])=>({label:'pass',applicability:'applicable',reason_code:'found',reason:'两侧内容相符。',
+    evidence_refs:ids.map(source_id=>({source_id,quote_id:'Q1'}))});
+  let calls=0;
+  deps.confirm=async(_cfg,_img,rows)=>rows.map((_,i)=>{calls++;return calls>2||i>0;});
+  assert.equal((await registry.dispatch('submit_verdict',data([a.id,b.id]))).error_code,'evidence_not_supported');
+  assert.equal((await registry.dispatch('submit_verdict',data([b.id]))).error_code,'claim_revision_required');
+  assert.equal(calls,2);
+  const c=add('左侧印记的完整文字');
+  assert.equal((await registry.dispatch('submit_verdict',{...data([b.id,c.id]),reason:'重新核实左侧标记后，与右侧说明相符。',
+    review:{revision_reason:'原引文只显示半个标记，改用更完整的观察。'}})).accepted,true);
+  const changes=events.filter(e=>e.type==='verdict_repair').map(e=>e.output as {change:string;fresh:string[]});
+  assert.deepEqual(changes.map(c=>c.change),['first','citations','new_evidence']);
+  assert.deepEqual(changes[2].fresh,[c.id]);
+});
+
+function arithmetic() {
+  const {registry,state,task}=fixture({general:'限定值 25 mm 和 90 mm，百分比 3%。'});
+  const add=(text:string)=>state.evidence.addOcr([{text,bbox:[.1,.1,.6,.2],material_id:'page',page_index:1}],task.materials[0].role)[0].id;
+  const check=(args:Record<string,unknown>)=>registry.dispatch('check_unit_math',{operation:'value_in_range',quote_id:'Q1',...args});
+  return {add,check,task,state,registry};
+}
+
+test('an interval can cite two positions on a page and compare a declaration in a different unit',officialTest,async()=>{
+  const {add,check,task,state}=arithmetic();
+  task.metadata.width_mm=75;
+  const source_id=add('宽度 ６．５～７．５ 厘米');
+  const bounds={minimum:{source_id,index:1},maximum:{source_id,index:2}};
+  const result=await check({...bounds,source_ids:[source_id],metadata_field:'width_mm'});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.passed,true);
+  assert.deepEqual(state.checks[0].fields,['width_mm']);
+  assert.deepEqual(result.rational_values,[{numerator:'75',denominator:'1'}]);
+  assert.deepEqual(result.rational_bounds,[{numerator:'650',denominator:'10'},{numerator:'750',denominator:'10'}]);
+  const actual=add('读数 7.5001 cm');
+  assert.equal((await check({...bounds,source_ids:[source_id,actual]})).passed,false);
+  const shared=add('实测 71 mm，区间 7–8 cm');
+  assert.equal((await check({source_ids:[shared],selectors:[{source_id:shared,index:1}],
+    minimum:{source_id:shared,index:2},maximum:{source_id:shared,index:3}})).passed,true);
+  assert.equal((await check({source_ids:[actual],minimum:'25 mm',maximum:'90 mm'})).passed,true);
+});
+
+test('math never truncates digits, borrows unlisted sources, or treats unrelated dimensions as equal',officialTest,async()=>{
+  const {add,check,task}=arithmetic();
+  const row=add('读数 630 mm'), other=add('63 mL');
+  const pair={operation:'capacity_equal',source_ids:[row,other]};
+  const selected=(pattern:string)=>check({...pair,selectors:[{source_id:row,pattern},{source_id:other}]});
+  assert.equal((await selected('(\\d+)0')).error_code,'partial_quantity');
+  assert.equal((await selected('(\\d+)')).error_code,'unit_mismatch');
+  const range=add('3–8 kg');
+  const bounds={minimum:{source_id:range,index:1},maximum:{source_id:range,index:2}};
+  assert.equal((await check({...bounds,source_ids:[row]})).error_code,'source_required');
+  assert.equal((await check({...bounds,source_ids:[row,range]})).error_code,'unit_mismatch');
+  task.metadata.mass_g=7000;
+  const args={...bounds,source_ids:[range],metadata_field:'mass_g'};
+  assert.equal((await check({...args,minimum:{source_id:range,index:3}})).error_code,'selector_no_match');
+  assert.equal((await check({...args,minimum:{source_id:range}})).error_code,'selector_ambiguous');
+  assert.equal((await check({...args,minimum:bounds.maximum,maximum:bounds.minimum})).error_code,'range_reversed');
+  assert.equal((await check({source_ids:[row],minimum:5,maximum:90})).error_code,'rule_parameter_unbound');
+  assert.equal((await check({...args,metadata_field:'unknown'})).error_code,'metadata_missing');
+  assert.equal((await check(args)).passed,true);
+});
+
+test('range checks preserve leading zeroes, large integers and outstanding arithmetic failures',officialTest,async()=>{
+  const {add,check,task,registry,state}=arithmetic();
+  task.metadata.serial='009007199254740993';
+  const lo=add('009007199254740991'),hi=add('009007199254740992');
+  const args={source_ids:[lo,hi],metadata_field:'serial',minimum:{source_id:lo},maximum:{source_id:hi}};
+  const invalid=await check({...args,maximum:'812341'});
+  assert.equal(invalid.error_code,'rule_parameter_unbound');
+  const submit=()=>registry.dispatch('submit_verdict',{applicability:'applicable',label:'reject',reason:'超出范围',
+    reason_code:'out_of_range',evidence_refs:[lo,hi].map(source_id=>({source_id,quote_id:'Q1'}))});
+  assert.equal((await submit()).error_code,'calculation_pending');
+  const done=await check(args);
+  assert.equal(done.passed,false);
+  assert.match(JSON.stringify(done),/009007199254740993/);
+  const wrong=await check({operation:'capacity_equal',source_ids:[lo,hi],replaces_check_id:done.check_id});
+  assert.equal(wrong.error_code,'check_replacement_invalid');
+  assert.equal(state.checks[0].active,true);
+  assert.equal((await submit()).accepted,true);
+});
+
+test('written units, signed values and unambiguous magnitudes survive numeric extraction',officialTest,async()=>{
+  const {add,check,task}=arithmetic();
+  const row=async(text:string,key:string,value:string)=>{
+    const source_id=add(text);
+    task.metadata[key]=value;
+    return check({source_ids:[source_id],metadata_field:key,minimum:{source_id,index:1},maximum:{source_id,index:2}});
+  };
+  for(const text of ['0.6 m-80 cm','600毫米 -80厘米','0.6m – 80cm','60 cm — 80','60 ～ 80 cm']) {
+    const result=await row(text,'length_mm','700');
+    assert.equal(result.passed,true,JSON.stringify({text,result}));
+  }
+  assert.equal((await row('−6.25 至 −2.5','index','-4')).passed,true);
+  assert.equal((await row('16 mm–18 mm','length_mm','17 毫米')).passed,true);
+  assert.equal((await row('2 kg–6 kg','sample','3')).error_code,'unit_missing');
+  assert.equal((await row('2 mm–6 mm','mass_g','3')).error_code,'unit_mismatch');
+  const malformed=['.75 cm','7.6.2 cm','1,250 mm','3e2 mm','9 inches'];
+  for(const raw of malformed) {
+    const source_id=add(raw);
+    const r=await check({source_ids:[source_id],minimum:'25 mm',maximum:'90 mm',selectors:[{source_id,index:1}]});
+    assert.equal(r.ok,false,raw);
+  }
+});
+
+test('corrected range inputs resolve only the relevant pending item and old cached checks cannot be reactivated',officialTest,async()=>{
+  const {add,check,task,registry}=arithmetic();
+  const one=add('5–7 kg'),two=add('6–11 kg');
+  const run=(source_id:string,metadata_field:string,extra={})=>check({source_ids:[source_id],metadata_field,
+    minimum:{source_id,index:1},maximum:{source_id,index:2},...extra});
+  task.metadata.sample_g=6800;
+  task.metadata.other_kg=7;
+  const a=await run(one,'missing_field');
+  const b=await run(two,'other_kg',{maximum:'665535'});
+  assert.equal(a.error_code,'metadata_missing');
+  assert.equal(b.error_code,'rule_parameter_unbound');
+  assert.ok(a.pending_id&&b.pending_id&&a.pending_id!==b.pending_id);
+  assert.equal((await run(one,'sample_g',{repairs_range:b.pending_id})).error_code,'range_repair_invalid');
+  const fixed=await run(one,'sample_g');
+  assert.equal(fixed.passed,true);
+  const verdict=(ids:string[])=>registry.dispatch('submit_verdict',{applicability:'applicable',label:'pass',
+    reason:'读数在区间内。',reason_code:'in_interval',evidence_refs:ids.map(source_id=>({source_id,quote_id:'Q1'}))});
+  assert.equal((await verdict([one,two])).error_code,'calculation_pending');
+  const second=await run(two,'other_kg',{repairs_range:b.pending_id});
+  assert.equal(second.passed,true);
+  const updated=await run(one,'sample_g',{replaces_check_id:fixed.check_id});
+  assert.equal(updated.passed,true);
+  assert.equal((await run(one,'sample_g')).error_code,'check_superseded');
+  assert.equal((await verdict([two])).error_code,'calculation_source_missing');
+  assert.equal((await verdict([one,two])).accepted,true);
+});
+
+test('a failed comparison cannot be replaced by a different pair, nor can a bad reference block a corrected range forever',officialTest,async()=>{
+  const {add,check,task,state}=arithmetic();
+  const [a,b,c,d]=['8 L','6 L','7 L','7000 mL'].map(add);
+  const compare=(source_ids:string[],replaces_check_id?:unknown)=>check({operation:'capacity_equal',source_ids,
+    ...(replaces_check_id?{replaces_check_id}:{})});
+  const failed=await compare([a,b]);
+  assert.equal(failed.passed,false);
+  assert.equal((await compare([c,d],failed.check_id)).error_code,'check_replacement_invalid');
+  assert.equal(state.checks[0].active,true);
+  const corrected=add('8000 mL');
+  assert.equal((await compare([a,corrected],failed.check_id)).passed,true);
+  assert.equal(state.checks[0].active,false);
+  const bad='O999999';
+  const limits=(source_id:string)=>({source_ids:[source_id],minimum:{source_id,index:1},maximum:{source_id,index:2}});
+  const stale=await check(limits(bad));
+  assert.ok(stale.pending_id);
+  const ok=add('8–15 g');
+  task.metadata.load_g=12;
+  const repaired=await check({...limits(ok),repairs_range:stale.pending_id,metadata_field:'load_g'});
+  assert.equal(repaired.passed,true,JSON.stringify(repaired));
+});
+
+test('numeric parameters use their operation dimension, retain unit ambiguity and reject partial rule constants',officialTest,async()=>{
+  const {state,registry,task}=fixture({general:'共 8 项。标值 8 cm，容量 8 mL，偏差 8%。另有 16 升、16 毫升。参考读数 4,620 mL 和 7e3 mL。'});
+  const read=(text:string)=>state.evidence.addOcr([{text,bbox:[.2,.2,.5,.3],material_id:'page',page_index:1}],task.materials[0].role)[0].id;
+  const run=(fields:Record<string,unknown>)=>registry.dispatch('check_unit_math',{quote_id:'Q1',...fields});
+  const weights={operation:'relative_tolerance',source_ids:[read('500 g'),read('0.460 kg')]};
+  const matched=await run({...weights,threshold:8});
+  assert.equal(matched.passed,true,JSON.stringify(matched));
+  assert.deepEqual((matched.operands as {threshold:unknown}).threshold,{literal:'8',value:'8 %'});
+  const volume={operation:'capacity_equal',source_ids:[read('0.008 L')]};
+  assert.equal((await run({...volume,expected:8})).passed,true);
+  assert.equal((await run({...volume,expected:'8 cm'})).error_code,'unit_mismatch');
+  assert.equal((await run({...volume,expected:16})).error_code,'unit_missing');
+  assert.equal((await run({...volume,expected:'16 mL'})).passed,false);
+  for(const expected of ['620 mL','3 mL'])
+    assert.equal((await run({...volume,expected})).error_code,'rule_parameter_unbound');
+});
+
+function extraAttempt(confirm?:ReactToolDependencies['confirm']) {
+  const {deps,task}=fixture({general:'记录下限 2 L。核对上限 7 L。其他测量采用 0 为原点。'});
+  const events:RunEvent[]=[];
+  const tools=createReactTools({...deps,confirm:confirm??deps.confirm,onEvent:e=>events.push(e)});
+  const {state,registry}=tools;
+  const add=(text:string)=>state.evidence.addOcr([{text,bbox:[.1,.1,.6,.2],material_id:'page',page_index:1}],task.materials[0].role)[0].id;
+  const ids=['记录 3.75 L','3750 mL'].map(add);
+  const clauses=Object.keys(state.evidence.context().quotes);
+  const compare=(data:Record<string,unknown>={})=>registry.dispatch('check_unit_math',{operation:'capacity_equal',quote_id:clauses[0],source_ids:ids,...data});
+  const attempt=(data:Record<string,unknown>={})=>compare({operation:'value_in_range',quote_id:clauses[1],minimum:'2 L',...data});
+  const evidence_refs=ids.flatMap(source_id=>clauses.slice(0,2).map(quote_id=>({source_id,quote_id})));
+  const submit=(range_withdrawals:unknown[]=[],extra={})=>registry.dispatch('submit_verdict',{applicability:'applicable',
+    label:'pass',reason_code:'verified',reason:'两处记录一致。',evidence_refs,range_withdrawals,...extra});
+  const link=(a:Record<string,unknown>,b:Record<string,unknown>)=>({pending_id:a.pending_id,check_id:b.check_id,reason:'已有等量计算核实了同一组原始读数。'});
+  return {...tools,task,events,add,ids,clauses,compare,attempt,evidence_refs,submit,link};
+}
+
+test('an incomplete exploration can cite an active comparison across clauses only by explicit, atomic withdrawal',officialTest,async()=>{
+  const {compare,attempt,pendingRanges,evidence_refs,submit,link,state,events,ids}=extraAttempt();
+  const done=await compare();
+  const a=await attempt();
+  const b=await attempt({source_ids:ids.slice(1),minimum:undefined,maximum:'7 L'});
+  assert.equal(a.error_code,'range_incomplete');
+  assert.equal(b.error_code,'range_incomplete');
+  assert.equal((a.alternatives as {check_id:string}[])[0].check_id,done.check_id);
+  assert.equal((await submit()).error_code,'calculation_pending');
+  const links=[link(a,done),link(b,done)];
+  for(const invalid of [[links[0],links[0]],[links[0],{...links[1],reason:'  '}],[links[0],{...links[1],check_id:'C9999'}]]) {
+    assert.equal((await submit(invalid)).error_code,'range_withdrawal_invalid');
+    assert.equal(pendingRanges.size,2);
+  }
+  assert.equal((await submit(links,{evidence_refs:evidence_refs.slice(1)})).error_code,'range_withdrawal_invalid');
+  assert.equal((await submit(links,{evidence_refs:[...evidence_refs,{source_id:'O991',quote_id:'Q1'}]})).ok,false);
+  assert.equal(pendingRanges.size,2);
+  assert.equal(state.verdict,undefined);
+  assert.equal((await submit(links)).accepted,true);
+  assert.equal(pendingRanges.size,0);
+  assert.equal(state.checks.length,1);
+  assert.deepEqual(state.findings?.range_withdrawals,links);
+  assert.equal(events.filter(e=>e.code==='range_withdrawn').length,1);
+});
+
+test('an unrelated operand, failed full interval, non-passing comparison or superseded proof cannot lift a pending calculation',officialTest,async()=>{
+  const {add,compare,attempt,submit,ids,link,state,clauses,pendingRanges}=extraAttempt();
+  const row=add('读数 3.75 L 与 3.75 L');
+  const read=(index:number)=>({source_ids:[row,ids[1]],selectors:[{source_id:row,index},{source_id:ids[1]}]});
+  const done=await compare(read(1));
+  const a=await attempt(read(2));
+  assert.equal(a.alternatives,undefined);
+  assert.equal((await submit([link(a,done)])).error_code,'range_withdrawal_invalid');
+  assert.equal((await attempt({...read(1),maximum:'7 L',repairs_range:a.pending_id})).error_code,'range_repair_invalid');
+  assert.equal((await attempt({...read(1),maximum:'7 L'})).passed,true);
+  assert.ok(pendingRanges.has(String(a.pending_id)));
+  const b=await attempt({maximum:'900001 L'});
+  assert.equal(b.error_code,'rule_parameter_unbound');
+  const c=await attempt();
+  assert.equal(c.pending_id,b.pending_id);
+  assert.equal(c.alternatives,undefined);
+  const valid=await compare();
+  assert.equal((await submit([link(c,valid)])).error_code,'range_withdrawal_invalid');
+  const partial=await attempt({source_ids:ids.slice(0,1)});
+  const replacement=await compare({replaces_check_id:valid.check_id,source_ids:[ids[0],add('4 L')]});
+  assert.equal(replacement.passed,false);
+  assert.equal(state.checks.find(r=>r.id===valid.check_id)?.active,false);
+  for(const check of [replacement,valid]) assert.equal((await submit([link(partial,check)],{label:'reject'})).error_code,'range_withdrawal_invalid');
+  assert.equal((await submit()).error_code,'check_conflict');
+  assert.equal((await attempt({repairs_range:a.pending_id,source_ids:[ids[1]],quote_id:clauses[1]})).error_code,'range_repair_invalid');
+});
+
+test('an alternative must cover every original position and satisfy the supplied side with compatible units',officialTest,async()=>{
+  const {add,compare,attempt,submit,ids,link,pendingRanges,registry,clauses}=extraAttempt();
+  const good=await compare();
+  const p=await attempt({minimum:0});
+  assert.ok(p.alternatives);
+  const other=add('5 L');
+  const moved=await attempt({repairs_range:p.pending_id,source_ids:[ids[0],other]});
+  assert.equal(moved.error_code,'range_repair_invalid');
+  assert.deepEqual(pendingRanges.get(String(p.pending_id))?.sources,ids);
+  assert.equal((await registry.dispatch('check_text_and_id',{operation:'value_in_range',quote_id:clauses[0]})).ok,false);
+  assert.equal(pendingRanges.size,1);
+  assert.equal((await submit([link(p,good)])).accepted,true);
+  for(const limits of [{minimum:'7 L'},{minimum:undefined,maximum:'2 L'},{minimum:'2 g'},{minimum:'100001 L'},{}]) {
+    const t=extraAttempt();
+    const done=await t.compare();
+    const failed=await t.attempt({minimum:undefined,...limits});
+    assert.equal(failed.alternatives,undefined);
+    assert.equal((await t.submit([t.link(failed,done)])).error_code,'range_withdrawal_invalid');
+  }
+});
+
+async function loopExercise(t:TestContext,recover:boolean) {
+  const {deps}=fixture({general:'核对读数 15 mm 到 47 mm。'});
+  const events:RunEvent[]=[];
+  const {cfg,packets}=await localRuntimeModel(t,(_packet,n)=>{
+    if(n===1) return {name:'ocr_material',args:{material_id:'page',page_index:1}};
+    if(n===3||n===5||n>=7) return {name:'submit_verdict',args:{
+      applicability:'applicable',label:'pass',reason_code:'within_bounds',reason:'记录中的读数符合要求。',
+      evidence_refs:[{source_id:'O1',quote_id:'Q1'}]}};
+    const other=n>2?{repairs_range:'P1'}:{};
+    return {name:'check_unit_math',args:{quote_id:'Q1',source_ids:['O1'],operation:'value_in_range',
+      minimum:'15 mm',...other,...(recover&&n===6?{maximum:'47 mm'}:n===4?{maximum:'9002 mm'}:{})}};
+  });
+  const run=()=>runReactAuditAgent({...deps,cfg,onEvent:e=>events.push(e),ocr:async()=>{
+    const lines=[{text:'读数 31 mm',bbox:[.1,.1,.8,.3]}];
+    return {content:[{lines}],lines,model:'mock-ocr',usage:{input:2,output:3}};
+  }});
+  return {packets,events,run};
+}
+
+test('Pi stops a stalled specialist across changing arguments and blocked submissions without enabling fallback',officialTest,async t=>{
+  const {packets,events,run}=await loopExercise(t,false);
+  await assert.rejects(run(),(e:unknown)=>e instanceof AuditError&&e.code==='agent_no_progress');
+  assert.equal(fallbackAllowed('agent_no_progress'),false);
+  assert.equal(packets.length,6);
+  assert.ok(packets.some(p=>JSON.stringify(p.messages).includes('stalled_turns')));
+  assert.ok(events.some(e=>e.type==='loop_guard_triggered'&&e.code==='repair_stalled'&&e.turn===3));
+  assert.ok(events.some(e=>e.type==='loop_guard_triggered'&&e.code==='agent_no_progress'&&e.turn===6));
+  assert.equal(events.filter(e=>e.type==='model_start').length,events.filter(e=>e.type==='model_end').length);
+  assert.equal(events.filter(e=>e.type==='fallback_triggered'||e.type==='budget_exhausted').length,0);
+});
+
+test('a repaired calculation on the last correction turn reopens normal evidence-based submission',officialTest,async t=>{
+  const {packets,events,run}=await loopExercise(t,true);
+  const {state,verdict}=await run();
+  assert.equal(packets.length,7);
+  assert.equal(state.checks.length,1);
+  assert.equal(state.checks[0].result.passed,true);
+  assert.equal(verdict.label,'pass');
+  assert.ok(events.some(e=>e.code==='repair_stalled'));
+  assert.ok(!events.some(e=>e.code==='agent_no_progress'));
+});
+
+test('a rejected page review leaves the original obligation intact until verification succeeds',officialTest,async()=>{
+  let rounds=0;
+  const {task,state,compare,attempt,submit,link,ids,clauses,pendingRanges,events}=extraAttempt(async()=>[++rounds>1]);
+  const [row]=state.evidence.addVision({facts:[{fact:'3.75 L',state:'readable',bbox_2d:[77,66,280,311]}]},task.materials[0]);
+  const source_ids=[row.id,ids[1]];
+  const evidence_refs=source_ids.flatMap(source_id=>clauses.slice(0,2).map(quote_id=>({source_id,quote_id})));
+  const good=await compare({source_ids});
+  const partial=await attempt({source_ids});
+  const request=()=>submit([link(partial,good)],{evidence_refs});
+  assert.equal((await request()).error_code,'evidence_not_supported');
+  assert.ok(pendingRanges.has(String(partial.pending_id)));
+  assert.equal(events.some(e=>e.code==='range_withdrawn'),false);
+  assert.equal(state.findings,undefined);
+  assert.equal((await request()).accepted,true);
+  assert.equal(pendingRanges.size,0);
+  assert.equal(events.filter(e=>e.code==='range_withdrawn').length,1);
+  assert.deepEqual(state.grounding,[false,true].map(supported=>({source_id:row.id,supported})));
+});
+
+test('a second, incompatible real bound cannot be erased by repeating an earlier qualifying attempt',officialTest,async()=>{
+  for(const explicit of [false,true]){
+    const {compare,attempt,submit,link,pendingRanges}=extraAttempt();
+    const good=await compare();
+    const first=await attempt();
+    assert.ok(first.alternatives);
+    const next=await attempt({minimum:'7 L',...(explicit&&{repairs_range:first.pending_id})});
+    assert.equal(next.error_code,'range_incomplete');
+    assert.equal(next.alternatives,undefined);
+    assert.equal((await attempt()).alternatives,undefined);
+    assert.equal((await submit([link(first,good)])).error_code,'range_withdrawal_invalid');
+    assert.equal(pendingRanges.size,1);
+    assert.equal((await attempt({maximum:'7 L',repairs_range:first.pending_id})).passed,true);
+    assert.equal(pendingRanges.size,0);
+  }
+});
+
+test('specialist measures a parallel batch once and counts a parent-cached page only on first delivery',officialTest,async()=>{
+  const {progress,attempt,registry,state,task}=extraAttempt();
+  const budget=new RunBudget({window:128000,output:1024,timeout:60000}).snapshot();
+  const results=await Promise.all(Array.from({length:6},()=>attempt()));
+  assert.ok(results.every(v=>v.error_code==='range_incomplete'));
+  assert.equal(new Set(results.map(r=>r.pending_id)).size,1);
+  assert.equal(progress.afterTurn(budget),undefined);
+  const repeat=()=>registry.dispatch('inspect_task_context',{});
+  const warn=async(n:number)=>{
+    await repeat();
+    assert.equal(progress.afterTurn(budget)?.detail.stalled_turns,n);
+  };
+  await warn(2);
+  await warn(3);
+  await warn(4);
+  const facts=state.evidence.addVision({facts:[{fact:'刻度照片',state:'readable',bbox_2d:[30,70,600,660]}]},task.materials[0]);
+  const cached=()=>progress.observe('inspect_image_region',{},{ok:true,reused:true,facts});
+  cached();
+  assert.equal(progress.afterTurn(budget),undefined);
+  cached();
+  assert.equal(progress.afterTurn(budget),undefined);
+  await warn(2);
+  await warn(3);
+  await warn(4);
+  cached();
+  assert.equal(progress.afterTurn(budget)?.pause,true);
+});
+
+test('scarce requests preserve the parent decision opportunity, provider faults are not counted as failed repairs',officialTest,async()=>{
+  const {progress,attempt}=extraAttempt();
+  const budget=new RunBudget({window:128000,output:1024,timeout:60000}).snapshot();
+  const low={...budget,requests:{...budget.requests,remaining:2}};
+  for(const error_code of ['ocr_timeout','model_failed','cancelled','http_429','tool_timeout']){
+    progress.observe('inspect_image_region',{},{ok:false,error_code});
+    assert.equal(progress.afterTurn(low),undefined);
+  }
+  for(let i=1;i<=3;i++) {
+    await attempt();
+    const guard=progress.afterTurn(low);
+    assert.equal(guard?.detail.stalled_turns,i);
+    assert.equal(guard?.pause,i===3);
+  }
+});
+
+test('a repair may remove bounds accidentally listed as readings, never another position on the same line',officialTest,async()=>{
+  const {attempt,add,pendingRanges}=extraAttempt();
+  const source_id=add('低值 500 g，读数 650 g 和 650 g，高值 1 kg');
+  const pick=(index:number)=>({source_id,index});
+  const low=pick(1),high=pick(4);
+  for(const order of [[low,pick(2),high],[pick(2),high,low],[high,low,pick(2)]]){
+    const common={source_ids:[source_id],minimum:low,maximum:high};
+    const failed=await attempt({...common,selectors:order});
+    assert.equal(failed.error_code,'operator_arguments');
+    assert.ok(failed.pending_id);
+    const retry=(index:number)=>attempt({...common,selectors:[pick(index)],repairs_range:failed.pending_id});
+    assert.equal((await retry(3)).error_code,'range_repair_invalid');
+    assert.equal(pendingRanges.size,1);
+    const result=await retry(2);
+    assert.equal(result.passed,true,JSON.stringify(result));
+    assert.equal(pendingRanges.size,0);
   }
 });

@@ -14,6 +14,8 @@ export interface ToolContext { signal: AbortSignal; turn: number; call?:PiCall }
 export interface RegisteredTool {
   label?:string; native?:boolean; name: string; description: string; parameters: Record<string, unknown>;
   timeoutMs: number; idempotent: boolean;
+  /** Same local feedback for Pi pre-validation and direct dispatch. Never executes an invalid call. */
+  feedback?:(args:ToolArgs,result:ToolResult)=>ToolResult;
   execute(args: ToolArgs, context: ToolContext): Promise<ToolResult>;
 }
 export function canonicalJson(value: unknown): string {
@@ -22,6 +24,7 @@ export function canonicalJson(value: unknown): string {
     .map(([key, item]) => JSON.stringify(key) + ':' + canonicalJson(item)).join(',') + '}';
   return JSON.stringify(value) ?? 'null';
 }
+type AttemptEnd=(result:ToolResult)=>void;
 export class ToolRegistry {
   private tools = new Map<string, { tool: RegisteredTool; validate: ValidateFunction }>();
   private cache = new Map<string, Promise<ToolResult>>();
@@ -34,7 +37,7 @@ export class ToolRegistry {
   turn = 0;
   private onEvent?: (event: RunEvent) => void;
   private readonly progress?:RepairTracker;
-  onAttempt?:(name:string,args:ToolArgs)=>void;
+  onAttempt?:(name:string,args:ToolArgs)=>void|AttemptEnd;
   constructor(onEvent?: (event: RunEvent) => void, progress?:RepairTracker) {
     this.onEvent = onEvent;
     this.progress=progress;
@@ -91,12 +94,13 @@ export class ToolRegistry {
   /** Pi can reject malformed arguments before invoking execute. Mirror these failures
    * into the same task ledger without re-executing or accepting the proposed call. */
   rejectedByPi(name:string,raw:unknown) {
-    if(!this.progress||this.scope.signal.aborted) return;
+    if(this.scope.signal.aborted) return;
     const entry=this.tools.get(name);
-    if(!entry||entry.validate(raw)) return;
+    if(!entry||(!entry.tool.feedback&&!this.progress)||entry.validate(raw)) return;
     const args=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw as ToolArgs:{};
-    return this.progress.after(name,args,{ok:false,error_code:'invalid_tool_arguments',
-      issues:this.schemaProblems(name,entry.validate)},this.turn);
+    const invalid:ToolResult={ok:false,error_code:'invalid_tool_arguments',issues:this.schemaProblems(name,entry.validate)};
+    const result=entry.tool.feedback?.(args,invalid)??invalid;
+    return this.progress?.after(name,args,result,this.turn)??result;
   }
   private schemaProblems(name:string,validate:ValidateFunction) {
     return (validate.errors??[]).map(error=>{
@@ -110,6 +114,7 @@ export class ToolRegistry {
     const started = performance.now();
     const entry = this.tools.get(name);
     let cached = false;
+    let finishAttempt:AttemptEnd|void=undefined;
     let result: ToolResult;
     const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs as ToolArgs : {};
     const key = name + ':' + createHash('sha256').update(canonicalJson(rawArgs)).digest('hex');
@@ -119,7 +124,7 @@ export class ToolRegistry {
     else if (!entry) result = { ok: false, error_code: 'unknown_tool', available_tools: this.listSchemas().map(tool => tool.name) };
     else if (!entry.validate(rawArgs)) result = { ok: false, error_code: 'invalid_tool_arguments', errors: structuredClone(entry.validate.errors), hint: 'Correct the listed JSON paths; do not repeat unchanged arguments.' };
     else {
-      this.onAttempt?.(name,args);
+      finishAttempt=this.onAttempt?.(name,args);
       const paused=this.progress?.before(name,args);
       const controller = new AbortController();
       const signal = outerSignal ? AbortSignal.any([outerSignal, controller.signal]) : controller.signal;
@@ -158,6 +163,7 @@ export class ToolRegistry {
         }
       }
     }
+    if(entry?.tool.feedback&&!outerSignal?.aborted) result=entry.tool.feedback(args,result);
     if(this.progress&&!outerSignal?.aborted) {
       if(entry&&Array.isArray(result.errors)) result.issues=this.schemaProblems(name,entry.validate);
       // Registration of a new page or rule happens on delivery. Observe progress
@@ -169,6 +175,7 @@ export class ToolRegistry {
       }
       result=this.progress.after(name,args,result,this.turn);
     }
+    finishAttempt?.(result);
     const interrupted=outerSignal?.aborted||Array.isArray(result.issues)&&result.issues.some(p=>!p.retryable);
     if(interrupted) this.repetitions=0;
     this.errors = result.ok||interrupted ? 0 : this.errors + 1;
