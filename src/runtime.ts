@@ -9,11 +9,24 @@ import type { ReasoningMode } from './models/dialect-registry.ts';
 import { NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedState } from './context/compactor.ts';
 import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpisode } from './memory/provider.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
-import { resilientStream } from './runtime-transport.ts';
+import { providerStatus, resilientStream } from './runtime-transport.ts';
+import { RunBudget, type PreviousUsage, estimateMessage, estimateText, isBudgetLimit } from './agent/budget.ts';
+import {projectTask,reviewBoundary,reviewOpportunity,type CompletionCheck} from './agent/task-progress.ts';
+import { protocolFor } from './models/transport.ts';
 
 export type RunEvent = {
-  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback';
+  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'verdict_repair' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback' | 'completion_check' | 'request_meter' | 'budget_exhausted' | 'evidence_diagnosed' | 'evidence_disputed' | 'evidence_repair_attempted' | 'evidence_repair_verified' | 'verification_reused';
   time: string;
+  trace_id?: string;
+  run_id?: string;
+  parent_id?: string;
+  arg_digest?: string;
+  arg_fields?: string[];
+  protocol?: string;
+  reasoning_tokens?: number;
+  compaction?: {before:number;after:number;emergency:boolean;references:number};
+  budget?: ReturnType<RunBudget['snapshot']>;
+  tool_tokens?: {original:number; delivered:number};
   tool?: string;
   ok?: boolean;
   usage?: ModelUsage;
@@ -30,7 +43,16 @@ export type RunEvent = {
 };
 
 export type RunOptions = {
+  traceId?: string;
+  requestPool?:import('./agent/request-meter.ts').RequestPool;
+  observeRequest?:(body:string)=>void;
+  previousUsage?:PreviousUsage;
+  /** Opt in for tools that update the same task state within a single assistant turn. */
+  toolExecution?: 'sequential' | 'parallel';
   maxTurns?: number;
+  maxToolCalls?: number;
+  maxTokens?: number;
+  onSession?: (session: Pick<Awaited<ReturnType<typeof createAgentSession>>['session'], 'steer' | 'followUp' | 'abort'> | undefined) => void;
   role: ChatRole;
   reasoningMode?: ReasoningMode;
   promptCacheKey?: string;
@@ -42,14 +64,18 @@ export type RunOptions = {
   toolRegistry?: ToolRegistry;
   contextCompactor?: ContextCompactor;
   pinned?: () => PinnedState;
+  completionCheck?:CompletionCheck;
+  reservePolicy?:Partial<import('./agent/budget-policy.ts').ReviewPolicy>;
   memoryProvider?: MemoryProvider;
   memoryScope?: MemoryScope;
   memoryEpisode?: () => Omit<MemoryEpisode, 'scope' | 'timestamp'>;
   sessionManager?: SessionManager;
   perRequestTimeoutMs?: number;
+  allowReplay?:()=>boolean;
   sessionTimeoutMs?: number;
   onTurnBeforeModel?: (turn: number) => string | undefined;
-  terminalTool?: { name: string; accepted: () => boolean; onAttempt?: () => void };
+  terminalTool?: { required?: boolean; finalTurns?: number; name: string; accepted: () => boolean; onAttempt?: () => void;
+    afterTurn?:(budget:ReturnType<RunBudget['snapshot']>)=>{pause:boolean;detail:{tool:string;code:string}}|undefined };
   skill?: 'rule-analysis';
   skills?: string[];
   subagent?: string;
@@ -58,30 +84,41 @@ export type RunOptions = {
   onEvent?: (event: RunEvent) => void;
   history?: { role: 'user' | 'assistant'; text: string }[];
   onText?: (text: string) => void;
+  preserveText?:()=>boolean;
 };
 
 function modelFailure(message: string) {
-  if (/^404\b|model_not_found|model\s+(?:does not exist|not found)/i.test(message)) {
+  const status=providerStatus(message);
+  if (status==='404'||/model_not_found|model\s+(?:does not exist|not found)/i.test(message)) {
     return new AuditError('model_not_found', '当前接入点无法调用该模型。请核对模型 ID、地域与权限。');
   }
-  if (/^(?:401|403)\b|invalid_api_key|permission_denied/i.test(message)) {
+  if (status==='401'||status==='403'||/invalid_api_key|permission_denied/i.test(message)) {
     return new AuditError('model_access_denied', '模型服务拒绝访问。请检查密钥与地域。');
   }
-  if (/^429\b|rate_limit|insufficient_quota/i.test(message)) {
+  if (status==='429'||status==='402'||/rate_limit|insufficient_quota/i.test(message)) {
     return new AuditError('model_rate_limited', '模型服务限流或额度不足。');
   }
   return new AuditError('model_failed', '模型服务执行失败。');
 }
 
-export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'data'>, options: RunOptions) {
+export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'data'> & Partial<Pick<Config,'costRates'>>, options: RunOptions) {
   if (options.signal?.aborted) throw new AuditError('cancelled', '运行已取消');
   const agentDir = join(cfg.data, 'pi');
   await mkdir(agentDir, { recursive: true, mode: 0o700 });
   const { runtime, model } = await openChatModel(cfg, options.role, options.modelId, {
     reasoningMode: options.reasoningMode, promptCacheKey: options.promptCacheKey,
   });
+  const protocol=protocolFor(cfg.model).protocol;
   const settings = SettingsManager.inMemory();
-  const tools = options.toolRegistry?.definitions() ?? options.tools ?? [];
+  const tools = options.toolRegistry?.definitions(options.terminalTool?.name) ?? options.tools ?? [];
+  const budget = new RunBudget({window:model.contextWindow, output:model.maxTokens, costRates:cfg.costRates,
+    timeout:options.sessionTimeoutMs ?? cfg.modelTimeout,maxTokens:options.maxTokens,maxToolCalls:options.maxToolCalls,traceId:options.traceId,
+    maxTurns:options.maxTurns??4,kind:options.subagent,pool:options.requestPool,previousUsage:options.previousUsage,
+    onRequest:event=>emit({type:event.phase==='blocked'?'budget_exhausted':'request_meter',
+      turn:turns,code:event.reason,output:event}),observeRequest:options.observeRequest,
+    reserveReview:!!options.completionCheck,reservePolicy:options.reservePolicy});
+  const reader = tools.length ? options.toolRegistry?.pageReader(budget.pages) : undefined;
+  if (reader) tools.push(reader);
   const skills = [...new Set([...(options.skill ? [options.skill] : []), ...options.skills ?? []])];
   if (skills.some(name => !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)))
     throw new AuditError('invalid_skill','审核能力名称无效');
@@ -109,8 +146,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     settingsManager: settings, resourceLoader, sessionManager: manager,
     customTools: tools, tools: tools.map((tool) => tool.name),
   });
+  if (options.toolExecution) session.agent.toolExecution=options.toolExecution;
 
-  const emit = (event: Omit<RunEvent, 'time'>) => options.onEvent?.({ ...event, time: new Date().toISOString(),
+  const emit = (event: Omit<RunEvent, 'time'>) => options.onEvent?.({ ...budget.ids, protocol, ...event, time: new Date().toISOString(),
     ...(options.subagent && {subagent:options.subagent}) });
   const deadline = AbortSignal.timeout(options.sessionTimeoutMs ?? cfg.modelTimeout);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
@@ -118,20 +156,35 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   let turns = 0;
   let modelStarted=0;
   const toolStarted=new Map<string,number>();
+  const unvalidated=new Map<string,unknown>();
+  const rejected=new Map<string,string>();
   let turnLimit = false;
+  let budgetError: AuditError | undefined;
   let mixedTerminalCall = false;
   const terminalTool = options.terminalTool;
-  const compactor = options.contextCompactor ?? new NoopCompactor();
+  const compactor: ContextCompactor = options.contextCompactor ?? new NoopCompactor();
   const memory = options.memoryScope ? isolatedMemory(options.memoryScope, options.memoryProvider) : undefined;
   const nativeTransform = session.agent.transformContext?.bind(session.agent);
+  const fixed = estimateText(system) + estimateText(JSON.stringify(tools.map(({name,description,parameters})=>({name,description,parameters}))));
   let contextCompacted = false;
+  let reconsidered=false,reviewPending=false,receiptCompleted=false;
   session.agent.transformContext = async (messages, activeSignal) => {
     if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
     const pinned = options.pinned?.();
-    let result = messages;
+    const checked=rejected.size?messages.map(row=>{
+      if(row.role!=='toolResult'||!row.isError) return row;
+      const summary=rejected.get(row.toolCallId);
+      return summary?{...row,content:[{type:'text' as const,text:summary}]}:row;
+    }):messages;
+    const view = reader ? budget.pages.view(checked) : checked;
+    let result = compactor.restoreView?.(view) ?? view;
+    const size = (rows:typeof messages) => rows.reduce((n,item)=>n+estimateMessage(item),rows.some(m=>m.role==='system') ? 0 : fixed);
+    const start = size(result);
     if (pinned) {
       const snapshot = structuredClone(pinned);
-      const ctx = { messages, pinned: structuredClone(snapshot), turn: turns,
+      const live='live' in snapshot;
+      const emergency = start + estimateText(JSON.stringify(live?snapshot.live??{}:[snapshot.evidence,snapshot.plan,snapshot.checks,snapshot.repair])) >= budget.capacity * .90;
+      const ctx = { messages:result, pinned: structuredClone(snapshot), turn: turns, emergency, pages:reader ? budget.pages : undefined,
         nativeTransform: nativeTransform ? (rows: typeof messages) => nativeTransform(rows, activeSignal) : undefined };
       if (compactor.shouldCompact(ctx)) {
         const compressed = await compactor.compact(ctx);
@@ -139,39 +192,129 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         result = compressed.messages;
         if (compressed.compacted) {
           contextCompacted = true;
-          emit({ type: 'context_compacted', turn: turns, summary: compactor.name });
+          emit({ type: 'context_compacted', turn: turns, summary: compactor.name,
+            compaction:{before:start,after:size(result),emergency,references:budget.pages.size},
+            input:{tokens:start,emergency},output:{tokens:size(result),references:budget.pages.size} });
         }
-      } else if (nativeTransform) result = await nativeTransform(messages, activeSignal);
+      } else if (nativeTransform) result = await nativeTransform(result, activeSignal);
       // Validate the full pinned state, but only reinject the changing indexes.
-      const indexes = { evidence: snapshot.evidence, plan: snapshot.plan, checks: snapshot.checks ?? [],
-        ...(contextCompacted && { quotes: snapshot.quotes }) };
-      if (indexes.evidence.length || indexes.plan.length || indexes.checks.length || contextCompacted)
-        result = [...result, { role: 'user', content: [{ type: 'text', text: '<pinned_state>\n' + JSON.stringify(indexes) + '\n</pinned_state>' }], timestamp: Date.now() }];
-    } else if (nativeTransform) result = await nativeTransform(messages, activeSignal);
+      const indexes = { evidence: snapshot.evidence, plan: snapshot.plan, checks: snapshot.checks ?? [], ...(snapshot.repair!==undefined&&{repair:snapshot.repair}),
+        ...(contextCompacted && { quotes: snapshot.quotes, task:snapshot.task }) };
+      if(live) {
+        result=projectTask(result,snapshot.live,budget,(options.maxTurns??4)-turns,reviewPending);
+        if(reviewPending) {
+          result=[...result,{role:'system',content:'本次正式请求尚未取得回执。请对照当前目标、可用资料与疑点，自行判断是否仍可核实，或需用户补充决定性信息。尊重原有授权。',timestamp:Date.now()}];
+          reviewPending=false;
+        }
+      } else if (indexes.evidence.length || indexes.plan.length || indexes.checks.length || snapshot.repair || contextCompacted) {
+        const summary = { role: 'user' as const, content: [{ type: 'text' as const, text: '<pinned_state>\n' + JSON.stringify(indexes) + '\n</pinned_state>' }], timestamp: Date.now() };
+        // Keep the active response paired with its assistant tool call and last in the chat.
+        const insert = snapshot.task && result.at(-1)?.role==='toolResult' ? result.findLastIndex(m=>m.role==='assistant') : -1;
+        result = result.toSpliced(insert < 0 ? result.length : insert,0,summary);
+      }
+    } else if (nativeTransform) result = await nativeTransform(result, activeSignal);
     const reminder = options.onTurnBeforeModel?.(turns);
-    if (reminder) result = [...result, { role: 'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
+    if (reminder) result = [...result, { role: options.completionCheck?'system':'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
+    // Pi declares executable tools in system messages. Expose recovery only once
+    // there is something to read and leave the normal tool prefix untouched.
+    if (reader && budget.pages.size===0) result=result.map(m=>m.role==='system' && m.toolsAdded
+      ? {...m, toolsAdded:m.toolsAdded.filter(tool=>tool.name!==reader.name)} : m);
+    const tokens = size(result);
+    try { budget.checkRequest(tokens); }
+    catch (error) { if (error instanceof AuditError) budgetError=error; throw error; }
+    emit({type:'context_budget',turn:turns,budget:budget.snapshot()});
     return result;
   };
-  if (options.toolRegistry) {
+  const finalTurns = terminalTool?.finalTurns ?? 0;
+  const limitToTerminal = (turn:number) =>
+    !!terminalTool && finalTurns > 0 && turn > (options.maxTurns ?? 4) - finalTurns;
+  if (terminalTool?.required) {
     const prepare = session.agent.prepareNextTurnWithContext;
     session.agent.prepareNextTurnWithContext = async (request, activeSignal) => {
       const update = await prepare?.(request, activeSignal);
-      if (turns < 48) return update;
+      if (!limitToTerminal(turns + 1)) return update;
       const context = update?.context ?? request.context;
-      return { ...update, context: { ...context, tools: context.tools?.filter(tool => tool.name === terminalTool?.name) } };
+      return { ...update, context: { ...context, tools: context.tools?.filter(tool => tool.name === terminalTool.name) } };
     };
-    session.agent.finishTurn = () => terminalTool?.accepted() ? { action: 'end' } : { action: 'continue' };
-    session.agent.streamFunction = resilientStream(session.agent.streamFunction, options.perRequestTimeoutMs ?? 90000,
-      (code, attempt) => emit({ type: 'model_retry', code, summary: String(attempt) }));
+    session.agent.finishTurn = (end,activeSignal) => {
+      if(terminalTool.accepted()) return {action:'end'};
+      if(!signal.aborted&&!activeSignal?.aborted&&!budgetError&&!providerError&&end.message.stopReason!=='error'&&
+         turns<(options.maxTurns??4)) {
+        const review=terminalTool.afterTurn?.(budget.snapshot());
+        if(review) {
+          emit({type:'loop_guard_triggered',turn:turns,tool:review.detail.tool,code:review.pause?'agent_no_progress':'repair_stalled',
+            ok:false,output:review.detail});
+          if(review.pause) {
+            budgetError=new AuditError('agent_no_progress','多次核对仍未解决同一问题。请核对资料、规则范围或申报信息后再继续。');
+            return {action:'end'};
+          }
+        }
+      }
+      return {action:'continue'};
+    };
+  } else if(options.completionCheck) {
+    const original=session.agent.finishTurn;
+    session.agent.finishTurn=async (end,activeSignal)=>{
+      const prior=await original?.(end,activeSignal);
+      if(prior) return prior;
+      if(signal.aborted||activeSignal?.aborted||session.agent.hasQueuedMessages()) return;
+      if(end.toolResults.length) {
+        const boundary=reviewBoundary(options.completionCheck!(),budget.snapshot());
+        if(boundary==='receipt'&&end.toolResults.length===1&&!end.toolResults[0].isError) {
+          // A durable receipt already supplies the reply. Do not start a synthetic turn.
+          receiptCompleted=true;
+          return {action:'end'};
+        }
+        if(boundary==='pause') {
+          budgetError=new AuditError('agent_review_paused','核对没有新进展，草稿尚未提交。');
+          return {action:'end'};
+        }
+        if(turns>=(options.maxTurns??4)) {
+          turnLimit=true;
+          return {action:'end'};
+        }
+        return;
+      }
+      if(reconsidered||end.message.stopReason!=='stop'||end.message.content.some(c=>c.type==='toolCall')||
+        turns>=(options.maxTurns??4)-1||!budget.canReconsider()) return;
+      const reason=reviewOpportunity(options.completionCheck!());
+      if(!reason) return undefined;
+      reconsidered=reviewPending=true;
+      emit({type:'completion_check',code:reason,turn:turns,budget:budget.snapshot()});
+      return {action:'continue'};
+    };
   }
-  if (terminalTool) {
+  if (options.perRequestTimeoutMs) {
+    session.agent.streamFunction = resilientStream(session.agent.streamFunction, options.perRequestTimeoutMs,
+      (code, attempt) => emit({ type: 'model_retry', code, turn:turns, summary: String(attempt) }),
+      ()=>!signal.aborted&&!budgetError&&!budget.meter.denied&&budget.meter.available>0&&
+        !session.agent.hasQueuedMessages()&&options.allowReplay?.()!==false);
+  }
+  if (reader) {
+    const after = session.agent.afterToolCall;
+    session.agent.afterToolCall = async (context,activeSignal) => {
+      const override = await after?.(context,activeSignal);
+      const content = override?.content ?? context.result.content;
+      // Also catches native Pi tools and parallel responses, before they enter session history.
+      const delivered = budget.prepareTool(context.toolCall.id,content);
+      return {...override,content:delivered};
+    };
+  }
+  if (terminalTool || options.maxToolCalls || options.maxTokens) {
     const before = session.agent.beforeToolCall;
-    session.agent.beforeToolCall = context => {
-      if (options.toolRegistry && turns >= 49 && context.toolCall.name !== terminalTool.name)
-        return Promise.resolve({ block: true, reason: 'Only submit_verdict is available for the final two turns.' });
-      if (mixedTerminalCall && context.toolCall.name === terminalTool.name)
-        return Promise.resolve({block:true,reason:'提交结论须单独调用，先完成本批核验。'});
-      return before?.(context) ?? Promise.resolve(undefined);
+    session.agent.beforeToolCall = async (context, activeSignal) => {
+      unvalidated.delete(context.toolCall.id);
+      if (++budget.calls > (options.maxToolCalls ?? Infinity))
+        budgetError = new AuditError('agent_tool_budget','已达到本次工具调用上限。');
+      if (budgetError || signal.aborted || activeSignal?.aborted) {
+        abort();
+        return {block:true,reason:budgetError?.message ?? '已停止'};
+      }
+      if (terminalTool && limitToTerminal(turns) && context.toolCall.name !== terminalTool.name)
+        return { block: true, reason: 'Only ' + terminalTool.name + ' is available for the final turns.' };
+      if (mixedTerminalCall && context.toolCall.name === terminalTool?.name)
+        return {block:true,reason:'提交结论须单独调用，先完成本批核验。'};
+      return before?.(context,activeSignal);
     };
   }
   let lastStop: string | undefined;
@@ -181,34 +324,58 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       options.onText?.(event.message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n'));
     }
     if (event.type === 'turn_start') {
-      if (++turns > (options.maxTurns ?? 4)) {
+      if (turns >= (options.maxTurns ?? 4)) {
         turnLimit = true;
         abort();
       } else if (!signal.aborted) {
-        if (options.toolRegistry) {
-          options.toolRegistry.turn = turns;
-          if (turns >= 49) session.setActiveToolsByName([terminalTool?.name ?? 'submit_verdict']);
-        }
+        budget.turns=++turns;
+        if (options.toolRegistry) options.toolRegistry.turn = turns;
+        if (terminalTool && limitToTerminal(turns)) session.setActiveToolsByName([terminalTool.name]);
         modelStarted=performance.now();
         emit({ type:'model_start',model_id:model.id });
       }
     }
     if (event.type==='tool_execution_start') {
       toolStarted.set(event.toolCallId,performance.now());
+      if(options.completionCheck||options.toolRegistry?.get(event.toolName)?.feedback) unvalidated.set(event.toolCallId,event.args);
       emit({type:'tool_start',tool:event.toolName});
     }
     if (event.type==='tool_execution_end') {
       const started=toolStarted.get(event.toolCallId);
       toolStarted.delete(event.toolCallId);
       const summary=event.result.details?.summary;
-      const code=event.result.details?.code;
+      let code=event.result.details?.code;
+      if(unvalidated.has(event.toolCallId)&&event.isError&&!signal.aborted&&lastStop!=='length') {
+        const invalid=options.toolRegistry?.rejectedByPi(event.toolName,unvalidated.get(event.toolCallId));
+        if(invalid) {
+          code=invalid.error_code;
+          rejected.set(event.toolCallId,JSON.stringify(invalid));
+          if(++budget.calls>(options.maxToolCalls??Infinity)) {
+            budgetError=new AuditError('agent_tool_budget','已达到本次工具调用上限。');
+            abort();
+          }
+        }
+      }
+      unvalidated.delete(event.toolCallId);
+      const tool_tokens=budget.sizes.get(event.toolCallId);
+      budget.sizes.delete(event.toolCallId);
+      const ocrUsage=event.toolName==='ocr_material' && !event.isError && !event.result.details?.reused ? event.result.details?.usage : undefined;
+      if (typeof ocrUsage?.input==='number' && typeof ocrUsage.output==='number')
+        budget.add(event.result.details.model ?? model.id,ocrUsage);
       emit({type:'tool_end',tool:event.toolName,ok:!event.isError && event.result.details?.ok!==false,
+        cached:event.result.details?.reused===true,
+        turn:turns,tool_tokens,budget:budget.snapshot(),
         ...(typeof code==='string' && {code}),
         ...(typeof summary==='string' && summary.trim() && {summary:summary.replace(/\s+/g,' ').trim().slice(0,120)}),
         duration_ms:started===undefined?undefined:performance.now()-started,
-        ...(event.toolName==='ocr_material' && !event.isError ? {usage:event.result.details?.usage,model_id:event.result.details?.model} : {})});
+        ...(ocrUsage ? {usage:ocrUsage,model_id:event.result.details?.model} : {})});
     }
     if (event.type === 'message_end' && event.message.role === 'assistant') {
+      // Pi can emit an aborted assistant placeholder even if the next turn
+      // never began. It has no provider request or billable usage.
+      if(!modelStarted) return;
+      const started=modelStarted;
+      modelStarted=0;
       lastStop = event.message.stopReason;
       if (terminalTool) {
         const calls = event.message.content.filter(part => part.type === 'toolCall');
@@ -221,10 +388,21 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if (providerError && summary) providerError.message += ' 上游：' + summary;
       if (lastStop !== 'aborted') cfg.model.onHealth?.(cfg.model, model.id, providerError?.code, providerError?.message);
       const usage = event.message.usage;
-      const actualUsage = lastStop !== 'error' && lastStop !== 'aborted' && usage.totalTokens > 0 ? usage : undefined;
+      const reported=usage.totalTokens>0||usage.input>0||usage.output>0||usage.cacheRead>0||usage.cacheWrite>0;
+      if (reported) {
+        budget.add(model.id,usage);
+        budget.meter.record(usage);
+      }
+      if (budget.remaining < 0) {
+        budgetError = new AuditError('agent_token_budget','已达到本次用量上限。');
+        abort();
+      }
+      // Failed/aborted requests can still have billable tokens.
+      const actualUsage = reported ? usage : undefined;
       emit({ type: 'model_end', ok: lastStop !== 'error' && lastStop !== 'aborted',
+        turn:turns,budget:budget.snapshot(),reasoning_tokens:actualUsage?.reasoning,
         ...(summary && { summary }),
-        code: providerError?.code, stop_reason: lastStop, model_id:model.id,duration_ms:modelStarted ? performance.now()-modelStarted : undefined,
+        code: providerError?.code, stop_reason: lastStop, model_id:model.id,duration_ms:performance.now()-started,
         usage: { input: actualUsage?.input ?? null, output: actualUsage?.output ?? null,
           ...(actualUsage && { cacheRead: actualUsage.cacheRead, cacheWrite: actualUsage.cacheWrite }) } });
     }
@@ -245,34 +423,42 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       emit({ type: 'memory_recalled', summary: memory.name, output: { count: items.length, scope: options.memoryScope } });
       if (items.length) memoryText = '\n<scoped_memory>' + JSON.stringify(items) + '</scoped_memory>';
     }
-    await session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false });
+    options.onSession?.(session);
+    await budget.run(()=>session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false }));
+    if (budgetError||budget.meter.denied) throw budgetError??budget.meter.denied;
     if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
     if (providerError) throw providerError;
     if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
       throw new AuditError('agent_incomplete', lastStop === 'length' ? '模型输出截断（finish_reason=length）。' : '模型运行未完成');
     }
-    if (terminalTool?.accepted()) {
+    if (receiptCompleted || terminalTool?.accepted()) {
       if (memory && options.memoryScope && options.memoryEpisode) {
         await memory.record({ ...options.memoryEpisode(), scope: options.memoryScope, timestamp: new Date().toISOString() }, signal);
         emit({ type: 'memory_recorded', summary: memory.name });
       }
-      emit({ type:'finish' });
+      emit({ type:'finish',budget:budget.snapshot() });
       return {sessionId:manager.getSessionId(),modelId:model.id,text:'',turns};
     }
-    const text = session.getLastAssistantText()?.trim();
+    const raw=session.getLastAssistantText();
+    const text=options.preserveText?.()?raw:raw?.trim();
     if (!text) throw new AuditError('agent_no_text', '模型未返回文本结果');
-    emit({ type: 'finish' });
+    emit({ type: 'finish',budget:budget.snapshot() });
     return { sessionId: manager.getSessionId(), modelId: model.id, text, turns };
   } catch (error) {
     const failure = options.signal?.aborted ? new AuditError('cancelled', '运行已取消')
       : deadline.aborted ? new AuditError(options.sessionTimeoutMs ? 'session_timeout' : 'model_timeout', '模型运行超时')
-        : turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
-          : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败');
-    emit({ type: 'failure', code: failure.code });
+        : budgetError ?? budget.meter.denied ?? (turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
+          : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败'));
+    if(isBudgetLimit(failure.code)&&!budget.meter.denied)
+      emit({type:'budget_exhausted',code:failure.code,turn:turns,ok:false,output:{reason:failure.code},budget:budget.snapshot()});
+    emit({ type: 'failure', code: failure.code,budget:budget.snapshot() });
     throw failure;
   } finally {
     signal.removeEventListener('abort', abort);
+    options.onSession?.(undefined);
     unsubscribe();
     session.dispose();
+    budget.meter.continueWith(0);
+    budget.pages.clear();
   }
 }

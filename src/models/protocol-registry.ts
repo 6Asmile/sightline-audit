@@ -66,7 +66,12 @@ registerProtocolAdapter({
     if (typeof response?.output_text === 'string') return response.output_text;
     return arrayOf(response?.output).map(item => blocks(asRecord(item)?.content, 'output_text')).filter(Boolean).join('\n');
   },
-  createStream: (model, context, options) => streamResponses(model as Model<'openai-responses'>, context, options),
+  createStream: (model, context, options) => {
+    // Make Pi serialize its strictness flag. An omitted flag leaves optional tool
+    // arguments at the mercy of upstream schema normalization.
+    const selected=model as Model<'openai-responses'>;
+    return streamResponses({...selected,compat:{supportsStrictMode:true,...selected.compat}},context,options);
+  },
 });
 registerProtocolAdapter({
   protocol: 'anthropic_messages', piApi: 'anthropic-messages', endpointPath: '/messages', defaultAuthHeader: 'x-api-key',

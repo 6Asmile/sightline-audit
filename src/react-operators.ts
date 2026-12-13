@@ -89,9 +89,35 @@ export function dateOperator(operation: string, values: string[], reviewDate: st
   return invalid('Unknown date operation: ' + operation);
 }
 type Rational = { n: bigint; d: bigint };
-const number = (text: string) => decimal(text.trim().replace(/%$/u, ''));
+const number = (text: string) => decimal(text.trim().replace(/\s*%$/u, ''));
 const quantity = (text: string) => grams(text) ?? parseQuantity(text, { ml: 1n, l: 1000n, '毫升': 1n, '升': 1000n, mm: 1n, cm: 10n, m: 1000n, '毫米': 1n, '厘米': 10n, '米': 1000n }) ?? number(text);
-export function unitOperator(operation: string, values: string[], args: ToolArgs, settings = capabilityParameters.unit_math): ToolResult {
+/** Compare already dimension-checked quantities in their original units. */
+export function compareMeasurements(left:string,right:string) {
+  const a=quantity(left),b=quantity(right);
+  if(!a||!b) throw new AuditError('invalid_quantity','Use complete comparable measurements.');
+  const d=compareRational(a,b);
+  return d<0n?-1:d>0n?1:0;
+}
+// Comparison targets belong to binary operations only. They are never
+// measurements of an additional item in a sum or a range check.
+const operands = new Map<string,'pair'|'range'|'sum'>([
+  ['relative_tolerance','pair'],['capacity_equal','pair'],['net_le_gross','pair'],
+  ['value_in_range','range'],['percent_sum_100','sum'],
+]);
+export function unitOperator(operation: string, inputs: string[], args: ToolArgs, settings = capabilityParameters.unit_math, target?:unknown): ToolResult {
+  const mode=operands.get(operation);
+  const values=inputs.slice();
+  if(!values.length) invalid('Provide at least one measured value.');
+  if(target!==undefined) {
+    if(typeof target!=='string'&&typeof target!=='number') invalid('Provide one scalar comparison target.');
+    if(mode==='pair') values.push(String(target));
+    if(mode==='range') invalid('Use minimum and maximum for a range, without an expected operand.');
+    if(mode==='sum') {
+      const goal=number(String(target).normalize('NFKC'));
+      if(!goal||goal.n!==BigInt(settings.hundred)*goal.d) invalid('The expected total conflicts with the percentage operation.');
+    }
+  }
+  if(mode==='pair'&&values.length>2) invalid('Use two measurements or one measurement and one comparison target.');
   const hundred = BigInt(settings.hundred);
   const parser = operation === 'percent_sum_100' ? number : operation === 'capacity_equal'
     ? (text: string) => parseQuantity(text, { ml: 1n, l: 1000n, '毫升': 1n, '升': 1000n }) ?? decimal(text)
@@ -116,7 +142,9 @@ export function unitOperator(operation: string, values: string[], args: ToolArgs
     case 'value_in_range': {
       const min = quantity(String(args.minimum)), max = quantity(String(args.maximum));
       if (!min || !max) invalid('Provide rule-quoted range boundaries.');
-      return done(ns.every(value => compareRational(min!, value) <= 0n && compareRational(value, max!) <= 0n));
+      if (compareRational(min!,max!)>0n) throw new AuditError('range_reversed','The lower bound exceeds the upper bound. Check the cited positions and units.');
+      return {...done(ns.every(value => compareRational(min!, value) <= 0n && compareRational(value, max!) <= 0n)),
+        rational_bounds:[min!,max!].map(({n,d})=>({numerator:String(n),denominator:String(d)}))};
     }
     case 'percent_sum_100': {
       const denominator = ns.reduce((d, value) => d * value.d, 1n);

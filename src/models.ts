@@ -1,3 +1,4 @@
+import { activeMeter } from './agent/request-meter.ts';
 import { InMemoryCredentialStore, type ImageContent, type Model, type Api } from '@earendil-works/pi-ai';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { AuditError, defaultOcrRoute, type Config, type ModelConnection } from './config.ts';
@@ -121,9 +122,14 @@ export async function recognizeImage(cfg: Pick<Config, 'model' | 'modelTimeout'>
   if (!route.key || !route.id) throw new AuditError('ocr_not_configured', '请配置原生 OCR 或可接收图片的 OCR 模型。');
   const execute = async (selected: typeof route) => {
     try {
-      return await getOcrAdapter(selected.kind).recognize({
+      const meter=activeMeter()?.child('ocr_material');
+      const invoke=()=>getOcrAdapter(selected.kind).recognize({
         route: selected, image, defaultTask: cfg.model.ocrTask, slots: cfg.model.slots, signal: requestSignal,
       });
+      const response=await (meter?meter.run(invoke):invoke());
+      const usage=response.usage;
+      if(typeof usage?.input==='number'&&typeof usage.output==='number') meter?.record({...usage,input:usage.input,output:usage.output});
+      return response;
     } catch (error) {
       if (error instanceof SyntaxError) throw new AuditError('ocr_response_invalid', 'OCR 回复格式无效。');
       throw error;

@@ -1,3 +1,5 @@
+import { chatAudits } from './agent/chat-audit.ts';
+import { searchRules, type RuleQuery } from './rule-directory.ts';
 import { actionId } from './action-id.ts';
 import { supplierBrief } from './supplier.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -18,7 +20,7 @@ import { Telemetry } from './telemetry.ts';
 import { isDatabaseConnectionError } from './postgres.ts';
 import { ModelSlots } from './model-slots.ts';
 import type { RunEvent } from './runtime.ts';
-import { auditProgressText } from './audit-progress.ts';
+import { auditProgressText, verifiedItems } from './audit-progress.ts';
 import { WorkbenchSettings } from './settings.ts';
 import { WorkbenchAuth, registrationPassword } from './auth.ts';
 import { emailAddress, RecoveryCodes, smtpMailer, type AuthMailer } from './auth-mail.ts';
@@ -257,7 +259,6 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     }
     return result;
   }
-  const chatReviewDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
   const auditDeadline = (runtime: Config) => 150_000 + runtime.modelTimeout * 12;
   async function runTracked(runtime: Config, id: string, task: Task, visual: boolean, actor: string,
     snapshot: ReturnType<typeof loadArtifacts>, signal?: AbortSignal, artifact?: string, entrypoint = 'audit', attempt?: string, progress?:(event:RunEvent)=>void) {
@@ -309,7 +310,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
 
   async function chatAuditResult(row: Awaited<ReturnType<typeof submitAudit>>, owner: string, task: Task) {
     if (!row.prediction) throw new AuditError('chat_busy','这次审核正在运行。记录编号 '+row.run_id);
-    return {run_id:row.run_id,...row.prediction,artifact_sha256:row.trace?.artifact_sha256,verified_items:row.trace?.verified_items ?? [],materials:await describeSources((row.chat_task?.task ?? task).materials,owner)};
+    return {run_id:row.run_id,...row.prediction,artifact_sha256:row.trace?.artifact_sha256,verified_items:verifiedItems(row.trace),materials:await describeSources((row.chat_task?.task ?? task).materials,owner)};
   }
 
   async function runPrivate(runtime: Config, owner: string, task: Task, artifact: string, signal?: AbortSignal,
@@ -355,7 +356,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       can_retry:!operator && row.state==='error' && Boolean(chat_task && !chat_task.receipt),
       can_correct:operator && Boolean(releases && task),
       manual_review:manual_reviews[0] ?? null, manual_reviews,
-      artifact_sha256:trace?.artifact_sha256, verified_items:trace?.verified_items ?? [], materials:await describeSources(task?.materials ?? [],actor ?? owner),
+      artifact_sha256:trace?.artifact_sha256, verified_items:verifiedItems(trace), materials:await describeSources(task?.materials ?? [],actor ?? owner),
       ...productIdentity(task),
       ...(operator ? {trace,submitted_by:actor?.replace(/^~(?:employee|operator)~/,'')} : {approval:await store.auditApproval(owner,row.run_id)})};
   }
@@ -535,6 +536,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     async cancelRun(owner:string, id:string) {
       return cancelAudit(owner,id);
     },
+    async ownsProduct(owner:string,unit:string) { return Boolean(await catalogTask(unit,owner)); },
     async catalogRevision(owner:string,id:string) {
       if (!await store.product(owner,id)) throw new AuditError('task_missing','找不到商品。');
       return (await store.productMaterials(owner,'product-'+id))?.revision ?? null;
@@ -558,40 +560,39 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const saved=await store.productMaterials(owner,task.audit_unit_id);
       return {product_id:id,audit_unit_id:task.audit_unit_id,revision:saved?.revision ?? null};
     },
-    async rules(query: string, intake = false) {
-      const exact = query.trim().normalize('NFKC').toUpperCase().replace(/^([A-Z][A-Z0-9-]*\d)\s*(?:@|\s+V?)\s*(\d+(?:\.\d+)+)\s*版?$/, '$1@$2');
-      let matches = await projectRules(intake ? '' : exact);
-      if (intake) {
-        const chunks: string[] = query.normalize('NFKC').toUpperCase().match(/[\p{Script=Han}A-Z0-9-]{3,}/gu) ?? [];
-        const scored = matches.map(row => {
-          if (query.toUpperCase().includes(row.entry.rule_id + '@' + row.entry.rule_version)) return {row,score:100};
-          if (chunks.includes(row.entry.rule_id)) return {row,score:90};
-          const title = row.policy.rule.title;
-          let score = 0;
-          for (let i=0;i<title.length;i++) {
-            for (let n=3;i+n<=title.length && chunks.some(chunk=>chunk.includes(title.slice(i,i+n)));n++) score=Math.max(score,n);
-          }
-          return {row,score};
-        });
-        const best = Math.max(3,...scored.map(item=>item.score));
-        matches = scored.filter(item=>item.score===best).slice(0,4).map(item=>item.row);
-      }
-      return matches.map(({entry, policy, plan}) => ({
-        rule: entry.rule_id, version: entry.rule_version, artifact: entry.artifact_version, title: policy.rule.title,
-        ...(intake || exact === entry.rule_id || exact === entry.rule_id + '@' + entry.rule_version ? {
-          text: policy.rule.rule_text, required_metadata: policy.rule.required_metadata?.length ? policy.rule.required_metadata : plan?.metadata_fields ?? [],
-          material_roles: policy.rule.material_role_candidates, field_names:fieldNames,
-        } : {}),
-      }));
+    async rules(query:string, options?:RuleQuery, selected?:{owner:string;unit:string}) {
+      const snapshot=await activeArtifacts();
+      if(!snapshot) return [];
+      if(!selected) return searchRules(snapshot,query,options);
+      const {task,artifact}=await resolveTask(selected.unit,selected.owner);
+      const source=artifact?'historical':'product';
+      return searchRules(snapshot,query,{...options,review_date:options?.review_date??task.review_date,
+        version_context:{...options?.version_context,[source]:{[task.rule_id]:task.rule_version}}});
     },
-    async uploaded(runtime: Config, owner: string, rule: string, version: string, artifact: string, metadata: Record<string, unknown>,
-      selections: Selection[], signal?: AbortSignal, runId?:string, progress?:(event:RunEvent)=>void) {
-      const snapshot = await activeArtifacts();
-      if (!snapshot || snapshot.resolve(rule, version).entry.artifact_version !== artifact)
-        throw new AuditError('revision_conflict', '规则版本已更新，请重新选择生效规则。');
-      const materials = await chatMaterials(selections, id => chat.file(owner, id));
-      return runPrivate(runtime, owner, { audit_unit_id: '', sample_id: randomUUID(), rule_id: rule,
-        rule_version: version, review_date: chatReviewDate.format(new Date()), metadata, materials }, artifact, signal, undefined, undefined, runId,undefined,progress);
+    drafts:chatAudits({
+      store,active:()=>activeArtifacts(),image:sourceImage,
+      async enabled(owner){
+        const employee=await auth.staffIdentity(owner.replace(/^~employee~/,''),true);
+        return employee.enabled&&employee.dataKey===owner;
+      },
+      materials:(owner,selections)=>chatMaterials(selections,id=>chat.file(owner,id)),
+      progress:(id,event)=>telemetry.runtime('audit.draft',event,id),
+      async catalog(actor,id) {
+        const saved = await store.chatTask(id, actor);
+        const product = saved?.product ?? saved?.receipt?.product ?? id;
+        const head = await store.productMaterials(actor,product);
+        const current = head?.task ?? (saved && product!==id ? await catalogTask(product,actor) ?? tasks.get(product)?.[0] : undefined)
+          ?? saved?.task ?? await catalogTask(id,actor);
+        const unit = tasks.get(id);
+        if(current) return {task:current,visual:true,product,material_revision:head?.revision??null};
+        if(!unit||!inputRoot) throw new AuditError('task_missing','找不到商品或对应的规则。');
+        return {task:unit[0],visual:unit[1],material_revision:null};
+      },
+    }),
+    async receipt(owner:string,id:string) {
+      const row=await store.get(id,owner);
+      if(!row?.chat_task) throw new AuditError('run_missing','找不到这次提交的审核记录。');
+      return chatAuditResult(row,owner,row.chat_task.task);
     },
     async recheck(runtime: Config, owner: string, row: SupplierCase, page?: number, declaration?: Record<string, unknown>, signal?: AbortSignal, progress?:(event:RunEvent)=>void) {
       if (row.state !== 'review' || !row.receipt) throw new AuditError('revision_conflict', '请先登记待复核的回件。');
@@ -658,21 +659,6 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       const product = saved?.product ?? saved?.receipt?.product ?? id;
       const {task: unit} = await resolveTask(id,owner);
       return {...supplierBrief(unit, await this.rule(id,owner), args),product};
-    },
-    async audit(runtime: Config, actor: string, id: string, signal?: AbortSignal, runId:string=randomUUID(), progress?:(event:RunEvent)=>void) {
-      const saved = await store.chatTask(id, actor);
-      const product = saved?.product ?? saved?.receipt?.product ?? id;
-      const head = await store.productMaterials(actor,product);
-      const current = head?.task ?? (saved && product!==id ? await catalogTask(product,actor) ?? tasks.get(product)?.[0] : undefined)
-        ?? saved?.task ?? await catalogTask(id,actor);
-      const unit = tasks.get(id);
-      const snapshot = await activeArtifacts();
-      if (current && snapshot) {
-        const artifact = snapshot.resolve(current.rule_id,current.rule_version).entry.artifact_version;
-        return runPrivate(runtime,actor,current,artifact,signal,undefined,product,runId,head?.revision ?? null,progress);
-      }
-      if (!unit || !inputRoot || !snapshot) throw new AuditError('task_missing', '找不到商品或对应的规则。');
-      return chatAuditResult(await submitAudit(runtime,actor,runId,...unit,snapshot,signal,{entrypoint:'chat_audit',progress}),actor,unit[0]);
     },
   };
   const batchWorkspace = sha256(JSON.stringify([cfg.data, options.input, baselineRoot]));
@@ -1396,6 +1382,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
           const updated=await auth.updateStaff(input.username,remove?undefined:input.enabled,remove?{}:input,remove);
           if (!updated.enabled) {
             const staff=await auth.staffIdentity(updated.username,true);
+            chat.stopOwner(staff.dataKey);
             const cancelled=await store.cancelStaffBatches(batchWorkspace,staff.dataKey).catch(error=>{
               telemetry.record({level:'warn',action:'batch.disable_employee',message:'已停用员工，批次将在下一轮调度停止',
                 code:error instanceof AuditError ? error.code : 'postgres_unavailable'});

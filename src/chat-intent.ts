@@ -1,49 +1,79 @@
-const operations: Record<string, RegExp> = {
-  audit_uploaded_product: /审单|审核|核验|复核/,
-  run_product_audit: /审单|审核|核验|复核/,
-  create_audit_batch: /批量|批次|一起审|集中审/,
-  manage_audit_batch: /取消|停止|重试|再跑/,
-  cancel_audit_run: /取消|停止|中止/,
-  mark_supplier_case_sent: /标记(?:为)?已发|已发给供应商|已发送|确认发出/,
-  cancel_supplier_case: /取消|撤销|终止/,
-  submit_rule_feedback: /反馈|提交规则问题/,
-  retry_audit_run: /重试|重新审|再跑|继续审单/,
-  import_catalog_products: /导入|批量入库/,
-  save_catalog_product: /保存|入库|归档|加入|更新|录入/,
-  open_supplier_case: /补拍|补证|补件|工单/,
-  register_supplier_receipt: /登记|上传|录入|替换|回件/,
-  recheck_supplier_receipt: /复核|重审|重新审核|重新审单/,
-  review_supplier_receipt: /结单|接纳|确认收件|通过回件|退回|重拍|重补/,
-  operator_recheck_supplier_case: /复核|重审|重新审核|重新审单/,
-  operator_review_supplier_case: /结单|接纳|确认收件|通过回件|复核通过|退回|重拍|重补|驳回回件/,
-  operator_remind_supplier_case: /督办|催办|提醒|催促|跟进/,
-  operator_submit_manual_review: /终审|人工复核|覆写|人工通过|人工驳回|退回补正|改判|人工判定/,
-  operator_handle_rule_feedback: /采纳|接受反馈|转草稿|处理反馈|忽略反馈|关闭反馈|标记已处理/,
-  operator_propose_rule_correction: /纠偏|生成候选|规则纠偏|修订规则|修复规则|发起纠偏/,
+import type { ChatMode } from './chat-store.ts';
+
+type Effect = 'read'|'attachment'|'audit'|'write'|'review';
+type Portal = 'employee'|'operator';
+export type Capability = {
+  effect:Effect; roles:readonly Portal[]; files:boolean; confirmation:boolean; external:boolean; draftOnly?:boolean;
 };
-
-const inquiry = /(?:只想|先)?(?:看看|查看|查询|了解|解释|说明|告诉我|给我看)|还缺|缺什么|需要(?:哪些|什么|补|注意|审核吗|结单吗)|有哪些|是什么|是什么时候|如何|怎么|能否|要不要|是否|为什么|第一步|咨询|只(?:问|想了解|查看)|仅(?:查询|查看|了解)/;
-const veto = /(?:不要|别|无需|不必|暂不|暂缓|先不|禁止|不用)(?:先|再|继续|替我|直接|去|给我|把|执行)*/g;
-const imperative = /(?:^|[，,。；;]\s*)(?:请|帮我|直接|现在|开|开始|执行|继续|重新|用|对|把|登记|录入|接纳|结单|退回|创建|新建|建立|取消|撤销|重试|导入|标记|反馈|复核|审单|审核|核验|督办|催办|终审|采纳|忽略|纠偏|发起|触发|提交|改判)/;
-
-export function toolIntent(prompt: string, tool: string, accepts?: boolean): 'read' | 'denied' | 'requested' | 'confirm' {
-  const match = (tool === 'review_supplier_receipt' || tool === 'operator_review_supplier_case') && accepts !== undefined
-    ? accepts ? /接纳|结单|确认收件|通过回件|复核通过/ : /退回|重拍|重补|驳回回件/
-    : tool === 'manage_audit_batch' && accepts !== undefined
-      ? accepts ? /重试|再跑|重新审/ : /取消|停止|中止/
-      : operations[tool];
-  if (!match) return 'read';
-  const normalized = prompt.trim().normalize('NFKC');
-  // A question within the feedback body should not turn an explicit submit command into a lookup.
-  const message = tool==='submit_rule_feedback' ? normalized.split(':',1)[0] : normalized;
-  if (/(?:不要|别|禁止)(?:替我|给我|执行)?(?:任何操作|任何变更|动任何东西)/.test(message)) return 'denied';
-  const clauses = message.split(/[，,。；;！？!?\n]+/);
-  for (const clause of clauses) {
-    for (const stop of clause.matchAll(veto)) {
-      if (match.test(clause.slice(stop.index! + stop[0].length))) return 'denied';
-    }
+export const capabilities = new Map<string,Capability>();
+const employee:Portal[]=['employee'], operator:Portal[]=['operator'], both:Portal[]=['employee','operator'];
+function group(roles:Portal[], effect:Effect, names:string[], options:Partial<Pick<Capability,'files'|'confirmation'|'external'|'draftOnly'>>={}) {
+  for (const name of names) {
+    if (capabilities.has(name)) throw new Error('Duplicate capability: '+name);
+    capabilities.set(name,{roles,effect,files:false,confirmation:false,external:false,...options});
   }
-  if (clauses.some(clause => !inquiry.test(clause) && match.test(clause) && imperative.test(clause))) return 'requested';
-  if (inquiry.test(message) || /[？?]\s*$/.test(message)) return 'denied';
-  return 'confirm';
+}
+group(both,'read',['find_audit_rules','read_supplier_case']);
+group(both,'attachment',['read_chat_attachment'],{files:true,external:true});
+group(employee,'read',['find_audit_units','list_my_rule_feedback','get_my_workbench_summary','list_supplier_cases',
+  'read_audit_batch','read_audit_records','read_audit_rule']);
+group(employee,'read',['update_audit_task','inspect_audit_draft']);
+group(employee,'write',['commit_audit']);
+group(employee,'audit',['recheck_supplier_receipt'],{external:true});
+group(employee,'audit',['run_product_audit'],{external:true,draftOnly:true});
+group(employee,'audit',['audit_uploaded_product'],{files:true,external:true,draftOnly:true});
+group(employee,'write',['save_catalog_product','import_catalog_products'],{files:true,confirmation:true});
+group(employee,'write',['register_supplier_receipt'],{files:true});
+group(employee,'write',['open_supplier_case'],{external:true});
+group(employee,'write',['mark_supplier_case_sent','cancel_supplier_case','submit_rule_feedback','cancel_audit_run'],{confirmation:true});
+group(employee,'audit',['retry_audit_run','create_audit_batch','manage_audit_batch'],{external:true,confirmation:true});
+group(employee,'review',['review_supplier_receipt'],{confirmation:true});
+group(operator,'read',['list_all_supplier_cases','search_audit_runs','read_audit_run','list_rule_feedback','list_releases']);
+group(operator,'read',['analyze_rule_text'],{external:true});
+group(operator,'audit',['operator_recheck_supplier_case'],{external:true,confirmation:true});
+group(operator,'review',['operator_review_supplier_case'],{confirmation:true});
+group(operator,'write',['operator_remind_supplier_case','operator_submit_manual_review','operator_handle_rule_feedback'],{confirmation:true});
+group(operator,'write',['operator_propose_rule_correction'],{confirmation:true,external:true});
+
+// Negative constraints can only reduce existing access. They never select a tool,
+// grant permission, decide applicability, or supply arguments to the model.
+export function userLimits(text:string) {
+  const request = text.normalize('NFKC').trim()
+    .replace(/(?:原文|示例|引文|条款|原话)\s*[:为是]?\s*(?:“[^”]*”|「[^」]*」|"[^"]*")/gu,'');
+  const clauses = request.split(/[，,。；;！!？?\n]+/);
+  const prohibitions = clauses.flatMap(c=>[...c.matchAll(/(?:不要|(?<![识分区特类])别|无需|不必|暂不|暂缓|先不|禁止|不用|不准|不允许|不可以|请勿|取消授权)([^，。；！？]*)/gu)].map(m=>m[1]));
+  const page = /(?:只|仅)(?:看|核对|检查|读|读取|审核|审)?第?\s*([一二三四五六七八九十]|\d+)\s*页/u.exec(request);
+  const previewOnly=/(?:只|仅|先)(?:想|是|能|要|需|需要|做|看|给我)?(?:预览|草拟|试审|草稿)|(?:不要|先不|禁止|暂不|无需|别)(?:正式)?提交/.test(request);
+  const noTrial=prohibitions.some(c=>/审核|试审|预览|审了|审单|复核|核验|操作|识别|调用|分析|草拟/.test(c))
+    ||/(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论)/.test(request);
+  return {
+    previewOnly,noTrial,
+    noFiles:prohibitions.some(c=>/读|打开|识别|分析|看|访问|附件|图片|文件/.test(c)) || /不读取附件|不看附件/.test(request),
+    noChanges:previewOnly||noTrial||prohibitions.some(c=>/审核|审了|审单|复核|核验|交卷|提交|发出|发送|已发|标记|入库|保存|导入|取消|操作|修改|变更|重试|督办|终审|写入|留档|建单|下单|补证|补拍/.test(c))
+      || /(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论|预览|草拟)/.test(request),
+    noClose:prohibitions.some(c=>/结单/.test(c)),
+    confirm:/请确认|先确认|先问我|先征求/.test(request),
+    page: page ? Number(page[1]) || '一二三四五六七八九十'.indexOf(page[1])+1 : undefined
+  };
+}
+
+export function permitted(cap:Capability|undefined, role:Portal, mode:ChatMode, limits:ReturnType<typeof userLimits>, accept?:boolean) {
+  if (!cap || !cap.roles.includes(role) || mode==='dialogue') return false;
+  if (cap.effect==='audit' && (limits.noFiles || limits.page && !cap.files)) return false;
+  if (cap.files && (limits.noFiles || limits.page && !['audit','attachment'].includes(cap.effect))) return false;
+  if (cap.effect==='read' || cap.effect==='attachment') return true;
+  if (limits.noChanges&&!(cap.draftOnly&&limits.previewOnly&&!limits.noTrial)) return false;
+  if (limits.noClose && !(cap.effect==='review' && accept===false)) return false;
+  return true;
+}
+
+// An utterance never grants consent. A confirmation comes from the approval endpoint.
+export function accessDecision(cap:Capability|undefined, role:Portal, mode:ChatMode, limits:ReturnType<typeof userLimits>,
+    phase:'propose'|'execute', approved?:boolean, accept?:boolean) {
+  if (!cap || !permitted(cap,role,mode,limits,accept)) return 'denied';
+  if (cap.confirmation || limits.confirm) {
+    if (phase==='propose') return 'confirm';
+    if (approved!==true) return 'denied';
+  }
+  return cap.effect;
 }

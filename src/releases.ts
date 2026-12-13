@@ -61,9 +61,8 @@ export class Releases {
   private readonly root: string;
   private readonly stop = new AbortController();
   private readonly loaded = new Map<string, VersionSnapshot>();
-  private worker?: Promise<void>;
+  private worker?: { id: string; controller: AbortController; finished: Promise<void> };
   get busy() {return Boolean(this.worker);}
-  private jobStop?: AbortController;
 
   constructor(cfg: Config, input: string | undefined, baseline: string, initial: VersionSnapshot, units: Batch, store: PgRuns, telemetry: Telemetry,
     live = () => cfg, configuredReferences?: string) {
@@ -118,7 +117,12 @@ export class Releases {
   }
 
   async list() {
+    const worker = this.worker;
     const { state } = await this.state();
+    // A terminal row can be visible before the worker's final telemetry read releases the switch lock.
+    if (worker && worker === this.worker && state.job?.id === worker.id && state.job.state !== 'running') {
+      await worker.finished;
+    }
     return { ...state, plugin_catalog: availablePlugins(), plugin_errors: pluginManifestErrors, candidates: state.candidates.filter(version => !version.discarded_at), job: state.job?.state === 'running' && !this.worker
       ? { ...state.job, state: 'interrupted', code: 'check_interrupted', message: '校验已中断，可继续运行' } : state.job };
   }
@@ -703,7 +707,7 @@ export class Releases {
     const current=await this.state();
     const active=current.state.job;
     if (!active || active.id!==id || !['running','interrupted'].includes(active.state)) throw new AuditError('bad_request','找不到正在验证的任务。');
-    if (this.jobStop) this.jobStop.abort();
+    if (this.worker?.id === active.id) this.worker.controller.abort();
     else {current.state.job={...active,state:'cancelled'};await this.save(current);}
     return {id:active.id};
   }
@@ -728,9 +732,8 @@ export class Releases {
     const controller=new AbortController();
     const started=performance.now();
     this.telemetry.record({level:'info',action:'release.start',message:'开始版本验证',trace_id:job.id});
-    this.jobStop=controller;
     const signal=AbortSignal.any([this.stop.signal,controller.signal]);
-    this.worker=this.runCheck(runtime,job,parent,snapshot,version,selection,signal).catch(error=>
+    const finished=this.runCheck(runtime,job,parent,snapshot,version,selection,signal).catch(error=>
       this.complete(job,undefined,this.stop.signal.aborted ? 'interrupted' : controller.signal.aborted ? 'cancelled' : 'error',error))
       .catch(error=>this.telemetry.record({level:'error',action:'release.check.save',message:'验证结果暂未保存',trace_id:job.id,
         code:error instanceof AuditError ? error.code : 'regression_failed'}))
@@ -740,8 +743,9 @@ export class Releases {
         this.telemetry.record({level:state==='done'?'info':'warn',action:'release.finish',message:'版本验证结束',
           state:state==='done'?'completed':state==='error'?'error':state==='cancelled'?'cancelled':'interrupted',
           trace_id:job.id,duration_ms:performance.now()-started});
-        this.worker=undefined;this.jobStop=undefined;
+        if (this.worker?.controller === controller) this.worker = undefined;
       });
+    this.worker = { id: job.id, controller, finished };
   }
 
   private async runCheck(runtime:Config,job:Job,parent:ReturnType<Releases['releaseParent']>,snapshot:VersionSnapshot,
@@ -912,5 +916,5 @@ export class Releases {
     return { active: id, digest: next?.digest ?? current.state.baseline };
   }
 
-  async close() { this.stop.abort(); await this.worker; }
+  async close() { this.stop.abort(); await this.worker?.finished; }
 }
