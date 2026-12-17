@@ -59,6 +59,7 @@ export type RunOptions = {
   /** Opt in for tools that update the same task state within a single assistant turn. */
   toolExecution?: 'sequential' | 'parallel';
   maxTurns?: number;
+  initialTurns?: number;
   maxToolCalls?: number;
   maxTokens?: number;
   onSession?: (session: Pick<Awaited<ReturnType<typeof createAgentSession>>['session'], 'steer' | 'followUp' | 'abort'> | undefined) => void;
@@ -71,6 +72,7 @@ export type RunOptions = {
   images?: ImageContent[];
   tools?: ToolDefinition[];
   toolRegistry?: ToolRegistry;
+  visibleTool?:(name:string)=>boolean;
   contextCompactor?: ContextCompactor;
   pinned?: () => PinnedState;
   completionCheck?:CompletionCheck;
@@ -123,7 +125,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const delivered=new ToolDelivery();
   const budget = new RunBudget({window:model.contextWindow, output:model.maxTokens, costRates:cfg.costRates,
     timeout:options.sessionTimeoutMs ?? cfg.modelTimeout,maxTokens:options.maxTokens,maxToolCalls:options.maxToolCalls,traceId:options.traceId,
-    maxTurns:options.maxTurns??4,kind:options.subagent,pool:options.requestPool,previousUsage:options.previousUsage,
+    maxTurns:Math.min(options.initialTurns??Infinity,options.maxTurns??4),kind:options.subagent,pool:options.requestPool,previousUsage:options.previousUsage,
     onRequest:event=>emit({type:event.phase==='blocked'?'budget_exhausted':'request_meter',
       turn:turns,code:event.reason,output:event}),
     observeRequest:body=>{
@@ -170,6 +172,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const abort = () => { void session.abort().catch(() => undefined); };
   let turns = 0;
+  let lastProgress:string|undefined;
   let modelStarted=0;
   const toolStarted=new Map<string,number>();
   const takeTool=()=>{
@@ -196,7 +199,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const nativeTransform = session.agent.transformContext?.bind(session.agent);
   const fixed = estimateText(system) + estimateText(JSON.stringify(tools.map(({name,description,parameters})=>({name,description,parameters}))));
   let contextCompacted = false;
-  let reconsidered=false,receiptCompleted=false;
+  const reconsidered=new Set<string>();
+  let receiptCompleted=false;
   let reviewPending:ReturnType<typeof reviewOpportunity>;
   session.agent.transformContext = async (messages, activeSignal) => {
     if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
@@ -231,12 +235,14 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       const indexes = { evidence: snapshot.evidence, plan: snapshot.plan, checks: snapshot.checks ?? [], ...(snapshot.repair!==undefined&&{repair:snapshot.repair}),
         ...(contextCompacted && { quotes: snapshot.quotes, task:snapshot.task }) };
       if(live) {
-        result=projectTask(result,snapshot.live,budget,(options.maxTurns??4)-turns,!!reviewPending,
+        result=projectTask(result,snapshot.live,budget,budget.turnLimit-turns,!!reviewPending,
           output=>emit({type:'decision_budget',turn:turns,output}));
         if(reviewPending) {
-          const content=reviewPending==='select_excerpt'
+          const content=reviewPending==='authorization'
+            ?'尚无审批请求。若操作目标已明确，提出相应工具调用，系统会在执行前展示确认卡。缺少必要信息时直接询问。'
+            :reviewPending==='select_excerpt'
             ?'摘录无法在已读来源中唯一定位。按用户要求重新选择原文，保留原有格式。重复片段可用 output.parts 指明范围。'
-            :'本次正式请求尚未取得回执。请对照当前目标、可用资料与疑点，自行判断是否仍可核实，或需用户补充决定性信息。尊重原有授权。';
+            :'正式审核还没有回执。请对照用户要求补完仍可办理的事项。确实缺少关键信息时向用户提问。';
           result=[...result,{role:'system',content,timestamp:Date.now()}];
           reviewPending=undefined;
         }
@@ -251,8 +257,8 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     if (reminder) result = [...result, { role: options.completionCheck?'system':'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
     // Pi declares executable tools in system messages. Expose recovery only once
     // there is something to read and leave the normal tool prefix untouched.
-    if (reader && budget.pages.size===0) result=result.map(m=>m.role==='system' && m.toolsAdded
-      ? {...m, toolsAdded:m.toolsAdded.filter(tool=>tool.name!==reader.name)} : m);
+    if (options.visibleTool||reader) result=result.map(m=>m.role==='system' && m.toolsAdded
+      ? {...m,toolsAdded:m.toolsAdded.filter(t=>t.name===reader?.name?budget.pages.size>0:options.visibleTool?.(t.name)??true)} : m);
     const tokens = size(result);
     try { budget.checkRequest(tokens); }
     catch (error) { if (error instanceof AuditError) budgetError=error; throw error; }
@@ -261,7 +267,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   };
   const finalTurns = terminalTool?.finalTurns ?? 0;
   const limitToTerminal = (turn:number) =>
-    !!terminalTool && finalTurns > 0 && turn > (options.maxTurns ?? 4) - finalTurns;
+    !!terminalTool && finalTurns > 0 && turn > budget.turnLimit - finalTurns;
   if (terminalTool?.required) {
     const prepare = session.agent.prepareNextTurnWithContext;
     session.agent.prepareNextTurnWithContext = async (request, activeSignal) => {
@@ -273,7 +279,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     session.agent.finishTurn = (end,activeSignal) => {
       if(terminalTool.accepted()) return {action:'end'};
       if(!signal.aborted&&!activeSignal?.aborted&&!budgetError&&!providerError&&end.message.stopReason!=='error'&&
-         turns<(options.maxTurns??4)) {
+         turns<budget.turnLimit) {
         const review=terminalTool.afterTurn?.(budget.snapshot());
         if(review) {
           emit({type:'loop_guard_triggered',turn:turns,tool:review.detail.tool,code:review.pause?'agent_no_progress':'repair_stalled',
@@ -293,7 +299,13 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if(prior) return prior;
       if(signal.aborted||activeSignal?.aborted||session.agent.hasQueuedMessages()) return;
       if(end.toolResults.length) {
-        const boundary=reviewBoundary(options.completionCheck!(),budget.snapshot());
+        const state=options.completionCheck!();
+        if(options.initialTurns && !state.readyToDecide && state.progress!==lastProgress && !state.stalled && !state.refused &&
+           !state.completed && !state.clarification && (state.intent==='audit'||state.draft||state.changing)){
+          budget.allowContinuation(options.maxTurns??4);
+        }
+        lastProgress=state.progress;
+        const boundary=reviewBoundary(state,budget.snapshot());
         if(boundary==='receipt'&&end.toolResults.every(row=>!row.isError)) {
           // A durable receipt already supplies the reply. Do not start a synthetic turn.
           receiptCompleted=true;
@@ -303,17 +315,19 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
           budgetError=new AuditError('agent_review_paused','核对没有新进展，草稿尚未提交。');
           return {action:'end'};
         }
-        if(turns>=(options.maxTurns??4)) {
+        if(turns>=budget.turnLimit) {
           turnLimit=true;
           return {action:'end'};
         }
         return;
       }
-      if(reconsidered||end.message.stopReason!=='stop'||end.message.content.some(c=>c.type==='toolCall')||
-        turns>=(options.maxTurns??4)||!budget.canReconsider()) return;
-      const reason=reviewOpportunity(options.completionCheck!(session.getLastAssistantText()));
-      if(!reason) return undefined;
-      reconsidered=true;
+      if(reconsidered.size>=3||end.message.stopReason!=='stop'||end.message.content.some(c=>c.type==='toolCall')||
+        turns>=budget.turnLimit||!budget.canReconsider()) return;
+      const state=options.completionCheck!(session.getLastAssistantText());
+      const reason=reviewOpportunity(state);
+      const checkpoint=state.progress??'initial';
+      if(!reason||reconsidered.has(checkpoint)) return;
+      reconsidered.add(checkpoint);
       reviewPending=reason;
       emit({type:'completion_check',code:reason,turn:turns,budget:budget.snapshot()});
       return {action:'continue'};
@@ -363,7 +377,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       options.onText?.(event.message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n'));
     }
     if (event.type === 'turn_start') {
-      if (turns >= (options.maxTurns ?? 4)) {
+      if (turns >= budget.turnLimit) {
         turnLimit = true;
         abort();
       } else if (!signal.aborted) {
@@ -471,7 +485,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     options.onSession?.(session);
     await budget.run(()=>session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false }));
     if (budgetError||budget.meter.denied) throw budgetError??budget.meter.denied;
-    if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`);
+    if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${budget.turnLimit} 轮上限`);
     if (providerError) throw providerError;
     if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
       throw new AuditError('agent_incomplete', lastStop === 'length' ? '模型输出截断（finish_reason=length）。' : '模型运行未完成');
@@ -492,7 +506,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   } catch (error) {
     const failure = options.signal?.aborted ? new AuditError('cancelled', '运行已取消')
       : deadline.aborted ? new AuditError(options.sessionTimeoutMs ? 'session_timeout' : 'model_timeout', '模型运行超时')
-        : budgetError ?? budget.meter.denied ?? (turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${options.maxTurns ?? 4} 轮上限`)
+        : budgetError ?? budget.meter.denied ?? (turnLimit ? new AuditError('agent_turn_limit', `工具调用达到 ${budget.turnLimit} 轮上限`)
           : error instanceof AuditError ? error : providerError ?? new AuditError('agent_failed', '模型或工具运行失败'));
     if(isBudgetLimit(failure.code)&&!budget.meter.denied)
       emit({type:'budget_exhausted',code:failure.code,turn:turns,ok:false,output:{reason:failure.code},budget:budget.snapshot()});

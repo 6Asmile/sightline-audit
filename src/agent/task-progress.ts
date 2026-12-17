@@ -11,10 +11,10 @@ import type {RunBudget} from './budget.ts';
 import type {AgentMessage} from '@earendil-works/pi-agent-core';
 
 export type CompletionState={
-  intent?:'audit'|'preview'|'consult'; clarification?:string;
+  progress?:string; intent?:'audit'|'preview'|'consult'; clarification?:string;
   refused:boolean; restricted:boolean; changing:boolean; completed:boolean;
   excerptMismatch?:boolean; receiptReady?:boolean; finishRequested?:boolean; checkpointable?:boolean; stalled?:boolean;
-  reconsider?:boolean; draft:boolean; material:boolean; candidates:boolean; issue:boolean; error?:string;
+  readyToDecide?:boolean; approvalMissing?:boolean; waiting?:boolean; reconsider?:boolean; draft:boolean; material:boolean; candidates:boolean; issue:boolean; error?:string;
 };
 export type CompletionCheck=(answer?:string)=>CompletionState;
 
@@ -35,8 +35,10 @@ export function reviewBoundary(s:CompletionState,meter:ReturnType<RunBudget['sna
 // A literal selection can be corrected once. Only model-declared audit intent
 // can reopen unfinished work. Neither path infers intent from answer wording.
 export function reviewOpportunity(s:CompletionState) {
-  if(s.intent==='consult'&&s.excerptMismatch&&!s.changing&&!s.refused&&!s.completed) return 'select_excerpt';
-  if(s.intent!=='audit'||(s.clarification&&!s.reconsider)||s.refused||s.restricted||s.changing||s.completed) return;
+  if(s.waiting||s.refused||s.completed||s.changing) return;
+  if(s.approvalMissing&&!s.clarification&&s.material) return 'authorization';
+  if(s.intent==='consult'&&s.excerptMismatch) return 'select_excerpt';
+  if(s.intent!=='audit'||(s.clarification&&!s.reconsider)||s.restricted) return;
   if(s.clarification&&s.reconsider) return 'open_evidence';
   if(s.draft) return 'pending_draft';
   if(s.error) return 'tool_problem';
@@ -92,6 +94,11 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
     source_refs:s.sources.slice(-10).map(r=>r.ref),fact_options:task.factOptions(!limits.noFiles),...tracker.summary(),
     intent:s.intent, intent_origin:s.intent_origin, goal:short(s.goal), scope:short(s.requested_scope),
     issues:s.issues,date:s.review_date,
+    outstanding:s.issues.flatMap(({id})=>{
+      const local=task.forIssue(id),d=task.drafts.get(id);
+      if(task.committed.has(id)||local.intent!=='audit') return [];
+      return [[id,local.clarification?'等待补充':d?.supplement?'复核新增内容':d&&current(String(d.id))?'已有草稿，尚未登记':'尚无有效草稿']];
+    }),
     ...(s.revision>1&&{changed_assignments:s.issues.flatMap(({id})=>declarationConflicts(task.forIssue(id)).map(x=>({issue:id,...x})))}),restricted:Object.keys(limits).filter(k=>limits[k as keyof typeof limits]),
     permitted_page:limits.page,refused:[...refused],
     facts:s.declarations.slice(-10).map(({ref,key,value,unit})=>[ref,key,typeof value==='object'?'…':short(String(value),64),...(unit?[unit]:[])]),
@@ -132,7 +139,8 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
 export function projectTask(messages:AgentMessage[],brief:unknown,budget:RunBudget,turnsLeft:number,reconsider:boolean,
   onWindow?:(window:ReturnType<typeof decisionWindow>)=>void) {
   if(!brief&&!reconsider) return messages;
-  const {remaining_calls,remaining_tokens,remaining_ms,window_left,requests,reserved_continuation}=budget.snapshot();
+  const meter=budget.snapshot();
+  const {remaining_calls,remaining_tokens,remaining_ms,window_left,requests,reserved_continuation}=meter;
   type OfferedDraft={id:string;issue:string;revision:number;current:boolean;supplement?:string;authorization?:string;
     approval?:boolean;awaiting_digest?:string};
   const task=brief as {intent?:string;drafts?:OfferedDraft[];available?:number}|undefined;
@@ -152,7 +160,7 @@ export function projectTask(messages:AgentMessage[],brief:unknown,budget:RunBudg
       } catch { /* folded text is not a delivered draft */ }
     }
   }
-  const plan=decisionWindow({...budget.snapshot(),remaining_turns:turnsLeft},brief as Parameters<typeof decisionWindow>[1],presented);
+  const plan=decisionWindow({...meter,remaining_turns:turnsLeft},brief as Parameters<typeof decisionWindow>[1],presented);
   onWindow?.(plan);
   const decisions=plan.opportunities??Infinity;
   const task_state={...brief as object,turns_left:turnsLeft,

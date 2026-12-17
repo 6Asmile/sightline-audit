@@ -1,4 +1,4 @@
-import { requestOutput,strictOutput,type OutputContract,type OutputRequest,type TextSource } from './output-contract.ts';
+import { selectedLine,requestOutput,strictOutput,type OutputContract,type OutputRequest,type TextSource } from './output-contract.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { ValidationError, invalid, issuesOf, problem, type Problem } from './tool-problems.ts';
 import { AuditError } from '../config.ts';
@@ -34,7 +34,7 @@ export type Declaration = Span & {
   ref:string; spans:Span[]; replaces?:string; original_unit?:string; quantity?:QuantityFact;
   key:string; raw:unknown; value:unknown; at:string; active:boolean; unit?:string;
 };
-export type Reading = Omit<Interpretation,'citations'> & {ref:string; spans:Span[];
+export type Reading = Omit<Interpretation,'citations'> & {ref:string; spans:Span[]; observed_text?:Span[];
   comparison?:{observation:string;file:string;page:number}[]};
 type IssueFrame={
   facts:Declaration[];readings:Reading[];hypotheses:Inquiry[];intent?:Intent;intentOrigin?:IntentOrigin;clarification?:string;gap?:Gap;
@@ -709,12 +709,26 @@ export class TaskContext {
       const unscoped=!file&&page===undefined&&!role;
       const linked:NonNullable<Reading['comparison']>=[];
       const path='interpretations.'+i+'.';
-      const spans=(citations??[]).map((c,j)=>{
+      const observed=new Set(observation_refs);
+      const observedText:Span[]=[];
+      const spans=(citations??[]).flatMap((c,j)=>{
+        const line=selectedLine(this,c.source);
+        if(line&&line.text!==c.quote) return invalid('quote_mismatch','请选择该行的完整原文。',path+'citations.'+j,c.source);
+        const ref=line?.source??c.source;
+        const source=this.textSource(ref);
+        if(source?.kind==='ocr'&&source.text&&c.quote.trim()&&
+          (line||source.text.includes(c.quote)&&source.text.indexOf(c.quote)===source.text.lastIndexOf(c.quote))){
+          observed.add(ref);
+          observedText.push({source:ref,quote:c.quote,offset:line?.start??source.text.indexOf(c.quote)});
+          return [];
+        }
+        if(line) c={...c,source:ref};
         if(this.observations.has(c.source)&&!this.sources.has(c.source)&&!this.aliases.has(c.source))
           return invalid('observation_as_text','请将图片观察与文字出处分开引用。',path+'citations.'+j,c.source);
         try {return this.locate(c,retired);}
         catch(e) {throw new ValidationError('请核对材料理解的出处。',issuesOf(e,path+'citations.'+j));}
       });
+      if(observed.size) observation_refs=[...observed];
       const live=[...this.files.values()].filter(f=>!this.retired.has(f.id)&&!retired.includes(f.id));
       const resolve=(id:string,field:string)=>live.find(f=>f.id===id||attachmentRef(f.id)===id)??
         invalid('material_changed','请选择当前任务中的附件。',path+field,undefined,live.map(f=>attachmentRef(f.id)));
@@ -766,11 +780,11 @@ export class TaskContext {
       if(related?.includes(attachment?.id??'')) return invalid('observation_mismatch','关联材料请选另一份附件。',path+'related_files');
       if(!meaning.trim()||!rationale.trim()||secret.test(meaning+rationale))
         return invalid('argument_invalid','请核对材料理解和依据。',path+'meaning');
-      const row={key,meaning,rationale,spans,file:attachment?.id,page,role,observation_refs,related_files:related,uncertain,
+      const row={key,meaning,rationale,spans,...(observedText.length&&{observed_text:observedText}),file:attachment?.id,page,role,observation_refs,related_files:related,uncertain,
         ...(comparison&&{comparison})};
       // A different justification does not change the identity of an interpretation.
       const identity=[key,meaning,spans,attachment?.id,page,role,observation_refs?.slice().sort(),related?.slice().sort(),uncertain];
-      return {...row,ref:'I'+digest([this.turn,this.revision,identity])};
+      return {...row,ref:'I'+digest([this.turn,this.revision,identity,...observedText])};
     };
     const interpretations=patch.interpretations?.flatMap((r,i)=>{
       try{return [parseReading(r,i)];}
@@ -832,6 +846,6 @@ export class TaskContext {
       attachments:[...this.files.values()].filter(f=>!this.retired.has(f.id)).map(f=>({ref:attachmentRef(f.id),pages:f.pages,
         added_in:this.addedAt.get(f.id)})),retired_files:[...this.retired].map(attachmentRef),
       observations:[...this.observations.values()],candidate_rules:[...this.candidates],selected_rules:[...this.selections.values()],
-      drafts:[...this.drafts.values()],committed:Object.fromEntries(this.committed)};
+      drafts:[...this.drafts.values()].map(({reviewedRef,...draft})=>draft),committed:Object.fromEntries(this.committed)};
   }
 }

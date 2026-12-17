@@ -47,14 +47,40 @@ export function excerpts(ref:string,text:string,offset=0){
   return {items:rows.slice(offset,offset+24).map(({ref,start,end,field})=>({ref,field,text:text.slice(start,end)})),
     next_item:rows.length>offset+24?offset+24:undefined};
 }
+// Resolve a line only against the current page. Its identity cannot confer declaration rights.
+export function selectedLine(task:TaskContext,id:string){
+  const ref=id.split('~')[0],source=task.textSource(ref);
+  if(!source?.text||source.kind==='message') return;
+  const row=lines(ref,source.text).find(r=>r.ref===id);
+  if(row) return {...row,source:ref,text:source.text.slice(row.start,row.end)};
+}
+// Keep the first observation intact. A second reading has its own page-bound reference.
+export function lineRegion(task:TaskContext,id:string,file:string,page:number,size?:number[]){
+  const row=selectedLine(task,id);
+  const source=row&&task.textSource(row.source);
+  if(!row||source?.kind!=='ocr'||source.crop||source.file!==file||source.page!==page||!size?.every(n=>n>0))
+    return reject('请选择当前文件原页中的文字行。');
+  const index=source.text!.slice(0,row.start).split('\n').length-1;
+  const box=source.boxes?.[index];
+  if(!box||!bboxOk(box)) return reject('该行缺少位置，请查看原页。');
+  const pad=(box[3]-box[1])*.25;
+  const crop=box.map((v,i)=>{
+    const n=size[i%2], edge=(v+(i<2?-pad:pad))*n;
+    return Math.max(0,Math.min(1,(i<2?Math.floor(edge):Math.ceil(edge))/n));
+  });
+  return {crop,original:row.text,ref:id};
+}
+export function originalBox(crop:number[],box:number[]){
+  if(!bboxOk(crop)||!bboxOk(box)) return reject();
+  return box.map((v,i)=>crop[i%2]+v*(crop[i%2+2]-crop[i%2]));
+}
 function fromItems(task:TaskContext,request:OutputRequest):OutputRequest{
   const {items,...rest}=request;
   if(rest.parts||!items?.length||items.length>24||!strictOutput(rest)) return reject();
   const parts=items.map((id,i)=>{
-    const ref=id.split('~')[0],source=task.textSource(ref);
-    const row=source?.text&&source.kind!=='message'&&lines(ref,source.text).find(r=>r.ref===id);
+    const row=selectedLine(task,id);
     if(!row) return reject('第 '+(i+1)+' 项未找到有效原文，请从已读行中选择。');
-    const {start,end,value}=row;
+    const {start,end,value,source:ref}=row;
     return {ref,start:request.format==='value'&&value?end-value.length:start,end};
   });
   const out={...rest,parts};

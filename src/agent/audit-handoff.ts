@@ -96,15 +96,18 @@ export function forSpecialist(snapshot:TaskHandoff, task:Task, catalog:boolean, 
 /** First request and post-compaction view. Full source spans remain accessible with inspect_task_context. */
 export function specialistView(h:AuditHandoff) {
   const {issue,revision,goal,requested_scope,constraints,selection,materials,prior,questions,date_source}=h;
+  const dates=h.declarations.filter(f=>f.key!=='review_date'&&typeof f.value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(f.value))
+    .map(f=>({metadata_field:f.key,ref:f.ref}));
   return {issue,revision,goal,requested_scope,constraints,selection,materials,prior,questions,date_source,review_date:h.effective_date,
+    ...(dates.length&&{date_fields:dates}),
     scope_origin:'model_interpretation',output_format:h.output_format,recheck:h.recheck,
     request_refs:h.request_refs,...(h.supporting_sources&&{supporting_sources:h.supporting_sources}),
     requests:h.requests.map((text,index)=>({index,text:text.slice(0,1200),more:text.length>1200})),
     declarations:h.declarations.map(({ref,key,value,unit,spans,original_unit,replaces})=>({ref,key,value,unit,original_unit,replaces,
       origin:spans[0].source,excerpt:spans[0].quote.slice(0,140),parts:spans.length})),
-    interpretations:h.interpretations.map(({ref,key,meaning,rationale,spans,file,page,role,observation_refs,related_files,uncertain})=>
+    interpretations:h.interpretations.map(({ref,key,meaning,rationale,spans,file,page,role,observation_refs,observed_text,related_files,uncertain})=>
       ({ref,key,meaning,rationale,quotes:spans.map(s=>s.quote.slice(0,160)),origins:spans.map(s=>s.source),
-        observation_refs,related_files,uncertain,file,page,role})),
+        observation_refs,observed_text,related_files,uncertain,file,page,role})),
     ...(h.role_differences?.length&&{role_differences:h.role_differences}),
     observations:h.observations.slice(-12),hypotheses:h.hypotheses,
     available_count:h.available.length,unselected:h.available.filter(a=>!materials.some(m=>m.ref===a.ref)).map(a=>a.ref)};

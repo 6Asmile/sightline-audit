@@ -11,7 +11,7 @@ const actions=new Map([
   ['verification_incomplete','complete_review'],['response_invalid','check_response'],['transport_failure','check_service'],
   ['unknown','inspect_source'],
 ]);
-export const diagnosticInstruction=' 另可按相同顺序给出 diagnostics 数组，逐项写 confirmed 可确认内容、uncertain 无法确认之处、conflict 直接矛盾，失败时用 code 标明原因：'+
+export const diagnosticInstruction=' 文字内容、位置和材料归属分别核对，归属存疑时保留能读清的原文。按相同顺序给出 diagnostics 数组，逐项写 confirmed 可确认内容、uncertain 无法确认之处、conflict 直接矛盾，失败时用 code 标明原因：'+
   [...actions.keys()].slice(0,-4).join(' / ')+' 或 unknown。不猜测原因。';
 export type Diagnostic={code?:string;confirmed?:string;uncertain?:string;conflict?:string};
 export type EvidenceVerificationResult=Diagnostic & {

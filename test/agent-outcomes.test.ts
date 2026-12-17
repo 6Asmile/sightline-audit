@@ -154,6 +154,41 @@ test('isolated Pi | literal output survives approval, SSE, history and multi-sou
       evidence.push({format,length:expected.length,delta:chunks.length,hash:identity(expected),consistent:true,requests:c.script.packets.length});
     });
   }
+  await t.test('Pi exposes only the requested capability group and keeps it local',async()=>{
+    const c=await lab.open('full',[]);
+    c.script.actions.push(p=>{
+      assert.ok(hasTool(p,'discover_tools'));
+      assert.ok(p.tools.length<=12);
+      assert.ok(!hasTool(p,'list_supplier_cases'));
+      return call('discover_tools',{group:'supplier'});
+    },p=>{
+      assert.ok(hasTool(p,'list_supplier_cases'));
+      assert.ok(!hasTool(p,'manage_audit_batch'));
+      return call('list_supplier_cases',{});
+    },p=>{assert.ok(hasTool(p,'list_supplier_cases'));return '已查看。';});
+    await c.send('请帮我看一下供应商补拍记录。');
+    assert.equal((await c.wait()).state,'completed');
+    const other=await lab.open('full',[]);
+    other.script.actions.push(p=>{assert.ok(!hasTool(p,'list_supplier_cases'));return '你好';});
+    await other.send('你好');
+    assert.equal((await other.wait()).state,'completed');
+  });
+  await t.test('Pi loads the requested capabilities additively on successive wire requests',async()=>{
+    const c=await lab.open('full',[]);
+    const groups=[['records','read_audit_records'],['batch','read_audit_batch'],['workspace','get_my_workbench_summary']];
+    c.script.actions.push(()=>call('discover_tools',{}));
+    for(const [index,[group,name]] of groups.entries()) c.script.actions.push(p=>{
+      for(const [,prior] of groups.slice(0,index)) assert.ok(hasTool(p,prior));
+      assert.ok(!hasTool(p,name));
+      return call('discover_tools',{group});
+    });
+    c.script.actions.push(p=>{
+      for(const [,name] of groups) assert.ok(hasTool(p,name));
+      return call('get_my_workbench_summary',{});
+    },()=> '查询完成。');
+    await c.send('查看我的工作。');
+    assert.equal((await c.wait()).state,'completed');
+  });
   await t.test('three separate read operations deliver only the chosen values in requested order',async()=>{
     const c=await lab.open('full',[]),values=[token(),token(),token()];
     for(const [i,value] of values.entries()){
@@ -711,14 +746,18 @@ test('Pi supplements | only the reviewed message chain can keep an existing resu
   const cases:Packet[]=[];
   for(const joined of [true,false]) await t.test(joined?'two outstanding messages have to be addressed together':'each separate review extends the original chain',async()=>{
     const {id,c,steer,check}=await initiate();
-    let first='',last='';
+    let first='',last='',retainedWindow='';
     c.script.actions.push(inspect,p=>{
       const [note]=latest(p) as Packet[];
       assert.deepEqual(note.pending_messages,[note.supplement]);
       first=note.supplement;
+      retainedWindow=note.review_ref;
       return joined?wait():call('update_audit_task',{review_ref:note.review_ref,retain});
     });
-    if(!joined)c.script.actions.push(p=>{assert.equal(latest(p).retained,true);return wait();});
+    if(!joined)c.script.actions.push(p=>{
+      assert.equal(latest(p).retained,true);
+      return call('update_audit_task',{review_ref:retainedWindow});
+    },p=>{assert.equal(latest(p).retained,true);return wait();});
     await steer(notes[0]);await c.wait(true);
     let final:Packet={};
     c.script.actions.push(inspect,p=>{

@@ -83,8 +83,9 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
   return {
     pack: env.AUDIT_PACKAGE_DIR ? resolve(env.AUDIT_PACKAGE_DIR) : undefined,
     data: resolve(projectDir, env.AUDIT_DATA_DIR || './var'),
+    chatInitialTurns:env.AUDIT_CHAT_MAX_TURNS?undefined:12,
     chatBudget: {
-      turns: positiveInt(env,'AUDIT_CHAT_MAX_TURNS',12,50),
+      turns: positiveInt(env,'AUDIT_CHAT_MAX_TURNS',20,50),
       calls: positiveInt(env,'AUDIT_CHAT_MAX_CALLS',32,150),
       tokens: positiveInt(env,'AUDIT_CHAT_MAX_TOKENS',240000,2000000),
       timeout: positiveInt(env,'AUDIT_CHAT_TIMEOUT_SECONDS',360,1800)*1000,
