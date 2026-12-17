@@ -23,7 +23,7 @@ group(both,'read',['find_audit_rules','read_supplier_case']);
 group(both,'attachment',['read_chat_attachment'],{files:true,external:true});
 group(employee,'read',['find_audit_units','list_my_rule_feedback','get_my_workbench_summary','list_supplier_cases',
   'read_audit_batch','read_audit_records','read_audit_rule']);
-group(employee,'read',['update_audit_task','inspect_audit_draft']);
+group(employee,'read',['update_audit_task','inspect_audit_draft','discover_tools']);
 group(employee,'write',['commit_audit']);
 group(employee,'audit',['recheck_supplier_receipt'],{external:true});
 group(employee,'audit',['run_product_audit'],{external:true,draftOnly:true});
@@ -43,7 +43,7 @@ group(operator,'write',['operator_propose_rule_correction'],{confirmation:true,e
 
 // The object is a prerequisite of an action, never inferred from a user's verb.
 const targets=new Map<Target,string[]>([
-  ['task',['update_audit_task']],
+  ['task',['update_audit_task','discover_tools']],
   ['workspace',['get_my_workbench_summary','list_releases','list_supplier_cases','list_all_supplier_cases','list_my_rule_feedback','list_rule_feedback']],
   ['product',['run_product_audit','find_audit_units','create_audit_batch','open_supplier_case','read_audit_rule']],
   ['draft',['inspect_audit_draft','commit_audit']],
@@ -128,4 +128,34 @@ export function accessDecision(cap:Capability|undefined, role:Portal, mode:ChatM
     if (approved!==true) return 'denied';
   }
   return cap.effect;
+}
+
+// Only the model chooses a group. This projection never changes permission checks.
+const shelves=new Map([
+  ['records','审核记录和重审'],['batch','商品导入和批量审核'],
+  ['supplier','供应商补拍和回件'],['workspace','工作概况和规则反馈'],
+]);
+export const toolGroups=new Map([...shelves.keys()].map(k=>[k,[] as string[]]));
+const sectionByTarget=new Map<Target,string>([['run','records'],['supplier_case','supplier'],['batch','batch'],['workspace','workspace']]);
+const sectionOverride=new Map([['list_supplier_cases','supplier'],['open_supplier_case','supplier'],
+  ['save_catalog_product','batch'],['import_catalog_products','batch'],['create_audit_batch','batch'],['submit_rule_feedback','workspace']]);
+for(const [name,cap] of capabilities){
+  const section=sectionOverride.get(name)??sectionByTarget.get(cap.target);
+  if(section&&cap.roles.includes('employee')) toolGroups.get(section)!.push(name);
+}
+export const directory=[...shelves].map(([key,label])=>key+' '+label).join('，');
+export function toolShelf(allowed:(name:string)=>boolean=()=>true){
+  const hidden=new Set([...toolGroups.values()].flat());
+  return {
+    visible:(name:string)=>!hidden.has(name),
+    catalog:()=>[...shelves].flatMap(([group,label])=>{
+      const count=toolGroups.get(group)!.filter(allowed).length;
+      return count?[{group,label,count}]:[];
+    }),
+    reveal(group:string){
+      const names=(toolGroups.get(group)??[]).filter(allowed);
+      for(const name of names) hidden.delete(name);
+      return names;
+    },
+  };
 }

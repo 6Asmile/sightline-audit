@@ -254,6 +254,13 @@ export class RunBudget {
     const slack=Math.max(0,this.remaining-next-this.reserve);
     return Math.max(next+Math.min(next,Math.floor(slack/4)),...[...this.holds.values()].map(r=>r.tokens));
   }
+  get turnLimit(){return this.limits.maxTurns??4;}
+  // Only the local decision window changes. Never replenish requests or tokens.
+  allowContinuation(ceiling:number) {
+    if(this.turnLimit-this.turns>2||ceiling<=this.turnLimit||!this.canReconsider()) return;
+    const slots=Math.min(ceiling-this.turns,this.meter.available,(this.limits.maxToolCalls??Infinity)-this.calls);
+    this.limits.maxTurns=Math.max(this.turnLimit,this.turns+Math.min(4,slots));
+  }
   canReconsider() {
     return this.meter.available>0&&this.remaining>=this.request+this.reserve*2 && this.end-Date.now()>=2000 &&
       this.calls<(this.limits.maxToolCalls??Infinity);

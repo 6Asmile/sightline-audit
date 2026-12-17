@@ -7,7 +7,7 @@ export function nativeBox(value: unknown) {
   return bboxOk(box) ? box : undefined;
 }
 
-function imageSize(image: ImageContent) {
+export function imageSize(image: ImageContent) {
   const data = Buffer.from(image.data, 'base64');
   if (image.mimeType === 'image/png' && data.length >= 24 && data.toString('ascii', 12, 16) === 'IHDR') {
     return [data.readUInt32BE(16), data.readUInt32BE(20)];

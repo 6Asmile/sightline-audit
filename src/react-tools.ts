@@ -358,10 +358,12 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         { text: parameters('text_exact'), model: parameters('model_norm'), identifier: parameters('identifier_format') }));
     });
   register('check_date_calendar', 'Compute Gregorian dates, date order, inclusive validity and elapsed days. Clock is exclusively task.review_date.',
-    { ...calculation, operation: enumString(['valid_gregorian', 'batch_code_date', 'date_order', 'in_closed_interval', 'elapsed_days', 'cutoff_date_compare']), use_review_date: { type: 'boolean' }, cutoff: str, inclusive: { type: 'boolean' } }, ['operation', 'quote_id'], async args => {
+    { ...calculation, operation: enumString(['valid_gregorian', 'batch_code_date', 'date_order', 'in_closed_interval', 'elapsed_days', 'cutoff_date_compare']), use_review_date: { type: 'boolean' }, cutoff: {...str,description:'Literal rule constant only. For a declared date use metadata_field and compare with the task clock.'}, inclusive: { type: 'boolean' } }, ['operation', 'quote_id'], async args => {
       quote(args); requireLiteral(args, args.threshold); requireLiteral(args, args.cutoff);
-      const values = args.source_ids ? sourceValues(args) : typeof args.metadata_field === 'string' ? [String(expected(args))] : args.use_review_date ? [task.review_date] : [];
-      if(!args.source_ids&&typeof args.metadata_field!=='string'&&args.use_review_date) usedFields.get(args)?.add('review_date');
+      const clock=args.metadata_field==='review_date'||!args.metadata_field&&args.use_review_date===true;
+      const values=args.source_ids?sourceValues(args):clock?[task.review_date]:
+        typeof args.metadata_field==='string'?[String(expected(args))]:[];
+      if(!args.source_ids&&clock) usedFields.get(args)?.add('review_date');
       if (!values.length) throw new AuditError('source_required', 'Select source_ids, metadata_field or use_review_date.');
       const reference=task[parameters('date_calendar').date_source];
       return reuse.checked(args,['date',values,reference],()=>dateOperator(String(args.operation),values,reference,args,parameters('date_calendar')));

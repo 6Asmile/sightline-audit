@@ -13,7 +13,7 @@ export const sourceSchema={
   additionalProperties:{...fragment,properties:{...citation,fragments:{type:'array',items:fragment,maxItems:24}}}
 };
 export const interpretations={
-  type:'array',maxItems:32,description:'单页理解引用原话或同页观察，文件和页码由观察确定。跨文件比较只列各文件观察，不指定单页或角色。空列表撤销全部。',
+  type:'array',maxItems:32,description:'图片用 observation_refs，原文可引用已读行，文件和页码自动恢复。跨文件比较只列各文件观察，不指定单页或角色。空列表撤销全部。',
   items:{type:'object',properties:{key:text(160),meaning:text(240),rationale:text(240),
     citations:{type:'array',items:fragment,minItems:1,maxItems:8},file:text(120),page:{type:'integer',minimum:1},role:text(80),
     observation_refs:{...refs,description:'用已读观察编号，跨文件比对每份限一页。'},related_files:{...refs,description:'其他已提供附件。'},uncertain:{type:'boolean'}},
