@@ -363,3 +363,23 @@ test('the same tool on another page does not close an unresolved read',()=>{
   read(1,true);
   assert.equal(tracker.unresolved.length,0);
 });
+
+test('an observation used as a textual citation reports the correct source kind without transferring it',()=>{
+  const f={id:randomUUID(),name:randomUUID(),media_type:'image/png',pages:1,size:456};
+  const t=new TaskContext(randomUUID(),'请核对我附上的材料。',[f]);
+  const id=randomUUID(),token=randomUUID();
+  t.observe(id,{observation:id,file:f.id,page:1,scope:id,summary:token});
+  const item={key:'标识',meaning:token,rationale:'见原图',file:f.id,page:1};
+  const before=t.fingerprint();
+  assert.throws(()=>t.update({interpretations:[{...item,citations:[{source:id,quote:token}]}]}),(e:unknown)=>{
+    const issue=(e as {issues:{cause:string;field_path:string}[]}).issues[0];
+    assert.equal(issue.cause,'observation_as_text');
+    assert.equal(issue.field_path,'interpretations.0.citations.0');
+    return true;
+  });
+  assert.equal(t.fingerprint(),before);
+  assert.equal(t.readings.length,0);
+  t.update({interpretations:[{...item,observation_refs:[id]}]});
+  assert.deepEqual(t.readings[0].observation_refs,[id]);
+  assert.deepEqual(t.metadata,{});
+});

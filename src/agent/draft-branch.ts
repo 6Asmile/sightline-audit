@@ -45,8 +45,15 @@ export function stageReview(task:TaskContext,issue:string,raw:Amendment&{investi
     return;
   }
   const reason=reviewReason(task,issue,raw.investigate,record);
-  const exploring=!!(reason||temporary.some(k=>raw[k]!==undefined));
   const local=task.forIssue(issue);
+  const objective=local.objective;
+  // Echoing an unchanged scope while updating progress is not a new hypothesis.
+  // Never use an echo to discard an existing investigation.
+  const exploring=!!reason||temporary.some(k=>{
+    if(raw[k]===undefined) return false;
+    if(!old&&(k==='goal'||k==='requested_scope')) return raw[k]!==objective[k];
+    return true;
+  });
   const previous=taskContract(local,issue,limits);
   const authoritative=!!(Object.keys(raw.declarations??{}).length||raw.retire_files?.length||raw.remove?.length||raw.review_date!==undefined||raw.use_default_date);
   if(!exploring||authoritative||!record||!stable||stable.current===false||task.committed.has(issue)){

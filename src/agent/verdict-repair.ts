@@ -104,6 +104,7 @@ export class VerdictRepair {
     const cited=new Set(refs.map(r=>r.source_id).filter((id):id is string=>typeof id==='string'&&byId.has(id)));
     const fixes:Fix[]=[];
     const hint=(path:string,repair:string)=>{if(fixes.length<12) fixes.push({path,repair});};
+    if(code==='comparison_invalid') hint('comparison_refs',String(result.message??code).slice(0,380));
     list(record(args.review).fact_refs).slice(0,64).forEach((ref,i)=>{
       if(typeof ref!=='string'||!this.facts.has(ref)) hint('review.fact_refs.'+i,'Use an assignment declaration or interpretation ref, or omit unused entries.');
     });

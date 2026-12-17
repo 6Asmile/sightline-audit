@@ -1,6 +1,8 @@
 import {AuditError} from '../config.ts';
 import {sha256} from '../protocol.ts';
 import {captureHandoff,type TaskHandoff} from './audit-handoff.ts';
+import {strictOutput} from './output-contract.ts';
+import {problem,ValidationError} from './tool-problems.ts';
 import {branchReady} from './draft-branch.ts';
 import {identity} from './task-contract.ts';
 import type {DraftInput} from './chat-audit.ts';
@@ -45,12 +47,14 @@ export function canReviewSupplement(task:TaskContext,candidate:PendingSupplement
 
 export function stageSupplement(task:TaskContext,candidate:PendingSupplement,limits:Limits,prompt:string,
   ref:unknown,reason:unknown,reviewed?:unknown) {
-  if(!canReviewSupplement(task,candidate,limits)||ref!==task.messageRef||typeof reason!=='string'||!reason.trim()||reason.length>240)
+  if(!canReviewSupplement(task,candidate,limits)||typeof reason!=='string'||!reason.trim()||reason.length>240)
     return reject();
   const {issue,id,input,selection,summary}=candidate,prev=input.handoff!;
   const outstanding=task.requestRefs.slice(prev.revision);
+  if(ref!==task.messageRef)
+    throw new ValidationError('请核对最新补充消息的引用。',[problem('supplement_reference','supplement',undefined,[task.messageRef])],'revision_conflict');
   if((outstanding.length>1||reviewed!==undefined)&&(!Array.isArray(reviewed)||identity(reviewed)!==identity(outstanding)))
-    return reject();
+    throw new ValidationError('仅列出本次待核对的消息。',[problem('supplement_sequence','reviewed_messages',undefined,outstanding)],'revision_conflict');
   const staged=task.stage({intent:'audit'},issue);
   if(selection) staged.state.selections.set(issue,structuredClone(selection));
   const h=captureHandoff(staged.state,issue,prev.selection,limits);
@@ -74,8 +78,13 @@ export function validateSupplement(before:DraftInput,after:DraftInput) {
     a.request_refs.length!==a.revision||b.request_refs.length!==b.revision||new Set(b.request_refs).size!==b.revision||
     identity(b.requests.slice(0,a.revision))!==identity(a.requests)||identity(b.request_refs.slice(0,a.revision))!==identity(a.request_refs)||
     before.promptDigest!==sha256(a.requests.join('\n\n'))||after.promptDigest!==sha256(b.requests.join('\n\n'))) return reject();
+  // A new request clears the presentation format of a previous answer.
+  // Never carry an exact extraction into an audit or accept a new output
+  // contract here. The caller must still explicitly review the supplement.
+  if((a.output_format&&strictOutput({format:a.output_format}))||
+    (b.output_format!==undefined&&b.output_format!==a.output_format)) return reject();
   const signature=(input:DraftInput,h:TaskHandoff)=>wireIdentity([input.scope,input.target,input.metadata,input.date,input.retryOf,
-    h.issue,h.constraints,h.available,h.retired,h.effective_date,h.goal,h.requested_scope,h.output_format,h.selection,
+    h.issue,h.constraints,h.available,h.retired,h.effective_date,h.goal,h.requested_scope,h.selection,
     h.declarations.map(d=>[d.ref,d.key,d.value,d.unit,d.quantity]),h.interpretations.map(r=>r.ref),h.observations]);
   if(signature(before,a)!==signature(after,b)||b.intent!=='audit'||b.questions.length||b.hypotheses.length) return reject();
   return a.requests.join('\n\n');

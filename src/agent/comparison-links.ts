@@ -10,7 +10,9 @@ export const comparisonSchema={type:'array',maxItems:32,uniqueItems:true,
   items:{type:'object',additionalProperties:false,required:['check_id','passed'],properties:{
     check_id:{type:'string',pattern:'^C[1-9][0-9]*$'},passed:{type:'boolean'},replaces_claim:{type:'string',pattern:'^[a-f0-9]{24}$'}
   }}};
-const fail=():never=>{throw new AuditError('comparison_invalid','Use a current comparison of cited sources with an actual declaration, its original clause and the exact check outcome.');};
+const fail=(index:number,reason:string):never=>{
+  throw new AuditError('comparison_invalid','comparison_refs['+index+']: '+reason);
+};
 
 // All operands, clauses and outcomes are copied from executed checks. No
 // model-authored fact, free text or check result is treated as a page reading.
@@ -26,9 +28,18 @@ export function linkComparisons(checks:Checks,refs:EvidenceRef[],requested:Compa
   if(!requested.length) return [];
   const options=comparisonOptions(checks,refs);
   const seen=new Set<string>();
-  return requested.map(r=>{
-    const check=options.find(c=>c.check_id===r.check_id&&c.passed===r.passed);
-    if(!check||seen.has(r.check_id)) return fail();
+  return requested.map((r,i)=>{
+    if(seen.has(r.check_id)) return fail(i,'The same check was linked twice.');
+    const check=options.find(c=>c.check_id===r.check_id);
+    if(!check) {
+      const item=checks.find(c=>c.id===r.check_id);
+      if(!item?.active||!item.result.ok||typeof item.result.passed!=='boolean')
+        return fail(i,'This check is missing, superseded or has no verified boolean outcome.');
+      if(!item.target||!item.fields?.includes(item.target))
+        return fail(i,'This check does not compare an image to a declaration. Only direct declaration comparisons belong here. The original check remains active.');
+      return fail(i,'Cite every input image source under the same clause as the active check.');
+    }
+    if(check.passed!==r.passed) return fail(i,'The reported outcome differs from the active check.');
     seen.add(r.check_id);
     return {...check,...(r.replaces_claim&&{replaces_claim:r.replaces_claim})};
   });

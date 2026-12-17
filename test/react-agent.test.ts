@@ -1417,3 +1417,19 @@ test('specialist progress | alternating successful reads of the same data pause,
   assert.equal((await positive(number(.75))).passed,true);
   assert.equal(progress.afterTurn(budget),undefined);
 });
+
+test('an invalid comparison identifies the failing link and never creates a declaration from two image sources',officialTest,async()=>{
+  const {registry,state,task}=fixture();
+  const page=task.materials[0];
+  const text=String(Date.now());
+  const rows=state.evidence.addOcr([.1,.5].map(y=>({text,bbox:[.1,y,.6,y+.1],material_id:page.material_id,page_index:1})),page.role);
+  const quote_id='Q1',source_ids=rows.map(s=>s.id);
+  const cross=await registry.dispatch('check_text_and_id',{operation:'exact_equals',source_ids,quote_id});
+  assert.equal(cross.passed,true);
+  const bad=await registry.dispatch('submit_verdict',{label:'pass',applicability:'applicable',reason_code:'checked',reason:'已核对原件。',
+    evidence_refs:source_ids.map(source_id=>({source_id,quote_id})),comparison_refs:[{check_id:cross.check_id,passed:true}]});
+  assert.equal(bad.error_code,'comparison_invalid');
+  const hints=(bad.repair as {fixes:{path:string;repair:string}[]}).fixes;
+  assert.ok(hints.some(h=>h.path==='comparison_refs'&&h.repair.includes('comparison_refs[0]')&&h.repair.includes('declaration')));
+  assert.equal(state.verdict,undefined);
+});

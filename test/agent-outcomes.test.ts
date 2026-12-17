@@ -711,6 +711,8 @@ test('Pi supplements | only the reviewed message chain can keep an existing resu
     });
     if(joined)c.script.actions.push(p=>{
       assert.equal(latest(p).error_code,'revision_conflict');
+      assert.equal(latest(p).issues[0].cause,'supplement_sequence');
+      assert.deepEqual(latest(p).issues[0].available_refs,final.reviewed_messages);
       return call('commit_audit',final);
     });
     await steer(notes[1]);
@@ -908,4 +910,102 @@ test('Pi | an additional page changes the relevant document and does not authori
   assert.equal(steps(turn,'rule_change').length,1);
   assert.equal(steps(turn,'verification_reused').length,0);
   await exportData('additional-page',{steps:turn.steps,old,current});
+});
+
+test('Pi | a supplement during an in-flight decision cancels the stale write and keeps a reviewed draft',{skip:!active,timeout:45000},async t=>{
+  let release!:()=>void,arrive!:()=>void,hold=false;
+  const block=new Promise<void>(resolve=>{release=resolve;});
+  const reached=new Promise<void>(resolve=>{arrive=resolve;});
+  const lab=await startLab('sliding',{beforeReply(driver){
+    if(hold)return;
+    if(driver.specialist.length&&driver.main.length>=3&&driver.packets.length>driver.main.length+driver.specialist.length){
+      const at=driver.packets.at(-1)!;
+      if(!hasTool(at,'find_audit_rules')&&!hasTool(at,'submit_verdict')&&driver.specialist.length>=2){
+        hold=true;arrive();return block;
+      }
+    }
+  }});
+  t.after(lab.close);
+  const c=await lab.open();
+  c.script.actions.push(()=>call('read_chat_attachment',{id:c.files.ticket,view:'image',intent:'audit',output:'summary'}),
+    p=>{assert.ok(latest(p).observation);return call('find_audit_rules',{query:lab.rules.passage.title,full:true});},
+    p=>call('audit_uploaded_product',{ref:pick(p,lab.rules.passage.title).ref,supporting:[returns(p).find(v=>v.observation)!.observation],
+      intent:'audit',basis:'核对入场要求',files:[{id:c.files.ticket,role:'package_photos'}]}),
+    commit,()=>call('inspect_audit_draft',{dependencies:true}),p=>{
+      const [row]=latest(p) as Packet[];
+      assert.deepEqual(row.pending_messages,[row.supplement]);
+      return call('update_audit_task',{goal:'同时修改',supplement:row.supplement,retain:'目标不变。'});
+    },p=>{
+      assert.equal(latest(p).error_code,'revision_conflict');
+      return call('inspect_audit_draft',{dependencies:true});
+    },p=>{
+      const [row]=latest(p) as Packet[];
+      assert.deepEqual(row.pending_messages,[row.supplement]);
+      return call('commit_audit',{draft_id:row.draft_id,retain:'取件安排不改变核验范围和凭据。',supplement:row.supplement,
+        reviewed_messages:row.pending_messages,finish_task:true});
+    },p=>{assert.equal(latest(p).error_code,undefined,JSON.stringify(latest(p)).slice(0,328));return '结束';});
+  const id=(await c.send('请审查通行凭据的入场闸口，登记审核结果。')).id;
+  const update='后天和资料一起取走。';
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try {
+    await Promise.race([reached,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(c.script.error??Error('draft delivery not reached')),12500);})]);
+    await lab.api(c.path+'/steer',{turn_id:randomUUID(),target:id,prompt:update,files:[]});
+  }finally{release();clearTimeout(timer);}
+  const turn=await c.wait();
+  assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-5)));
+  assert.ok(c.script.main.some(r=>returns(r).some(e=>e.draft_id&&e.state==='draft')));
+  assert.ok(c.script.main.some(p=>JSON.stringify(p.input).includes(update)));
+  const [row,...other]=await c.records(id);
+  assert.equal(other.length,0);
+  assert.equal(row.run_id,row.id,JSON.stringify(steps(turn,'task_validation_failed')));
+  assert.equal(steps(turn,'user_update').length,1);
+  assert.equal(steps(turn,'draft_revalidated').length,1);
+  assert.equal(steps(turn,'draft_committed').length,1);
+  assert.equal(steps(turn,'specialist_started').length,1);
+  assert.equal(row.saved.retained.length,1);
+  assert.deepEqual(row.chat_task,row.saved);
+});
+
+test('Pi | update can resolve an ambiguous clock before preparing an assignment',{skip:!active,timeout:30000},async t=>{
+  const lab=await create();
+  t.after(lab.close);
+  const day='203'+String(parseInt(token().slice(0,2),16)%9)+'-11-04';
+  const c=await lab.open();
+  c.script.actions.push(()=>call('update_audit_task',{intent:'audit',review_date:day,
+    sources:{review_date:{source:'message',quote:day}}}),p=>{assert.equal(latest(p).error_code,undefined,JSON.stringify(latest(p)).slice(0,320));return lookup();},
+    draft(c,title,{intent:'audit',metadata:{[key]:panel}}),commit);
+  const {id}=await c.send('以 '+day+' 为本次核验基准。'+request+panel);
+  const turn=await c.wait();
+  assert.equal(steps(turn,'task_validation_failed').length,0,JSON.stringify(steps(turn,'task_validation_failed')));
+  assert.deepEqual(turn.steps.filter((s:Packet)=>s.kind==='task_update').map((s:Packet)=>s.tool),['update_audit_task','audit_uploaded_product']);
+  assert.equal(assignment(c.script.specialist[0])!.task.review_date,day);
+  const [row]=await c.records(id);
+  assert.equal(row.run_id,row.id);
+  assert.equal(row.saved.task.review_date,day);
+  assert.deepEqual(row.saved,row.chat_task);
+});
+
+test('Pi | echoing the existing objective while clearing an open question does not create an alternative',{skip:!active,timeout:30000},async t=>{
+  const lab=await create();
+  t.after(lab.close);
+  const c=await lab.open();
+  const goal={goal:'核对归档位置',requested_scope:'本次只核对档案架'};
+  c.script.actions.push(()=>call('update_audit_task',{...goal,intent:'audit',unresolved:['位置是否一致']}),lookup,
+    draft(c,title,{intent:'audit',metadata:{[key]:panel}}),
+    p=>{
+      assert.ok(latest(p).draft_id);
+      return call('update_audit_task',{...goal,unresolved:[]});
+    },p=>{
+      assert.equal(latest(p).error_code,undefined);
+      return commit(p);
+    });
+  const {id}=await c.send(request+panel);
+  const turn=await c.wait();
+  assert.equal(steps(turn,'specialist_started').length,1);
+  assert.equal(steps(turn,'exploration_started').length,0);
+  assert.equal(steps(turn,'draft_committed').length,1);
+  const [row,...others]=await c.records(id);
+  assert.equal(others.length,0);
+  assert.equal(row.run_id,row.id);
+  assert.equal(row.saved.review.goal,goal.goal);
 });

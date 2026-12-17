@@ -664,6 +664,8 @@ export class TaskContext {
       const linked:NonNullable<Reading['comparison']>=[];
       const path='interpretations.'+i+'.';
       const spans=(citations??[]).map((c,j)=>{
+        if(this.observations.has(c.source)&&!this.sources.has(c.source)&&!this.aliases.has(c.source))
+          return invalid('observation_as_text','请将图片观察与文字出处分开引用。',path+'citations.'+j,c.source);
         try {return this.locate(c,retired);}
         catch(e) {throw new ValidationError('请核对材料理解的出处。',issuesOf(e,path+'citations.'+j));}
       });
