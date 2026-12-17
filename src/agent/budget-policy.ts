@@ -1,5 +1,5 @@
 import {AuditError} from '../config.ts';
-import {estimateAction,localOptions,type Action,type Work} from './action-cost.ts';
+import {draftMinimum,estimateAction,localOptions,type Action,type Work} from './action-cost.ts';
 import {assertActionBudget,currentBudget,type RunBudget} from './budget.ts';
 
 type State=ReturnType<RunBudget['snapshot']>;
@@ -20,15 +20,41 @@ export function admission(action:Action,work:Work,state:State,policy:Partial<Rev
     tokens:local?0:state.reserved_continuation+extra*(state.request_tokens+1024)};
   // Costs are estimates. A first inspection can need fewer pages. Speculative
   // rechecks must fit the observed remaining work plus the review window.
-  const requests=work.stable?cost.requests:Math.min(1,cost.requests);
+  const floor=action==='audit'||action==='incremental'?draftMinimum(work.pages,work.cached):Math.min(1,cost.requests);
+  const requests=work.stable?cost.requests:floor;
   const error=(state.requests.remaining??Infinity)<requests+reserve.requests?'agent_request_budget':
     (state.remaining_turns??Infinity)<decision?'agent_turn_limit':
     (state.remaining_calls??Infinity)<reserve.tools?'agent_tool_budget':
     state.remaining_ms<cost.ms+reserve.ms?'session_timeout':
     !local&&state.window_left<state.reserved_output?'agent_context_budget':
     (state.remaining_tokens??Infinity)<reserve.tokens+requests*1024?'agent_token_budget':undefined;
-  return {cost,reserve,error,available:{requests:state.requests.remaining,turns:state.remaining_turns,tools:state.remaining_calls,
+  return {cost,reserve,minimum_requests:requests+reserve.requests,error,available:{requests:state.requests.remaining,turns:state.remaining_turns,tools:state.remaining_calls,
     tokens:state.remaining_tokens,ms:state.remaining_ms},options:localOptions(state)};
+}
+
+// Outer review holds remain in force. A paid read must also leave room to
+// cite the new observation and, for visual facts, check the original image.
+// Concurrent reads protect the same continuation rather than adding holds.
+export async function protectObservation<T>(kind:'ocr'|'visual',read:()=>Promise<T>) {
+  const budget=currentBudget();
+  if(!budget||budget.limits.kind!=='audit_react') return read();
+  const state=budget.snapshot();
+  if(state.remaining_turns===0) throw new AuditError('agent_turn_limit','没有可用轮次引用新的观察。');
+  const followUp=1+Number(kind==='visual');
+  const reserve=budget.inheritedRequests+followUp;
+  if(state.requests.remaining===0||(state.requests.remaining??Infinity)+state.requests.reserved<reserve+1)
+    throw new AuditError('agent_request_budget','本次读图需为交卷和原图核验保留 '+followUp+' 次请求。请先核对已登记的证据。');
+  const release=budget.meter.protect(reserve);
+  try {return await read();} finally {release();}
+}
+
+// This runs before sending the model's request. Do not count it again as
+// spare capacity. The pool has already subtracted the parent's reservation.
+export function specialistWindow(state:State) {
+  const n=state.requests.remaining;
+  if(n===null||n>6) return;
+  return '本轮发出后，本次核验还可请求 '+Math.max(0,n-1)+
+    ' 次。新取证后需再决策，引用新的看图观察还需按页复核。依据充分时及时交卷，证据不足时保留疑点。';
 }
 
 export async function protectReview<T>(action:Action,work:Work,log:Log,fn:()=>Promise<T>) {

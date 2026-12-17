@@ -8,9 +8,10 @@ import {VerificationStore} from './verification-store.ts';
 import type {ImageSource} from '../audit-evidence-registry.ts';
 
 export type ReviewRegion=Pick<ImageSource,'kind'|'material_id'|'page_index'|'observed_region'|'bbox'>;
-type Target={action:string;fields:string[];pages:string[];clause?:string};
+type Target={action:string;fields:string[];pages:string[];clause?:string;subject?:string};
 export type Refresh={pages:string[];checks:string[];support:string[];regions:ReviewRegion[];targets:Target[]};
 const target=(check:ReactToolState['checks'][number],evidence:ImageSource[]):Target=>({
+  ...(check.binding&&{subject:check.binding.subject}),
   action:check.operation??check.name,fields:check.fields?.slice().sort()??[],clause:check.quote_id,
   pages:[...new Set(check.source_ids.map(ref=>{
     const row=evidence.find(s=>s.id===ref);
@@ -83,8 +84,9 @@ export function incrementalVerification(deps:ReactToolDependencies,state:ReactTo
       const box=r.bbox??r.observed_region;
       return !s.observed_region||!!box&&s.observed_region.every((n,i)=>i<2?n<=box[i]:n>=box[i]);
     }));
-    const completed=new Set(state.checks.filter(c=>c.active&&c.result.ok&&c.result.passed!==null).map(c=>identity(target(c,seen))));
-    const operations=refresh.targets.filter(t=>!completed.has(identity(t)));
+    const completed=state.checks.filter(c=>c.active&&c.result.ok&&c.result.passed!==null).map(c=>target(c,seen));
+    const operations=refresh.targets.filter(t=>!completed.some(({subject,...c})=>
+      identity(t)===identity(t.subject?{...c,subject}:c)));
     if(missing.length||operations.length) throw new AuditError('recheck_incomplete',
       '以下原图范围或计算尚未重新核实。'+JSON.stringify({regions:missing,checks:operations.map(c=>[c.action,c.fields])}));
   };

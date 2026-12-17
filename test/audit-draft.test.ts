@@ -148,6 +148,41 @@ test('an isolated final failure must carry its own matching execution trace',()=
 
 const withPostgres = process.env.AUDIT_RESILIENCE_ACCEPTANCE === '1' || process.env.AUDIT_CHAT_ACCEPTANCE === '1';
 
+test('the latest batch, list and queue agree across a clock rollback, ties and restarts', {skip:!withPostgres}, async()=>{
+  const schema='batch_order_'+randomUUID().replaceAll('-','');
+  const admin=new Pool(),settings={options:'-c search_path='+schema},db=new Pool(settings);
+  const worker=new PgRuns(undefined,settings),restarted=new PgRuns(undefined,settings);
+  const space=randomUUID(),owner=randomUUID(),legacy=randomUUID();
+  const item=()=>({task:fixture().saved.task,visual:true,artifact:randomUUID(),run_id:randomUUID()});
+  await admin.query('CREATE SCHEMA '+schema);
+  try{
+    // The upgrade must not rewrite existing timestamps or assign historical
+    // records a made-up creation order.
+    await db.query('CREATE TABLE audit_batches (id uuid PRIMARY KEY,workspace text NOT NULL,actor text NOT NULL,created_at timestamptz NOT NULL DEFAULT now())');
+    const {rows:[old]}=await db.query("INSERT INTO audit_batches VALUES($1,$2,$3,now()+interval '1 day') RETURNING created_at",[legacy,space,owner]);
+    assert.equal((await worker.batch(space,owner))?.id,legacy);
+    const [a,b]=[randomUUID(),randomUUID()].sort();
+    await worker.createBatch(space,owner,a,[item()]);
+    await worker.createBatch(space,owner,b,[item()]);
+    await worker.createBatch(space,owner,a,[item()]);
+    await worker.createBatch(space,randomUUID(),randomUUID(),[item()]);
+    await worker.createBatch(randomUUID(),owner,randomUUID(),[item()]);
+    await db.query('UPDATE audit_batches SET created_at=now() WHERE id=ANY($1::uuid[])',[[a,b]]);
+    assert.equal((await worker.batch(space,owner))?.id,b);
+    assert.deepEqual((await worker.batches(space,owner)).map(r=>r.id),[b,a]);
+    await db.query("UPDATE audit_batches SET created_at=now()-interval '2 days' WHERE id=$1",[b]);
+    assert.equal((await restarted.batch(space,owner))?.id,b);
+    assert.deepEqual((await restarted.batches(space,owner)).map(r=>r.id),[b,a]);
+    assert.equal((await restarted.batch(space,owner,legacy))?.created_at.getTime(),old.created_at.getTime());
+    assert.equal((await restarted.nextBatchItem(space))?.batch_id,a);
+    assert.equal((await restarted.nextBatchItem(space))?.batch_id,b);
+  }finally{
+    await Promise.all([worker.close(),restarted.close(),db.end()]);
+    await admin.query('DROP SCHEMA '+schema+' CASCADE');
+    await admin.end();
+  }
+});
+
 test('draft revision races, rollback, commit recovery and explicit re-audit are isolated in PostgreSQL',
   {skip: !withPostgres}, async () => {
   const admin = new Pool();

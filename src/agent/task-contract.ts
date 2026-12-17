@@ -24,7 +24,7 @@ export function taskContract(task:TaskContext,issue:string,constraints:ReturnTyp
     const anchors=f.spans.map(r=>t.aliasOf(r.source));
     const supplied=anchors.every(ref=>requests.includes(ref));
     asserted(f.ref,supplied?(f.replaces?'user_correction':'user_explicit'):'material_observation',anchors,
-      [f.key,f.value,f.spans],f.spans.map(({offset,quote})=>[offset,quote.length]),f.active,t.facts.find(a=>a.replaces===f.ref)?.ref);
+      [f.key,f.value,f.spans,f.unit,f.quantity],f.spans.map(({offset,quote})=>[offset,quote.length]),f.active,t.facts.find(a=>a.replaces===f.ref)?.ref);
   }
   for(const o of s.observations) asserted(String(o.observation),'material_observation',[String(o.file)],o,{page:o.page,crop:o.crop});
   const inferred={...t.objective,interpretations:t.readings.map(i=>i.ref),hypotheses:t.hypotheses.filter(h=>h.status!=='discarded')};

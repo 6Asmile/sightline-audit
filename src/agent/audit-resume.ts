@@ -5,6 +5,8 @@ import type {RunBudget,PreviousUsage} from './budget.ts';
 import type {TaskContext} from './task-context.ts';
 import type {DraftInput} from './chat-audit.ts';
 import type {AuditScope} from './audit-draft.ts';
+import {canReviewSupplement,type PendingSupplement} from './draft-supplement.ts';
+import {userLimits} from '../chat-intent.ts';
 import {revisionDigest} from './draft-review.ts';
 
 type Meter=ReturnType<RunBudget['snapshot']>;
@@ -16,6 +18,7 @@ type Checkpoint={
   limits:Config['chatBudget'];
   usage?:PreviousUsage;
   rejections?:[string,number][];
+  pending?:Omit<PendingSupplement,'input'>[];
   used:number;
   batch:number;
   left:number|null;
@@ -27,18 +30,26 @@ const invalid=():never=>{throw new AuditError('revision_conflict','任务或材�
 
 /** Private server data. No Pi transcript, image bytes, provider settings, approvals or model-supplied restore payload. */
 export function saveResume(owner:Owner,task:TaskContext,attempts:Map<string,DraftInput>,versions:Map<string,string>,
-  meter:Meter,isCurrent:(input?:DraftInput)=>boolean,rejections?:ReadonlyMap<string,number>) {
+  meter:Meter,isCurrent:(input?:DraftInput)=>boolean,rejections?:ReadonlyMap<string,number>,updates?:ReadonlyMap<string,PendingSupplement>) {
   if(!task.drafts.size||task.committed.size||owner.turn.mode==='dialogue') return;
   const latest:[string,DraftInput][]=[];
+  const pending:NonNullable<Checkpoint['pending']>=[];
   for(const draft of task.drafts.values()){
     const id=String(draft.id),input=attempts.get(id);
-    if(!input||!isCurrent(input)||!input.handoff||input.promptDigest!==sha256(owner.turn.prompt)) return;
+    if(!input?.handoff) return;
+    const item=updates?.get(String(draft.issue));
+    if(item) {
+      if(item.id!==id||item.input!==input||!canReviewSupplement(task,item,userLimits(owner.turn.prompt))) return;
+      const {input:prior,...info}=item;
+      pending.push(info);
+    } else if(!isCurrent(input)||input.promptDigest!==sha256(owner.turn.prompt)) return;
     latest.push([id,input]);
   }
   const limits={turns:meter.remaining_turns??0,calls:meter.remaining_calls??0,tokens:meter.remaining_tokens??0,timeout:meter.remaining_ms};
   if(!Object.values(limits).every(n=>Number.isSafeInteger(n)&&n>0)||meter.requests.remaining===0) return;
   const {sent,unknown_usage,blocked}=meter.requests;
   const checkpoint:Checkpoint={version:1,usage:{task:meter.task,requests:{sent,unknown_usage,blocked}},task:task.checkpoint(),attempts:latest,versions:[...versions],limits,
+    ...(pending.length&&{pending}),
     ...(rejections?.size&&{rejections:[...rejections]}),
     used:meter.requests.task_used,batch:meter.requests.batch_used,left:meter.requests.remaining};
   const body=JSON.stringify(checkpoint);
@@ -59,14 +70,23 @@ export function readResume(owner:Owner,text:string,task:TaskContext,budget:Confi
     }
   }
   task.restore(data.task);
+  const awaiting=new Map((data.pending??[]).map(item=>[item.id,item]));
+  if(awaiting.size!==(data.pending??[]).length) return invalid();
   for(const [id,input] of data.attempts) {
     const {scope}=input;
     if(!input.handoff||scope.owner!==owner.scope.owner||scope.conversation!==owner.scope.conversation||
-       scope.turn!==owner.turn.id||input.context!==task.forIssue(scope.issue).fingerprint()||input.handoff.revision!==task.version||
-       !scope.issue||task.drafts.get(scope.issue)?.id!==id||input.promptDigest!==sha256(owner.turn.prompt)) return invalid();
+       scope.turn!==owner.scope.turn||!scope.issue||task.drafts.get(scope.issue)?.id!==id) return invalid();
+    const item=awaiting.get(id);
+    if(item) {
+      if(item.issue!==scope.issue||item.summary.id!==id||input.promptDigest!==sha256(input.handoff.requests.join('\n\n'))||
+        !canReviewSupplement(task,{...item,input},userLimits(owner.turn.prompt))) return invalid();
+      awaiting.delete(id);
+    } else if(input.context!==task.forIssue(scope.issue).fingerprint()||input.handoff.revision!==task.version||
+       input.promptDigest!==sha256(owner.turn.prompt)) return invalid();
     // Preserve the shape of the optional page property when rebuilding the material identity.
     if('files' in input.target) input.target.files=input.target.files.map(f=>({...f,page:f.page}));
   }
+  if(awaiting.size) return invalid();
   for(const key of Object.keys(data.limits) as (keyof typeof budget)[]) {
     if(!Number.isSafeInteger(data.limits[key])||data.limits[key]<=0)
       throw new AuditError('agent_request_budget','原任务剩余用量不足，草稿已保留。');

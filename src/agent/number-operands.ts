@@ -1,4 +1,5 @@
 import {AuditError} from '../config.ts';
+import {type Dimension,canonicalUnit,scale,normalize,unitPattern,fieldUnit,assertDeclarationUnit,countUnit} from './quantity.ts';
 import {compareMeasurements} from '../react-operators.ts';
 import type {ToolArgs} from '../react-tool-registry.ts';
 import type {ImageSource} from '../audit-evidence-registry.ts';
@@ -8,20 +9,11 @@ type Selection={source_id:string; index?:number; pattern?:string; group?:number}
 type Part={start:number;end:number;digits:string;unit:string};
 type Operand={value:string;source_id?:string;index?:number;metadata_field?:string;literal?:string};
 const fail=(code:string,message:string):never=>{throw new AuditError(code,message);};
-const scale=new Map([
-  ['g','mass'],['kg','mass'],['mg','mass'],['克','mass'],['千克','mass'],['毫克','mass'],
-  ['mm','length'],['cm','length'],['m','length'],['毫米','length'],['厘米','length'],['米','length'],
-  ['ml','capacity'],['l','capacity'],['毫升','capacity'],['升','capacity'],['%','percent'],
-]);
-const operationDimensions=new Map([
+const operationDimensions=new Map<string,Dimension>([
   ['capacity_equal','capacity'],['net_le_gross','mass'],['relative_tolerance','mass'],['percent_sum_100','percent'],
 ]);
-const aliases=new Map([['克','g'],['千克','kg'],['毫克','mg'],['毫米','mm'],['厘米','cm'],['米','m'],['毫升','ml'],['升','l'],['grams','g']]);
-const canonicalUnit=(unit:string)=>aliases.get(unit)??unit;
-const unitPattern=/^\s*(千克|毫克|毫米|厘米|毫升|克|米|升|%|(?:kg|mg|g|mm|cm|m|ml|l)(?![a-z]))/iu;
 const unitOf=(v:string)=>unitPattern.exec(v)?.[1].toLowerCase()??'';
 const separators=/^\s*(?:[~～–—\-]|至|到)\s*$/u;
-const normalize=(s:string)=>s.normalize('NFKC').replaceAll('−','-');
 const display=(p:Part)=>p.digits+(p.unit?' '+p.unit:'');
 
 // Work on character offsets. An equal-looking substring elsewhere in the row
@@ -76,7 +68,14 @@ function selected(s:Selection,text:string):Operand {
     fail('selector_ambiguous',s.source_id+' contains '+list.length+' numbers. Select the one-based index.');
   const row=list[i];
   if(!row) return fail('selector_no_match','No number at this index in '+s.source_id+'. Found '+list.length+'.');
-  if(partialNumber(source,row)||(!row.unit&&/^\s*[a-zA-Z]/u.test(source.slice(row.end))))
+  const before=source.slice(0,row.start),after=source.slice(row.end);
+  const suffix=/^\s*([a-z]+|[\p{Script=Han}])/iu.exec(after)?.[1];
+  // All components of a date and all alphanumeric identifier fragments stay
+  // non-quantitative. An index cannot opt a clipped number into arithmetic.
+  const inDate=[...source.matchAll(/\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?/gu)]
+    .some(m=>row.start<m.index+m[0].length&&m.index<row.end);
+  if(inDate||/(?:[a-z]\d*[-/]?|[a-z][-_]\d+[-_/])$/iu.test(before)&&(!row.unit||row.digits.startsWith('-'))||
+     partialNumber(source,row)||/^\.(?!\s)/u.test(after)||!row.unit&&suffix&&!countUnit(suffix)&&!separators.test(suffix))
     fail('invalid_quantity','Ambiguous numeric notation or unsupported unit. Inspect a clearer source.');
   return {source_id:s.source_id,index:i+1,value:display(row)};
 }
@@ -98,9 +97,13 @@ export function assertDimensions(values:string[],operation:string) {
   const required=operationDimensions.get(operation);
   if(dimensions.size>1||(required&&dimensions.size&&!dimensions.has(required)))
     fail('unit_mismatch','Measurements use different dimensions or do not match the operation. Keep the original units.');
+  if(required&&required!=='percent'&&!dimensions.size)
+    fail('unit_missing','The operation needs quantities with verified units.');
   if(dimensions.size&&!dimensions.has('percent')&&units.includes(undefined))
     fail('unit_missing','Do not assume a unit for a bare number. Cite measurements and declarations with explicit units.');
 }
+
+export const oneSided=new Map([['greater_than','minimum'],['at_least','minimum'],['less_than','maximum'],['at_most','maximum']]);
 
 export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,readField:(key:string)=>unknown,
   frozenText:string,declarations:AuditHandoff['declarations']=[]) {
@@ -138,14 +141,23 @@ export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,rea
     const raw=readField(key);
     if(raw==null) return fail('metadata_missing','Choose a declared field from inspect_task_context.');
     const n=scalar(raw);
-    const suffix=declarations.find(d=>d.key===key)?.unit??key.split('_').at(-1)!;
-    const implied=suffix==='grams'?'g':suffix.toLowerCase();
+    const fact=declarations.find(d=>d.key===key);
+    if(fact) assertDeclarationUnit(fact);
+    const implied=fact?.unit??fieldUnit(key)?.name??'';
     if(n.unit&&scale.has(implied)&&canonicalUnit(n.unit)!==canonicalUnit(implied))
       fail('unit_mismatch','The declared field and its value disagree on the unit. Verify the declaration.');
     const unit=n.unit||(scale.has(implied)?implied:'');
     return {metadata_field:key,value:n.digits+(unit?' '+unit:'')};
   };
-  const range=args.operation==='value_in_range';
+  const op=String(args.operation);
+  const side=oneSided.get(op);
+  const range=op==='value_in_range'||!!side;
+  if(side&&(args[side]===undefined||args[side==='minimum'?'maximum':'minimum']!==undefined))
+    fail('operator_arguments','Supply only the '+side+' from the rule or a cited source.');
+  if(op!=='value_in_range'&&(args.include_minimum!==undefined||args.include_maximum!==undefined))
+    fail('operator_arguments','Endpoint flags apply to two-sided intervals only.');
+  if(args.threshold!==undefined&&op!=='absolute_tolerance'&&op!=='relative_tolerance')
+    fail('operator_arguments','threshold is for a tolerance operation only.');
   const key=args.metadata_field as string|undefined;
   if((key||range)&&args.expected!==undefined)
     fail('operator_arguments','Use only one target. For ranges choose measured sources or metadata_field, without expected.');
@@ -159,17 +171,22 @@ export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,rea
   const values=range&&key?[declaration(key)]:selectors.map(fromImage);
   if(!values.length||ids.some(id=>!used.has(id))) fail('source_required','Select each measured value and remove unused sources.');
   const target=range?undefined:key?declaration(key):args.expected!==undefined?literal(args.expected,operationDimensions.get(String(args.operation))):undefined;
-  const threshold=args.threshold!==undefined?literal(args.threshold,'percent'):undefined;
-  if(threshold) assertDimensions([threshold.value],'percent_sum_100');
-  const all=[...values,...bounds,...(target?[target]:[])];
+  const absolute=op==='absolute_tolerance';
+  const threshold=args.threshold!==undefined?literal(args.threshold,absolute?scale.get(scalar(values[0].value).unit):'percent'):undefined;
+  if(threshold&&!absolute) assertDimensions([threshold.value],'percent_sum_100');
+  const ratio=op==='ratio_percent';
+  if(ratio&&target) assertDimensions([target.value],'percent_sum_100');
+  // Explicit zero is scale-invariant in the multiplicative unit registry.
+  const all=[...values,...bounds.filter(b=>!(b.literal!==undefined&&!scalar(b.value).unit&&compareMeasurements(b.value,'0')===0)),
+    ...(target&&!ratio?[target]:[])];
   // An incomplete request is never a successful comparison. Preserve its actual
   // measurements so a later explicit withdrawal can be independently checked.
-  if(range&&bounds.length===1) {
+  if(absolute&&threshold) all.push(threshold);
+  if(range&&!side&&bounds.length===1) {
     const limit=bounds[0];
     // An unscaled origin is invariant under the supported multiplicative
     // conversions. Do not infer a scale for any nonzero unlabelled quantity.
-    const origin=!scalar(limit.value).unit&&compareMeasurements(limit.value,'0')===0;
-    assertDimensions((origin?values:all).map(n=>n.value),String(args.operation));
+    assertDimensions(all.map(n=>n.value),String(args.operation));
     const side=args.minimum===undefined?'maximum':'minimum';
     const comparisons=values.map(value=>compareMeasurements(value.value,limit.value));
     return {values,bounds,target,threshold,partial:{side,limit,values,comparisons}};
@@ -203,17 +220,4 @@ export function rangeTarget(args:ToolArgs,source:(id:string)=>ImageSource) {
 export type PartialRange=NonNullable<ReturnType<typeof resolveNumbers>['partial']>;
 export function operandKey(n:Operand) {
   return JSON.stringify([n.source_id,n.index,n.metadata_field,n.value]);
-}
-
-/** The operation, clause and target field are checked by the registry. When
- * there is no declared target, require continuity of the measurement itself.
- * A second pair of unrelated rows cannot retire a failed comparison. */
-export function sameNumericTarget(previous:unknown,current:unknown) {
-  const a=previous as ReturnType<typeof resolveNumbers>;
-  const b=current as ReturnType<typeof resolveNumbers>;
-  if(!a||!b) return false;
-  if(a.target?.metadata_field) return a.target.metadata_field===b.target?.metadata_field;
-  if(a.target?.literal!==undefined&&a.target.value===b.target?.value) return true;
-  return a.values.some(left=>b.values.some(right=>left.metadata_field?
-    left.metadata_field===right.metadata_field:left.source_id===right.source_id&&left.index===right.index));
 }

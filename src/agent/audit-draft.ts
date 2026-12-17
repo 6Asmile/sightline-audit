@@ -7,6 +7,9 @@ import { fieldNames } from '../chat-materials.ts';
 import { AuditError, config } from '../config.ts';
 import { pgTransaction } from '../postgres.ts';
 import { sha256 } from '../protocol.ts';
+import {linkComparisons} from './comparison-links.ts';
+import {verifyMeasures} from './draft-review.ts';
+import {verifyChecks} from './check-identity.ts';
 import {validateClaims} from './evidence-scope.ts';
 import type { SavedAuditTask } from '../store.ts';
 
@@ -69,7 +72,8 @@ async function lockIssue(db: PoolClient, scope: AuditScope, signal?: AbortSignal
   return latestDraft(db, scope);
 }
 
-async function lockActiveTask(db: PoolClient, scope: AuditScope, saved: SavedAuditTask) {
+async function lockActiveTask(db: PoolClient, scope: AuditScope, saved: SavedAuditTask,
+  prior?:{prompt:string;turnDigest:string}) {
   const {owner, conversation, turn} = scope;
   const session = await db.query(`SELECT id FROM o2_chat_sessions
     WHERE id=$1 AND owner=$2 AND deleted_at IS NULL AND archived_at IS NULL FOR SHARE`, [conversation, owner]);
@@ -78,6 +82,11 @@ async function lockActiveTask(db: PoolClient, scope: AuditScope, saved: SavedAud
     WHERE id=$1 AND session_id=$2 AND state='running' AND mode <> 'dialogue'
     AND replaced_by IS NULL AND deadline>clock_timestamp() FOR UPDATE`, [turn, conversation]);
   if (!live.rowCount || saved.requestHash && sha256(live.rows[0].prompt)!==saved.requestHash) revisionConflict();
+  if(prior){
+    const row=live.rows[0];
+    if(!row.prompt.startsWith(prior.prompt+'\n\n')||sha256(JSON.stringify({...row,prompt:prior.prompt}))!==prior.turnDigest)
+      revisionConflict();
+  }
   if (saved.material_revision !== undefined) {
     // The same key is held by saveProduct and supplier receipt acceptance, including the first material revision.
     const product = saved.product ?? saved.task.audit_unit_id;
@@ -119,6 +128,7 @@ export function checkDraftResult(saved: SavedAuditTask, {prediction, trace}: Aud
         value.rule_id !== task.rule_id || value.rule_version !== task.rule_version))
     throw new AuditError('audit_snapshot_mismatch', '审核结果与原任务或规则版本不一致。');
   checkCompletedPrediction(config({}), task, prediction, saved.visual ?? true);
+  verifyMeasures(task,saved.review);
   if (trace.fallback_used) {
     // A previous unsuccessful attempt's evidence index cannot authenticate a different execution.
     const frozen=trace.fallback_trace as Record<string,unknown>|undefined;
@@ -129,6 +139,8 @@ export function checkDraftResult(saved: SavedAuditTask, {prediction, trace}: Aud
       throw new AuditError('audit_snapshot_mismatch','请核对本次执行记录与规则来源。');
     return;
   }
+  verifyChecks(task,trace.checks,trace.evidence_index,prediction.label==='pass'&&prediction.applicability==='applicable',
+    trace.findings?.check_withdrawals,trace.findings?.evidence);
   const confirmed = new Map(trace.grounding.map(item => [item.source_id, item.supported]));
   if(trace.findings) {
     const cited=trace.findings.evidence.map(ref=>trace.evidence_index.find(e=>e.id===ref.source_id));
@@ -138,6 +150,11 @@ export function checkDraftResult(saved: SavedAuditTask, {prediction, trace}: Aud
         !isDeepStrictEqual(s.bbox,e.bbox)||(s.kind==='vision'&&!confirmed.get(s.id));
     })) throw new AuditError('evidence_invalid','证据位置已变更，请重新核对。');
     validateClaims(task,cited.filter(s=>s!==undefined),trace.findings.claims??[]);
+    if(trace.findings.comparisons?.length){
+      const linked=linkComparisons(trace.checks,trace.findings.evidence,trace.findings.comparisons);
+      if(!isDeepStrictEqual(linked,trace.findings.comparisons))
+        throw new AuditError('comparison_invalid','比对依据与实际核验记录不一致。');
+    }
   }
   for (const fact of prediction.evidence) {
     const verified = trace.evidence_index.some(source => source.material_id === fact.material_id &&
@@ -165,6 +182,34 @@ export async function saveDraft(pool: Pool, scope: AuditScope, saved: SavedAudit
     [...scopeKey(scope), (previous?.revision ?? 0) + 1, id, snapshot, execution, turnDigest]);
     checkCancelled(signal);
     return rows[0] ?? revisionConflict();
+  });
+}
+
+/** Bind an unchanged result to one acknowledged text supplement. The same
+ * issue lock serializes revision, revalidation and submission. Neither the
+ * original task, model trace nor any evidence can be replaced here. */
+export async function rebindDraft(pool:Pool,scope:AuditScope,original:AuditDraft,priorPrompt:string,
+  patch:Pick<SavedAuditTask,'requestHash'|'contextDigest'|'review'|'retained'>,
+  validate:(draft:AuditDraft)=>Promise<void>,signal?:AbortSignal) {
+  return pgTransaction(pool,async db=>{
+    const draft=await lockIssue(db,scope,signal);
+    if(!draft||draft.committed||!isDeepStrictEqual(draft,original)||
+       draft.saved.requestHash!==sha256(priorPrompt)||!patch.requestHash||!patch.contextDigest||
+       !patch.review?.dependencies||!patch.retained?.length) return revisionConflict();
+    const {rows}=await db.query('SELECT turn_digest FROM o2_audit_drafts WHERE id=$1 FOR UPDATE',[draft.id]);
+    const prior=rows[0]?.turn_digest;
+    if(!prior) return revisionConflict();
+    const saved={...draft.saved,requestHash:patch.requestHash,contextDigest:patch.contextDigest,
+      review:patch.review,retained:patch.retained};
+    checkDraftResult(saved,draft.result);
+    const digest=await lockActiveTask(db,scope,saved,{prompt:priorPrompt,turnDigest:prior});
+    await validate(draft);
+    checkCancelled(signal);
+    const updated=await db.query<AuditDraft>(
+      'UPDATE o2_audit_drafts SET saved=$1::jsonb,turn_digest=$2 WHERE id=$3 AND turn_digest=$4 AND committed_at IS NULL RETURNING '+fields,
+      [JSON.stringify(saved),digest,draft.id,prior]);
+    checkCancelled(signal);
+    return updated.rows[0]??revisionConflict();
   });
 }
 

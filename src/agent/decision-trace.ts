@@ -12,7 +12,7 @@ const identifierFields=new Map<string,RegExp>();
 function identifiers(fields:string,format:RegExp) {
   for(const field of fields.split(' ')) identifierFields.set(field,format);
 }
-identifiers('context snapshot goal scope requests sources digest query_digest prompt_digest text_sha256 artifact_sha256 user matter auth auxiliary observations rule decision document full',/^[a-f0-9]{64}$/);
+identifiers('call_ref requirement subject revision quantity_digest context snapshot goal scope requests sources digest query_digest prompt_digest text_sha256 artifact_sha256 user matter auth auxiliary observations rule decision document full',/^[a-f0-9]{64}$/);
 identifiers('id draft previous parent draft_id drafts run run_id traceId receipts from to material_id',/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);
 identifiers('ref file selection unselected received mentioned date_source facts unconfirmed written replaces withdrawn retired',
   /^(?:f[a-f0-9]{12}|[MDIF][a-f0-9]{16}|[a-f0-9]{24})$/);
@@ -20,6 +20,7 @@ identifiers('artifact artifact_version',/^pi-[a-f0-9]{20}$/);
 identifiers('observation observations observation_refs related_observations',/^[a-f0-9]{16}$/);
 identifiers('source_ref source_refs available_refs fact_refs supporting request_refs related_facts other_facts',/^(?:f[a-f0-9]{12}|[MDIF]?[a-f0-9]{16}|[a-f0-9]{24})$/);
 identifiers('signature',/^[a-f0-9]{20}$/);
+export const decisionText=(value:string)=>value.replace(secret,'[已隐去]');
 export function traceJson(value:unknown) {
   const arrays=new WeakMap<object,RegExp>();
   return JSON.stringify(value,function(this:object,key,v) {
@@ -27,7 +28,7 @@ export function traceJson(value:unknown) {
     const format=Array.isArray(this)?arrays.get(this):identifierFields.get(key);
     if(format&&Array.isArray(v)) arrays.set(v,format);
     if(typeof v!=='string'||format?.test(v)) return v;
-    return v.replace(secret,'[已隐去]');
+    return decisionText(v);
   });
 }
 
@@ -36,7 +37,8 @@ export function factTrail(task:TaskContext) {
   return {
     revision:state.revision,intent:state.intent,goal:state.goal,requested_scope:state.requested_scope,
     review_date:state.review_date,date_source:state.date_source,issues:state.issues,
-    declarations:task.declared.map(({ref,key,spans,value,replaces})=>({ref,key,replaces,
+    declarations:task.declared.map(({ref,key,spans,value,replaces,unit,original_unit,quantity})=>({ref,key,replaces,
+      ...(quantity&&{unit,original_unit,dimension:quantity.dimension,quantity_digest:sha256(JSON.stringify(quantity))}),
       type:Array.isArray(value)?'array':typeof value,sources:spans.map(s=>[s.source,s.offset,sha256(s.quote)])})),
     interpretations:state.interpretations.map(({ref,key,file,role,page,observation_refs,uncertain})=>({ref,key,file,role,page,observation_refs,uncertain})),
     retired_files:state.retired_files,attachments:state.attachments,

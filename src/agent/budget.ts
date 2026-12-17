@@ -195,6 +195,7 @@ function cumulative(current:UsageTotals,prior?:PreviousUsage) {
 export class RunBudget {
   readonly local = new Totals();
   readonly meter:RequestMeter;
+  readonly inheritedRequests:number;
   turns=0;
   readonly task:Totals;
   readonly limits:Limits;
@@ -227,6 +228,7 @@ export class RunBudget {
     this.meter=caller?caller.child(limits.kind??'subagent',run_id,parent?.limits.reserveReview?1:0)
       :new RequestMeter(this.ids.trace_id,run_id,limits.kind??'main',limits.pool,
         {onEvent:limits.onRequest,observeRequest:limits.observeRequest});
+    this.inheritedRequests=this.meter.retained;
   }
   run<T>(fn:()=>T) { return this.meter.run(()=>active.run(this,fn)); }
   prepareTool(id:string, content:Part[]) {
@@ -265,6 +267,17 @@ export class RunBudget {
     // cache hit is deducted from cumulative usage, never a speculative future hit.
     return Math.min(this.limits.window - this.limits.output, this.remaining - this.reserve);
   }
+  private get turnCount() {
+    return {used:this.turns,remaining:this.limits.maxTurns===undefined?null:Math.max(0,this.limits.maxTurns-this.turns)};
+  }
+  private roundView() {
+    let root:RunBudget=this,specialist:RunBudget|undefined;
+    for(let at:RunBudget|undefined=this;at;at=at.parent) {
+      root=at;
+      if(at.limits.kind==='audit_react') specialist=at;
+    }
+    return {main:root!==specialist?root.turnCount:undefined,specialist:specialist?.turnCount};
+  }
   snapshot() {
     // One source of truth for missing usage: actual sends minus received
     // usage. A blocked turn is free; an interrupted send before a retry is not.
@@ -277,7 +290,9 @@ export class RunBudget {
       requests.blocked+=previous.requests.blocked;
     }
     return {
-      requests,remaining_turns:this.limits.maxTurns===undefined?null:Math.max(0,this.limits.maxTurns-this.turns),
+      requests,rounds:this.roundView(),remaining_turns:this.turnCount.remaining,
+      tools_used:this.calls,pending_result_tokens:this.pendingResults,
+      output_capacity:Math.max(0,Math.min(this.limits.output,this.limits.window-this.request,this.remaining)),
       request_tokens:this.request, window:this.limits.window, window_left:this.limits.window-this.request,
       local:this.local.snapshot(this.meter.localUnknown),task,remaining_ms:Math.max(0,this.end-Date.now()),
       remaining_calls:this.limits.maxToolCalls === undefined ? null : Math.max(0,this.limits.maxToolCalls-this.calls),

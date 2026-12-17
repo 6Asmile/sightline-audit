@@ -1,3 +1,5 @@
+import {incompleteReview,type IncompleteReview} from './specialist-summary.ts';
+import {decisionText} from './decision-trace.ts';
 import {protectReview} from './budget-policy.ts';
 import {refreshScope} from './incremental-verification.ts';
 import {AuditDependencyGraph,buildDependencies,pageRef} from './audit-dependencies.ts';
@@ -18,7 +20,8 @@ import {assertActionBudget} from './budget.ts';
 import type {AuditDraft, AuditScope} from './audit-draft.ts';
 import type {MaterialCache} from './material-cache.ts';
 import {forSpecialist,handoffKey,recordedFacts,type TaskHandoff,type AuditHandoff} from './audit-handoff.ts';
-import {buildReview,carryForward,checkProgress,revisionDigest} from './draft-review.ts';
+import {validateSupplement} from './draft-supplement.ts';
+import {buildReview,measures,carryForward,checkProgress,revisionDigest} from './draft-review.ts';
 
 type Snapshot=ReturnType<typeof loadArtifacts>;
 export type DraftInput = {
@@ -52,9 +55,10 @@ export function chatAudits(deps:Dependencies) {
   const {store}=deps;
   // A cache belongs to exactly one live turn. Do not carry a blocked attempt
   // across users, turns, changed evidence or a genuinely different selection.
-  const paused=new WeakMap<MaterialCache,Map<string,string>>();
-  const stopped=(detail:string)=>new ValidationError('本次核验停在同一问题。请先核实新依据。',[
-    problem('specialist_stalled',detail)
+  type Stop={description:string;summary:IncompleteReview};
+  const paused=new WeakMap<MaterialCache,Map<string,Stop>>();
+  const stopped=(stop:Stop)=>new ValidationError('本次核验仍有未解决的问题，请核对已取得的依据。',[
+    {...problem('specialist_stalled',stop.description),specialist:stop.summary},
   ],'agent_no_progress');
   async function resolve(input:DraftInput,id:string,signal?:AbortSignal,cache?:MaterialCache) {
     const {target,scope:{owner}}=input;
@@ -126,13 +130,16 @@ export function chatAudits(deps:Dependencies) {
     const draft=await store.auditDraft(input.scope);
     if(!draft||draft.id!==id||draft.committed) stale();
     const current=await resolve(input,id,signal);
-    if(current.saved.contextDigest!==draft.saved.contextDigest||
+    if(current.saved.contextDigest!==draft.saved.contextDigest||current.saved.requestHash!==draft.saved.requestHash||
        !isDeepStrictEqual(JSON.parse(JSON.stringify(current.saved.task)),draft.saved.task)) stale();
     const graph=draft.saved.review?.dependencies;
     if(graph) {
       if(!input.handoff) return stale();
       const h=forSpecialist(input.handoff,current.saved.task,'unit' in input.target);
-      const rebuilt=current.dependencies(h,draft.result,draft.saved.review?.previous?.id);
+      const review=draft.saved.review!;
+      if(review.measurements&&!isDeepStrictEqual(review.measurements,
+        JSON.parse(JSON.stringify(measures(h))))) stale();
+      const rebuilt=current.dependencies(h,draft.result,review.previous?.id);
       AuditDependencyGraph.read(graph,rebuilt.scope);
       if(rebuilt.digest!==graph.digest) stale();
     }
@@ -141,6 +148,29 @@ export function chatAudits(deps:Dependencies) {
   }
   return {
     current,
+    async retain(before:DraftInput,next:DraftInput,id:string,reason:string,valid:()=>boolean,signal?:AbortSignal) {
+      const priorPrompt=validateSupplement(before,next);
+      if(!valid()||!reason.trim()||reason.length>240) return stale();
+      const original=await current(before,id,signal);
+      const old=original.saved,prior=old.review?.dependencies;
+      if(!prior||!old.contextDigest||!old.requestHash||!old.review||!next.handoff||!next.promptDigest||original.result.trace.fallback_used)
+        return stale();
+      const {saved,dependencies}=await resolve(next,id,signal);
+      if(!valid()||!isDeepStrictEqual(JSON.parse(JSON.stringify(saved.task)),old.task)||
+        saved.artifact!==old.artifact||saved.material_revision!==old.material_revision) return stale();
+      const h=forSpecialist(next.handoff,saved.task,'unit' in next.target);
+      const graph=dependencies(h,original.result,old.review.previous?.id);
+      const anchors=(g:typeof graph)=>g.nodes.filter(n=>n.kind==='page'||n.kind==='material'||n.kind==='rule');
+      if(!isDeepStrictEqual(anchors(prior),anchors(graph))) return stale();
+      const retained=[...old.retained??[],{from:old.requestHash,to:next.promptDigest,
+        parent_graph:prior.digest,parent_context:old.contextDigest,message:h.request_refs.at(-1)!,messages:h.request_refs.slice(before.handoff!.revision),reason:decisionText(reason)}];
+      return store.rebindAuditDraft(next.scope,original,priorPrompt,
+        {requestHash:saved.requestHash,contextDigest:saved.contextDigest,review:{...old.review,measurements:measures(h),dependencies:graph},retained},
+        async locked=>{
+          await validateRule(locked,next.target);
+          if(!await deps.enabled(next.scope.owner)||!valid()) stale();
+        },signal);
+    },
     async prepare(cfg:Config,input:DraftInput,cache:MaterialCache,progress:(e:RunEvent)=>void,signal?:AbortSignal,
       lifecycle?:(phase:'validated'|'specialist_started'|'specialist_returned'|'budget_reserved'|'budget_released'|'action_cost_estimated'|'action_budget_rejected'|'before_publish',detail:Record<string,unknown>)=>void) {
       const {scope}=input;
@@ -175,10 +205,15 @@ export function chatAudits(deps:Dependencies) {
         if(saved.task.sample_id===id) saved.task.sample_id=traceId;
       }
       signal?.throwIfAborted();
-      const observed=new Set(previous?.saved.review?.materials.filter(m=>m.observed.length).map(m=>pageRef(m.id,m.page)));
-      const uncovered=task.materials.filter(m=>!observed.has(pageRef(m.material_id,m.page_index))||
-        refresh?.pages.includes(pageRef(m.material_id,m.page_index))).length;
-      const work={pages:task.materials.length,uncovered,cached:task.materials.length-uncovered,
+      // Seeing a page in a previous draft is not a cache hit. Project only
+      // usable entries for this turn, provider and exact version of the page.
+      const cached=task.materials.filter(m=>{
+        if(refresh?.pages.includes(pageRef(m.material_id,m.page_index))) return false;
+        const image=pages.get(JSON.stringify([m.material_id,m.page_index]));
+        return image&&cache.has(cache.key(cfg,image,m.page_index,'ocr',m.material_id));
+      }).length;
+      const uncovered=task.materials.length-cached;
+      const work={pages:task.materials.length,uncovered,cached,
         review:(saved.visual??true)?Math.max(1,uncovered):0,stable:!!previous,repair:!!handoff?.prior?.questions.length,
         approval:handoff?.constraints.confirm};
       const result=await protectReview(previous?'incremental':'audit',work,
@@ -197,10 +232,11 @@ export function chatAudits(deps:Dependencies) {
       if(result.prediction.error_code==='agent_no_progress') {
         const cause=result.trace.events.findLast(e=>e.type==='loop_guard_triggered'&&e.code==='agent_no_progress');
         const detail='specialist.'+(cause?.tool??'review')+'.'+String((cause?.output as {code?:string})?.code??'unresolved');
-        const stops=paused.get(cache)??new Map<string,string>();
-        stops.set(retryKey,detail);
+        const stops=paused.get(cache)??new Map<string,Stop>();
+        const report={description:detail,summary:incompleteReview(result)};
+        stops.set(retryKey,report);
         paused.set(cache,stops);
-        throw stopped(detail);
+        throw stopped(report);
       }
       if(handoff) {
         saved.review=buildReview(handoff,task,snapshot.resolve(task.rule_id,task.rule_version).policy.rule.title,result,previous);

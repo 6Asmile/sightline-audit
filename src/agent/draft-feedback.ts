@@ -83,5 +83,10 @@ export class DraftFeedback {
       };
     }
   }
+  supplement(ids:ReadonlySet<string>){
+    this.pending.clear();
+    for(const id of this.awaiting.keys()) if(!ids.has(id)) this.awaiting.delete(id);
+    for(const id of this.received) if(!ids.has(id)) this.received.delete(id);
+  }
   clear(){this.pending.clear();this.awaiting.clear();this.received.clear();}
 }

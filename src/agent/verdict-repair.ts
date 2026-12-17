@@ -4,6 +4,9 @@ import {canonicalJson,type ToolArgs,type ToolResult} from '../react-tool-registr
 import type {RunEvent} from '../runtime.ts';
 import type {AuditHandoff} from './audit-handoff.ts';
 import {noteReferences,type ReviewNote} from './draft-review.ts';
+import {comparesField,comparisonOptions,localSupport,type LinkedComparison} from './comparison-links.ts';
+import type {ReactToolState} from '../react-tools.ts';
+import type {EvidenceRef} from '../audit-evidence-registry.ts';
 import {scopeFields,scopeShape,type EvidenceClaim,type VerifiedClaim} from './evidence-scope.ts';
 import type {AuditEvidenceRegistry,ImageSource} from '../audit-evidence-registry.ts';
 
@@ -13,10 +16,10 @@ const list=(v:unknown):unknown[]=>Array.isArray(v)?v:[];
 const hash=(v:unknown)=>sha256(canonicalJson(v)).slice(0,24);
 const strong=new Set(['absent','exclusive','attribution','consistent']);
 const pageKey=(s:{material_id:string;page_index:number})=>JSON.stringify([s.material_id,s.page_index]);
-type Obligation={kind:string;subject:string;extent:string;pages:string[];bbox?:number[];label:unknown;reason:unknown;sources:string[]};
+type Obligation={claim_sources:string[];refs:EvidenceRef[];kind:string;subject:string;extent:string;pages:string[];bbox?:number[];label:unknown;reason:unknown;sources:string[]};
 type Fix={path:string;repair:string};
 const repairable=new Set(['recheck_incomplete','invalid_tool_arguments','evidence_invalid','evidence_scope_mismatch','fact_reference_invalid',
-  'evidence_not_supported','claim_revision_required','applicability_mismatch','applicability_unchecked','check_conflict','calculation_pending','range_withdrawal_invalid','calculation_source_missing']);
+  'evidence_not_supported','comparison_invalid','claim_revision_required','applicability_mismatch','applicability_unchecked','check_conflict','check_withdrawal_invalid','calculation_pending','range_withdrawal_invalid','calculation_source_missing']);
 
 /** Per-specialist state. No answer, rule identity, free-text matcher or cross-task memory. */
 export class VerdictRepair {
@@ -25,6 +28,7 @@ export class VerdictRepair {
   private readonly emit?:(e:RunEvent)=>void;
   private readonly pending=new Map<string,Obligation>();
   private readonly rejected:Map<string,number>;
+  private readonly checks:ReactToolState['checks'];
   private diagnostics:import('./evidence-diagnostics.ts').EvidenceVerificationResult[]=[];
   private resolving=false;
   diagnose(items:typeof this.diagnostics) {
@@ -56,16 +60,28 @@ export class VerdictRepair {
       claims_added||claims_removed?'claim_scope':'same_support',fresh,added,removed,claims_added,claims_removed,label_changed};
   }
   private last?:{code:string;fixes:Fix[];repeated:number};
-  constructor(evidence:AuditEvidenceRegistry,handoff?:AuditHandoff,emit?:(e:RunEvent)=>void,rejected=new Map<string,number>()) {
+  constructor(evidence:AuditEvidenceRegistry,handoff?:AuditHandoff,emit?:(e:RunEvent)=>void,rejected=new Map<string,number>(),checks:ReactToolState['checks']=[]) {
     this.rejected=rejected;
+    this.checks=checks;
     this.evidence=evidence;
     this.facts=noteReferences(handoff);
     this.emit=emit;
   }
+  private alternatives(prior:Obligation){
+    if(prior.kind!=='consistent'||prior.pages.length!==1||!['page','region'].includes(prior.extent)) return [];
+    const sources=this.evidence.index();
+    return comparisonOptions(this.checks,prior.refs).filter(check=>
+      check.passed&&comparesField(check.source_ids,prior.claim_sources,sources,
+        this.checks.find(c=>c.id===check.check_id)?.result.values));
+  }
   get snapshot() {
     if(!this.last) return;
-    return {...this.last,attempts:this.attempts,...(this.diagnostics.length&&{diagnostics:this.diagnostics.slice(0,8)}),obligations:[...this.pending.values()].slice(-8)
-      .map(({kind,extent,subject})=>({kind,extent,subject}))};
+    return {...this.last,attempts:this.attempts,...(this.diagnostics.length&&{diagnostics:this.diagnostics.slice(0,8)}),obligations:[...this.pending].slice(-8)
+      .map(([id,p])=>{
+        const options=this.alternatives(p);
+        return {id,kind:p.kind,extent:p.extent,subject:p.subject,...(options.length&&{
+          comparison_options:options.slice(-6),keep_refs:p.refs.filter(r=>p.claim_sources.includes(r.source_id))})};
+      })};
   }
   // A provider may enforce the schema before Pi calls execute. This callback
   // takes untrusted input and can only report failures, never approve them.
@@ -88,6 +104,7 @@ export class VerdictRepair {
     const cited=new Set(refs.map(r=>r.source_id).filter((id):id is string=>typeof id==='string'&&byId.has(id)));
     const fixes:Fix[]=[];
     const hint=(path:string,repair:string)=>{if(fixes.length<12) fixes.push({path,repair});};
+    if(code==='comparison_invalid') hint('comparison_refs',String(result.message??code).slice(0,380));
     list(record(args.review).fact_refs).slice(0,64).forEach((ref,i)=>{
       if(typeof ref!=='string'||!this.facts.has(ref)) hint('review.fact_refs.'+i,'Use an assignment declaration or interpretation ref, or omit unused entries.');
     });
@@ -107,7 +124,11 @@ export class VerdictRepair {
         ...(c.extent==='region'&&bboxOk(c.bbox)&&{bbox:c.bbox})};
       const id=hash(obligation);
       if(!this.pending.has(id)&&this.pending.size<32) this.pending.set(id,{...obligation,
-        label:args.label,reason:args.reason,sources:[...cited]});
+        claim_sources:ids,refs:refs.flatMap(r=>typeof r.source_id==='string'&&typeof r.quote_id==='string'?
+          [{source_id:r.source_id,quote_id:r.quote_id}]:[]),label:args.label,reason:args.reason,sources:[...cited]});
+    }
+    if([...this.pending.values()].some(p=>this.alternatives(p).length)){
+      hint('comparison_refs','If comparing against a declaration, keep the original local readings as observed claims. Link a matching check_id and passed result to replaces_claim using the obligation id, revise reason and explain the change in review.revision_reason. Recheck unsupported observations.');
     }
     if(!fixes.length&&code==='invalid_tool_arguments') {
       for(const e of list(result.issues??result.errors).slice(0,6).map(record))
@@ -130,7 +151,7 @@ export class VerdictRepair {
     this.emit?.({type:'verdict_repair',subagent:'audit_react',tool:'submit_verdict',time:new Date().toISOString(),code,ok,
       output:{...progress,attempts:this.attempts,repeated,obligations:this.pending.size,paths:this.last?.fixes.map(f=>f.path)}});
   }
-  verifyRevision(args:ToolArgs,claims:VerifiedClaim[],sources:ImageSource[],note:ReviewNote) {
+  verifyRevision(args:ToolArgs,claims:VerifiedClaim[],sources:ImageSource[],note:ReviewNote,comparisons:LinkedComparison[]=[]) {
     if(this.diagnostics.length) this.emit?.({type:'evidence_repair_attempted',time:new Date().toISOString(),subagent:'audit_react',
       tool:'submit_verdict',output:{reconsidered:this.diagnostics.map(d=>d.source_id),revision:!!note.revision_reason}});
     for(const [id,prior] of this.disputed) {
@@ -145,7 +166,21 @@ export class VerdictRepair {
       throw new AuditError('claim_revision_required','An unsupported observation was dropped: '+id+
         '. Replace it with verified evidence or change the decision, and explain the revision in review.revision_reason.');
     }
-    for(const prior of this.pending.values()) {
+    const repaired=new Set<string>();
+    for(const link of comparisons){
+      if(!link.replaces_claim) continue;
+      const prior=this.pending.get(link.replaces_claim);
+      if(!prior||repaired.has(link.replaces_claim)||!note.revision_reason?.trim()||prior.reason===args.reason||
+        !this.alternatives(prior).some(o=>o.check_id===link.check_id)||
+        !localSupport(prior.claim_sources,sources,claims)||
+        prior.refs.some(r=>prior.claim_sources.includes(r.source_id)&&!list(args.evidence_refs)
+          .some(v=>record(v).source_id===r.source_id&&record(v).quote_id===r.quote_id))||
+        claims.some(c=>c.kind===prior.kind&&c.subject.trim()===prior.subject))
+        throw new AuditError('claim_revision_required','Keep all original observations as local facts and cite the matching active comparison. Explain the revision.');
+      repaired.add(link.replaces_claim);
+    }
+    for(const [key,prior] of this.pending) {
+      if(repaired.has(key)) continue;
       const intact=claims.some(c=>c.kind===prior.kind&&c.subject.trim()===prior.subject&&
         // Broadening a local search to its whole page is a valid repair.
         (c.extent===prior.extent||prior.pages.length>0&&prior.extent==='region'&&c.extent==='page')&&

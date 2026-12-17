@@ -4,16 +4,17 @@ const citation={source:text(180),quote:text(1000)};
 const fragment={type:'object',properties:citation,required:['source','quote'],additionalProperties:false};
 export const refs={type:'array',maxItems:32,items:text(100),uniqueItems:true};
 export const factRefs={...refs,description:'引用 task_state.fact_options 中的事实或观察，勿填规则引用。'};
+export const issueRef={type:'string',maxLength:120,description:'已有事项编号，单项省略或填 single，多项取自 task_state.issues 的 id。事项标题放在 goal。'};
 export const intent={type:'string',enum:['consult','preview','audit'],description:'咨询、预览或正式审核。'};
 export const sourceSchema={
   type:'object',maxProperties:256,description:'与 declarations 或 metadata 同名的原文出处。用消息或已读申报引用，message 指最新消息，支持 fragments 和 .序号.字段。',
   additionalProperties:{...fragment,properties:{...citation,fragments:{type:'array',items:fragment,maxItems:24}}}
 };
 export const interpretations={
-  type:'array',maxItems:32,description:'模型理解须引原话或同页观察。文件和页码可由观察确定，冲突分列。同字段按来源页更新，空列表撤销全部。',
+  type:'array',maxItems:32,description:'单页理解引用原话或同页观察，文件和页码由观察确定。跨文件比较只列各文件观察，不指定单页或角色。空列表撤销全部。',
   items:{type:'object',properties:{key:text(160),meaning:text(240),rationale:text(240),
     citations:{type:'array',items:fragment,minItems:1,maxItems:8},file:text(120),page:{type:'integer',minimum:1},role:text(80),
-    observation_refs:{...refs,description:'同页观察。'},related_files:{...refs,description:'其他已提供附件。'},uncertain:{type:'boolean'}},
+    observation_refs:{...refs,description:'用已读观察编号，跨文件比对每份限一页。'},related_files:{...refs,description:'其他已提供附件。'},uncertain:{type:'boolean'}},
     required:['key','meaning','rationale'],additionalProperties:false}
 };
 export const inquiries={

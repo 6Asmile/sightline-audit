@@ -3,7 +3,8 @@ import {randomUUID} from 'node:crypto';
 import test from 'node:test';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {assignment,call,hasTool,returns,Script,startLab,type Answer,type Chat,type Lab,type Packet} from './decision-gateway.ts';
+import {assignment,call,printTicket,hasTool,returns,Script,startLab,type Answer,type Chat,type Lab,type Packet} from './decision-gateway.ts';
+import {verifyChecks} from '../src/agent/check-identity.ts';
 import {RequestPool} from '../src/agent/request-meter.ts';
 import {identity} from '../src/agent/task-contract.ts';
 
@@ -33,6 +34,8 @@ const read=(c:Chat,format:string)=>()=>call('read_chat_attachment',{id:Object.va
 
 class CabinetScript extends Script {
   dispute=false;
+  corrected=false;
+  transcript?:string[];
   override respond(p:Packet):Answer {
     if(hasTool(p,'find_audit_rules')) return super.respond(p);
     this.packets.push(p);
@@ -48,6 +51,13 @@ class CabinetScript extends Script {
       const quote_id=Object.keys(data.quotes)[0];
       if(prior.length===1)
         return call('check_text_and_id',{source_ids:[src],operation:'exact_equals',quote_id,metadata_field:key});
+      if(this.corrected&&data.task.metadata[key]!==panel) {
+        assert.equal(prior[1].passed,false,JSON.stringify(prior[1]));
+        return call('submit_verdict',{applicability:'applicable',label:'reject',reason:'原件上的存放位与更正值不同。',reason_code:'mismatch',
+          evidence_refs:[{source_id:src,quote_id}],review:{examined:'存放位'},
+          comparison_refs:[{check_id:prior[1].check_id,passed:false}],
+          claims:[{kind:'observed',extent:'page',subject:'存放位',source_ids:[src]}]});
+      }
       assert.equal(prior[1].passed,true,JSON.stringify(prior[1]));
       return call('submit_verdict',{applicability:'applicable',label:'pass',reason:'原件上的存放位与登记值一致。',reason_code:'visible',
         evidence_refs:[{source_id:src,quote_id}],review:{examined:'存放位'},
@@ -55,6 +65,8 @@ class CabinetScript extends Script {
     }
     const image=JSON.stringify(p.input);
     assert.ok(image.includes('input_image'));
+    if(this.transcript&&p.stream!==true)
+      return JSON.stringify({lines:this.transcript.map((text,i)=>({text,bbox_2d:[50,50+i*150,900,150+i*150]}))});
     if(image.includes('observed_region')||image.includes('visibility')){
       assert.ok(!image.includes('原件上的存放位与登记值一致'));
       return JSON.stringify({supported:[!this.dispute]});
@@ -63,9 +75,9 @@ class CabinetScript extends Script {
   }
 }
 const gates=new WeakMap<Script,Promise<void>>();
-const create=(pool=new RequestPool())=>startLab('sliding',{script:rules=>new CabinetScript(rules),cases,images:{primary:panel,secondary:memo},
+const create=(pool=new RequestPool(),fault?:(packet:Packet)=>number|undefined)=>startLab('sliding',{script:rules=>new CabinetScript(rules),cases,images:{primary:panel,secondary:memo},
   beforeReply:driver=>gates.get(driver),
-  pool,general:'档案入库时核对凭据原文。',
+  pool,fault,general:'档案入库时核对凭据原文。',
   usage:{input_tokens:100,output_tokens:17,total_tokens:117,input_tokens_details:{cached_tokens:33}}});
 async function textChat(lab:Lab,text:string) {
   const c=await lab.open('full',[]);
@@ -152,6 +164,44 @@ test('isolated Pi | literal output survives approval, SSE, history and multi-sou
     assert.equal(turn.answer,'（β）::A-b\ncategory:');
     assert.equal((await c.records(turn.id)).length,0);
   });
+  await t.test('an OCR passage reaches the stream and history without adjacent lines or a draft',async()=>{
+    const c=await lab.open();
+    const rows=[token(),panel,memo,token()];
+    (c.script as CabinetScript).transcript=rows;
+    c.script.actions.push(()=>call('read_chat_attachment',{id:c.files.ticket,view:'ocr',intent:'consult',
+      output:'verbatim',selection:'excerpt'}),p=>{
+        assert.ok(JSON.stringify(latest(p).ocr).includes(panel));
+        return rows.slice(1,3).join('\n');
+      });
+    const {turn,chunks}=await streaming(lab,c,'只摘录中间的两行。');
+    assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-4)));
+    assert.equal(turn.answer,rows.slice(1,3).join('\n'));
+    assert.ok(chunks.every(s=>turn.answer.startsWith(s)));
+    assert.equal(steps(turn,'output_validated')[0].source_matched,true);
+    assert.equal(c.script.specialist.length,0);
+    assert.deepEqual(await c.records(turn.id),[]);
+  });
+  for(const repair of [true,false]) await t.test('a failed passage can be reselected once without streaming the first answer: '+repair,async()=>{
+    const c=await lab.open();
+    const rows=[token(),memo,token()];
+    (c.script as CabinetScript).transcript=rows;
+    const miss=token();
+    c.script.actions.push(()=>call('read_chat_attachment',{id:c.files.ticket,view:'ocr',intent:'consult',
+      output:'verbatim',selection:'excerpt'}),()=>miss,p=>{
+        const state=JSON.stringify(p.input);
+        assert.ok(state.includes('摘录'));
+        return repair?memo:miss;
+      });
+    const {turn,chunks}=await streaming(lab,c,'请原样返回指定文字。');
+    assert.equal(c.script.main.length,3);
+    assert.equal(turn.state,repair?'completed':'error');
+    assert.equal(turn.answer,repair?memo:'');
+    assert.ok(chunks.every(x=>repair&&memo.startsWith(x)));
+    assert.equal(steps(turn,'output_validated').length,Number(repair));
+    assert.equal(steps(turn,'output_mismatch').length,Number(!repair));
+    assert.equal(c.script.specialist.length,0);
+    assert.deepEqual(await c.records(turn.id),[]);
+  });
   await t.test('unmatched model commentary does not become a transcript',async()=>{
     const c=await textChat(lab,text);
     c.script.actions.push(read(c,'value'),()=>randomUUID());
@@ -172,6 +222,194 @@ test('isolated Pi | literal output survives approval, SSE, history and multi-sou
   });
   await exportData('output-checks',evidence);
 });
+
+test('isolated Pi | a supplement can only keep verified work after an explicit, scoped decision',{skip:!active,timeout:100000},async t=>{
+  const lab=await create();
+  t.after(lab.close);
+  const base=request+panel;
+  const unrelated='通知单由另一个同事送到。';
+  const extra=async(c:Chat,update:string)=>{
+    const start=await c.send(base);
+    await c.wait(true);
+    const [prior]=await c.records(start.id);
+    assert.ok(prior&&!prior.run_id);
+    assert.ok(c.script.main.some(p=>returns(p).some(row=>row.draft_id===prior.id&&row.state==='draft')));
+    await lab.api(c.path+'/steer',{target:start.id,turn_id:randomUUID(),prompt:update,files:[]});
+    const turn=await c.wait();
+    return {prior,turn,rows:await c.records(start.id)};
+  };
+  const begin=(c:Chat)=>c.script.actions.push(lookup,draft(c,title,{intent:'audit',metadata:{[key]:panel}}),
+    ()=>call('update_audit_task',{wait_for_user:true}));
+  const rationale='送件安排不改变凭据、核对范围或已登记内容。联系地址 reviewer@example.invalid';
+  for(const direct of [false,true]){
+    await t.test(direct?'one explicit decision can retain and register':'review then register against updated request',async()=>{
+      const c=await lab.open();
+      begin(c);
+      c.script.actions.push(()=>call('inspect_audit_draft',{}),p=>{
+        const [row]=latest(p) as Packet[];
+        assert.equal(row.current,false);
+        assert.equal(row.state,'pending_update');
+        assert.ok(row.supplement);
+        const decision={retain:rationale,supplement:row.supplement};
+        return direct?call('commit_audit',{...decision,draft_id:row.draft_id,finish_task:true}):call('update_audit_task',decision);
+      });
+      if(!direct)c.script.actions.push(p=>{
+        assert.equal(latest(p).retained,true);
+        return call('commit_audit',{draft_id:latest(p).draft_id,finish_task:true});
+      });
+      const {turn,prior,rows}=await extra(c,unrelated);
+      assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-4)));
+      assert.equal(steps(turn,'specialist_started').length,1);
+      assert.equal(steps(turn,'draft_committed').length,1);
+      assert.equal(steps(turn,'draft_revalidated').length,1);
+      assert.equal(rows.length,1);
+      const [actual]=rows;
+      assert.equal(actual.run_id,prior.id);
+      assert.equal(actual.revision,prior.revision);
+      assert.deepEqual(actual.saved.task,prior.saved.task);
+      assert.deepEqual(actual.result,prior.result);
+      assert.deepEqual(actual.chat_task,actual.saved);
+      assert.notEqual(actual.saved.requestHash,prior.saved.requestHash);
+      assert.equal(actual.saved.retained[0].from,prior.saved.requestHash);
+      assert.equal(actual.saved.retained[0].to,actual.saved.requestHash);
+      assert.ok(!actual.saved.retained[0].reason.includes('reviewer@example.invalid'));
+      assert.ok(actual.saved.retained[0].reason.includes('送件安排'));
+      assert.equal(actual.saved.retained[0].parent_graph,prior.saved.review.dependencies.digest);
+      assert.notEqual(actual.saved.review.dependencies.digest,prior.saved.review.dependencies.digest);
+      assert.equal(steps(turn,'draft_committed')[0].actual_requests,0);
+    });
+  }
+  await t.test('neither the old receipt request nor another message reference authorizes the write',async()=>{
+    const c=await lab.open();begin(c);
+    c.script.actions.push(()=>call('inspect_audit_draft',{}),p=>call('commit_audit',{draft_id:latest(p)[0].draft_id}),p=>{
+      assert.equal(latest(p).error_code,'revision_conflict');
+      return call('update_audit_task',{retain:rationale,supplement:randomUUID()});
+    },p=>{
+      assert.equal(latest(p).error_code,'revision_conflict');
+      return call('update_audit_task',{clarification:'请核对原件。',gap:{missing:'原件',impact:'存放位',user_required:true}});
+    },()=> '需要核对。');
+    const {turn,prior,rows}=await extra(c,unrelated);
+    assert.equal(steps(turn,'draft_committed').length,0);
+    assert.equal(rows[0].run_id,null);
+    assert.deepEqual(rows[0].saved,prior.saved);
+  });
+  await t.test('a material change revises the draft and recomputes only the changed comparison',async()=>{
+    const c=await lab.open();begin(c);
+    (c.script as CabinetScript).corrected=true;
+    c.script.actions.push(lookup,draft(c,title,{intent:'audit',metadata:{[key]:memo},sources:{[key]:{source:'message',quote:memo}}}),commit);
+    const {turn,prior,rows}=await extra(c,'登记值已更正为 '+memo+'。按更正值核对后办理。');
+    assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-4)));
+    assert.equal(steps(turn,'draft_revalidated').length,0);
+    assert.equal(steps(turn,'specialist_started').length,2);
+    assert.equal(steps(turn,'draft_committed').length,1);
+    assert.equal(rows.length,2);
+    const [before,after]=rows;
+    assert.deepEqual(before,prior);
+    assert.equal(before.run_id,null);
+    assert.equal(after.run_id,after.id);
+    assert.equal(after.revision,before.revision+1);
+    assert.equal(after.saved.review.previous.id,before.id);
+    assert.equal(before.result.prediction.label,'pass');
+    assert.equal(after.prediction.label,'reject');
+    assert.equal(after.saved.task.metadata[key],memo);
+    assert.equal(after.result.trace.findings.comparisons[0].passed,false);
+    assert.deepEqual(after.chat_task,after.saved);
+    const reuse=steps(turn,'verification_reused').map((e:Packet)=>e.layer);
+    assert.ok(reuse.includes('visual'));
+    assert.ok(!reuse.includes('calculation'));
+  });
+  await t.test('updated declared facts invalidate even an acknowledged old draft',async()=>{
+    const c=await lab.open();begin(c);
+    const correction='更正为 '+memo;
+    let ref='';
+    c.script.actions.push(()=>call('inspect_audit_draft',{}),p=>{
+      ref=latest(p)[0].supplement;
+      assert.ok(ref);
+      return call('update_audit_task',{intent:'audit',declarations:{[key]:memo},sources:{[key]:{source:'message',quote:memo}}});
+    },p=>{
+      assert.equal(latest(p).declarations[0].value,memo);
+      return call('update_audit_task',{retain:rationale,supplement:ref});
+    },p=>{
+      assert.equal(latest(p).error_code,'revision_conflict');
+      return call('update_audit_task',{clarification:'需要重核。',gap:{missing:'原件',impact:'存放位',user_required:true}});
+    },()=> '需要核对。');
+    const {turn,prior,rows}=await extra(c,correction);
+    assert.equal(steps(turn,'draft_revalidated').length,0);
+    assert.deepEqual(rows[0].saved,prior.saved);
+    assert.equal(rows[0].run_id,null);
+  });
+});
+
+test('isolated Pi | a partial repair preserves both source owners and resolves a mistaken issue ID',
+  {skip:!active,timeout:45000},async t=>{
+    const lab=await create();
+    t.after(lab.close);
+    const c=await lab.open('full',['ticket','appendix']);
+    const row=(key:string,ref:string)=>({key,meaning:'来源记录',rationale:'已读页面',observation_refs:[ref]});
+    const refs:string[]=[];
+    c.script.actions.push(
+      ()=>call('read_chat_attachment',{id:c.files.ticket,intent:'consult',view:'image'}),
+      p=>{refs.push(latest(p).observation);return call('read_chat_attachment',{id:c.files.appendix,view:'image'});},
+      p=>{refs.push(latest(p).observation);return call('update_audit_task',{issue:randomUUID(),goal:'对照来源'});},
+      p=>{
+        const error=latest(p);
+        assert.equal(error.error_code,'invalid_scope');
+        assert.deepEqual(error.issues[0].available_refs,['single']);
+        return call('update_audit_task',{interpretations:[{...row('sourceA',refs[0]),file:'ticket.png'},row('sourceB',randomUUID())]});
+      },
+      p=>{
+        const error=latest(p),issue=error.issues[0];
+        assert.equal(issue.field_path,'interpretations.1.observation_refs.0');
+        assert.ok(issue.reuse_readings);
+        assert.deepEqual(issue.reusable_indices,[0]);
+        assert.equal(error.task_state.interpretations.length,0);
+        return call('update_audit_task',{reuse_readings:issue.reuse_readings,
+          interpretations:[row('sourceB',refs[1]),{...row('relation',refs[0]),observation_refs:refs}]});
+      },p=>{
+        const result=latest(p);
+        assert.equal(result.interpretations.length,3,JSON.stringify(result.issues));
+        assert.deepEqual(result.interpretations[2].comparison.map((v:Packet)=>v.file),[c.files.ticket,c.files.appendix]);
+        assert.equal(result.task_state.problem_count??0,0);
+        assert.equal(result.declarations.length,0);
+        return '已核对两份来源。';
+      });
+    const {turn}=await streaming(lab,c,'帮我对照两份资料。');
+    assert.equal(turn.state,'completed');
+    assert.equal(steps(turn,'task_update').length,1);
+    assert.equal(steps(turn,'repair_resolved').length,2);
+    assert.equal(steps(turn,'specialist_started').length,0);
+    assert.deepEqual(await c.records(turn.id),[]);
+  });
+
+test('isolated Pi | draft handoff accounts for the current send and exact version, with one request left to commit',
+  {skip:!active,timeout:45000},async t=>{
+    const pool=new RequestPool(8,8),lab=await create(pool);
+    t.after(lab.close);
+    const c=await lab.open();
+    c.script.actions.push(lookup,p=>{
+      const plan=latest(p).task_state.request_plan;
+      assert.equal(plan.after_this_request,6);
+      assert.equal(plan.commit,0);
+      const {rule_id:rule,version}=cases.passage;
+      return call('audit_uploaded_product',{rule,version,files:[{id:c.files.ticket,role:'package_photos'}],
+        intent:'audit',metadata:{[key]:panel}});
+    },p=>{
+      assert.equal(latest(p).state,'draft',JSON.stringify(latest(p)).slice(0,680));
+      assert.equal(latest(p).task_state.request_plan.after_this_request,0);
+      assert.equal(latest(p).task_state.review_window.including_current,1);
+      return commit(p);
+    });
+    const {turn}=await streaming(lab,c,request+panel);
+    assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-4)));
+    assert.equal(pool.total,8);
+    assert.equal(c.script.packets.length,8);
+    assert.equal(c.script.specialist.length,3);
+    assert.equal(steps(turn,'draft_committed')[0].actual_requests,0);
+    const [record]=await c.records(turn.id);
+    assert.equal(record.saved.task.rule_id,cases.passage.rule_id);
+    assert.equal(record.run_id,record.id);
+    assert.equal(pool.held(turn.id)+pool.queued(turn.id),0);
+  });
 
 test('isolated Pi | expensive exploration yields to the final decision without auto-submitting',{skip:!active,timeout:45000},async t=>{
   const pool=new RequestPool(9,9);
@@ -196,9 +434,20 @@ test('isolated Pi | expensive exploration yields to the final decision without a
 });
 
 test('isolated Pi | stable revision and fresh rerun reconcile with PostgreSQL',{skip:!active,timeout:120000},async t=>{
-  const lab=await create();
+  const pool=new RequestPool();
+  const lab=await create(pool);
   t.after(lab.close);
   const runs:Packet[]=[];
+  // Mixed requests bypass the single-issue helper. Reconcile every request
+  // with the actual local gateway, including those sessions, in pool order.
+  const ledger:{calls:number[];receipts:number;scenario:string}[]=[];
+  const reconcile=(c:Chat,turn:Packet,scenario:string)=>{
+    const wire=steps(turn,'request_meter').filter((e:Packet)=>e.phase==='sent');
+    assert.equal(wire.length,c.script.packets.length);
+    assert.equal(wire.length,pool.used(turn.id));
+    ledger.push({scenario,calls:wire.map((w:Packet)=>w.number),receipts:steps(turn,'draft_committed').length});
+    return wire;
+  };
   const unrelated='z'+token();
   const original=request+panel+'，副本索引 '+memo;
   const claim=(other=false)=>({metadata:{[key]:panel,...other&&{[unrelated]:memo}}});
@@ -222,8 +471,7 @@ test('isolated Pi | stable revision and fresh rerun reconcile with PostgreSQL',{
       assert.equal(steps(turn,'draft_committed')[0].actual_requests,0);
       assert.equal(steps(turn,'audit_result')[0].run_id,last.id);
     }
-    const wire=steps(turn,'request_meter').filter((e:Packet)=>e.phase==='sent');
-    assert.equal(wire.length,c.script.packets.length);
+    const wire=reconcile(c,turn,'single');
     assert.equal(steps(turn,'draft_feedback_delivered').length,count);
     assert.equal(steps(turn,'budget_reserved').length,steps(turn,'budget_released').length);
     const emitted=steps(turn,'dependency_recorded');
@@ -324,6 +572,7 @@ test('isolated Pi | stable revision and fresh rerun reconcile with PostgreSQL',{
     const records=await c.records(turn.id);
     assert.equal(records.length,1,JSON.stringify(turn.steps.filter((e:Packet)=>e.ok===false).slice(-4)));
     assert.ok(records[0].run_id);
+    reconcile(c,turn,'mixed');
     assert.equal(steps(turn,'output_validated')[0]?.issue,'single');
     assert.notEqual(steps(turn,'draft_committed')[0].issue,'single');
     assert.ok(turn.answer.startsWith(text+'\n\n'));
@@ -341,6 +590,7 @@ test('isolated Pi | stable revision and fresh rerun reconcile with PostgreSQL',{
     await lab.api(c.path+'/approval',{id:pending.approvals[0].id,allow:true});
     const turn=await c.wait();
     const records=await c.records(turn.id);
+    reconcile(c,turn,'multiple');
     assert.equal(records.filter(r=>r.run_id).length,2,JSON.stringify(turn.steps.slice(-6)));
     assert.deepEqual(records.map(r=>Object.keys(r.saved.task.metadata).length).sort(),[1,2]);
     assert.deepEqual(records.map(r=>r.revision),[1,1]);
@@ -370,11 +620,26 @@ test('isolated Pi | stable revision and fresh rerun reconcile with PostgreSQL',{
         const {trace_id,latency_ms,audit_unit_id:id,evidence,...judgment}=result.prediction;
         assert.equal(audit_unit_id,id);
         assert.ok(evidence.every((e:Packet)=>ids.has(e.material_id)));
+        verifyChecks(saved.task,result.trace.checks,result.trace.evidence_index,judgment.label==='pass');
+        // Each upload has independent material and execution ids. Validate both
+        // fingerprints in their own scope and compare every operand and result.
+        const checks=result.trace.checks.map(({binding,...check}:Packet)=>{
+          assert.match(binding.subject,/^[a-f0-9]{64}$/);
+          assert.match(binding.revision,/^[a-f0-9]{64}$/);
+          const {subject,revision,origins,...links}=binding;
+          if(origins) {
+            assert.ok(origins.every((ref:string)=>saved.review.facts.received.includes(ref)));
+            links.origin_count=origins.length;
+          }
+          return {...check,binding:links};
+        });
         return {task,materials:materials.map(source),judgment,evidence:evidence.map(source),status:!!r.run_id,
-          checks:result.trace.checks,grounding:result.trace.grounding,artifact:result.trace.artifact_sha256};
+          checks,grounding:result.trace.grounding,artifact:result.trace.artifact_sha256};
       };
       const incremental=project(hot.last),full=project(fresh.last);
       assert.deepEqual(incremental,full);
+      assert.notEqual(hot.last.result.trace.checks[0].binding.subject,fresh.last.result.trace.checks[0].binding.subject);
+      assert.notEqual(hot.last.result.trace.checks[0].binding.revision,fresh.last.result.trace.checks[0].binding.revision);
       const reuse=steps(hot.turn,'verification_reused').map((e:Packet)=>e.layer);
       assert.equal(reuse.includes('visual'),change!=='refresh');
       assert.equal(reuse.includes('calculation'),change!=='selection');
@@ -385,5 +650,362 @@ test('isolated Pi | stable revision and fresh rerun reconcile with PostgreSQL',{
     }
     await exportData('differential',matches);
   });
+  assert.deepEqual(ledger.flatMap(r=>r.calls),Array.from({length:pool.total},(_,i)=>i+1));
+  await exportData('request-ledger',ledger);
   await exportData('consistency',runs);
+});
+
+test('Pi supplements | only the reviewed message chain can keep an existing result',{skip:!active,timeout:110000},async t=>{
+  const pool=new RequestPool();
+  let broken=false;
+  const lab=await create(pool,p=>broken&&hasTool(p,'find_audit_rules')?503:undefined);
+  t.after(lab.close);
+  const wait=()=>call('update_audit_task',{wait_for_user:true});
+  const inspect=()=>call('inspect_audit_draft',{});
+  const initiate=async()=>{
+    const c=await lab.open();
+    c.script.actions.push(lookup,draft(c,title,{intent:'audit',metadata:{[key]:panel}}),wait);
+    const {id}=await c.send(request+panel);
+    await c.wait(true);
+    const [before]=await c.records(id);
+    assert.ok(before&&!before.run_id);
+    assert.ok(returns(c.script.main.at(-1)!).some(r=>r.state==='draft'&&r.draft_id===before.id));
+    const reads=c.script.packets.filter(p=>!hasTool(p,'find_audit_rules')).length;
+    const steer=(prompt:string,files:string[]=[])=>lab.api(c.path+'/steer',{target:id,turn_id:randomUUID(),prompt,files});
+    return {c,id,before,steer,check:async(committed:boolean)=>{
+      const all=await c.records(id);
+      assert.equal(all.length,1);
+      const [now]=all;
+      assert.equal(now.id,before.id);
+      assert.equal(now.run_id,committed?now.id:null);
+      assert.equal(now.revision,before.revision);
+      assert.deepEqual(now.result,before.result);
+      assert.equal(c.script.packets.filter(p=>!hasTool(p,'find_audit_rules')).length,reads);
+      if(committed) assert.deepEqual(now.chat_task,now.saved);
+      else assert.deepEqual(now.saved,before.saved);
+      return now;
+    }};
+  };
+  const retain='登记位置与所用凭据均不变。';
+  const notes=['我明天上午来取纸质回单。','最后的回复用一句话就行。'];
+  const cases:Packet[]=[];
+  for(const joined of [true,false]) await t.test(joined?'two outstanding messages have to be addressed together':'each separate review extends the original chain',async()=>{
+    const {id,c,steer,check}=await initiate();
+    let first='';
+    c.script.actions.push(inspect,p=>{
+      const [note]=latest(p) as Packet[];
+      assert.deepEqual(note.pending_messages,[note.supplement]);
+      first=note.supplement;
+      return joined?wait():call('update_audit_task',{supplement:first,retain});
+    });
+    if(!joined)c.script.actions.push(p=>{assert.equal(latest(p).retained,true);return wait();});
+    await steer(notes[0]);await c.wait(true);
+    let final:Packet={};
+    c.script.actions.push(inspect,p=>{
+      const [row]=latest(p) as Packet[];
+      assert.ok(row.supplement&&row.supplement!==first);
+      const refs=joined?[first,row.supplement]:[row.supplement];
+      assert.deepEqual(row.pending_messages,refs);
+      final={retain,supplement:row.supplement,reviewed_messages:refs,draft_id:row.draft_id,finish_task:true};
+      return call('commit_audit',joined?{...final,reviewed_messages:[row.supplement]}:final);
+    });
+    if(joined)c.script.actions.push(p=>{
+      assert.equal(latest(p).error_code,'revision_conflict');
+      assert.equal(latest(p).issues[0].cause,'supplement_sequence');
+      assert.deepEqual(latest(p).issues[0].available_refs,final.reviewed_messages);
+      return call('commit_audit',final);
+    });
+    await steer(notes[1]);
+    const turn=await c.wait();
+    assert.equal(steps(turn,'user_update').length,2);
+    assert.equal(steps(turn,'draft_committed').length,1,JSON.stringify(turn.steps.slice(-6)));
+    assert.equal(steps(turn,'draft_revalidated').length,joined?1:2);
+    for(const note of notes)assert.ok(c.script.main.some(p=>JSON.stringify(p.input).includes(note)));
+    const now=await check(true);
+    assert.deepEqual(now.saved.retained.flatMap((r:Packet)=>r.messages??[r.message]),[first,final.supplement]);
+    cases.push({id,joined,steps:turn.steps,saved:now.saved});
+  });
+  for(const update of ['请暂停。','撤销登记授权。','只查看，不登记。','还有一份补充凭据。']){
+    await t.test('prior registration blocked by '+update,async()=>{
+      const {c,before,steer,check}=await initiate();
+      const files:string[]=[];
+      if(update.includes('凭据')){
+        const response=await fetch(lab.url+c.path+'/upload?name=annex.png',{method:'POST',headers:{cookie:lab.cookie},body:printTicket(memo)});
+        assert.equal(response.status,201);
+        files.push((await response.json()).id);
+      }
+      c.script.actions.push(p=>hasTool(p,'commit_audit')?call('commit_audit',{draft_id:before.id}):'当前未办理。',()=> '保留原始资料。');
+      await steer(update,files);
+      const turn=await c.wait();
+      assert.ok(c.script.main.some(p=>JSON.stringify(p.input).includes(update)));
+      assert.equal(steps(turn,'user_update').length,1);
+      assert.equal(steps(turn,'draft_committed').length,0);
+      assert.equal(steps(turn,'draft_update_pending').length,0);
+      await check(false);
+      cases.push({update,steps:turn.steps});
+    });
+  }
+  await t.test('outage before reassessment preserves the pending draft, never its old authority',async()=>{
+    const {c,id,steer,check,before}=await initiate();
+    broken=true;
+    await steer(notes[0]);
+    const failed=await c.wait();
+    broken=false;
+    assert.equal(failed.state,'error');
+    assert.equal(steps(failed,'draft_checkpoint').length,1,JSON.stringify(failed.steps.slice(-7)));
+    const used=pool.used(id);
+    await check(false);
+    let ref='';
+    c.script.actions.push(inspect,p=>{
+      const [row]=latest(p) as Packet[];
+      assert.equal(row.state,'pending_update');
+      assert.equal(row.current,false);
+      ref=row.supplement;
+      assert.ok(JSON.stringify(p.input).includes(notes[0]));
+      return lookup();
+    },()=>call('commit_audit',{draft_id:before.id,retain,supplement:ref,finish_task:true}));
+    await lab.api(c.path+'/send',{replace_turn_id:id,turn_id:randomUUID(),prompt:failed.prompt});
+    const turn=await c.wait();
+    assert.equal(steps(turn,'draft_resumed')[0]?.task_used,used,JSON.stringify(turn.steps.slice(-7)));
+    assert.equal(steps(turn,'draft_committed').length,1,JSON.stringify(turn.steps.slice(-7)));
+    assert.equal(pool.used(id),used+3);
+    await check(true);
+    cases.push({id,steps:turn.steps});
+  });
+  await exportData('steering',cases);
+});
+
+test('Pi | a live change of purpose replaces only the affected matter and keeps independent work',{skip:!active,timeout:45000},async t=>{
+  const lab=await create();
+  t.after(lab.close);
+  const c=await lab.open();
+  const declare={intent:'audit',metadata:{[key]:panel}};
+  let second='',keep='',superseded='';
+  c.script.actions.push(lookup,draft(c,title,declare),p=>{
+    keep=latest(p).draft_id;
+    return call('update_audit_task',{add_issue:'核实临时借阅记录'});
+  },p=>{
+    second=latest(p).issues[1].id;
+    return draft(c,cases.seat.title,{...declare,issue:second})(p);
+  },p=>{
+    superseded=latest(p).draft_id;
+    assert.ok(superseded&&keep&&superseded!==keep);
+    return call('update_audit_task',{wait_for_user:true});
+  });
+  const start=await c.send(request+panel+'。档案袋与临时借阅记录各核一件，分别登记。');
+  const approval=(await c.wait(true)).approvals[0];
+  assert.equal(approval.tool,'update_audit_task');
+  await lab.api(c.path+'/approval',{id:approval.id,allow:true});
+  await c.wait(true);
+  const prior=await c.records(start.id);
+  assert.equal(prior.length,2);
+  for(const d of prior)assert.ok(c.script.main.some(p=>returns(p).some(r=>r.state==='draft'&&r.draft_id===d.id)));
+  const updated='档案袋照旧。第二件更正为核对清点册的存放位，两项确认后登记。';
+  const chosen=cases.extra;
+  let replacement='';
+  c.script.actions.push(()=>call('inspect_audit_draft',{}),p=>{
+    const rows=latest(p) as Packet[];
+    assert.equal(rows.length,2);
+    const unchanged=rows.find(r=>r.draft_id===keep)!;
+    assert.equal(unchanged.state,'pending_update');
+    return call('update_audit_task',{issue:unchanged.issue,supplement:unchanged.supplement,retain:'第一项仍是原件同一位置。'});
+  },p=>{
+    assert.equal(latest(p).retained,true,JSON.stringify(latest(p)).slice(0,330));
+    return call('update_audit_task',{intent:'audit',issue:second,goal:'核实清点册的存放位'});
+  },lookup,p=>call('find_audit_rules',{query:'',compare:[pick(p,cases.seat.title).key,pick(p,chosen.title).key],full:true}),
+  p=>{
+    assert.equal(latest(p).comparison.length,2);
+    return draft(c,chosen.title,{issue:second,intent:'audit',basis:'第二项改用清点册要求。',
+      alternatives:[{ref:pick(p,cases.seat.title).ref,difference:'原要求只涉及借阅记录'}]})(p);
+  },p=>{
+    const row=latest(p);
+    assert.equal(row.review?.previous?.id,superseded,JSON.stringify(row).slice(0,320));
+    replacement=row.draft_id;
+    return call('commit_audit',{draft_id:superseded});
+  },p=>{
+    assert.equal(latest(p).error_code,'revision_conflict');
+    return call('commit_audit',{draft_id:keep});
+  },p=>{
+    assert.equal(latest(p).state,'completed',JSON.stringify(latest(p)).slice(0,300));
+    return call('commit_audit',{draft_id:replacement,finish_task:true});
+  });
+  await lab.api(c.path+'/steer',{target:start.id,turn_id:randomUUID(),prompt:updated,files:[]});
+  const turn=await c.wait();
+  const after=await c.records(start.id);
+  assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-4)));
+  assert.equal(c.script.actions.length,0);
+  assert.equal(steps(turn,'draft_committed').length,2);
+  assert.equal(steps(turn,'draft_revalidated').length,1);
+  assert.equal(steps(turn,'specialist_started').length,3);
+  assert.equal(steps(turn,'rule_change').length,1);
+  assert.equal(after.length,3);
+  assert.deepEqual(after.filter(r=>r.run_id).map(r=>r.id).sort(),[keep,replacement].sort());
+  assert.deepEqual(after.find(r=>r.id===superseded),prior.find(r=>r.id===superseded));
+  assert.deepEqual(after.find(r=>r.id===keep)!.result,prior.find(r=>r.id===keep)!.result);
+  assert.equal(after.find(r=>r.id===replacement)!.prediction.rule_id,chosen.rule_id);
+  for(const r of after.filter(r=>r.run_id))assert.deepEqual(r.saved,r.chat_task);
+  await exportData('multi-change',{prior,after,steps:turn.steps});
+});
+
+test('Pi | a final read uses the last request and leaves a visible unsubmitted draft',{skip:!active,timeout:35000},async t=>{
+  const pool=new RequestPool(8,8),lab=await create(pool);
+  t.after(lab.close);
+  const c=await lab.open();
+  c.script.actions.push(lookup,draft(c,title,{intent:'audit',metadata:{[key]:panel}}),p=>{
+    const row=latest(p),view=row.task_state.decision_budget;
+    assert.ok(view.eligible_to_request.includes(row.draft_id));
+    assert.equal(view.future,0);
+    assert.equal(view.needs_confirmation,false);
+    return call('inspect_audit_draft',{});
+  });
+  await c.send(request+panel);
+  const turn=await c.wait();
+  const [d]=await c.records(turn.id);
+  assert.equal(d.run_id,null);
+  assert.equal(pool.total,8);
+  assert.equal(steps(turn,'draft_committed').length,0);
+  assert.equal(steps(turn,'draft_checkpoint').length,0);
+  assert.equal(c.script.packets.length,pool.total);
+  assert.match([turn.error,turn.answer].join(' '),/草稿.*尚未提交/);
+});
+
+test('Pi | an additional page changes the relevant document and does not authorize the old selection',{skip:!active,timeout:48000},async t=>{
+  const versions={...cases,passage:{...cases.passage,rule_text:'普通档案袋使用封面核对存放位。'},
+    seat:{...cases.seat,rule_text:'有临时借阅牌时改用借阅牌核对当前存放位。'}};
+  const lab=await startLab('sliding',{cases:versions,script:rules=>new CabinetScript(rules),images:{primary:panel,secondary:memo},
+    general:'以档案的当前有效凭据核对。'});
+  t.after(lab.close);
+  const c=await lab.open();
+  c.script.actions.push(lookup,draft(c,title,{intent:'audit',metadata:{[key]:panel}}),
+    ()=>call('update_audit_task',{wait_for_user:true}));
+  const start=await c.send(request+panel);
+  await c.wait(true);
+  const [first]=await c.records(start.id);
+  assert.ok(first&&!first.run_id);
+  assert.ok(returns(c.script.main.at(-1)!).some(r=>r.state==='draft'&&r.draft_id===first.id));
+  const upload=await fetch(lab.url+c.path+'/upload?name=tag.png',{method:'POST',headers:{cookie:lab.cookie},body:printTicket(panel+'   TAG')});
+  assert.equal(upload.status,201);
+  const fresh=(await upload.json()).id;
+  c.script.actions.push(()=>call('inspect_audit_draft',{}),p=>{
+    assert.equal(latest(p)[0].state,'unavailable');
+    return lookup();
+  },p=>call('find_audit_rules',{query:'',compare:[pick(p,title).key,pick(p,cases.seat.title).key],full:true}),
+  p=>{
+    const records=latest(p).matches as Packet[];
+    const next=records.find(r=>r.text.includes('有临时借阅牌'))!;
+    assert.equal(latest(p).comparison.length,2);
+    return call('audit_uploaded_product',{intent:'audit',files:[{id:fresh,role:'package_photos'}],
+      ref:next.ref,basis:'新增借阅牌改变使用凭据。',alternatives:[{ref:records.find(r=>r!==next)!.ref,difference:'普通凭据不再适用。'}]});
+  },commit);
+  await lab.api(c.path+'/steer',{target:start.id,turn_id:randomUUID(),prompt:'刚找到这份档案随附的临时借阅牌。',files:[fresh]});
+  const turn=await c.wait();
+  assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-4)));
+  const [old,current]=await c.records(turn.id);
+  assert.deepEqual(old,first);
+  assert.equal(current.saved.review.previous.id,old.id);
+  assert.equal(current.run_id,current.id);
+  assert.equal(current.prediction.rule_id,versions.seat.rule_id);
+  assert.ok(current.prediction.evidence.every((e:Packet)=>e.material_id===fresh));
+  assert.equal(current.prediction.evidence.length,1);
+  assert.equal(steps(turn,'rule_change').length,1);
+  assert.equal(steps(turn,'verification_reused').length,0);
+  await exportData('additional-page',{steps:turn.steps,old,current});
+});
+
+test('Pi | a supplement during an in-flight decision cancels the stale write and keeps a reviewed draft',{skip:!active,timeout:45000},async t=>{
+  let release!:()=>void,arrive!:()=>void,hold=false;
+  const block=new Promise<void>(resolve=>{release=resolve;});
+  const reached=new Promise<void>(resolve=>{arrive=resolve;});
+  const lab=await startLab('sliding',{beforeReply(driver){
+    if(hold)return;
+    if(driver.specialist.length&&driver.main.length>=3&&driver.packets.length>driver.main.length+driver.specialist.length){
+      const at=driver.packets.at(-1)!;
+      if(!hasTool(at,'find_audit_rules')&&!hasTool(at,'submit_verdict')&&driver.specialist.length>=2){
+        hold=true;arrive();return block;
+      }
+    }
+  }});
+  t.after(lab.close);
+  const c=await lab.open();
+  c.script.actions.push(()=>call('read_chat_attachment',{id:c.files.ticket,view:'image',intent:'audit',output:'summary'}),
+    p=>{assert.ok(latest(p).observation);return call('find_audit_rules',{query:lab.rules.passage.title,full:true});},
+    p=>call('audit_uploaded_product',{ref:pick(p,lab.rules.passage.title).ref,supporting:[returns(p).find(v=>v.observation)!.observation],
+      intent:'audit',basis:'核对入场要求',files:[{id:c.files.ticket,role:'package_photos'}]}),
+    commit,()=>call('inspect_audit_draft',{dependencies:true}),p=>{
+      const [row]=latest(p) as Packet[];
+      assert.deepEqual(row.pending_messages,[row.supplement]);
+      return call('update_audit_task',{goal:'同时修改',supplement:row.supplement,retain:'目标不变。'});
+    },p=>{
+      assert.equal(latest(p).error_code,'revision_conflict');
+      return call('inspect_audit_draft',{dependencies:true});
+    },p=>{
+      const [row]=latest(p) as Packet[];
+      assert.deepEqual(row.pending_messages,[row.supplement]);
+      return call('commit_audit',{draft_id:row.draft_id,retain:'取件安排不改变核验范围和凭据。',supplement:row.supplement,
+        reviewed_messages:row.pending_messages,finish_task:true});
+    },p=>{assert.equal(latest(p).error_code,undefined,JSON.stringify(latest(p)).slice(0,328));return '结束';});
+  const id=(await c.send('请审查通行凭据的入场闸口，登记审核结果。')).id;
+  const update='后天和资料一起取走。';
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try {
+    await Promise.race([reached,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(c.script.error??Error('draft delivery not reached')),12500);})]);
+    await lab.api(c.path+'/steer',{turn_id:randomUUID(),target:id,prompt:update,files:[]});
+  }finally{release();clearTimeout(timer);}
+  const turn=await c.wait();
+  assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-5)));
+  assert.ok(c.script.main.some(r=>returns(r).some(e=>e.draft_id&&e.state==='draft')));
+  assert.ok(c.script.main.some(p=>JSON.stringify(p.input).includes(update)));
+  const [row,...other]=await c.records(id);
+  assert.equal(other.length,0);
+  assert.equal(row.run_id,row.id,JSON.stringify(steps(turn,'task_validation_failed')));
+  assert.equal(steps(turn,'user_update').length,1);
+  assert.equal(steps(turn,'draft_revalidated').length,1);
+  assert.equal(steps(turn,'draft_committed').length,1);
+  assert.equal(steps(turn,'specialist_started').length,1);
+  assert.equal(row.saved.retained.length,1);
+  assert.deepEqual(row.chat_task,row.saved);
+});
+
+test('Pi | update can resolve an ambiguous clock before preparing an assignment',{skip:!active,timeout:30000},async t=>{
+  const lab=await create();
+  t.after(lab.close);
+  const day='203'+String(parseInt(token().slice(0,2),16)%9)+'-11-04';
+  const c=await lab.open();
+  c.script.actions.push(()=>call('update_audit_task',{intent:'audit',review_date:day,
+    sources:{review_date:{source:'message',quote:day}}}),p=>{assert.equal(latest(p).error_code,undefined,JSON.stringify(latest(p)).slice(0,320));return lookup();},
+    draft(c,title,{intent:'audit',metadata:{[key]:panel}}),commit);
+  const {id}=await c.send('以 '+day+' 为本次核验基准。'+request+panel);
+  const turn=await c.wait();
+  assert.equal(steps(turn,'task_validation_failed').length,0,JSON.stringify(steps(turn,'task_validation_failed')));
+  assert.deepEqual(turn.steps.filter((s:Packet)=>s.kind==='task_update').map((s:Packet)=>s.tool),['update_audit_task','audit_uploaded_product']);
+  assert.equal(assignment(c.script.specialist[0])!.task.review_date,day);
+  const [row]=await c.records(id);
+  assert.equal(row.run_id,row.id);
+  assert.equal(row.saved.task.review_date,day);
+  assert.deepEqual(row.saved,row.chat_task);
+});
+
+test('Pi | echoing the existing objective while clearing an open question does not create an alternative',{skip:!active,timeout:30000},async t=>{
+  const lab=await create();
+  t.after(lab.close);
+  const c=await lab.open();
+  const goal={goal:'核对归档位置',requested_scope:'本次只核对档案架'};
+  c.script.actions.push(()=>call('update_audit_task',{...goal,intent:'audit',unresolved:['位置是否一致']}),lookup,
+    draft(c,title,{intent:'audit',metadata:{[key]:panel}}),
+    p=>{
+      assert.ok(latest(p).draft_id);
+      return call('update_audit_task',{...goal,unresolved:[]});
+    },p=>{
+      assert.equal(latest(p).error_code,undefined);
+      return commit(p);
+    });
+  const {id}=await c.send(request+panel);
+  const turn=await c.wait();
+  assert.equal(steps(turn,'specialist_started').length,1);
+  assert.equal(steps(turn,'exploration_started').length,0);
+  assert.equal(steps(turn,'draft_committed').length,1);
+  const [row,...others]=await c.records(id);
+  assert.equal(others.length,0);
+  assert.equal(row.run_id,row.id);
+  assert.equal(row.saved.review.goal,goal.goal);
 });

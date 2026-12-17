@@ -8,11 +8,13 @@ import type { BuildExecutor, Rule } from './artifacts.ts';
 import type { Capability } from './rule-plan.ts';
 import { pageWindow, type PageRequest } from './pagination.ts';
 import { pgTransaction, poolOptions } from './postgres.ts';
-import { auditDraftSchema, commitDraft, readDraft, latestDrafts, saveDraft, type AuditDraft, type AuditScope } from './agent/audit-draft.ts';
+import { auditDraftSchema, commitDraft, rebindDraft, readDraft, latestDrafts, saveDraft, type AuditDraft, type AuditScope } from './agent/audit-draft.ts';
 
 type RuleSource = { version: string; artifact: string };
 export type ReceiptReview = { id: string; revision: number; product: string; base: string | null };
-export type SavedAuditTask = { task: Task; artifact: string; receipt?: ReceiptReview; product?: string;
+export type SavedAuditTask = {
+  retained?:{from:string;to:string;parent_graph:string;parent_context:string;message:string;messages?:string[];reason:string}[];
+  task: Task; artifact: string; receipt?: ReceiptReview; product?: string;
   visual?: boolean; material_revision?: string|null; retry_of?: string; contextDigest?: string; requestHash?: string; review?: import('./agent/draft-review.ts').DraftReview };
 export type RuleDraft = { title: string; rule_code: string; body: string; status: 'draft' | 'review'; executor?:'pi-agent-1'|'pi-agent-2'|'pi-visual-18'|null };
 export type ManualReviewDecision = 'pass' | 'reject' | 'ambiguous' | 'return_for_supplement';
@@ -139,6 +141,11 @@ export class PgRuns {
       id uuid PRIMARY KEY, workspace text NOT NULL, actor text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
     );
     ALTER TABLE audit_batches ADD COLUMN IF NOT EXISTS cancelled_at timestamptz;
+    -- Set the default only after adding the nullable column. Older rows keep
+    -- their timestamps and order instead of receiving an arbitrary backfill.
+    ALTER TABLE audit_batches ADD COLUMN IF NOT EXISTS creation_seq bigint;
+    CREATE SEQUENCE IF NOT EXISTS audit_batches_creation_seq OWNED BY audit_batches.creation_seq;
+    ALTER TABLE audit_batches ALTER COLUMN creation_seq SET DEFAULT nextval('audit_batches_creation_seq');
     CREATE TABLE IF NOT EXISTS audit_batch_items (
       batch_id uuid NOT NULL REFERENCES audit_batches(id), ordinal integer NOT NULL, task jsonb NOT NULL,
       visual boolean NOT NULL, artifact text NOT NULL, run_id uuid NOT NULL UNIQUE,
@@ -227,6 +234,13 @@ export class PgRuns {
   async saveAuditDraft(scope: AuditScope, saved: SavedAuditTask, result: AuditDraft['result'], expected?: string, signal?: AbortSignal) {
     await this.ensureTable();
     return saveDraft(this.pool, scope, saved, result, expected, signal);
+  }
+
+  async rebindAuditDraft(scope:AuditScope,original:AuditDraft,priorPrompt:string,
+    patch:Pick<SavedAuditTask,'requestHash'|'contextDigest'|'review'|'retained'>,
+    validate:(draft:AuditDraft)=>Promise<void>,signal?:AbortSignal) {
+    await this.ensureTable();
+    return rebindDraft(this.pool,scope,original,priorPrompt,patch,validate,signal);
   }
 
   async commitAuditDraft(scope: AuditScope, id: string, validate: (draft: AuditDraft) => Promise<void>, signal?: AbortSignal) {
@@ -776,7 +790,7 @@ export class PgRuns {
     await this.ensureTable();
     const {rows} = await this.pool.query(`SELECT id,created_at,cancelled_at FROM audit_batches
       WHERE workspace=$1 AND actor=$2 AND ($3::uuid IS NULL OR id=$3)
-      ORDER BY created_at DESC,id LIMIT 1`,[workspace,actor,id ?? null]);
+      ORDER BY creation_seq DESC NULLS LAST,created_at DESC,id LIMIT 1`,[workspace,actor,id ?? null]);
     const batch = rows[0];
     if (!batch) return null;
     const items = (await this.pool.query(`SELECT run_id,state,prediction,progress,task->>'audit_unit_id' AS audit_unit_id,
@@ -801,7 +815,8 @@ export class PgRuns {
     return (await this.pool.query(`SELECT b.id,b.created_at,b.cancelled_at,count(*)::int AS total,
       count(*) FILTER (WHERE i.state IN ('completed','error','cancelled'))::int AS finished
       FROM audit_batches b JOIN audit_batch_items i ON i.batch_id=b.id
-      WHERE workspace=$1 AND actor=$2 GROUP BY b.id ORDER BY b.created_at DESC,b.id LIMIT 50`,[workspace,actor])).rows;
+      WHERE workspace=$1 AND actor=$2 GROUP BY b.id
+      ORDER BY b.creation_seq DESC NULLS LAST,b.created_at DESC,b.id LIMIT 50`,[workspace,actor])).rows;
   }
 
   async cancelBatch(workspace: string, actor: string, id: string) {
@@ -845,7 +860,8 @@ export class PgRuns {
     const { rows } = await this.pool.query<{ actor:string;run_id:string; batch_id:string; task:Task; visual:boolean; artifact:string; attempt_id:string }>(
       `WITH next AS (
         SELECT i.batch_id,i.ordinal,b.actor FROM audit_batch_items i JOIN audit_batches b ON b.id=i.batch_id
-        WHERE b.workspace=$1 AND b.cancelled_at IS NULL AND i.state='queued' ORDER BY b.created_at,b.id,i.ordinal LIMIT 1 FOR UPDATE OF i SKIP LOCKED
+        WHERE b.workspace=$1 AND b.cancelled_at IS NULL AND i.state='queued'
+        ORDER BY b.creation_seq NULLS FIRST,b.created_at,b.id,i.ordinal LIMIT 1 FOR UPDATE OF i SKIP LOCKED
       ) UPDATE audit_batch_items i SET state='running',attempt_id=$2 FROM next
         WHERE i.batch_id=next.batch_id AND i.ordinal=next.ordinal AND i.state='queued'
         RETURNING next.actor,i.run_id,i.batch_id,i.task,i.visual,i.artifact,i.attempt_id`,[workspace,randomUUID()]);

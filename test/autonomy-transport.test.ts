@@ -206,3 +206,20 @@ test('cancellation, queued correction, reported usage and exhausted budget stop 
   for(const status of [408,429,502,503]) assert.equal(transientRequest('Provider API error ('+status+'): offline'),true);
   assert.equal(transientRequest('Provider API error (429): insufficient_quota'),false);
 });
+
+test('restoring overlapping checkpoints of one batch charges each historic send once in either order',()=>{
+  for(const reverse of [true,false]){
+    const pool=new RequestPool(18,9);
+    const checkpoints:[string,number,number,number][]=[['p',4,5,6],['q',6,3,11]];
+    const [a,b]=reverse?checkpoints.reverse():checkpoints;
+    pool.restore(...a);
+    assert.equal(pool.reserve(a[0]),a[3]+1);
+    pool.restore(...b);
+    assert.equal(pool.total,12);
+    pool.restore(...a);
+    assert.equal(pool.total,12);
+    assert.equal(pool.used('p')+pool.used('q'),11);
+    for(let i=13;i<=18;i++)assert.equal(pool.reserve('new'),i);
+    assert.throws(()=>pool.reserve('new'),{code:'agent_request_budget'});
+  }
+});

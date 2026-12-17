@@ -44,12 +44,14 @@ export function userLimits(text:string) {
   const prohibitions = clauses.flatMap(c=>[...c.matchAll(/(?:不要|(?<![识分区特类])别|无需|不必|暂不|暂缓|先不|禁止|不用|不准|不允许|不可以|请勿|取消授权)([^，。；！？]*)/gu)].map(m=>m[1]));
   const page = /(?:只|仅)(?:看|核对|检查|读|读取|审核|审)?第?\s*([一二三四五六七八九十]|\d+)\s*页/u.exec(request);
   const previewOnly=/(?:只|仅|先)(?:想|是|能|要|需|需要|做|看|给我)?(?:预览|草拟|试审|草稿)|(?:不要|先不|禁止|暂不|无需|别)(?:正式)?提交/.test(request);
-  const noTrial=prohibitions.some(c=>/审核|试审|预览|审了|审单|复核|核验|操作|识别|调用|分析|草拟/.test(c))
+  // Explicit revocation can only narrow permissions, never choose an action.
+  const revoked=/(?:撤回|撤销|取消)(?:本次|刚才的|之前的)?(?:提交|登记|写入)?授权|(?:^|[，,。；;！!？?\n])\s*(?:请)?(?:先|立即|现在)?暂停(?:一下|办理|操作|审核|提交|登记)?(?:$|[，,。；;！!？?\n])/u.test(request);
+  const noTrial=revoked||prohibitions.some(c=>/审核|试审|预览|审了|审单|复核|核验|操作|识别|调用|分析|草拟/.test(c))
     ||/(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论)/.test(request);
   return {
     previewOnly,noTrial,
     noFiles:prohibitions.some(c=>/读|打开|识别|分析|看|访问|附件|图片|文件/.test(c)) || /不读取附件|不看附件/.test(request),
-    noChanges:previewOnly||noTrial||prohibitions.some(c=>/审核|审了|审单|复核|核验|交卷|提交|发出|发送|已发|标记|入库|保存|导入|取消|操作|修改|变更|重试|督办|终审|写入|留档|建单|下单|补证|补拍/.test(c))
+    noChanges:previewOnly||noTrial||prohibitions.some(c=>/审核|审了|审单|复核|核验|交卷|提交|登记|发出|发送|已发|标记|入库|保存|导入|取消|操作|修改|变更|重试|督办|终审|写入|留档|建单|下单|补证|补拍/.test(c))
       || /(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论|预览|草拟)/.test(request),
     noClose:prohibitions.some(c=>/结单/.test(c)),
     confirm:/请确认|先确认|先问我|先征求/.test(request),
