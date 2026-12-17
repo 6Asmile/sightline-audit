@@ -2,11 +2,13 @@ import { AuditError } from '../config.ts';
 
 // Retain the public error code. The narrower cause is for the next Pi decision.
 export type Problem = {
+  specialist?:import('./specialist-summary.ts').IncompleteReview;
   cause:string; field_path:string; source_ref?:string; expected:string;
-  available_refs?:string[]; repair_options:string[]; retryable:boolean;
+  available_refs?:string[];reuse_readings?:string;reusable_indices?:number[]; repair_options:string[]; retryable:boolean;
 };
 type Remedy = [expected:string, options:string[], retryable?:boolean];
 const remedies=new Map<string,Remedy>([
+  ['issue_missing',['已有事项编号',['单项省略 issue。多项从 issues 选择编号，不能填事项描述。']]],
   ['observation_missing',['当前可用的原话或同页观察',['引用已读观察编号或逐字引文','未查看该页时先读材料']]],
   ['observation_mismatch',['与观察引用一致的附件和页码',['每页分别记录理解','同页观察可以省略附件和页码']]],
   ['reference_kind',['当前有效的事实引用',['从 fact_options 中选择对应的原话、申报或已读观察','把规则引用用于选规或比较，附件引用用于选页']]],
@@ -19,6 +21,9 @@ const remedies=new Map<string,Remedy>([
   ['date_role_conflict',['审核日期与商品或材料日期分开',['沿用有效审核日期','核对用户原话']]],
   ['invalid_calendar',['有效的公历日期',['核实年月日']]],
   ['type_mismatch',['字段类型与原文一致',['更正类型','核对原文']]],
+  ['binding_unknown',['规则中明确列出的字段',['查阅规则正文与字段清单','保留未能对应的原始申报']]],
+  ['unit_ambiguous',['单一的原始量值',['缩小引用到对应字段和单位','分开引用不同对象']]],
+  ['unit_missing',['可核实的计量单位',['引用带单位的申报原话','确认字段定义及单位']]],
   ['unit_mismatch',['同一量纲且换算后数值相等',['连同原单位引用','检查数值和单位']]],
   ['declaration_missing',['同名申报字段的实际值和对应出处',['在 declarations 或 metadata 中给出字段值和匹配的来源','非申报项可用 remove 撤销，理解可写入 interpretations']]],
   ['fact_conflict',['同一字段只保留一份有效事实',['仅提交变更项','撤销失效事实']]],
@@ -28,6 +33,10 @@ const remedies=new Map<string,Remedy>([
   ['version_unresolved',['版本与审核日期有依据',['查看版本依据','确认适用时间']]],
   ['stale_draft',['当前事项的最新有效草稿',['检查任务与草稿的变化']]],
   ['scope_mismatch',['草稿与当前任务的核验范围一致',['对照缺失事实和材料','确认核验目标']]],
+  ['wrong_subject',['同一要求下的原始检查对象和位置',['核对材料、页码、字段和每个操作数的位置','其他对象单独核验']]],
+  ['requirement_open',['未完成的原核验要求',['检查现有结果和引文','说明替代检查覆盖的原始要求']]],
+  ['evidence_gap',['与原图位置一致的引文和证据',['检查缺失的引用、页码或范围','区分直接观察和计算关系']]],
+  ['transport',['服务恢复后可用的连接',['保留现有依据，避免重复发起相同任务'],false]],
   ['specialist_stalled',['有变化的审核依据',['核实未解决的计算或材料','比较候选条文','核对最新申报或询问缺失信息']]],
   ['unchanged',['新增有效信息或已有草稿',['复核已有结果','检查未解决的问题']]],
   ['permission_denied',['用户允许的操作',['保留现有结果'],false]],
@@ -39,6 +48,12 @@ const remedies=new Map<string,Remedy>([
 ]);
 const reasons=new Map<string,string>();
 for(const [cause,codes] of [
+  ['wrong_subject','check_replacement_invalid check_superseded range_repair_invalid geometry_page_mismatch'],
+  ['requirement_open','check_withdrawal_invalid check_conflict range_withdrawal_invalid calculation_pending range_incomplete recheck_incomplete'],
+  ['source_missing','source_required source_unreadable metadata_missing quote_not_found rule_parameter_unbound'],
+  ['type_mismatch','invalid_quantity partial_quantity selector_no_match selector_ambiguous invalid_selector operator_arguments'],
+  ['evidence_gap','calculation_source_missing evidence_invalid evidence_scope_mismatch claim_revision_required evidence_not_supported'],
+  ['transport','ocr_transport_error model_transport_error model_network_error'],
   ['material_changed','chat_file_missing material_changed chat_file_invalid chat_page_invalid invalid_page'],
   ['comparison_invalid','rule_comparison_invalid'],
   ['rule_read_incomplete','rule_reference_missing rule_clause_invalid rule_not_built'],
@@ -61,7 +76,7 @@ export function problem(cause:string,field_path:string,source_ref?:string,availa
     ...(available_refs?.length&&{available_refs:available_refs.slice(0,8)})};
 }
 export function causeFor(code:string) {
-  return reasons.get(code)??(/^(?:model|ocr|http)_/.test(code)?'service_failure':'argument_invalid');
+  return reasons.get(code)??(remedies.has(code)?code:/^(?:model|ocr|http)_/.test(code)?'service_failure':'argument_invalid');
 }
 export class ValidationError extends AuditError {
   readonly issues:Problem[];

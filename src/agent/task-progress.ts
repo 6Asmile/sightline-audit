@@ -1,19 +1,21 @@
 import {proposalView} from './draft-branch.ts';
 import {sha256} from '../protocol.ts';
 import type {RepairTracker,ProgressState} from './repair-tracker.ts';
-import type {TaskContext} from './task-context.ts';
+import {attachmentRef,type TaskContext} from './task-context.ts';
 import type {RuleBindings} from '../rule-directory.ts';
 import type {userLimits} from '../chat-intent.ts';
+import {compactWindow,decisionWindow} from './decision-budget.ts';
+import {draftMinimum} from './action-cost.ts';
 import type {RunBudget} from './budget.ts';
 import type {AgentMessage} from '@earendil-works/pi-agent-core';
 
 export type CompletionState={
   intent?:'audit'|'preview'|'consult'; clarification?:string;
   refused:boolean; restricted:boolean; changing:boolean; completed:boolean;
-  receiptReady?:boolean; finishRequested?:boolean; checkpointable?:boolean; stalled?:boolean;
+  excerptMismatch?:boolean; receiptReady?:boolean; finishRequested?:boolean; checkpointable?:boolean; stalled?:boolean;
   reconsider?:boolean; draft:boolean; material:boolean; candidates:boolean; issue:boolean; error?:string;
 };
-export type CompletionCheck=()=>CompletionState;
+export type CompletionCheck=(answer?:string)=>CompletionState;
 
 // Leave room to inspect a saved draft, reopen its current rule and decide. No
 // budget is added on resume and no tool is selected or executed by this check.
@@ -29,8 +31,10 @@ export function reviewBoundary(s:CompletionState,meter:ReturnType<RunBudget['sna
      (meter.remaining_tokens??Infinity)>=meter.reserved_continuation) return 'pause';
 }
 
-// Only model-declared audit intent can make an unfinished task eligible. Never parse the reply.
+// A literal selection can be corrected once. Only model-declared audit intent
+// can reopen unfinished work. Neither path infers intent from answer wording.
 export function reviewOpportunity(s:CompletionState) {
+  if(s.intent==='consult'&&s.excerptMismatch&&!s.changing&&!s.refused&&!s.completed) return 'select_excerpt';
   if(s.intent!=='audit'||(s.clarification&&!s.reconsider)||s.refused||s.restricted||s.changing||s.completed) return;
   if(s.clarification&&s.reconsider) return 'open_evidence';
   if(s.draft) return 'pending_draft';
@@ -43,7 +47,12 @@ export function progressState(task:TaskContext,bindings:RuleBindings,grants:Set<
   const sources=s.sources.map(s=>s.ref);
   const rules=bindings.references().map(r=>r.ref);
   const facts=Object.fromEntries(s.declarations.map(d=>[d.key,d.ref]));
-  return {task:s.task,revision:s.revision,date:s.review_date,scope:sha256(JSON.stringify([s.requested_scope,s.retired_files])),
+  const matters=Object.fromEntries(s.issues.map(({id})=>{
+    const rows=task.forIssue(id).declared;
+    return [id,{facts:Object.fromEntries(rows.map(f=>[f.key,f.ref])),
+      units:Object.fromEntries(rows.filter(f=>f.quantity).map(f=>[f.key,f.quantity!.unit]))}];
+  }));
+  return {matters,task:s.task,revision:s.revision,date:s.review_date,scope:sha256(JSON.stringify([s.requested_scope,s.retired_files])),
     facts,materials,sources,rules,tokens:[
       'message:'+s.revision,...sources.map(r=>'source:'+r),...materials.map(r=>'file:'+r),
       ...s.observations.map(o=>'observation:'+o.observation),...s.declarations.map(f=>'fact:'+f.ref),
@@ -52,6 +61,7 @@ export function progressState(task:TaskContext,bindings:RuleBindings,grants:Set<
         r.observation_refs?.slice().sort(),r.spans.map(p=>[p.source,p.offset,p.quote]).sort()]))),
       ...s.candidate_rules.map(k=>'candidate:'+k),...rules.map(k=>'read:'+k),
       ...bindings.progress(),...s.hypotheses.filter(h=>h.status==='conflict').map(h=>'conflict:'+h.refs.slice().sort().join(',')),
+      ...Object.entries(matters).flatMap(([id,m])=>Object.values(m.facts).map(f=>'matter:'+id+':'+f)),
       ...s.drafts.map(d=>'draft:'+d.id),...Object.values(s.committed).map(id=>'receipt:'+id),
       ...[...grants].map(id=>'approval:'+id),...s.retired_files.map(id=>'retired:'+id),
     ]};
@@ -70,21 +80,23 @@ function openReview(d:Record<string,unknown>) {
 }
 
 export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnType<typeof userLimits>,
-  refused:Set<string>,current:(id:string)=>boolean,tracker:RepairTracker) {
+  refused:Set<string>,current:(id:string)=>boolean,tracker:RepairTracker,
+  reviewState?:(id:string,issue:string,live:boolean)=>{blockers:string[];delivered:boolean;approval?:boolean}) {
   const s=task.snapshot();
   return {
-    revision:s.revision,current_message:task.messageRef,date_source:s.date_source,
+    approval:limits.confirm,revision:s.revision,current_message:task.messageRef,date_source:s.date_source,
     ...(s.deliveries&&{deliveries:s.deliveries.map(v=>[v.issue,v.format,v.parts?.map(p=>p.ref)])}),
     ...(task.explorations.size&&{proposals:[...task.explorations.values()].map(proposalView)}),
     source_refs:s.sources.slice(-10).map(r=>r.ref),fact_options:task.factOptions(!limits.noFiles),...tracker.summary(),
     intent:s.intent, goal:short(s.goal), scope:short(s.requested_scope),
     issues:s.issues.slice(-5),date:s.review_date,restricted:Object.keys(limits).filter(k=>limits[k as keyof typeof limits]),
     permitted_page:limits.page,refused:[...refused],
-    facts:s.declarations.slice(-10).map(({ref,key,value})=>[ref,key,typeof value==='object'?'…':short(String(value),64)]),
+    facts:s.declarations.slice(-10).map(({ref,key,value,unit})=>[ref,key,typeof value==='object'?'…':short(String(value),64),...(unit?[unit]:[])]),
     total_facts:s.declarations.length,
     interpretations:s.interpretations.slice(-5).map(x=>[x.ref,x.key,short(x.meaning,60),x.file,x.role]),
     materials:s.attachments.slice(-10).map(a=>[a.ref,a.pages]),available:s.attachments.length,
     views:s.observations.slice(-6).map(o=>[o.observation,o.file,o.page,o.view,o.crop]),
+    ...(s.observations.length>1&&{observation_sources:s.observations.slice(-8).map(o=>({ref:o.observation,attachment:attachmentRef(String(o.file)),page:o.page}))}),
     candidates:s.candidate_rules.slice(-8),read:bindings.references().slice(-6),
     choice_context:bindings.decisionContext(s.selected_rules.map(r=>String(r.ref)),task.metadata,s.review_date??undefined),
     selections:s.selected_rules.slice(-3).map(r=>[r.ref,short(r.basis),short(r.open_question)]),
@@ -100,7 +112,10 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
       const review=live&&!task.committed.has(String(d.issue))&&choice&&choice.rule===d.rule&&choice.version===d.version&&
         bindings.hasRead(String(choice.ref))?bindings.reviewContext(d.rule+'@'+d.version,s.declarations.filter(f=>unused.has(f.ref))):undefined;
       return {id:d.id,issue:d.issue,revision:d.revision,current:live,rule:d.rule,version:d.version,
+        ...reviewState?.(String(d.id),String(d.issue),live),
         ...(d.disputed?{disputed:true}:{}),
+        ...(d.supplement?{state:'pending_update',supplement:d.supplement,pending_messages:d.pending_messages,
+          options:['inspect_audit_draft','retain_with_reason','revise']}:{}),
         ...(review&&{review_candidates:review}),
         ...(live&&{...openReview(d),review_date:d.review_date,date_source:d.date_source,examined:short(d.examined),
           unused:(d.unused as string[]|undefined)?.slice(0,8)})};
@@ -111,13 +126,36 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
 
 // Add a bounded status to the request view of an existing tool result. Never fabricate a user turn,
 // alter the saved transcript, grant authority to a document or split a Pi tool call/result pair.
-export function projectTask(messages:AgentMessage[],brief:unknown,budget:RunBudget,turnsLeft:number,reconsider:boolean) {
+export function projectTask(messages:AgentMessage[],brief:unknown,budget:RunBudget,turnsLeft:number,reconsider:boolean,
+  onWindow?:(window:ReturnType<typeof decisionWindow>)=>void) {
   if(!brief&&!reconsider) return messages;
   const {remaining_calls,remaining_tokens,remaining_ms,window_left,requests,reserved_continuation}=budget.snapshot();
+  const task=brief as {intent?:string;drafts?:{current:boolean;supplement?:string}[];available?:number}|undefined;
+  const presented=new Set<string>();
+  // The wire-side receipt remains authoritative. This provisional view lets
+  // the model review the draft it is about to see in this very request.
+  for(let i=messages.length-1;i>=0;i--) {
+    const row=messages[i];
+    if(row.role!=='toolResult') break;
+    for(const part of row.content) if(part.type==='text'&&/^[{[]/.test(part.text)) {
+      try {
+        const payload=JSON.parse(part.text);
+        for(const item of Array.isArray(payload)?payload:[payload]) if(item?.review&&item?.draft_id)
+          presented.add(item.draft_id);
+      } catch { /* folded text is not a delivered draft */ }
+    }
+  }
+  const plan=decisionWindow({...budget.snapshot(),remaining_turns:turnsLeft},brief as Parameters<typeof decisionWindow>[1],presented);
+  onWindow?.(plan);
+  const decisions=plan.opportunities??Infinity;
   const task_state={...brief as object,turns_left:turnsLeft,
-    ...((brief as {drafts?:{current:boolean}[]}|undefined)?.drafts?.some(d=>d.current)&&
-      Math.min(turnsLeft+1,requests.remaining===null?Infinity:requests.remaining+1,remaining_calls??Infinity)<=reviewAllowance&&
-      {review_window:{including_current:turnsLeft+1,needs_decision:true}}),
+    ...(plan.drafts.length&&{decision_budget:compactWindow(plan)}),
+    ...(task?.drafts?.some(d=>d.current||d.supplement)&&decisions<=reviewAllowance&&
+      {review_window:{including_current:decisions,needs_decision:true}}),
+    ...(requests.remaining!==null&&task?.intent!=='consult'&&{
+      request_plan:{after_this_request:Math.max(0,requests.remaining-1),
+        fresh_draft_minimum:draftMinimum(task?.available??0,0),
+        parent_review:Math.max(1,budget.limits.reservePolicy?.review??1),commit:0}}),
     remaining_calls,window_left,requests_left:requests.remaining,reserved_continuation,
     remaining_tokens:remaining_tokens===null?null:Math.floor(remaining_tokens/1000)*1000,
     seconds_left:Math.floor(remaining_ms/1000),...(reconsider&&{review_open_request:true})};

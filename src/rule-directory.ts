@@ -1,4 +1,5 @@
 import { AuditError } from './config.ts';
+import {fieldHints} from './agent/field-binding.ts';
 import { fieldNames } from './chat-materials.ts';
 import { sha256 } from './protocol.ts';
 import { type loadArtifacts, type Rule } from './artifacts.ts';
@@ -117,6 +118,7 @@ export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={},
         conditions:plan?.applicability?.length?plan.applicability:undefined}}),
       ...(full&&{ref,artifact:entry.artifact_version,text:paged?clauses.slice(start,end).join(''):policy.rule.rule_text,
         required_metadata:[...fields],material_roles:[...roles],applicability:plan?.applicability,
+        binding_fields:fieldHints(fields,clauses.slice(start,end).join('')),
         field_names:Object.fromEntries([...fields,...roles].map(k=>[k,fieldNames[k]??k])),
         focus:policy.clarifications?.map(c=>c.quote)}),
       ...(paged&&{quote_start:start+1,quote_total:clauses.length,quote_ids:quoteIds.slice(start,end),
@@ -312,6 +314,12 @@ export class RuleBindings {
     const {clauses}=this.requireRead(ref);
     for(const part of parts) if(!Number.isInteger(part)||!clauses[part-1]?.trim())
       throw new AuditError('rule_clause_invalid','条款序号超出当前规则正文，请核对原句。');
+  }
+  // Resolve only an explicit, exact pair that Pi has already read in full.
+  // Never choose a default version, a partial match, or the first search hit.
+  exactReference(rule:string,version:string) {
+    const hits=[...this.read.values()].filter(h=>h.rule===rule&&h.version===version);
+    return hits.length===1?hits[0].ref:undefined;
   }
   requireRead(ref:string) {
     const hit=this.read.get(ref);

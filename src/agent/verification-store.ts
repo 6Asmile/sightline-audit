@@ -19,6 +19,7 @@ export class VerificationStore {
   identity(layer:VerificationLayer,values:unknown) {
     return sha256(canonicalJson([this.scope,'verification-v1',layer,values]));
   }
+  has(key:string) {return this.entries.has(key);}
   get<T>(key:string,layer?:VerificationLayer,refresh=false):T|undefined {
     const invalidated=refresh&&this.entries.delete(key);
     const hit=this.entries.has(key);

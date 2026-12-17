@@ -969,6 +969,11 @@ test('Pi recovery | live candidate comparison, checked withdrawal and interrupte
       assert.equal(latest(p).error_code,'agent_no_progress');
       assert.equal(latest(p).issues[0].cause,'specialist_stalled');
       assert.match(latest(p).issues[0].field_path,/^specialist\./);
+      const interrupted=latest(p).issues[0].specialist;
+      assert.equal(interrupted.state,'incomplete');
+      assert.ok(interrupted.attempts.length&&interrupted.confirmed.length&&interrupted.reusable.pages.length);
+      assert.ok(interrupted.recovery.length);
+      assert.equal(interrupted.draft_id,undefined);
       return choose(c,passage.title,{basis:'再次查看同一张照片。'})(p);
     },p=>{
       assert.equal(latest(p).error_code,'agent_no_progress');

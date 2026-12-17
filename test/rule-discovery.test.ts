@@ -244,8 +244,13 @@ test('a local observation can recover a missed candidate beyond the first OCR wi
   assert.equal(binding.references().length,0);
   const read=searchRules(book,results[0].key);
   assert.throws(()=>binding.requireRead(read[0].ref!),{code:'rule_reference_missing'});
+  assert.equal(binding.exactReference(a.rule.rule_id,a.rule.version),undefined);
   binding.remember(read);
   assert.equal(binding.requireRead(read[0].ref!).rule,a.rule.rule_id);
+  assert.equal(binding.exactReference(a.rule.rule_id,a.rule.version),read[0].ref);
+  assert.equal(binding.exactReference(a.rule.rule_id,a.rule.version+'.0'),undefined);
+  assert.equal(binding.exactReference(a.rule.rule_id.slice(0,-1),a.rule.version),undefined);
+  assert.equal(new RuleBindings().exactReference(a.rule.rule_id,a.rule.version),undefined);
 });
 
 test('previews and comparisons agree about missing data while retaining zero and negative answers',()=>{

@@ -15,6 +15,8 @@ export class RequestPool {
   readonly maximum:number;
   readonly perTask:number;
   private count=0;
+  private historical=0;
+  private attributed=0;
   private readonly holds=new Map<string,Map<symbol,number>>();
   private readonly next=new Map<string,number>();
   continuation(id:string,n:number){
@@ -62,11 +64,16 @@ export class RequestPool {
     if(!Number.isSafeInteger(used)||used<0||!Number.isSafeInteger(batch)||batch<used||remaining!==null&&(!Number.isSafeInteger(remaining)||remaining<0))
       throw new AuditError('agent_request_budget','请求用量无法核对。');
     const delta=Math.max(0,used-this.used(id));
-    // Keep wire sequence numbers monotone when an interrupted run is restored
-    // into a new pool. A live pool has already charged the earlier sends.
-    const next=Math.max(this.count+delta,batch);
-    if(next>this.maximum||delta>this.left(id)) throw new AuditError('agent_request_budget','原任务已用完可用请求。');
+    // One pool represents one batch. Earlier task checkpoints can overlap:
+    // a batch watermark already includes other tasks' sends. Preserve sends
+    // made here after restoration, independently of checkpoint arrival order.
+    const historical=delta?Math.max(this.historical,batch,this.attributed+delta):this.historical;
+    const next=this.count+(historical-this.historical);
+    if(next+this.protectedElsewhere(id)>this.maximum||delta+this.used(id)>Math.min(this.perTask,this.restoredLimits.get(id)??Infinity))
+      throw new AuditError('agent_request_budget','原任务已用完可用请求。');
     this.count=next;
+    this.historical=historical;
+    this.attributed+=delta;
     this.consumed.set(id,this.used(id)+delta);
     if(remaining!==null) this.restoredLimits.set(id,Math.min(this.restoredLimits.get(id)??Infinity,used+remaining));
     if(this.left(id)<=0) throw new AuditError('agent_request_budget','原任务已用完可用请求。');
@@ -116,7 +123,12 @@ export class RequestMeter {
   get retained(){return Math.max(this.reserve,this.pool.held(this.id),this.parent?this.pool.queued(this.id):0);}
   get available(){return Math.max(0,this.pool.left(this.id)-this.retained);}
   snapshot(){
+    const left=this.pool.left(this.id);
+    const retained=Math.max(this.retained,this.pool.queued(this.id));
+    const limited=(n:number)=>Number.isFinite(n)?n:null;
     return {sent:this.shared.sent,task_used:this.pool.used(this.id),batch_used:this.pool.total,
+      batch_limit:limited(this.pool.maximum),task_limit:limited(this.pool.perTask),
+      unused:limited(left),free:limited(Math.max(0,left-retained)),
       remaining:Number.isFinite(this.available)?this.available:null,reserved:this.retained,
       in_flight:this.shared.inFlight,continuation:this.pool.queued(this.id),batch_reserved_elsewhere:this.pool.protectedElsewhere(this.id),
       unknown_usage:this.shared.sent-this.shared.reported,blocked:this.shared.blocked};

@@ -1,3 +1,4 @@
+import {assertDeclarationUnit} from './quantity.ts';
 import {AuditError} from '../config.ts';
 import type {AuditHandoff} from './audit-handoff.ts';
 import type {AuditDraft} from './audit-draft.ts';
@@ -14,7 +15,7 @@ export type ReviewNote={
   questions?:string[];
   conflicts?:string[];
 };
-export type Findings={range_withdrawals?:import('./range-repairs.ts').Withdrawal[];note:ReviewNote; evidence:EvidenceRef[]; claims?:VerifiedClaim[]};
+export type Findings={check_withdrawals?:import('./check-withdrawal.ts').WithdrawalProof[];comparisons?:import('./comparison-links.ts').LinkedComparison[];range_withdrawals?:import('./range-repairs.ts').Withdrawal[];note:ReviewNote; evidence:EvidenceRef[]; claims?:VerifiedClaim[]};
 export function noteReferences(h?:AuditHandoff) {
   return new Set([...(h?.declarations??[]),...(h?.interpretations??[])].map(item=>item.ref));
 }
@@ -26,7 +27,27 @@ export function checkNote(h:AuditHandoff|undefined,note:ReviewNote) {
 
 type Previous={id:string;revision:number;rule:string;version:string;examined?:string;citations:number;pages:string[]};
 type Revision=Previous & {digest:string};
+// Persist the measurement and references, never a second copy of user messages.
+export function measures(h:AuditHandoff){
+  return h.declarations.flatMap(({ref,key,value,unit,original_unit,quantity,replaces,spans})=>quantity?[{
+    ref,key,value,unit,original_unit,quantity,replaces,
+    sources:spans.map(({source,quote,offset})=>({source,offset,digest:sha256(quote)})),
+  }]:[]);
+}
+export function verifyMeasures(task:Task,review?:DraftReview) {
+  if(!review?.measurements) return;
+  const seen=new Set<string>();
+  for(const f of review.measurements) {
+    assertDeclarationUnit(f);
+    const actual=f.key.split('.').reduce<unknown>((v,k)=>v&&typeof v==='object'&&Object.hasOwn(v,k)?
+      (v as Record<string,unknown>)[k]:undefined,task.metadata);
+    if(!review.facts.received.includes(f.ref)||seen.has(f.key)||!f.sources.length||actual!==f.value)
+      throw new AuditError('handoff_inconsistent','申报量值与草稿记录不一致。');
+    seen.add(f.key);
+  }
+}
 export type DraftReview={
+  measurements?:ReturnType<typeof measures>;
   dependencies?:import('./audit-dependencies.ts').DependencyRecord;
   date_source?:string;
   goal:string; scope:string; examined?:string; title:string; rule:string; version:string;
@@ -41,6 +62,8 @@ export type DraftReview={
   changes?:ReturnType<typeof inputChanges>;
   calculations?:ReturnType<typeof calculations>;
   range_withdrawals?:Findings['range_withdrawals'];
+  check_withdrawals?:Findings['check_withdrawals'];
+  comparisons?:Findings['comparisons'];
 };
 
 function priorRevision(draft:AuditDraft):Revision {
@@ -61,8 +84,8 @@ export function checkProgress(previous:AuditDraft|undefined,digest:string|undefi
 }
 
 export function reviewForModel(review:DraftReview) {
-  const {attempts,dependencies,...data}=review;
-  return {...data,history:attempts.map(({revision,rule,version})=>({revision,rule,version}))};
+  const {attempts,dependencies,measurements,...data}=review;
+  return {...data,...measurements?.length&&{measures:measurements.map(({ref,key,value,unit,original_unit})=>({ref,key,value,unit,original_unit}))},history:attempts.map(({revision,rule,version})=>({revision,rule,version}))};
 }
 
 // Only send open issues and surviving declaration ids. No cross-rule judgment or proof bindings.
@@ -130,17 +153,20 @@ export function buildReview(h:AuditHandoff,task:Task,title:string,result:AuditDr
   return {
     goal:h.goal||h.requests.at(-1)?.slice(0,360)||'',scope:h.requested_scope,examined:note.examined,
     title,rule:task.rule_id,version:task.rule_version,date_source:h.date_source,
+    measurements:measures(h),
     facts:{received,computed,mentioned,unused:received.filter(f=>!computed.includes(f)&&!mentioned.includes(f)),
       missing_fields:[...new Set(checks.flatMap(c=>Array.isArray(c.result.missing)?c.result.missing.filter((k):k is string=>typeof k==='string'):[]))],
       catalog_keys:Object.keys(task.metadata).filter(k=>!h.declarations.some(f=>f.key.split('.')[0]===k))},
     materials,coverage,...(h.role_differences?.length&&{role_differences:h.role_differences}),
     unselected:h.available.filter(a=>!h.materials.some(m=>m.ref===a.ref)).map(a=>a.ref),clauses:evidence,
     claims:trace.fallback_used?[]:trace.findings?.claims??[],
+    ...(!trace.fallback_used&&trace.findings?.comparisons?.length&&{comparisons:trace.findings.comparisons}),
     questions:[...new Set([...note.questions??[],...trace.audit_plan.filter(p=>p.status!=='done').map(p=>p.note||p.description)])],
     conflicts:note.conflicts??[],hypotheses:h.hypotheses.filter(x=>x.status!=='supported').map(x=>x.topic),
     previous:previousStep,attempts,
     ...(previous&&{changes:inputChanges(previous.saved.task,task)}),
     ...(computedNumbers.length&&{calculations:computedNumbers}),
+    ...(!trace.fallback_used&&trace.findings?.check_withdrawals?.length&&{check_withdrawals:trace.findings.check_withdrawals}),
     ...(!trace.fallback_used&&trace.findings?.range_withdrawals?.length&&{range_withdrawals:trace.findings.range_withdrawals}),
   };
 }

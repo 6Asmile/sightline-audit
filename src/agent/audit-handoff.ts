@@ -1,3 +1,4 @@
+import {assertDeclarationUnit} from './quantity.ts';
 import {isDeepStrictEqual} from 'node:util';
 import {AuditError} from '../config.ts';
 import {sha256, type Task} from '../protocol.ts';
@@ -19,8 +20,8 @@ export function captureHandoff(task:TaskContext, issue:string, choice:Choice, li
   const state=task.snapshot();
   const contract=taskContract(task,issue,limits);
   const source=(id:string)=>id==='message'?id:task.aliasOf(id);
-  const declarations=task.declared.map(({ref,key,spans,raw,value,unit,original_unit,replaces})=>
-    ({ref,key,spans:spans.map(s=>({...s,source:source(s.source)})),raw,value,unit,original_unit,replaces}));
+  const declarations=task.declared.map(({ref,key,spans,raw,value,unit,original_unit,replaces,quantity})=>
+    ({ref,key,spans:spans.map(s=>({...s,source:source(s.source)})),raw,value,unit,original_unit,replaces,...(quantity&&{quantity})}));
   const request_refs=task.requestRefs;
   // Resolve explicit references to earlier user turns and read declarations
   // without copying the conversation or unrelated attachments into the prompt.
@@ -62,6 +63,7 @@ export function recordedFacts(handoff:TaskHandoff|undefined,task:Task) {
 export function forSpecialist(snapshot:TaskHandoff, task:Task, catalog:boolean, prior?:AuditHandoff['prior']):AuditHandoff {
   if(task.review_date&&(!catalog||snapshot.date_source!=='平台日期')&&snapshot.effective_date!==task.review_date)
     throw new AuditError('handoff_inconsistent','本次审核日期与任务记录不一致。');
+  snapshot.declarations.forEach(assertDeclarationUnit);
   const received=new Set(recordedFacts(snapshot,task)?.map(([ref])=>ref));
   const missing=snapshot.declarations.filter(d=>!received.has(d.ref));
   if(missing.length) throw new AuditError('handoff_inconsistent',
@@ -112,5 +114,5 @@ export function specialistView(h:AuditHandoff) {
 // or verified observation can be rechecked. Rewording an explanation cannot buy another run.
 export function handoffKey(h?:TaskHandoff,materials?:Task['materials']) {
   const observations=h?.observations.filter(o=>!materials||materials.some(m=>m.material_id===o.file&&m.page_index===o.page));
-  return h && sha256(JSON.stringify([h.issue,h.constraints,observations?.map(o=>o.observation).sort()]));
+  return h && sha256(JSON.stringify([h.issue,h.constraints,h.declarations.map(d=>[d.ref,d.key,d.unit,d.quantity]),observations?.map(o=>o.observation).sort()]));
 }

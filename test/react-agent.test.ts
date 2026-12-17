@@ -1,3 +1,4 @@
+import {verifyChecks} from '../src/agent/check-identity.ts';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { createServer } from 'node:http';
@@ -8,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ToolRegistry, canonicalJson } from '../src/react-tool-registry.ts';
 import { createReactTools, type ReactToolDependencies } from '../src/react-tools.ts';
+import { RequestPool } from '../src/agent/request-meter.ts';
 import { runReactAuditAgent } from '../src/react-agent.ts';
 import { textOperator, dateOperator, unitOperator, insidePolygon } from '../src/react-operators.ts';
 import { DefaultSlidingCompactor, NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedState } from '../src/context/compactor.ts';
@@ -384,10 +386,15 @@ test('isolated fallback reads a private chat attachment and reuses its OCR cache
   assert.ok(JSON.stringify(packets[1]).includes(lines[0].text));
 });
 test('actual fifty-turn exhaustion reaches the final fallback with agent_turn_limit', officialTest, async t => {
-  const { cfg, root, packets } = await localRuntimeModel(t, packet => ({ name: packet.tools?.some(tool => tool.function.name === 'inspect_task_context') ? 'inspect_task_context' : 'submit_verdict' }));
+  // Exercise the actual turn cap with fresh information. Repeating the same
+  // projection is a separate early-stop case, covered immediately below.
+  const metadata=Object.fromEntries(Array.from({length:50},(_,i)=>['observation_'+(i+1),i]));
+  const { cfg, root, packets } = await localRuntimeModel(t, (packet,turn) =>
+    packet.tools?.some(tool => tool.function.name === 'inspect_task_context')
+      ? {name:'inspect_task_context',args:{metadata_field:'observation_'+turn}} : {name:'submit_verdict'});
   const artifactsPath = join(root, 'artifacts');
   await build(cfg, join(kit, '01_规则包/基础规则版本.jsonl'), join(kit, '04_最小对接样例/config.json'), artifactsPath);
-  const task = { ...fixture().task, rule_id: 'B001', rule_version: '3.0', metadata: { market: 'Q', category: '办公椅' }, materials: [] };
+  const task = { ...fixture().task, rule_id: 'B001', rule_version: '3.0', metadata: { market: 'Q', category: '办公椅', ...metadata }, materials: [] };
   const result = await auditUnit(cfg, task, false, root, loadArtifacts(artifactsPath), undefined, { fallback: true });
   assert.equal(packets.length, 50);
   assert.equal(result.trace.react_turns_used, 50);
@@ -401,6 +408,18 @@ test('actual fifty-turn exhaustion reaches the final fallback with agent_turn_li
   assert.ok(result.trace.events.some(event => event.type === 'fallback_triggered' && event.code === 'agent_turn_limit'));
   assert.equal(result.prediction.execution_status, 'completed');
   assert.equal(result.prediction.applicability, 'not_applicable');
+});
+test('an unchanged projection on every Pi turn is stopped early without a fallback',officialTest,async t=>{
+  const {cfg,root,packets}=await localRuntimeModel(t,()=>({name:'inspect_task_context'}));
+  const out=join(root,'frozen');
+  const files=join(kit,'01_规则包/基础规则版本.jsonl');
+  await build(cfg,files,join(kit,'04_最小对接样例/config.json'),out);
+  const {rule_id,version}=JSON.parse(readFileSync(files,'utf8').split('\n')[0]);
+  const task={...fixture().task,rule_id,rule_version:version,materials:[]};
+  const {trace}=await auditUnit(cfg,task,false,root,loadArtifacts(out),undefined,{fallback:true});
+  assert.equal(packets.length,6);
+  assert.equal(trace.fallback_used,false);
+  assert.ok(trace.events.some(e=>e.code==='agent_no_progress'&&e.type==='failure'));
 });
 test('runtime injects only dynamic pinned indexes and adds quotes starting with the first compaction', async t => {
   const { cfg, packets } = await localRuntimeModel(t, () => ({ name: 'submit_verdict' }));
@@ -647,6 +666,100 @@ test('Pi receives all invalid reference families and the selected scope repair i
   assert.equal(result.state.verdict?.label,'pass');
   assert.deepEqual(events.filter(e=>e.type==='verdict_repair').map(e=>e.ok),[false,true]);
 });
+test('a refused optional read consumes no wire request and cannot turn into an OCR outage at submission',officialTest,async()=>{
+  const {registry,state,deps,task}=fixture();
+  const doc=task.materials[0],page={material_id:doc.material_id,page_index:doc.page_index};
+  const [o]=state.evidence.addOcr([{text:'box '+Date.now(),bbox:[.1,.1,.5,.3],...page}],doc.role);
+  let attempted=0;
+  deps.ocr=async()=>{attempted++;throw new Error('must not send');};
+  deps.vision=async()=>{attempted++;throw new Error('must not send');};
+  const pool=new RequestPool(1,1);
+  const s=new RunBudget({kind:'audit_react',window:128000,output:16384,timeout:20000,maxTurns:20,pool});
+  await s.run(async()=>{
+    const image=await registry.dispatch('inspect_image_region',{...page,question:'check the seal'});
+    const text=await registry.dispatch('ocr_material',page);
+    for(const r of [image,text]) assert.equal(r.error_code,'agent_request_budget');
+    assert.equal(state.ocrFailures.size,0);
+    assert.equal(attempted,0);
+    assert.equal(pool.total,0);
+    assert.equal(s.meter.available,1);
+    const verdict=await registry.dispatch('submit_verdict',{label:'pass',applicability:'applicable',
+      reason:'原文可见。',reason_code:'checked',evidence_refs:[{source_id:o.id,quote_id:'Q1'}]});
+    assert.equal(verdict.ok,true,JSON.stringify(verdict));
+    assert.equal(pool.total,0);
+  });
+});
+
+test('derived comparisons are grounded by active calculations, not asserted as visible on the original page',officialTest,async()=>{
+  const {registry,state,task,deps}=fixture();
+  const doc=task.materials[0],value='K-'+String(Date.now());
+  task.metadata.entry=value;
+  const [o]=state.evidence.addOcr([{text:'凭据 '+value,bbox:[.1,.1,.6,.3],material_id:doc.material_id,page_index:1}],doc.role);
+  const [v]=state.evidence.addVision({facts:[{fact:'签条 '+value,state:'readable',bbox_2d:[60,96,612,326]}]},doc);
+  const input={operation:'exact_equals',source_ids:[o.id],quote_id:'Q1',metadata_field:'entry',
+    selectors:[{source_id:o.id,pattern:'(\\S+)$',group:1}]};
+  const a=await registry.dispatch('check_text_and_id',input);
+  const b=await registry.dispatch('check_text_and_id',{...input,replaces_check_id:a.check_id});
+  assert.equal(b.passed,true);
+  const source_ids=[o.id,v.id],subject='图面记号';
+  const observed={kind:'observed',extent:'region',subject,source_ids,bbox:[.1,.1,.6,.3]};
+  const bad={kind:'consistent',extent:'page',subject:'与登记值相同',source_ids};
+  const base={label:'pass',applicability:'applicable',reason_code:'checked',reason:'两项相符。',
+    evidence_refs:source_ids.map(source_id=>({source_id,quote_id:'Q1'}))};
+  const visits:unknown[]=[];
+  deps.confirm=async(_cfg,_image,_rows,_signal,_event,_accept,scopes,diagnostics)=>{
+    visits.push(scopes);
+    if(visits.length===1){
+      diagnostics?.([{code:'unsupported_claim',confirmed:'图面记号可见',uncertain:'无法从图片验证外部登记值'}]);
+      return [false];
+    }
+    assert.ok(!JSON.stringify(scopes).includes(bad.subject));
+    return [true];
+  };
+  const first=await registry.dispatch('submit_verdict',{...base,claims:[observed,bad]});
+  assert.equal(first.error_code,'evidence_not_supported');
+  const choices=(first.repair as {obligations:{id:string;comparison_options:{check_id:string}[]}[]}).obligations[0];
+  assert.deepEqual(choices.comparison_options.map(c=>c.check_id),[b.check_id]);
+  const link={check_id:b.check_id,passed:true,replaces_claim:choices.id};
+  const fix={...base,reason:'图上记号与登记字段分别取值，精确比对通过。',claims:[observed],
+    review:{revision_reason:'只复核图面记号，登记值由独立比较核对。'},comparison_refs:[link]};
+  for(const patch of [{comparison_refs:[]},{comparison_refs:[{...link,check_id:a.check_id}]},
+    {comparison_refs:[{...link,passed:false}]},{comparison_refs:[{...link,replaces_claim:'a'.repeat(24)}]},
+    {claims:[]},{review:{}},{reason:base.reason},{evidence_refs:[base.evidence_refs[0]]},
+    {evidence_refs:[base.evidence_refs[0],{source_id:v.id,quote_id:'Q2'}]}]){
+    const refused=await registry.dispatch('submit_verdict',{...fix,...patch});
+    assert.equal(refused.ok,false,JSON.stringify(refused));
+    assert.equal(state.verdict,undefined);
+  }
+  assert.equal(visits.length,1);
+  const ok=await registry.dispatch('submit_verdict',fix);
+  assert.equal(ok.accepted,true,JSON.stringify(ok));
+  assert.equal(visits.length,2);
+  assert.deepEqual(state.grounding.map(g=>g.supported),[false,true]);
+  assert.equal(state.findings?.claims?.length,1);
+  assert.equal(state.findings?.comparisons?.[0].check_id,b.check_id);
+  assert.deepEqual(state.findings?.comparisons?.[0].fields,['entry']);
+});
+test('a check for a different field on the same page does not resolve a disputed relationship',officialTest,async()=>{
+  const {registry,state,task,deps}=fixture();
+  const doc=task.materials[0],value=String(Date.now());
+  task.metadata.entry=value;
+  const [o]=state.evidence.addOcr([{text:value,bbox:[.1,.1,.5,.2],material_id:doc.material_id,page_index:1}],doc.role);
+  const [v]=state.evidence.addVision({facts:[{fact:'签条 '+value,state:'readable',bbox_2d:[100,707,602,880]}]},doc);
+  const quote_id='Q1',source_ids=[o.id,v.id];
+  const check=await registry.dispatch('check_text_and_id',{operation:'exact_equals',source_ids:[o.id],quote_id,metadata_field:'entry'});
+  assert.equal(check.passed,true);
+  deps.confirm=async()=>[false];
+  const first=await registry.dispatch('submit_verdict',{label:'pass',applicability:'applicable',
+    reason:'两处标记相同。',reason_code:'checked',evidence_refs:source_ids.map(source_id=>({source_id,quote_id})),
+    claims:[{kind:'consistent',extent:'page',subject:'两处标记',source_ids}]});
+  assert.equal(first.error_code,'evidence_not_supported');
+  const obligations=(first.repair as {obligations:{comparison_options?:unknown}[]}).obligations;
+  assert.equal(obligations.length,1);
+  assert.equal(obligations[0].comparison_options,undefined);
+  assert.equal(state.verdict,undefined);
+});
+
 test('an unsupported assertion cannot be dropped or downgraded without a real revision',officialTest,async()=>{
   const {registry,state,deps}=fixture();
   const [v]=state.evidence.addVision({facts:[{fact:'背面标记',state:'readable',bbox_2d:[250,200,430,500]}]},deps.task.materials[0]);
@@ -1089,4 +1202,218 @@ test('a repair may remove bounds accidentally listed as readings, never another 
     assert.equal(result.passed,true,JSON.stringify(result));
     assert.equal(pendingRanges.size,0);
   }
+});
+
+test('check subject | an active comparison cannot be replaced by a different document, region or ordered operand',officialTest,async()=>{
+  const {state,task,registry}=fixture();
+  const page=task.materials[0];
+  task.materials.push({...page,material_id:'external'});
+  const row=(text:string,y:number,material_id=page.material_id)=>state.evidence.addOcr([{
+    text,bbox:[.2,y,.7,y+.05],page_index:1,material_id}],page.role)[0].id;
+  const a=row('4.1 g',.25),b=row('6 g',.5),c=row('6 g',.75),d=row('6 g',.5,'external');
+  const integer=(id:string,old?:unknown)=>registry.dispatch('check_text_and_id',{operation:'positive_integer_unit',
+    quote_id:'Q1',source_ids:[id],...(old?{replaces_check_id:old}:{})});
+  const fail=await integer(a);
+  assert.equal(fail.passed,false);
+  for(const id of [b,c,d]) assert.equal((await integer(id,fail.check_id)).error_code,'check_replacement_invalid');
+  const pair=(source_ids:string[],old?:unknown)=>registry.dispatch('check_unit_math',{operation:'net_le_gross',
+    quote_id:'Q1',source_ids,...(old?{replaces_check_id:old}:{})});
+  const q=await pair([b,a]);
+  assert.equal(q.passed,false);
+  for(const replacement of [[b,c],[b,d],[a,b]])assert.equal((await pair(replacement,q.check_id)).error_code,'check_replacement_invalid');
+  assert.equal(state.checks.filter(c=>c.active).length,2);
+  const fixed=row('7 g',.25);
+  const results=await Promise.all([integer(fixed,fail.check_id),integer(row('8 g',.25),fail.check_id)]);
+  assert.equal(results.filter(r=>r.ok).length,1);
+  assert.equal(state.checks.length,3);
+  assert.equal(state.checks[0].active,false);
+  assert.equal(state.checks[1].active,true);
+});
+
+test('check subject | selectors cannot migrate to another equal token in the same row',officialTest,async()=>{
+  const {add,registry,task}=arithmetic();
+  const source_id=add('左区 AD 右区 AD');
+  task.metadata.key='AJ';
+  const check=(pattern:string,old?:unknown)=>registry.dispatch('check_text_and_id',{operation:'exact_equals',quote_id:'Q1',source_ids:[source_id],
+    selectors:[{source_id,pattern}],metadata_field:'key',...(old?{replaces_check_id:old}:{})});
+  const q=await check('左区 (AD)');
+  assert.equal(q.passed,false);
+  assert.equal((await check('右区 (AD)',q.check_id)).error_code,'check_replacement_invalid');
+  assert.equal((await check('左区 (\\w+)',q.check_id)).ok,true);
+});
+
+test('quantity constraints | decimals, signs, strict and inclusive bounds have different semantics',officialTest,async()=>{
+  const {add,check}=arithmetic();
+  const read=(value:string,operation:string,extra={})=>check({operation,source_ids:[add(value)],...extra});
+  assert.equal((await read('0.064 m','positive')).passed,true);
+  assert.equal((await read('0.064 m','positive_integer')).passed,false);
+  assert.equal((await read('0 mm','nonnegative')).passed,true);
+  assert.equal((await read('0 mm','positive')).passed,false);
+  assert.equal((await read('-0.01 cm','negative')).passed,true);
+  assert.equal((await read('2.5 cm','at_least',{minimum:'25 mm'})).passed,true);
+  assert.equal((await read('2.5 cm','greater_than',{minimum:'25 mm'})).passed,false);
+  assert.equal((await read('2.5 cm','value_in_range',{minimum:'25 mm',maximum:'90 mm',include_minimum:false})).passed,false);
+  assert.equal((await read('9 cm','value_in_range',{minimum:'25 mm',maximum:'90 mm',include_maximum:false})).passed,false);
+  assert.equal((await read('9 cm','less_than',{maximum:'90 mm'})).passed,false);
+  assert.equal((await read('9 cm','at_most',{maximum:'90 mm'})).passed,true);
+  assert.equal((await read('9 cm','less_than',{maximum:'20 cm'})).error_code,'rule_parameter_unbound');
+  assert.equal(textOperator('positive_integer_unit',['3.17g'],undefined,{}).passed,false);
+  assert.equal(textOperator('positive_integer_unit',['81'],undefined,{}).passed,false);
+});
+
+test('invalid parameter and source attempts must not multiply pending checks',officialTest,async()=>{
+  const {attempt,add,pendingRanges}=extraAttempt();
+  const id=add('17 mL');
+  const first=await attempt({source_ids:[id],minimum:0});
+  assert.ok(first.pending_id);
+  const invalid=await attempt({source_ids:[id],minimum:0,maximum:{source_id:id,index:1}});
+  assert.equal(invalid.error_code,'source_required');
+  assert.equal(pendingRanges.size,1);
+  assert.ok(pendingRanges.has(String(first.pending_id)));
+});
+
+test('revision proof | a narrower reading can fix the same field but cannot change the field name or operand dimension',officialTest,async()=>{
+  const {task,state,registry}=fixture();
+  const row=(text:string,bbox:number[])=>state.evidence.addOcr([{text,bbox,material_id:'page',page_index:1}],task.materials[0].role)[0].id;
+  const box=[.12,.05,.8,.13];
+  const src=row('环径：6.31 mm',box);
+  const first=await registry.dispatch('check_unit_math',{operation:'integer',source_ids:[src],quote_id:'Q1'});
+  const revise=(id:string)=>registry.dispatch('check_unit_math',{operation:'integer',source_ids:[id],quote_id:'Q1',replaces_check_id:first.check_id});
+  for(const [name,unit] of [['内径','mm'],['环径','kg']])
+    assert.equal((await revise(row(name+'：7 '+unit,box))).error_code,'check_replacement_invalid');
+  const newer=row('环径：7 mm',[.13,.06,.78,.124]);
+  assert.equal((await revise(newer)).passed,true);
+  const entry=state.checks[1];
+  assert.equal(entry.active,true);
+  const clone=structuredClone(state.checks);
+  verifyChecks(task,clone,state.evidence.index(),true);
+  clone[0].active=true;
+  assert.throws(()=>verifyChecks(task,clone,state.evidence.index(),true));
+  const bad=structuredClone(state.checks);
+  bad[1].result.passed=false;
+  assert.throws(()=>verifyChecks(task,bad,state.evidence.index(),false));
+});
+
+test('misapplied predicate | a frozen requirement, same positions, active alternative and valid submission are all necessary',officialTest,async()=>{
+  const build=(condition:string)=>{
+    const {deps,task}=fixture();
+    const {registry,state}=createReactTools({...deps,policy:{...deps.policy,rule:{...deps.policy.rule,rule_text:condition}}});
+    const row=(y:number)=>state.evidence.addOcr([{text:'2.375 cm',bbox:[.2,y,.6,y+.03],material_id:'page',page_index:1}],task.materials[0].role)[0].id;
+    const a=row(.35),b=row(.66);
+    const op=(operation:string,id=a)=>registry.dispatch('check_unit_math',{source_ids:[id],operation,quote_id:'Q1'});
+    const submit=(id:unknown,more={})=>registry.dispatch('submit_verdict',{label:'pass',applicability:'applicable',
+      reason:'读数满足规定。',reason_code:'measured',evidence_refs:[{source_id:a,quote_id:'Q1'}],
+      check_withdrawals:[{check_id:'C1',alternative_id:id,quote_id:'Q1',reason:'初次附加了多余的格式判断。',effect:'replace_requirement'}],...more});
+    return {a,b,state,op,submit};
+  };
+  for(const clause of ['读数须为正整数。','读数须为正数。另须为整数。','读数不得为正数。','以说明书为准。']){
+    const {op,submit,state}=build(clause);
+    await op('positive_integer');
+    const alt=await op('positive');
+    assert.equal((await submit(alt.check_id)).error_code,'check_withdrawal_invalid');
+    assert.equal(state.checks[0].active,true);
+  }
+  const {op,submit,state,b}=build('读数须为正数。');
+  assert.equal((await op('positive_integer')).passed,false);
+  assert.equal((await submit((await op('positive',b)).check_id)).error_code,'check_withdrawal_invalid');
+  const alt=await op('positive');
+  assert.equal((await submit(alt.check_id,{evidence_refs:[]})).ok,false);
+  assert.equal(state.checks[0].active,true);
+  assert.equal((await submit(alt.check_id,{claims:[{subject:'未引用',kind:'observed',source_ids:[b],extent:'page'}]})).ok,false);
+  assert.equal(state.checks[0].active,true);
+  assert.equal((await submit(alt.check_id)).accepted,true);
+  assert.equal(state.checks[0].active,false);
+  assert.equal(state.checks[0].result.passed,false);
+  assert.equal(state.checks[2].active,true);
+});
+
+test('numeric lexing | identifier fragments and unknown units are not numeric readings',officialTest,async()=>{
+  const {check,add}=arithmetic();
+  for(const value of ['D-536','2037-08-19','2037/08/19','2037年8月19日','41磅','K83D','24.6.1 g','9.','1.4e3']){
+    const source_id=add(value);
+    const result=await check({operation:'positive',source_ids:[source_id],selectors:[{source_id,index:1}]});
+    assert.equal(result.ok,false,value);
+  }
+  for(const value of ['9!', '9?','9-unit','9a4','9XYZ']) assert.equal(textOperator('positive_integer_unit',[value],undefined,{}).passed,false,value);
+});
+
+test('specialist progress | similar successes on different objects do not erase a failed operand',officialTest,async()=>{
+  const {registry,state,progress,task}=extraAttempt();
+  const budget=new RunBudget({window:128000,output:1024,timeout:60000}).snapshot();
+  const add=(text:string,y:number)=>state.evidence.addOcr([{text,material_id:'page',page_index:1,bbox:[.1,y,.6,y+.01]}],task.materials[0].role)[0].id;
+  const a=add('跨度 16 mm 或 21 mm',.13);
+  const attempt=(source_id:string,index?:number)=>registry.dispatch('check_unit_math',{operation:'positive',quote_id:'Q1',source_ids:[source_id],
+    ...(index&&{selectors:[{source_id,index}]})});
+  for(let i=1;i<=5;i++){
+    await attempt(a);
+    const warning=progress.afterTurn(budget);
+    if(i>=2)assert.equal(warning?.detail.stalled_turns,i);
+    if(i===5)assert.equal(warning?.pause,true);
+    if(i!==5) {
+      assert.equal((await attempt(add((30+i)+' mm',.2+i*.1))).passed,true);
+      progress.afterTurn(budget);
+    }
+  }
+  await attempt(a,1);
+  assert.equal(progress.afterTurn(budget),undefined);
+});
+
+test('an explicit one-sided correction proves the exact bound on the original readings only',officialTest,async()=>{
+  const {state,task,registry,pendingRanges}=fixture({general:'孔径不得小于 4.75 mm。内径为 4.75 mm 到 38 mm。'});
+  const find=(text:string)=>Object.entries(state.evidence.context().quotes).find(([,q])=>q.includes(text))![0];
+  const [a,b]=state.evidence.addOcr(['4.75 mm','4.75 mm'].map((text,i)=>({text,material_id:'page',page_index:1,
+    bbox:[.1,.1+i*.2,.9,.2+i*.2] as [number,number,number,number]})),task.materials[0].role).map(d=>d.id);
+  const run=(source:string,operation:string,repair?:unknown,quote_id=find('不得小于'))=>registry.dispatch('check_unit_math',{
+    operation,source_ids:[source],minimum:'4.75 mm',quote_id,...(repair?{repairs_range:repair}:{})});
+  const first=await run(a,'value_in_range');
+  assert.equal(first.error_code,'range_incomplete');
+  const double=await run(b,'value_in_range',undefined,find('到 38'));
+  assert.equal(double.error_code,'range_incomplete');
+  assert.equal((await run(b,'at_least',first.pending_id)).error_code,'range_repair_invalid');
+  assert.equal((await run(a,'greater_than',first.pending_id)).error_code,'range_repair_invalid');
+  assert.equal((await run(b,'at_least',double.pending_id,find('到 38'))).error_code,'range_repair_invalid');
+  assert.equal(state.checks.length,0);
+  assert.equal((await run(a,'at_least',first.pending_id)).passed,true);
+  assert.equal(state.checks.length,1);
+  assert.deepEqual([...pendingRanges.keys()],[double.pending_id]);
+});
+
+test('replacement provenance | another frozen task or changed source cannot reuse an old comparison',officialTest,async()=>{
+  const {registry,state,task}=fixture();
+  const row=(text:string)=>state.evidence.addOcr([{text,bbox:[.12,.33,.44,.37],material_id:'page',page_index:1}],task.materials[0].role)[0].id;
+  const a=row('成分甲: 0.1 g  成分乙: 11.5 g');
+  const check=(id:string,parent?:unknown)=>registry.dispatch('check_unit_math',{operation:'integer',quote_id:'Q1',
+    source_ids:[id],selectors:[{source_id:id,index:2}],...(parent!==undefined&&{replaces_check_id:parent})});
+  const old=await check(a);
+  assert.equal(old.passed,false);
+  const wrong=row('成分甲: 0.1 g  成分丙: 12 g');
+  assert.equal((await check(wrong,old.check_id)).error_code,'check_replacement_invalid');
+  const right=row('成分甲: 0.1 g  成分乙: 12 g');
+  const origin=task.audit_unit_id;
+  task.audit_unit_id=origin+'-other';
+  assert.equal((await check(right,old.check_id)).error_code,'check_replacement_invalid');
+  assert.equal(state.checks.length,1);
+  assert.ok(state.checks[0].active);
+  task.audit_unit_id=origin;
+  assert.equal((await check(row('成分甲: 0.1 g  成分乙: 20 g'),old.check_id)).passed,true);
+});
+
+test('specialist progress | alternating successful reads of the same data pause, new evidence reopens the investigation',officialTest,async()=>{
+  const {registry,progress,state,task}=fixture();
+  const budget=new RunBudget({window:128000,output:2048,timeout:60000}).snapshot();
+  const inspect=()=>registry.dispatch('inspect_task_context',{});
+  const number=(y:number)=>state.evidence.addOcr([{text:'15.4 g',bbox:[.2,y,.9,y+.04],material_id:'page',page_index:1}],
+    task.materials[0].role)[0].id;
+  const positive=(source:string)=>registry.dispatch('check_unit_math',{source_ids:[source],quote_id:'Q1',operation:'positive'});
+  await inspect();progress.afterTurn(budget);
+  await positive(number(.35));progress.afterTurn(budget);
+  for(let i=1;i<=5;i++){
+    const result=await (i%2?inspect():positive(number(.35)));
+    assert.equal(result.ok,true);
+    const warning=progress.afterTurn(budget);
+    if(i>=2)assert.equal(warning?.detail.stalled_turns,i);
+    if(i===5)assert.equal(warning?.pause,true);
+  }
+  assert.equal((await positive(number(.75))).passed,true);
+  assert.equal(progress.afterTurn(budget),undefined);
 });

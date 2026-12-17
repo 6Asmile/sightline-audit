@@ -3,8 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { ValidationError, invalid, issuesOf, problem, type Problem } from './tool-problems.ts';
 import { AuditError } from '../config.ts';
 import { sha256 } from '../protocol.ts';
-import { decimal } from '../verification.ts';
-import { catalogRequirement } from '../chat-materials.ts';
+import {fieldUnit, getUnit, measurement, unitPattern, readDeclaration, type QuantityFact} from './quantity.ts';
+import { catalogRequirement, fieldNames } from '../chat-materials.ts';
 import type { ChatFile } from '../chat-store.ts';
 
 type Data = Record<string,unknown>;
@@ -20,16 +20,19 @@ export type Interpretation = {
 export type Gap = {missing:string; impact:string; checked?:string[]; can_investigate?:boolean; user_required?:boolean};
 export type Intent = 'audit'|'preview'|'consult';
 export type Amendment = {
+  /** Server-resolved fact ids. Not a public tool parameter. */
+  boundFrom?:Record<string,string>;
   goal?:string; requested_scope?:string; unresolved?:string[]; plan?:string[];
   use_default_date?:boolean; declarations?:Data; sources?:Record<string,FactSource>; review_date?:string; remove?:string[];
   interpretations?:Interpretation[]; hypotheses?:Inquiry[]; intent?:Intent; clarification?:string;
   retire_files?:string[]; gap?:Gap; output?:OutputRequest; withdraw_readings?:string[];
 };
 export type Declaration = Span & {
-  ref:string; spans:Span[]; replaces?:string; original_unit?:string;
+  ref:string; spans:Span[]; replaces?:string; original_unit?:string; quantity?:QuantityFact;
   key:string; raw:unknown; value:unknown; at:string; active:boolean; unit?:string;
 };
-export type Reading = Omit<Interpretation,'citations'> & {ref:string; spans:Span[]};
+export type Reading = Omit<Interpretation,'citations'> & {ref:string; spans:Span[];
+  comparison?:{observation:string;file:string;page:number}[]};
 type IssueFrame={
   facts:Declaration[];readings:Reading[];hypotheses:Inquiry[];intent?:Intent;clarification?:string;gap?:Gap;
   goal:string;requestedScope:string;plan:string[];unresolved:string[];
@@ -41,12 +44,6 @@ const normalize=(s:string)=>s.normalize('NFKC').trim();
 const secret=/(?:\bsk-[\w-]{12,}|\bbearer\s+[\w.~-]{8,}|(?:password|api[_-]?key|cookie|authorization)\s*[:=]\s*\S+)/i;
 const digest=(parts:unknown[])=>sha256(JSON.stringify(parts)).slice(0,16);
 const boolText=new Map([['true',true],['false',false],['是',true],['否',false],['有',true],['无',false],['没有',false],['不是',false],['未有',false],['并非',false],['不含',false],['不具备',false],['含有',true],['具备',true]]);
-const units=new Map<string,[string,number]>([
-  ['g',['mass',1]],['grams',['mass',1]],['克',['mass',1]],['kg',['mass',1000]],['千克',['mass',1000]],
-  ['mm',['length',1]],['毫米',['length',1]],['cm',['length',10]],['厘米',['length',10]],
-  ['m',['length',1000]],['米',['length',1000]],['ml',['capacity',1]],['毫升',['capacity',1]],
-  ['l',['capacity',1000]],['升',['capacity',1000]],
-]);
 const dates=/\b(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)/gu;
 
 export function calendarDay(raw:string) {
@@ -68,9 +65,8 @@ function fields(data:Data,prefix=''): [string,unknown][] {
     return v && typeof v==='object'&&!Array.isArray(v) ? fields(v as Data,key+'.') : [[key,v]];
   });
 }
-function valueFor(key:string,raw:unknown,quote:string,sourceText:string,offset:number,sourceUnit?:(unit:string)=>void) {
+function valueFor(key:string,raw:unknown,quote:string,sourceText:string,offset:number,record?:(q:QuantityFact)=>void,detached?:string) {
   const spec=catalogRequirement(key.replace(/^material_context\.[^.]+\./,'material_context.'));
-  const unit=key.split('_').at(-1)!;
   const text=normalize(quote);
   const value=typeof raw==='string'?normalize(raw):raw;
   const invalid=(cause='type_mismatch')=>{throw new ValidationError('请核对「'+spec.label+'」的类型、单位和原文出处。',[problem(cause,'')]);};
@@ -88,32 +84,17 @@ function valueFor(key:string,raw:unknown,quote:string,sourceText:string,offset:n
     if (b===undefined||!tokens.length||tokens.some(m=>boolText.get(m[0])!==b)) return invalid();
     return b;
   }
-  if(spec.type==='number'||typeof value==='number'){
-    const m=/^([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+|毫米|厘米|千克|毫升|米|升|克)?$/u.exec(String(value));
-    if(!m) return invalid();
-    const proposed=decimal(m[1]);
-    if(!proposed) return invalid();
-    const from=units.get(m[2]?.toLowerCase()??unit),to=units.get(unit);
-    if(m[2]&&(!from||!to||from[0]!==to[0])) return invalid('unit_mismatch');
-    const n=proposed.n*BigInt(from?.[1]??1);
-    const d=proposed.d*BigInt(to?.[1]??1);
-    const found=Array.from(sourceText.matchAll(/(?<![\d.+-])([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+|毫米|厘米|千克|毫升|米|升|克)?/gu))
-      .find(match=>{
-        const [,num,suffix]=match;
-        if(match.index<offset||match.index+num.length>offset+text.length) return false;
-        const literal=decimal(num),actual=units.get(suffix?.toLowerCase());
-        if(!literal||(m[2]&&!actual)||(to&&suffix&&!actual)||(actual&&to&&actual[0]!==to[0])) return false;
-        // A converted value needs the original unit inside the citation. Including only the
-        // digits cannot make the same number valid under an arbitrary new unit.
-        if(to&&actual&&actual[1]!==to[1]&&match.index+match[0].length>offset+text.length) return false;
-        return literal.n*BigInt(to&&actual?actual[1]:to?.[1]??1)*proposed.d===n*literal.d;
-      });
-    if(!found) return invalid(to?'unit_mismatch':'type_mismatch');
-    const number=Number(n)/Number(d);
-    const roundTrip=decimal(String(number));
-    if(!roundTrip||roundTrip.n*d!==n*roundTrip.d||(/_(?:count|quantity)$/.test(key)&&!Number.isSafeInteger(number))) return invalid();
-    if(to&&found[2]) sourceUnit?.(found[2]);
-    return number;
+  const quantity=typeof value==='string'&&spec.type==='text'&&!Object.hasOwn(fieldNames,key)&&
+    !/(?:^|[_.])(?:id|sku|code|model|serial|version|number)$/iu.test(key)&&measurement(value)?.unit;
+  if(spec.type==='number'||typeof value==='number'||quantity||fieldUnit(key)){
+    try {
+      const result=readDeclaration(key,value,sourceText,offset,text.length,detached);
+      if(result.quantity) record?.(result.quantity);
+      return result.value;
+    } catch(e) {
+      if(e instanceof AuditError) return invalid(e.code);
+      throw e;
+    }
   }
   if(spec.type==='list'&&!Array.isArray(value)) return invalid();
   const values=Array.isArray(value)?value:[value];
@@ -316,7 +297,9 @@ export class TaskContext {
   // Local declarations and model interpretations never bleed into a sibling issue.
   forIssue(issue='single'):TaskContext {
     if(this.focus===issue) return this;
-    if(this.focus!=='single'||!this.issues.some(i=>i.id===issue)) throw new AuditError('invalid_scope','请核对事项引用。');
+    if(this.focus!=='single'||!this.issues.some(i=>i.id===issue))
+      throw new ValidationError('请从当前事项中选择编号，单项可以省略。',[
+        problem('issue_missing','issue',undefined,this.issues.map(i=>i.id))],'invalid_scope');
     const view:TaskContext=Object.assign(Object.create(TaskContext.prototype),structuredClone(this));
     const frame=view.frames.get(issue)??{facts:[],readings:[],hypotheses:[],goal:'',requestedScope:'',
       plan:[],unresolved:[],intent:undefined,clarification:undefined,gap:undefined};
@@ -556,13 +539,16 @@ export class TaskContext {
       const ref=refs[path];
       if(ref) usedSources.add(path);
       const previous=this.declared.find(f=>f.key===key);
+      const bound=patch.boundFrom?.[path];
+      const prior=bound?this.declared.find(f=>f.ref===bound):undefined;
+      if(bound&&(!prior||previous||!removed.includes(prior.key))) return invalid('fact_conflict','原始申报已发生变化。',path);
       const cited=Object.keys(refs).some(k=>k===path||k.startsWith(path+'.'));
       if(!cited&&previous&&previous.spans.some(s=>retired.includes(s.source.split(':')[0])))
         return invalid('source_retired','该申报的依据即将停用，请指定有效来源。',path);
       if(!cited&&previous&&(isDeepStrictEqual(previous.raw,raw)||isDeepStrictEqual(previous.value,raw))&&
           (key!=='review_date'||!this.dateProblem)) return previous;
       const supplied=ref?spansFor(ref):[];
-      let originalUnit:string|undefined;
+      let quantity:QuantityFact|undefined;
       const spans=supplied.slice();
       if(key==='review_date'&&spans.some(s=>s.source!=='message'&&!s.source.startsWith('turn:'))) return invalid('date_role_conflict','审核日期应来自用户要求。');
       if(key==='review_date'&&spans.length>1) return invalid('date_unresolved','请引用一个明确的审核日期。');
@@ -596,7 +582,8 @@ export class TaskContext {
         for(const s of available) {
           try {
             const verified=valueFor(k,part,s.quote,normalize(this.sources.get(s.source)!),s.offset,
-              at===path?unit=>{originalUnit=unit;}:undefined);
+              at===path?q=>{quantity=q;}:undefined,
+              available.length===2&&getUnit(available[1].quote.trim())?available[1].quote.trim():undefined);
             if(!spans.some(p=>p.source===s.source&&p.offset===s.offset&&p.quote===s.quote)) spans.push(s);
             return verified;
           } catch(error) {
@@ -610,26 +597,39 @@ export class TaskContext {
       if(!spans.length||spans.length>256) return fail('请引用商品申报的具体内容。');
       const {source,quote,offset}=spans[0];
       const text=this.sources.get(source)!;
+      if(quantity) {
+        const q=quantity;
+        // A narrow citation of just the digits must keep the adjacent unit.
+        const at=spans.findIndex(s=>s.offset<=q.offset&&q.offset<s.offset+normalize(s.quote).length);
+        if(at<0) return invalid('quote_mismatch','量值缺少对应的原始引文。',path);
+        const s=spans[at],original=normalize(this.sources.get(s.source)!);
+        const attached=unitPattern.exec(original.slice(q.offset+q.digits.length));
+        if(attached&&q.offset+q.digits.length+attached[0].length>s.offset+normalize(s.quote).length)
+          spans[at]={...s,quote:original.slice(s.offset,q.offset+q.digits.length+attached[0].length)};
+      }
+      if(prior&&(prior.spans.length!==spans.length||prior.spans.some((s,i)=>s.offset!==spans[i].offset||
+        s.source!==spans[i].source||normalize(s.quote)!==normalize(spans[i].quote))||
+        prior.quantity&&(prior.quantity.digits!==quantity?.digits||prior.quantity.original_unit!==quantity.original_unit)))
+        return invalid('fact_conflict','字段转换不能更换原始出处或数值。',path);
       if(spans.some(s=>this.retired.has(s.source.split(':')[0]))||retired.some(id=>key.startsWith('material_context.'+id+'.')||JSON.stringify(value).includes(id))) return fail('请移除已停用的资料。');
       if(key==='review_date'&&/(?:生产日期|出厂日期|有效期至|作废日期|签发日期|到期日|失效日期|撤回日期)\s*[:为是]?\s*$/u.test(normalize(text).slice(0,offset+normalize(quote).indexOf(String(raw)))))
         return invalid('date_role_conflict','该日期属于商品或文件，请确认审核基准日期。');
       if(key==='review_date'&&(this.dateLocked||
          (this.dateCandidates.length&&!this.dateCandidates.includes(String(value)))))
         return invalid('date_unresolved','该日期与明确指定的审核日期冲突，请确认。');
-      const unit=key.split('_').at(-1)!;
+      const unit=quantity?.unit??fieldUnit(key)?.name;
       // A superseded span cannot be resubmitted as a fresh correction. A new
       // statement with the same value has a different stable message identity.
-      if(previous&&isDeepStrictEqual(previous.value,value)&&isDeepStrictEqual(previous.spans,spans)) return previous;
+      if(previous&&isDeepStrictEqual(previous.value,value)&&isDeepStrictEqual(previous.quantity,quantity)&&isDeepStrictEqual(previous.spans,spans)) return previous;
       if(this.facts.some(f=>!f.active&&f.key===key&&isDeepStrictEqual(f.value,value)&&
         f.spans.some(s=>spans.some(t=>t.source===s.source&&t.offset<s.offset+s.quote.length&&s.offset<t.offset+t.quote.length))))
         return invalid('source_retired','该值已被更正或撤销，请引用新的申报。');
-      if(previous&&isDeepStrictEqual(previous.value,value)&&previous.source===source&&
+      if(previous&&isDeepStrictEqual(previous.value,value)&&isDeepStrictEqual(previous.quantity,quantity)&&previous.source===source&&
         previous.spans.length===1&&spans.length===1&&previous.offset<offset+quote.length&&offset<previous.offset+previous.quote.length)
         return previous;
-      const id='F'+digest([this.turn,this.revision,key,value,spans,this.facts.length]);
-      return {ref:id,key,raw,value,source,quote,offset,spans,at:new Date().toISOString(),active:true,
-        ...(previous&&previous.ref!==id&&{replaces:previous.ref}),...(units.has(unit)&&{unit}),
-        ...(originalUnit&&{original_unit:originalUnit})};
+      const id='F'+digest([this.turn,this.revision,key,value,spans,this.facts.length,quantity]);
+      return {ref:id,key,raw,value,source,quote:spans[0].quote,offset,spans,at:new Date().toISOString(),active:true,
+        ...(prior||previous?{replaces:(prior??previous)!.ref}:{}),...(unit&&{unit}),...(quantity&&{quantity,original_unit:quantity.original_unit})};
     };
     const next:Declaration[]=[];
     for(const pair of updates) {
@@ -656,7 +656,12 @@ export class TaskContext {
     }
     if(errors.length) throw new ValidationError(first?.message??(errors.some(e=>e.cause==='declaration_missing')?'申报有出处但缺少值，请同时提供字段值和原话。':'请核对字段对应的来源。'),errors,first?.code);
     // Semantics are hypotheses grounded in literal spans, never a shortcut into declared metadata.
-    const interpretations=patch.interpretations?.map(({key,meaning,rationale,citations,file,page,role,observation_refs,related_files,uncertain},i)=>{
+    const readingErrors:Problem[]=[];
+    const parseReading=({key,meaning,rationale,citations,file,page,role,observation_refs,related_files,uncertain}:Interpretation,i:number):Reading=>{
+      // An unscoped comparison is a derived interpretation. It cannot stand
+      // in for a single page, a role assignment or an item of visual evidence.
+      const unscoped=!file&&page===undefined&&!role;
+      const linked:NonNullable<Reading['comparison']>=[];
       const path='interpretations.'+i+'.';
       const spans=(citations??[]).map((c,j)=>{
         try {return this.locate(c,retired);}
@@ -665,7 +670,12 @@ export class TaskContext {
       const live=[...this.files.values()].filter(f=>!this.retired.has(f.id)&&!retired.includes(f.id));
       const resolve=(id:string,field:string)=>live.find(f=>f.id===id||attachmentRef(f.id)===id)??
         invalid('material_changed','请选择当前任务中的附件。',path+field,undefined,live.map(f=>attachmentRef(f.id)));
-      let attachment=file?resolve(file,'file'):undefined;
+      // A displayed name may corroborate a unique, already observed attachment.
+      // It cannot create a new read or select files for an audit.
+      const names=live.filter(f=>f.name===file);
+      const confirmed=names.length===1&&observation_refs?.length&&
+        observation_refs.every(ref=>this.observations.get(ref)?.file===names[0].id)?names[0]:undefined;
+      let attachment=file?resolve(live.some(f=>f.id===file||attachmentRef(f.id)===file)?file:confirmed?.id??file,'file'):undefined;
       const related=related_files?.map((ref,j)=>resolve(ref,'related_files.'+j).id);
       const available=()=>[...this.observations].filter(([,o])=>live.some(f=>f.id===o.file)&&
         (!attachment||o.file===attachment.id)&&(page==null||o.page===page)).map(([ref])=>ref);
@@ -675,8 +685,12 @@ export class TaskContext {
         const row=this.observations.get(ref);
         const record=live.find(f=>f.id===row?.file);
         const at=path+'observation_refs.'+j;
-        if(!record||!row||typeof row.page!=='number'||!Number.isSafeInteger(row.page))
+        if(!record||!row||typeof row.page!=='number'||!Number.isSafeInteger(row.page)||row.page<1||row.page>(record.pages??Infinity))
           return invalid('observation_missing','观察记录不可用，请核对来源。',at,undefined,available());
+        if(unscoped&&observation_refs!.length>1){
+          linked.push({observation:ref,file:record.id,page:row.page});
+          continue;
+        }
         if(attachment&&record.id!==attachment.id)
           return invalid('observation_mismatch','不同附件请分开记录。',file?path+'file':at,ref,
             file?[attachmentRef(record.id)]:available());
@@ -686,20 +700,43 @@ export class TaskContext {
         attachment=record;
         page=row.page;
       }
+      let comparison:Reading['comparison'];
+      if(linked.length){
+        const documents=new Set(linked.map(l=>l.file));
+        const pages=new Set(linked.map(l=>JSON.stringify([l.file,l.page])));
+        if(pages.size===1) {
+          attachment=resolve(linked[0].file,'file');
+          page=linked[0].page;
+        }else{
+          if(documents.size!==pages.size||documents.size<2)
+            return invalid('observation_mismatch','同一文件不同页请分别记录。',path+'observation_refs',undefined,available());
+          comparison=linked;
+        }
+      }
       if(page!=null&&(!attachment||!Number.isSafeInteger(page)||page<1||page>(attachment.pages??Infinity)))
         return invalid('observation_mismatch','请核对附件和页码。',path+'page',undefined,available());
       if(related?.includes(attachment?.id??'')) return invalid('observation_mismatch','关联材料请选另一份附件。',path+'related_files');
       if(!meaning.trim()||!rationale.trim()||secret.test(meaning+rationale))
         return invalid('argument_invalid','请核对材料理解和依据。',path+'meaning');
-      const row={key,meaning,rationale,spans,file:attachment?.id,page,role,observation_refs,related_files:related,uncertain};
+      const row={key,meaning,rationale,spans,file:attachment?.id,page,role,observation_refs,related_files:related,uncertain,
+        ...(comparison&&{comparison})};
       // A different justification does not change the identity of an interpretation.
       const identity=[key,meaning,spans,attachment?.id,page,role,observation_refs?.slice().sort(),related?.slice().sort(),uncertain];
       return {...row,ref:'I'+digest([this.turn,this.revision,identity])};
+    };
+    const interpretations=patch.interpretations?.flatMap((r,i)=>{
+      try{return [parseReading(r,i)];}
+      catch(e){
+        if(!(e instanceof ValidationError)) throw e;
+        readingErrors.push(...e.issues);
+        return [];
+      }
     });
+    if(readingErrors.length) throw new ValidationError('请核对标出的材料引用。',readingErrors);
     if(patch.gap?.checked) this.resolveRefs(patch.gap.checked,false,'gap.checked');
     patch.hypotheses?.forEach((item,i)=>this.resolveRefs(item.refs,false,'hypotheses.'+i+'.refs'));
     const changed=new Set([...next.filter(f=>!this.declared.includes(f)).map(f=>f.key),...removed]);
-    const slot=(r:Reading)=>JSON.stringify([r.key,r.file,r.page]);
+    const slot=(r:Reading)=>JSON.stringify([r.key,r.file,r.page,r.comparison?.map(c=>[c.file,c.page]).sort()]);
     const updated=new Set(interpretations?.map(slot));
     const topics=new Set(patch.hypotheses?.map(h=>h.topic));
     if((interpretations?.length===0?0:this.readings.filter(r=>!withdrawn.has(r.ref)&&!updated.has(slot(r))&&!changed.has(r.key)).length)+
@@ -719,6 +756,7 @@ export class TaskContext {
     this.facts.push(...next.filter(n=>!this.facts.some(f=>f.ref===n.ref)));
     this.readings=[...(interpretations?.length===0?[]:this.readings.filter(r=>!updated.has(slot(r))&&!withdrawn.has(r.ref)&&
       !changed.has(r.key)&&(!r.file||!this.retired.has(r.file))&&!r.related_files?.some(id=>this.retired.has(id))&&
+      !r.observation_refs?.some(ref=>!this.observations.has(ref))&&
       r.spans.every(s=>!this.retired.has(s.source.split(':')[0])))),...interpretations??[]];
     if(retired.length) this.pruneFrames();
     this.hypotheses=this.supported([...(patch.hypotheses?.length===0?[]:this.hypotheses.filter(h=>!topics.has(h.topic))),...patch.hypotheses??[]]);
@@ -742,7 +780,7 @@ export class TaskContext {
       ...(this.outputs.size&&{deliveries:[...this.outputs.values()]}),
       sources:this.sourceDirectory(),revision:this.revision,intent:this.intent,gap:this.gap,clarification:this.clarification,interpretations:this.readings,hypotheses:this.hypotheses,
       ...(this.dateProblem?{review_date:null,date_source:'需确认',date_candidates:this.unclassifiedDates.length?this.unclassifiedDates:this.dateCandidates}:{review_date:this.date,date_source:this.aliasOf(this.facts.find(f=>f.active&&f.key==='review_date')?.source??'平台日期')}),
-      declarations:this.declared.map(({ref,key,value,source})=>({ref,key,value,source:source==='message'?source:this.aliasOf(source),source_ref:this.aliasOf(source)})),issues:this.issues,
+      declarations:this.declared.map(({ref,key,value,source,unit,original_unit,replaces})=>({ref,key,value,...(unit&&{unit,original_unit}),...(replaces&&{replaces}),source:source==='message'?source:this.aliasOf(source),source_ref:this.aliasOf(source)})),issues:this.issues,
       attachments:[...this.files.values()].filter(f=>!this.retired.has(f.id)).map(f=>({ref:attachmentRef(f.id),pages:f.pages,
         added_in:this.addedAt.get(f.id)})),retired_files:[...this.retired].map(attachmentRef),
       observations:[...this.observations.values()],candidate_rules:[...this.candidates],selected_rules:[...this.selections.values()],

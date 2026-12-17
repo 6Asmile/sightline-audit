@@ -1,5 +1,6 @@
 import { AuditError } from './config.ts';
-import { decimal, compareRational, grams, isoDate, parseQuantity } from './verification.ts';
+import {measurement,integerWithUnit} from './agent/quantity.ts';
+import { decimal, compareRational, isoDate } from './verification.ts';
 import { capabilityParameters } from './react-capabilities.ts';
 import type { ToolArgs, ToolResult } from './react-tool-registry.ts';
 
@@ -37,7 +38,7 @@ export function textOperator(operation: string, values: string[], expected: unkn
       const digits = new RegExp(identifier.digits, 'u');
       return finish(actual.every(text => text.startsWith(target!) && digits.test(text.slice(target!.length)) && text.slice(target!.length).length === args.digits));
     }
-    case 'positive_integer_unit': return finish(actual.every(text => /^[1-9]\d*\s*\S+$/u.test(text) && (target === undefined || text.endsWith(target))));
+    case 'positive_integer_unit': return finish(actual.every(text=>integerWithUnit(text,target)));
     case 'https_url': return finish(actual.every(text => { try { const url = new URL(text); return url.protocol === 'https:' && Boolean(url.hostname) && !/\s/u.test(text); } catch { return false; } }));
     case 'unique_values': return finish(new Set(actual).size === actual.length, { duplicates: actual.filter((text, i) => actual.indexOf(text) !== i) });
     case 'covered_set': {
@@ -90,7 +91,7 @@ export function dateOperator(operation: string, values: string[], reviewDate: st
 }
 type Rational = { n: bigint; d: bigint };
 const number = (text: string) => decimal(text.trim().replace(/\s*%$/u, ''));
-const quantity = (text: string) => grams(text) ?? parseQuantity(text, { ml: 1n, l: 1000n, '毫升': 1n, '升': 1000n, mm: 1n, cm: 10n, m: 1000n, '毫米': 1n, '厘米': 10n, '米': 1000n }) ?? number(text);
+const quantity=(text:string)=>measurement(text)?.rational;
 /** Compare already dimension-checked quantities in their original units. */
 export function compareMeasurements(left:string,right:string) {
   const a=quantity(left),b=quantity(right);
@@ -100,10 +101,22 @@ export function compareMeasurements(left:string,right:string) {
 }
 // Comparison targets belong to binary operations only. They are never
 // measurements of an additional item in a sum or a range check.
-const operands = new Map<string,'pair'|'range'|'sum'>([
-  ['relative_tolerance','pair'],['capacity_equal','pair'],['net_le_gross','pair'],
-  ['value_in_range','range'],['percent_sum_100','sum'],
+const scalarChecks=new Map<string,(n:Rational)=>boolean>([
+  ['positive',x=>x.n>0n],['nonnegative',x=>x.n>=0n],['negative',x=>x.n<0n],
+  ['integer',x=>x.n%x.d===0n],['positive_integer',x=>x.n>0n&&x.n%x.d===0n],
+  ['decimal',x=>x.n%x.d!==0n],
 ]);
+const compare=new Map<string,(difference:bigint)=>boolean>([
+  ['equal',d=>d===0n],['not_equal',d=>d!==0n],['greater_than',d=>d>0n],['at_least',d=>d>=0n],
+  ['less_than',d=>d<0n],['at_most',d=>d<=0n],
+]);
+const operands = new Map<string,'pair'|'range'|'sum'|'predicate'|'bound'|'total'>([
+  ['relative_tolerance','pair'],['absolute_tolerance','pair'],['capacity_equal','pair'],['net_le_gross','pair'],
+  ['value_in_range','range'],['percent_sum_100','sum'],['sum_equals','total'],['ratio_percent','total'],
+]);
+for(const key of scalarChecks.keys()) operands.set(key,'predicate');
+for(const key of compare.keys()) operands.set(key,key==='equal'||key==='not_equal'?'pair':'bound');
+export const unitOperations=[...operands.keys()];
 export function unitOperator(operation: string, inputs: string[], args: ToolArgs, settings = capabilityParameters.unit_math, target?:unknown): ToolResult {
   const mode=operands.get(operation);
   const values=inputs.slice();
@@ -111,7 +124,7 @@ export function unitOperator(operation: string, inputs: string[], args: ToolArgs
   if(target!==undefined) {
     if(typeof target!=='string'&&typeof target!=='number') invalid('Provide one scalar comparison target.');
     if(mode==='pair') values.push(String(target));
-    if(mode==='range') invalid('Use minimum and maximum for a range, without an expected operand.');
+    if(mode==='range'||mode==='bound'||mode==='predicate') invalid('Use minimum and maximum for a range, without an expected operand.');
     if(mode==='sum') {
       const goal=number(String(target).normalize('NFKC'));
       if(!goal||goal.n!==BigInt(settings.hundred)*goal.d) invalid('The expected total conflicts with the percentage operation.');
@@ -119,16 +132,44 @@ export function unitOperator(operation: string, inputs: string[], args: ToolArgs
   }
   if(mode==='pair'&&values.length>2) invalid('Use two measurements or one measurement and one comparison target.');
   const hundred = BigInt(settings.hundred);
-  const parser = operation === 'percent_sum_100' ? number : operation === 'capacity_equal'
-    ? (text: string) => parseQuantity(text, { ml: 1n, l: 1000n, '毫升': 1n, '升': 1000n }) ?? decimal(text)
-    : operation === 'relative_tolerance' || operation === 'net_le_gross' ? (text: string) => grams(text) ?? decimal(text) : quantity;
-  const parts = values.map(parser);
+  const physical=operation==='capacity_equal'?'capacity':operation==='relative_tolerance'||operation==='net_le_gross'?'mass':undefined;
+  const parts=values.map(text=>{
+    const m=measurement(text);
+    if(m?.unit&&physical&&m.unit.dimension!==physical) return;
+    return operation==='percent_sum_100'?number(text):m?.rational;
+  });
   if (parts.some(part => !part)) return finish(false, { reason: 'invalid_quantity', values });
   const ns = parts as Rational[];
   const [a, b] = ns;
   const encoded = ns.map(({ n, d }) => ({ numerator: String(n), denominator: String(d) }));
   const done = (passed: boolean | null) => finish(passed, { rational_values: encoded });
+  const predicate=scalarChecks.get(operation);
+  if(predicate) return done(values.every(v=>predicate(measurement(v)!.raw)));
+  const comparator=compare.get(operation);
+  if(comparator){
+    const limit=mode==='pair'?b:quantity(String(args.minimum??args.maximum));
+    if(!limit) invalid('Supply a comparison target.');
+    return done((mode==='pair'?[a]:ns).every(x=>comparator(compareRational(x,limit!))));
+  }
   switch (operation) {
+    case 'ratio_percent': {
+      const goal=number(String(target));
+      if(!goal||ns.length!==2||b.n===0n) invalid('Supply numerator, nonzero denominator and a percentage target.');
+      const ratio={n:a.n*b.d*hundred,d:a.d*b.n};
+      return {...done(compareRational(ratio,goal!)===0n),percentage:{numerator:String(ratio.n),denominator:String(ratio.d)}};
+    }
+    case 'sum_equals': {
+      const goal=quantity(String(target));
+      if(!goal) invalid('Supply a target for the total.');
+      const sum=ns.reduce((s,x)=>({n:s.n*x.d+x.n*s.d,d:s.d*x.d}),{n:0n,d:1n});
+      return done(compareRational(sum,goal!)===0n);
+    }
+    case 'absolute_tolerance': {
+      const limit=quantity(String(args.threshold));
+      if(!a||!b||!limit||limit.n<0n) invalid('Two measurements and a nonnegative absolute tolerance are required.');
+      const difference=compareRational(a,b);
+      return done(compareRational({n:difference<0n?-difference:difference,d:a.d*b.d},limit!)<=0n);
+    }
     case 'relative_tolerance': {
       const tolerance = number(String(args.threshold));
       if (!a || !b || !tolerance || tolerance.n < 0n) invalid('Two quantities and a rule-quoted percentage are required.');
@@ -143,7 +184,8 @@ export function unitOperator(operation: string, inputs: string[], args: ToolArgs
       const min = quantity(String(args.minimum)), max = quantity(String(args.maximum));
       if (!min || !max) invalid('Provide rule-quoted range boundaries.');
       if (compareRational(min!,max!)>0n) throw new AuditError('range_reversed','The lower bound exceeds the upper bound. Check the cited positions and units.');
-      return {...done(ns.every(value => compareRational(min!, value) <= 0n && compareRational(value, max!) <= 0n)),
+      return {...done(ns.every(value => compareRational(min!,value)<(args.include_minimum===false?0n:1n)&&
+        compareRational(value,max!)<(args.include_maximum===false?0n:1n))),
         rational_bounds:[min!,max!].map(({n,d})=>({numerator:String(n),denominator:String(d)}))};
     }
     case 'percent_sum_100': {

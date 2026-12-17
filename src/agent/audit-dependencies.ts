@@ -88,7 +88,7 @@ export function buildDependencies(scope:string,task:Task,h:AuditHandoff,result:A
     if(!hashes.has(ref)) return fail(ref);
     add(ref,'page',[m.role,m.page_index,hashes.get(ref)],[id]);
   }
-  for(const f of h.declarations) add(f.ref,'declaration',[f.key,f.value,f.spans,f.replaces],[request],'derives_from');
+  for(const f of h.declarations) add(f.ref,'declaration',[f.key,f.value,f.spans,f.replaces,f.unit,f.quantity],[request],'derives_from');
   for(const o of h.observations) add(String(o.observation),'observation',o,[pageRef(String(o.file),Number(o.page))],'observes');
   for(const r of h.interpretations) add(r.ref,'interpretation',[r.meaning,r.spans,r.file,r.page,r.role,r.uncertain],
     [request,...r.observation_refs??[],...r.file?['file:'+r.file]:[]],'derives_from');
@@ -132,6 +132,14 @@ export function buildDependencies(scope:string,task:Task,h:AuditHandoff,result:A
       if(!seen.has(ref)){add(id,'verification',supportIdentity(source,localClaimView(source,findings?.claims??[])),[ref],'verifies');seen.add(ref);}
       anchors.push(add('citation:'+i,'claim',proof,[id,q],'supports'));
     }
+    for(const [i,w] of (findings?.check_withdrawals??[]).entries()){
+      const old=trace.checks.find(c=>c.id===w.check_id);
+      if(!old||old.active||old.binding?.revision!==w.old_revision) return fail(w.check_id);
+      const inactive=add('retired:'+w.check_id,'calculation',old,[clause(w.quote_id),...old.source_ids]);
+      anchors.push(add('withdrawal:'+i,'revision',w,[inactive,w.alternative_id],'supersedes'));
+    }
+    for(const [i,c] of (findings?.comparisons??[]).entries())
+      anchors.push(add('comparison:'+i,'claim',c,[c.check_id,...c.source_ids,clause(c.quote_id)],'derives_from'));
     for(const [i,c] of (findings?.claims??[]).entries())
       anchors.push(add('claim:'+i,'claim',c,[...c.source_ids,...c.covered.map(m=>pageRef(m.material_id,m.page_index))],'supports'));
     anchors.push(...findings?.note.fact_refs??[]);

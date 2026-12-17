@@ -1,5 +1,6 @@
 import Ajv, { type ValidateFunction } from 'ajv';
 import { createHash } from 'node:crypto';
+import {sha256} from './protocol.ts';
 import { currentBudget, type ContextPages } from './agent/budget.ts';
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { RepairTracker } from './agent/repair-tracker.ts';
@@ -113,7 +114,7 @@ export class ToolRegistry {
   async dispatch(name: string, rawArgs: unknown, outerSignal?: AbortSignal, call?:PiCall): Promise<ToolResult> {
     const started = performance.now();
     const entry = this.tools.get(name);
-    let cached = false;
+    let cached = false,executed=false;
     let finishAttempt:AttemptEnd|void=undefined;
     let result: ToolResult;
     const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs as ToolArgs : {};
@@ -147,10 +148,11 @@ export class ToolRegistry {
         } finally { if (timer) clearTimeout(timer); if (aborted) signal.removeEventListener('abort', aborted); }
       };
       const existing = entry.tool.idempotent ? this.cache.get(key) : undefined;
-      cached = Boolean(existing);
+      cached = !paused&&Boolean(existing);
       if(paused) result=paused;
       else if (existing) result = { ...await existing, reused:true, duplicate_warning: 'Identical call already executed. Change strategy, inspect a different region, or submit with the existing evidence.' };
       else {
+        executed=true;
         const pending = execute();
         if (entry.tool.idempotent) this.cache.set(key, pending);
         result = await pending;
@@ -190,6 +192,8 @@ export class ToolRegistry {
     const output = entry?.tool.native ? {ok:result.ok, error_code:result.error_code} : result;
     this.calls.push({ name, args: structuredClone(input), output: structuredClone(output), duration_ms, cached, turn: this.turn });
     this.emit({ type: 'registry_dispatch', tool: name, ok: result.ok, duration_ms, cached, input, output,
+      subagent:currentBudget()?.limits.kind,call_ref:call&&sha256(call.id),dispatched:true,executed,
+      ...(typeof result.passed==='boolean'||result.passed===null?{condition:result.passed}:{}),
       arg_fields:Object.keys(entry?.tool.parameters.properties ?? {}).filter(key=>Object.hasOwn(args,key)),
       turn:this.turn, arg_digest:key.slice(-64), ...(result.error_code && typeof result.error_code === 'string' ? {code:result.error_code} : {}) });
     return result;

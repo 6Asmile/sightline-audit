@@ -333,3 +333,33 @@ test('withdrawn interpretations do not earn repair credit, validation of another
     assert.equal((resolved?.detail as {reason:string}).reason,'withdrawn');
   }
 });
+
+test('repair ownership | a different matter cannot erase an omitted value or a unit problem',()=>{
+  const {tracker}=session('登记值随后提供');
+  const report=(issue:string,cause:string)=>tracker.after('update_audit_task',{issue,sources:{tyre:{source:'message',quote:'样件'}}},
+    {ok:false,error_code:'task_fact_invalid',issues:[{cause,field_path:'tyre',retryable:true,repair_options:[]}]},1);
+  report('single','declaration_missing');
+  const first=tracker.unresolved[0];
+  report('second','declaration_missing');
+  assert.equal(tracker.missingValues().length,2);
+  tracker.after('update_audit_task',{issue:'second',remove:['tyre']},{ok:true},2);
+  assert.equal(tracker.missingValues().length,1);
+  report('single','unit_missing');
+  assert.equal(tracker.unresolved[0].error_id,first.error_id);
+  assert.equal(tracker.unresolved[0].attempts,2);
+  tracker.after('update_audit_task',{issue:'single',declarations:{tyre:'24'}},{ok:true},3);
+  assert.equal(tracker.unresolved.length,1);
+  assert.equal(tracker.missingValues().length,1);
+  tracker.after('update_audit_task',{remove:['tyre']},{ok:true},4);
+  assert.equal(tracker.unresolved.length,0);
+});
+
+test('the same tool on another page does not close an unresolved read',()=>{
+  const {tracker}=session('检查同一份多页材料');
+  const read=(page:number,ok:boolean)=>tracker.after('read_chat_attachment',{id:'file',page,view:'image'},
+    {ok,error_code:ok?undefined:'invalid_page'},page);
+  read(1,false);read(2,true);
+  assert.equal(tracker.unresolved.length,1);
+  read(1,true);
+  assert.equal(tracker.unresolved.length,0);
+});
