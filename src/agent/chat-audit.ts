@@ -247,14 +247,14 @@ export function chatAudits(deps:Dependencies) {
     },
     list:(scope:AuditScope)=>store.auditDrafts(scope.owner,scope.conversation,scope.turn),
     revision:(scope:AuditScope,n:number)=>store.auditDraft(scope,n),
-    async commit(input:DraftInput,id:string,authorize:()=>boolean,signal?:AbortSignal) {
+    async commit(input:DraftInput,id:string,authorize:()=>boolean,signal?:AbortSignal,remainingIssues?:readonly string[]) {
       const {scope}=input;
       const draft=await store.auditDraft(scope);
       if(!draft||draft.id!==id||!authorize()) stale();
       if(!draft.committed){
         assertActionBudget('commit');
         const verified=await current(input,id,signal);
-        await store.commitAuditDraft(scope,id,async locked=>{
+        await store.commitAuditDraft({...scope,remainingIssues},id,async locked=>{
           await validateRule(locked,input.target);
           if(!await deps.enabled(scope.owner)||!authorize()||locked.saved.contextDigest!==verified.saved.contextDigest) stale();
         },signal);

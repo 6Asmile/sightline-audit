@@ -155,8 +155,9 @@ test('Pi workbench | independent theatre materials and controlled Responses deci
       return commit(0)(p);
     },p=>{
       assert.match(JSON.stringify(p.input.at(-1)),/revision_conflict/);
-      return commit()(p);
-    },commit());
+      const action=commit()(p) as ReturnType<typeof call>;
+      return {...action,next:action};
+    });
     await c.send('请核实这张凭证的席区，办完登记。');
     const {records,report,turn}=await settle(c,'reselect',2,seat);
     assert.ok(!records[0].run_id);

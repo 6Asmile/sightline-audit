@@ -3,7 +3,7 @@ import { AuditError } from '../config.ts';
 
 type Counts = {input:number;output:number;cacheRead?:number;cacheWrite?:number};
 export type WireEvent={phase:'sent'|'response'|'usage'|'interrupted'|'blocked';kind:string;run:string;
-  number?:number;task:number;total:number;status?:number;usage:Counts|null;reason?:string};
+  number?:number;task:number;total:number;status?:number;bytes?:number;usage:Counts|null;reason?:string};
 type Report=(event:WireEvent)=>void;
 type Options={onEvent?:Report;observeRequest?:(body:string)=>void};
 const current=new AsyncLocalStorage<RequestMeter>();
@@ -103,6 +103,8 @@ export class RequestMeter {
   // own separate request handles. Same-run OCR contributes to the run too.
   private readonly local:{unreported:number};
   private last?:number;
+  private transmitted?:number;
+  get requestNumber(){return this.transmitted;}
   denied?:AuditError;
   constructor(id:string,run:string,kind:string,pool=new RequestPool(),opts:Options={},parent?:RequestMeter,reserve=0) {
     this.parent=!!parent;
@@ -110,12 +112,14 @@ export class RequestMeter {
     this.pool=parent?.pool??pool;
     this.runId=run;
     this.kind=kind;
-    this.options=parent?{onEvent:parent.options.onEvent}:opts;
+    this.options=parent?{onEvent:parent.options.onEvent,observeRequest:opts.observeRequest}:opts;
     this.reserve=Math.max(parent?.reserve??0,reserve);
     this.shared=parent?.shared??{sent:0,reported:0,blocked:0,inFlight:0};
     this.local=parent?.runId===run?parent.local:{unreported:0};
   }
-  child(kind:string,run=this.runId,retain=0){return new RequestMeter(this.id,run,kind,this.pool,{},this,retain);}
+  child(kind:string,run=this.runId,retain=0,observeRequest?:Options['observeRequest']){
+    return new RequestMeter(this.id,run,kind,this.pool,{observeRequest},this,retain);
+  }
   run<T>(f:()=>T) {return current.run(this,f);}
   get localUnknown(){return this.local.unreported;}
   protect(count:number){return this.pool.protect(this.id,count);}
@@ -160,12 +164,13 @@ export class RequestMeter {
       throw e;
     }
     this.last=number;
+    this.transmitted=number;
     this.shared.sent++;
     this.shared.inFlight++;
     this.local.unreported++;
     try {
       const pending=fetch(url,init);
-      this.emit({phase:'sent',number});
+      this.emit({phase:'sent',number,...(typeof init.body==='string'&&{bytes:Buffer.byteLength(init.body)})});
       const response=await pending;
       this.emit({phase:'response',number,status:response.status});
       if(response.ok&&typeof init.body==='string') this.options.observeRequest?.(init.body);

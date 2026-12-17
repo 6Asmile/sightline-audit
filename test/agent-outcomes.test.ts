@@ -1,3 +1,4 @@
+import {reviewThenCommit} from './decision-gateway.ts';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import test from 'node:test';
@@ -28,7 +29,7 @@ const lookup=()=>call('find_audit_rules',{query:'存放位',full:true});
 const pick=(p:Packet,wanted:string)=>returns(p).flatMap(r=>r.matches??[]).findLast(r=>r.title===wanted);
 const draft=(c:Chat,wanted=title,extra={})=>(p:Packet)=>call('audit_uploaded_product',{ref:pick(p,wanted).ref,
   files:[{id:c.files.ticket,role:'package_photos'}],...extra});
-const commit=(p:Packet)=>call('commit_audit',{draft_id:returns(p).findLast(r=>r.state==='draft')!.draft_id,finish_task:true});
+const commit=(p:Packet)=>call('commit_audit',{draft_id:returns(p).findLast(r=>r.state==='draft')!.draft_id});
 const request='核对档案架的存放位，完成后登记。';
 const read=(c:Chat,format:string)=>()=>call('read_chat_attachment',{id:Object.values(c.files)[0],view:'image',intent:'consult',output:format});
 
@@ -153,6 +154,25 @@ test('isolated Pi | literal output survives approval, SSE, history and multi-sou
       evidence.push({format,length:expected.length,delta:chunks.length,hash:identity(expected),consistent:true,requests:c.script.packets.length});
     });
   }
+  await t.test('three separate read operations deliver only the chosen values in requested order',async()=>{
+    const c=await lab.open('full',[]),values=[token(),token(),token()];
+    for(const [i,value] of values.entries()){
+      const name='d'+token()+'.txt';
+      const r=await fetch(lab.url+c.path+'/upload?name='+name,{method:'POST',headers:{cookie:lab.cookie},
+        body:Buffer.from('编号：'+token()+'\n区域：'+value)});
+      assert.equal(r.status,201);
+      c.files[name]=(await r.json()).id;
+      c.script.actions.push(()=>call('read_chat_attachment',{id:i===1?name:c.files[name]}));
+    }
+    c.script.actions.push(p=>{
+      const refs=returns(p).map(r=>r.items[1].ref);
+      return call('update_audit_task',{intent:'consult',output:{format:'value',items:[refs[1],refs[2],refs[0]]}});
+    },()=> '摘录如下');
+    const {turn,chunks}=await streaming(lab,c,'只摘出各份的区域，按第二、第三、第一份排列。');
+    assert.equal(turn.answer,[values[1],values[2],values[0]].join('\n'));
+    assert.deepEqual(chunks,[turn.answer]);
+    assert.equal((await c.records(turn.id)).length,0);
+  });
   await t.test('ordered source spans preserve signs and do not expose unrelated text',async()=>{
     const c=await textChat(lab,text);
     c.script.actions.push(read(c,'value'),p=>{
@@ -250,12 +270,12 @@ test('isolated Pi | a supplement can only keep verified work after an explicit, 
         assert.equal(row.current,false);
         assert.equal(row.state,'pending_update');
         assert.ok(row.supplement);
-        const decision={retain:rationale,supplement:row.supplement};
-        return direct?call('commit_audit',{...decision,draft_id:row.draft_id,finish_task:true}):call('update_audit_task',decision);
+        const decision={retain:rationale,review_ref:row.review_ref};
+        return direct?reviewThenCommit({...decision,draft_id:row.draft_id}):call('update_audit_task',decision);
       });
       if(!direct)c.script.actions.push(p=>{
         assert.equal(latest(p).retained,true);
-        return call('commit_audit',{draft_id:latest(p).draft_id,finish_task:true});
+        return call('commit_audit',{draft_id:latest(p).draft_id});
       });
       const {turn,prior,rows}=await extra(c,unrelated);
       assert.equal(turn.state,'completed',JSON.stringify(turn.steps.slice(-4)));
@@ -283,7 +303,7 @@ test('isolated Pi | a supplement can only keep verified work after an explicit, 
     const c=await lab.open();begin(c);
     c.script.actions.push(()=>call('inspect_audit_draft',{}),p=>call('commit_audit',{draft_id:latest(p)[0].draft_id}),p=>{
       assert.equal(latest(p).error_code,'revision_conflict');
-      return call('update_audit_task',{retain:rationale,supplement:randomUUID()});
+      return call('update_audit_task',{retain:rationale,review_ref:randomUUID()});
     },p=>{
       assert.equal(latest(p).error_code,'revision_conflict');
       return call('update_audit_task',{clarification:'请核对原件。',gap:{missing:'原件',impact:'存放位',user_required:true}});
@@ -323,12 +343,12 @@ test('isolated Pi | a supplement can only keep verified work after an explicit, 
     const correction='更正为 '+memo;
     let ref='';
     c.script.actions.push(()=>call('inspect_audit_draft',{}),p=>{
-      ref=latest(p)[0].supplement;
+      ref=latest(p)[0].review_ref;
       assert.ok(ref);
       return call('update_audit_task',{intent:'audit',declarations:{[key]:memo},sources:{[key]:{source:'message',quote:memo}}});
     },p=>{
       assert.equal(latest(p).declarations[0].value,memo);
-      return call('update_audit_task',{retain:rationale,supplement:ref});
+      return call('update_audit_task',{retain:rationale,review_ref:ref});
     },p=>{
       assert.equal(latest(p).error_code,'revision_conflict');
       return call('update_audit_task',{clarification:'需要重核。',gap:{missing:'原件',impact:'存放位',user_required:true}});
@@ -518,8 +538,8 @@ test('isolated Pi | stable revision and fresh rerun reconcile with PostgreSQL',{
       ()=>call('audit_uploaded_product',{}),
       p=>{
         assert.equal(latest(p).error_code,'draft_unchanged');
-        return call('commit_audit',{draft_id:returns(p).find(r=>r.state==='draft')!.draft_id,
-          retain:'补充的是说明文字，原件和登记值未变。',finish_task:true});
+        return reviewThenCommit({draft_id:returns(p).find(r=>r.state==='draft')!.draft_id,
+          retain:'补充的是说明文字，原件和登记值未变。'});
       });
     const {turn}=await run(c,1,true);
     assert.equal(c.script.main.length,5);
@@ -691,12 +711,12 @@ test('Pi supplements | only the reviewed message chain can keep an existing resu
   const cases:Packet[]=[];
   for(const joined of [true,false]) await t.test(joined?'two outstanding messages have to be addressed together':'each separate review extends the original chain',async()=>{
     const {id,c,steer,check}=await initiate();
-    let first='';
+    let first='',last='';
     c.script.actions.push(inspect,p=>{
       const [note]=latest(p) as Packet[];
       assert.deepEqual(note.pending_messages,[note.supplement]);
       first=note.supplement;
-      return joined?wait():call('update_audit_task',{supplement:first,retain});
+      return joined?wait():call('update_audit_task',{review_ref:note.review_ref,retain});
     });
     if(!joined)c.script.actions.push(p=>{assert.equal(latest(p).retained,true);return wait();});
     await steer(notes[0]);await c.wait(true);
@@ -704,16 +724,17 @@ test('Pi supplements | only the reviewed message chain can keep an existing resu
     c.script.actions.push(inspect,p=>{
       const [row]=latest(p) as Packet[];
       assert.ok(row.supplement&&row.supplement!==first);
+      last=row.supplement;
       const refs=joined?[first,row.supplement]:[row.supplement];
       assert.deepEqual(row.pending_messages,refs);
-      final={retain,supplement:row.supplement,reviewed_messages:refs,draft_id:row.draft_id,finish_task:true};
-      return call('commit_audit',joined?{...final,reviewed_messages:[row.supplement]}:final);
+      final={retain,review_ref:row.review_ref,draft_id:row.draft_id};
+      return joined?call('update_audit_task',{retain,review_ref:first}):reviewThenCommit(final);
     });
     if(joined)c.script.actions.push(p=>{
       assert.equal(latest(p).error_code,'revision_conflict');
-      assert.equal(latest(p).issues[0].cause,'supplement_sequence');
-      assert.deepEqual(latest(p).issues[0].available_refs,final.reviewed_messages);
-      return call('commit_audit',final);
+      assert.equal(latest(p).issues[0].cause,'supplement_reference');
+      assert.deepEqual(latest(p).issues[0].available_refs,[final.review_ref,first,last]);
+      return reviewThenCommit(final);
     });
     await steer(notes[1]);
     const turn=await c.wait();
@@ -722,7 +743,7 @@ test('Pi supplements | only the reviewed message chain can keep an existing resu
     assert.equal(steps(turn,'draft_revalidated').length,joined?1:2);
     for(const note of notes)assert.ok(c.script.main.some(p=>JSON.stringify(p.input).includes(note)));
     const now=await check(true);
-    assert.deepEqual(now.saved.retained.flatMap((r:Packet)=>r.messages??[r.message]),[first,final.supplement]);
+    assert.deepEqual(now.saved.retained.flatMap((r:Packet)=>r.messages??[r.message]),[first,last]);
     cases.push({id,joined,steps:turn.steps,saved:now.saved});
   });
   for(const update of ['请暂停。','撤销登记授权。','只查看，不登记。','还有一份补充凭据。']){
@@ -760,10 +781,10 @@ test('Pi supplements | only the reviewed message chain can keep an existing resu
       const [row]=latest(p) as Packet[];
       assert.equal(row.state,'pending_update');
       assert.equal(row.current,false);
-      ref=row.supplement;
+      ref=row.review_ref;
       assert.ok(JSON.stringify(p.input).includes(notes[0]));
       return lookup();
-    },()=>call('commit_audit',{draft_id:before.id,retain,supplement:ref,finish_task:true}));
+    },()=>reviewThenCommit({draft_id:before.id,retain,review_ref:ref}));
     await lab.api(c.path+'/send',{replace_turn_id:id,turn_id:randomUUID(),prompt:failed.prompt});
     const turn=await c.wait();
     assert.equal(steps(turn,'draft_resumed')[0]?.task_used,used,JSON.stringify(turn.steps.slice(-7)));
@@ -808,7 +829,7 @@ test('Pi | a live change of purpose replaces only the affected matter and keeps 
     assert.equal(rows.length,2);
     const unchanged=rows.find(r=>r.draft_id===keep)!;
     assert.equal(unchanged.state,'pending_update');
-    return call('update_audit_task',{issue:unchanged.issue,supplement:unchanged.supplement,retain:'第一项仍是原件同一位置。'});
+    return call('update_audit_task',{issue:unchanged.issue,review_ref:unchanged.review_ref,retain:'第一项仍是原件同一位置。'});
   },p=>{
     assert.equal(latest(p).retained,true,JSON.stringify(latest(p)).slice(0,330));
     return call('update_audit_task',{intent:'audit',issue:second,goal:'核实清点册的存放位'});
@@ -827,7 +848,7 @@ test('Pi | a live change of purpose replaces only the affected matter and keeps 
     return call('commit_audit',{draft_id:keep});
   },p=>{
     assert.equal(latest(p).state,'completed',JSON.stringify(latest(p)).slice(0,300));
-    return call('commit_audit',{draft_id:replacement,finish_task:true});
+    return call('commit_audit',{draft_id:replacement});
   });
   await lab.api(c.path+'/steer',{target:start.id,turn_id:randomUUID(),prompt:updated,files:[]});
   const turn=await c.wait();
@@ -934,15 +955,14 @@ test('Pi | a supplement during an in-flight decision cancels the stale write and
     commit,()=>call('inspect_audit_draft',{dependencies:true}),p=>{
       const [row]=latest(p) as Packet[];
       assert.deepEqual(row.pending_messages,[row.supplement]);
-      return call('update_audit_task',{goal:'同时修改',supplement:row.supplement,retain:'目标不变。'});
+      return call('update_audit_task',{goal:'同时修改',review_ref:row.review_ref,retain:'目标不变。'});
     },p=>{
       assert.equal(latest(p).error_code,'revision_conflict');
       return call('inspect_audit_draft',{dependencies:true});
     },p=>{
       const [row]=latest(p) as Packet[];
       assert.deepEqual(row.pending_messages,[row.supplement]);
-      return call('commit_audit',{draft_id:row.draft_id,retain:'取件安排不改变核验范围和凭据。',supplement:row.supplement,
-        reviewed_messages:row.pending_messages,finish_task:true});
+      return reviewThenCommit({draft_id:row.draft_id,retain:'取件安排不改变核验范围和凭据。',review_ref:row.review_ref});
     },p=>{assert.equal(latest(p).error_code,undefined,JSON.stringify(latest(p)).slice(0,328));return '结束';});
   const id=(await c.send('请审查通行凭据的入场闸口，登记审核结果。')).id;
   const update='后天和资料一起取走。';

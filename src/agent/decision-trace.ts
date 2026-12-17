@@ -12,14 +12,25 @@ const identifierFields=new Map<string,RegExp>();
 function identifiers(fields:string,format:RegExp) {
   for(const field of fields.split(' ')) identifierFields.set(field,format);
 }
-identifiers('call_ref requirement subject revision quantity_digest context snapshot goal scope requests sources digest query_digest prompt_digest text_sha256 artifact_sha256 user matter auth auxiliary observations rule decision document full',/^[a-f0-9]{64}$/);
+identifiers('call_ref provider_call_ref provider_item_ref invocation_ref arg_digest result_digest requirement subject revision quantity_digest context snapshot goal scope requests sources digest query_digest prompt_digest text_sha256 artifact_sha256 user matter auth auxiliary observations rule decision document full',/^[a-f0-9]{64}$/);
 identifiers('id draft previous parent draft_id drafts run run_id traceId receipts from to material_id',/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);
 identifiers('ref file selection unselected received mentioned date_source facts unconfirmed written replaces withdrawn retired',
   /^(?:f[a-f0-9]{12}|[MDIF][a-f0-9]{16}|[a-f0-9]{24})$/);
 identifiers('artifact artifact_version',/^pi-[a-f0-9]{20}$/);
 identifiers('observation observations observation_refs related_observations',/^[a-f0-9]{16}$/);
 identifiers('source_ref source_refs available_refs fact_refs supporting request_refs related_facts other_facts',/^(?:f[a-f0-9]{12}|[MDIF]?[a-f0-9]{16}|[a-f0-9]{24})$/);
-identifiers('signature',/^[a-f0-9]{20}$/);
+identifiers('signature problem_id parent_problem_id',/^[a-f0-9]{20}$/);
+/** Pi Responses retains the provider's function id and item id in one
+ * compound id. Keep both hashes even if native Pi schema validation stops
+ * the call before dispatch. Never correlate by function name or proximity. */
+export const invocationRef=(run:string|undefined,turn:number,callRef:string)=>sha256(JSON.stringify([run,turn,callRef]));
+export function callIdentity(protocol:string,id:string,run:string|undefined,turn:number) {
+  const call_ref=sha256(id);
+  const parts=protocol==='openai_responses'?id.split('|'):[id];
+  return {call_ref,invocation_ref:invocationRef(run,turn,call_ref),
+    ...(parts.length<=2&&parts[0]&&{provider_call_ref:sha256(parts[0])}),
+    ...(parts.length===2&&parts[1]&&{provider_item_ref:sha256(parts[1])})};
+}
 export const decisionText=(value:string)=>value.replace(secret,'[已隐去]');
 export function traceJson(value:unknown) {
   const arrays=new WeakMap<object,RegExp>();

@@ -2,9 +2,10 @@ import { requestOutput,strictOutput,type OutputContract,type OutputRequest,type 
 import { isDeepStrictEqual } from 'node:util';
 import { ValidationError, invalid, issuesOf, problem, type Problem } from './tool-problems.ts';
 import { AuditError } from '../config.ts';
-import { sha256 } from '../protocol.ts';
+import { bboxOk, sha256 } from '../protocol.ts';
 import {fieldUnit, getUnit, measurement, unitPattern, readDeclaration, type QuantityFact} from './quantity.ts';
 import { catalogRequirement, fieldNames } from '../chat-materials.ts';
+import { userLimits } from '../chat-intent.ts';
 import type { ChatFile } from '../chat-store.ts';
 
 type Data = Record<string,unknown>;
@@ -19,7 +20,9 @@ export type Interpretation = {
 };
 export type Gap = {missing:string; impact:string; checked?:string[]; can_investigate?:boolean; user_required?:boolean};
 export type Intent = 'audit'|'preview'|'consult';
+type IntentOrigin={message:string;previous?:Intent;reason:string;offset:number;length:number};
 export type Amendment = {
+  intent_basis?:Citation & {reason:string};
   /** Server-resolved fact ids. Not a public tool parameter. */
   boundFrom?:Record<string,string>;
   goal?:string; requested_scope?:string; unresolved?:string[]; plan?:string[];
@@ -34,7 +37,7 @@ export type Declaration = Span & {
 export type Reading = Omit<Interpretation,'citations'> & {ref:string; spans:Span[];
   comparison?:{observation:string;file:string;page:number}[]};
 type IssueFrame={
-  facts:Declaration[];readings:Reading[];hypotheses:Inquiry[];intent?:Intent;clarification?:string;gap?:Gap;
+  facts:Declaration[];readings:Reading[];hypotheses:Inquiry[];intent?:Intent;intentOrigin?:IntentOrigin;clarification?:string;gap?:Gap;
   goal:string;requestedScope:string;plan:string[];unresolved:string[];
 };
 export type Issue = {id:string; title:string};
@@ -114,6 +117,7 @@ export class TaskContext {
   private readonly addedAt=new Map<string,number>();
   readonly facts:Declaration[]=[];
   readonly observations=new Map<string,Data>();
+  private readonly lineBoxes=new Map<string,number[][]>();
   private readonly searchText=new Map<string,string>();
   readonly issues:Issue[]=[{id:'single',title:'当前事项'}];
   readonly candidates=new Set<string>();
@@ -122,13 +126,13 @@ export class TaskContext {
   readonly committed=new Map<string,string>();
   readonly outputs=new Map<string,OutputContract>();
   private readonly partial=new Map<string,string>();
-  readonly readOnly=new Set<string>();
   readonly explorations=new Map<string,import('./draft-branch.ts').Proposal>();
   private readonly frames=new Map<string,IssueFrame>();
   private focus='single';
   readings:Reading[]=[];
   hypotheses:Inquiry[]=[];
   intent?:Intent;
+  intentOrigin?:IntentOrigin;
   clarification?:string;
   gap?:Gap;
   private readonly requests:string[]=[];
@@ -164,15 +168,15 @@ export class TaskContext {
         for(const span of row.spans) if(span.source==='message') span.source=ref;
       }
       this.outputs.clear();
-      this.readOnly.clear();
       this.explorations.clear();
       for(const frame of this.frames.values()){
         for(const fact of frame.facts) if(fact.source==='message') fact.source=ref;
         for(const row of [...frame.facts,...frame.readings])
           for(const span of row.spans) if(span.source==='message') span.source=ref;
-        Object.assign(frame,{intent:undefined,clarification:undefined,gap:undefined,plan:[],hypotheses:[],unresolved:[]});
+        Object.assign(frame,{intent:undefined,intentOrigin:undefined,clarification:undefined,gap:undefined,plan:[],hypotheses:[],unresolved:[]});
       }
       this.intent=undefined;
+      this.intentOrigin=undefined;
       this.clarification=undefined;
       this.gap=undefined;
       this.hypotheses=[];
@@ -233,11 +237,11 @@ export class TaskContext {
     return {turn:this.turn,defaultDate:this.defaultDate,revision:this.revision,
       requests:this.messages,dateCandidates:this.dateCandidates,unclassifiedDates:this.unclassifiedDates,
       dateLocked:this.dateLocked,dateProblem:this.dateProblem,goal:this.goal,requestedScope:this.requestedScope,
-      intent:this.intent,clarification:this.clarification,gap:this.gap,plan:this.plan,unresolved:this.unresolved,
+      intent:this.intent,intentOrigin:this.intentOrigin,clarification:this.clarification,gap:this.gap,plan:this.plan,unresolved:this.unresolved,
       facts:this.facts,issues:this.issues,readings:this.readings,hypotheses:this.hypotheses,
       sources:[...this.sources],aliases:[...this.aliases],retired:[...this.retired],addedAt:[...this.addedAt],
-      observations:[...this.observations],searchText:[...this.searchText],candidates:[...this.candidates],
-      partial:[...this.partial],readOnly:[...this.readOnly],
+      observations:[...this.observations],searchText:[...this.searchText],lineBoxes:[...this.lineBoxes],candidates:[...this.candidates],
+      partial:[...this.partial],
       selections:[...this.selections],drafts:[...this.drafts],frames:[...this.frames],outputs:[...this.outputs],explorations:[...this.explorations]};
   }
   restore(saved:ReturnType<TaskContext['checkpoint']>) {
@@ -246,13 +250,13 @@ export class TaskContext {
         saved.addedAt.some(([id])=>!this.files.has(id))) throw new AuditError('revision_conflict','原消息或材料已更新。');
     Object.assign(this,{defaultDate:saved.defaultDate,revision:saved.revision,requests:saved.requests,
       dateCandidates:saved.dateCandidates,unclassifiedDates:saved.unclassifiedDates,dateLocked:saved.dateLocked,
-      dateProblem:saved.dateProblem,goal:saved.goal,requestedScope:saved.requestedScope,intent:saved.intent,
+      dateProblem:saved.dateProblem,goal:saved.goal,requestedScope:saved.requestedScope,intent:saved.intent,intentOrigin:saved.intentOrigin,
       clarification:saved.clarification,gap:saved.gap,plan:saved.plan,unresolved:saved.unresolved,
       facts:saved.facts,issues:saved.issues,readings:saved.readings,hypotheses:saved.hypotheses,
       sources:new Map(saved.sources),aliases:new Map(saved.aliases),retired:new Set(saved.retired),
       addedAt:new Map(saved.addedAt),observations:new Map(saved.observations),
-      searchText:new Map(saved.searchText),candidates:new Set(saved.candidates),
-      partial:new Map(saved.partial??[]),readOnly:new Set(saved.readOnly??[]),
+      searchText:new Map(saved.searchText),lineBoxes:new Map(saved.lineBoxes??[]),candidates:new Set(saved.candidates),
+      partial:new Map(saved.partial??[]),
       selections:new Map(saved.selections),drafts:new Map(saved.drafts),frames:new Map(saved.frames??[]),outputs:new Map(saved.outputs??[]),explorations:new Map(saved.explorations??[])});
     this.epoch++;
   }
@@ -263,7 +267,7 @@ export class TaskContext {
       const text=this.searchText.get(ref);
       if(text!==undefined&&secret.test(text)) return;
       if(o.view==='image'||text!==undefined)
-        return {kind:o.view==='image'?'image':'ocr',text,page:Number(o.page),file:String(o.file),crop:o.crop};
+        return {kind:o.view==='image'?'image':'ocr',text,boxes:this.lineBoxes.get(ref),page:Number(o.page),file:String(o.file),crop:o.crop};
       return;
     }
     const id=this.aliases.get(ref)??ref;
@@ -290,7 +294,7 @@ export class TaskContext {
   }
   // Work on a private snapshot. The caller publishes only after cross-tool checks succeed.
   private frame():IssueFrame {
-    return {facts:this.facts,readings:this.readings,hypotheses:this.hypotheses,intent:this.intent,goal:this.goal,
+    return {facts:this.facts,readings:this.readings,hypotheses:this.hypotheses,intent:this.intent,intentOrigin:this.intentOrigin,goal:this.goal,
       requestedScope:this.requestedScope,plan:this.plan,clarification:this.clarification,gap:this.gap,unresolved:this.unresolved};
   }
   // Independent matters share the signed requests, material directory and review clock only.
@@ -302,7 +306,7 @@ export class TaskContext {
         problem('issue_missing','issue',undefined,this.issues.map(i=>i.id))],'invalid_scope');
     const view:TaskContext=Object.assign(Object.create(TaskContext.prototype),structuredClone(this));
     const frame=view.frames.get(issue)??{facts:[],readings:[],hypotheses:[],goal:'',requestedScope:'',
-      plan:[],unresolved:[],intent:undefined,clarification:undefined,gap:undefined};
+      plan:[],unresolved:[],intent:undefined,intentOrigin:undefined,clarification:undefined,gap:undefined};
     Object.assign(view,frame,{focus:issue,facts:[...view.facts.filter(f=>f.key==='review_date'),...frame.facts]});
     return view;
   }
@@ -321,13 +325,15 @@ export class TaskContext {
       if(issue==='single') Object.assign(this,state);
       else {
         this.frames.set(issue,{...state.frame(),facts:state.facts.filter(f=>f.key!=='review_date')});
-        Object.assign(this,{outputs:state.outputs,readOnly:state.readOnly,selections:state.selections,explorations:state.explorations});
+        Object.assign(this,{outputs:state.outputs,selections:state.selections,explorations:state.explorations});
         this.epoch++;
       }
     }};
   }
   file(id:string) {
-    const f=[...this.files.values()].find(row=>row.id===id||attachmentRef(row.id)===id);
+    const rows=[...this.files.values()];
+    const names=rows.filter(row=>row.name===id&&!this.retired.has(row.id));
+    const f=rows.find(row=>row.id===id||attachmentRef(row.id)===id)??(names.length===1?names[0]:undefined);
     if(!f||this.retired.has(f.id)) {
       const files=[...this.files.values()].filter(row=>!this.retired.has(row.id)).slice(-12);
       throw new AuditError('chat_file_missing','请核对当前附件引用。可用资料 '+files.map(row=>
@@ -340,13 +346,32 @@ export class TaskContext {
     this.files.set(file.id,file);
     if(!this.addedAt.has(file.id)) this.addedAt.set(file.id,this.revision);
   }
-  observe(id:string,row:Data,text?:string) {
+  // An OCR field needs an independent form heading, a unique labelled row
+  // and the original line boxes. A photograph alone is not a declaration.
+  declarationSource(ref:string,row:Data,text:string,boxes:number[][]) {
+    const rows=text.split('\n');
+    if(row.view!=='ocr'||!this.files.has(String(row.file))||!Number.isSafeInteger(row.page)||Number(row.page)<1||
+      row.crop||rows.length<2||rows.length!==boxes.length||!boxes.every(bboxOk)||
+      !rows.slice(0,3).some(line=>/^(?:[\p{L} ]{0,24}申报(?:单|表|书|资料|信息)|(?:[\p{L} ]+ )?declaration(?: form)?)$/iu.test(line.trim()))) return;
+    return [row.file,row.page,ref].join(':');
+  }
+  observe(id:string,row:Data,text?:string,boxes?:number[][]) {
     if(row.file&&this.retired.has(String(row.file))) return;
     for(const [old,hit] of this.observations)
-      if(old!==id&&row.scope&&hit.scope===row.scope) {this.observations.delete(old);this.searchText.delete(old);}
+      if(old!==id&&row.scope&&hit.scope===row.scope) {
+        const source=[hit.file,hit.page,old].join(':');
+        if(this.sources.delete(source)) for(const f of this.facts) if(f.spans.some(s=>s.source===source)) f.active=false;
+        this.observations.delete(old);this.searchText.delete(old);this.lineBoxes.delete(old);
+      }
+    if(text&&boxes){
+      const declaration=this.declarationSource(id,row,text,boxes);
+      if(declaration) this.addSource(declaration,text);
+    }
     this.epoch++;
     this.observations.set(id,row);
     if(text!==undefined) this.searchText.set(id,text);
+    if(boxes&&text!==undefined&&text.split('\n').length===boxes.length) this.lineBoxes.set(id,structuredClone(boxes));
+    else this.lineBoxes.delete(id);
     this.readings=this.readings.filter(r=>r.observation_refs?.every(ref=>this.observations.has(ref))!==false);
     this.pruneFrames();
     this.hypotheses=this.supported(this.hypotheses);
@@ -373,7 +398,7 @@ export class TaskContext {
     const restricted=(id:string)=>this.files.has(id.split(':')[0]);
     for(const [id,observation] of this.observations) if(denyFiles||observation.page!==page){
       this.observations.delete(id);
-      this.searchText.delete(id);
+      this.searchText.delete(id);this.lineBoxes.delete(id);
     }
     for(const id of this.sources.keys()) if(restricted(id)) this.sources.delete(id);
     this.pruneFrames();
@@ -410,6 +435,11 @@ export class TaskContext {
     if(!text||retired.includes(source.split(':')[0])||this.retired.has(source.split(':')[0]))
       return invalid(text?'source_retired':'source_missing','请引用用户消息或已读取的申报资料。','',
         text?ref:undefined,this.alternatives(quote));
+    if(source.split(':').length===3&&this.files.has(source.split(':')[0])){
+      const lines=text.split('\n');
+      if(!/^[^:：=\n\t|]+[:：=\t|]\s*\S[^\n]*$/u.test(quote)||lines.filter(l=>l.trim()===quote.trim()).length!==1)
+        return invalid('quote_mismatch','请引用申报页中唯一的完整字段行。','',ref);
+    }
     const literal=normalize(quote);
     // A digit inside an unrelated longer number is not an occurrence of a typed quantity.
     const offset=numeric&&/^[+-]?\d+(?:\.\d+)?$/.test(literal)
@@ -490,9 +520,25 @@ export class TaskContext {
     }
     return result;
   }
+  // Only the model's tentative reading may change here. Role, mode, user
+  // constraints, revocations and approval records live outside this projection.
+  private reviewIntent(patch:Amendment) {
+    const proof=patch.intent_basis;
+    const upward=patch.intent&&patch.intent!==this.intent&&(this.intent==='consult'||this.intent==='preview'&&patch.intent==='audit');
+    if(!upward&&!proof) return;
+    const request=this.requests.at(-1)!;
+    const offset=proof?request.indexOf(proof.quote):-1;
+    const policy=userLimits(this.messages.join('\n\n'));
+    if(!proof||!patch.intent||!proof.quote.trim()||!proof.reason.trim()||
+       !['message',this.messageRef].includes(proof.source)||offset<0||request.lastIndexOf(proof.quote)!==offset||
+       upward&&(strictOutput(this.outputs.get(this.focus))||policy.noTrial||policy.noFiles||
+          policy.noChanges&&!(patch.intent==='preview'&&policy.previewOnly)))
+      throw new ValidationError('请核对用户原话和当前允许的操作。',[
+        problem('intent_revision','intent_basis',undefined,[this.messageRef])],'permission_denied');
+    return {previous:this.intent,message:this.messageRef,offset,length:proof.quote.length,reason:proof.reason.trim()};
+  }
   update(patch:Amendment) {
-    if(patch.intent&&patch.intent!==this.intent&&(this.intent==='consult'||this.intent==='preview'&&patch.intent==='audit'))
-      throw new AuditError('permission_denied','该事项的操作范围已限定，请先确认新的要求。');
+    const basis=this.reviewIntent(patch);
     const delivery=patch.output&&requestOutput(this,patch.output,this.focus,patch.intent??this.intent);
     const withdrawn=new Set(patch.withdraw_readings);
     for(const ref of withdrawn) if(!this.readings.some(r=>r.ref===ref)) return invalid('source_retired','请核对要撤销的解释。','withdraw_readings');
@@ -646,7 +692,7 @@ export class TaskContext {
       // A goal may cite the request. An unpaired field citation must never look
       // like a successful update. Do not invent a value by parsing the quote.
       try {spansFor(source);}
-      catch(e) {collect(e,path);}
+      catch(e) {collect(e,path);if(path!=='review_date'||!this.sources.has(this.aliases.get(source.source)??source.source)) continue;}
       if(belongs(path)) {
         if(!errors.some(e=>e.field_path===path)) errors.push(problem('fact_conflict',path));
       } else if(!standalone.has(path)||Object.hasOwn(patch.sources??{},'declarations.'+path)||
@@ -752,7 +798,7 @@ export class TaskContext {
     if(retired.length) this.retireReviews();
     for(const id of retired) {
       this.retired.add(id);
-      for(const [k,o] of this.observations) if(o.file===id) {this.observations.delete(k);this.searchText.delete(k);}
+      for(const [k,o] of this.observations) if(o.file===id) {this.observations.delete(k);this.searchText.delete(k);this.lineBoxes.delete(k);}
     }
     for(const f of this.facts) if((changed.has(f.key)&&!next.some(n=>n.ref===f.ref))||f.spans.some(s=>this.retired.has(s.source.split(':')[0]))||retired.some(id=>f.key.startsWith('material_context.'+id+'.')||JSON.stringify(f.value).includes(id))) f.active=false;
     this.facts.push(...next.filter(n=>!this.facts.some(f=>f.ref===n.ref)));
@@ -762,8 +808,8 @@ export class TaskContext {
       r.spans.every(s=>!this.retired.has(s.source.split(':')[0])))),...interpretations??[]];
     if(retired.length) this.pruneFrames();
     this.hypotheses=this.supported([...(patch.hypotheses?.length===0?[]:this.hypotheses.filter(h=>!topics.has(h.topic))),...patch.hypotheses??[]]);
+    if(basis) this.intentOrigin=basis;
     if(delivery) this.outputs.set(this.focus,delivery);
-    if(strictOutput(delivery)||patch.intent==='consult') this.readOnly.add(this.focus);
     this.intent=patch.intent??this.intent;
     this.gap=patch.gap??(patch.clarification!==undefined?undefined:this.gap);
     this.clarification=patch.clarification?.trim()??this.clarification;
@@ -780,7 +826,7 @@ export class TaskContext {
   snapshot(){
     return {task:this.turn,goal:this.goal,requested_scope:this.requestedScope,plan:this.plan,unresolved:this.unresolved,
       ...(this.outputs.size&&{deliveries:[...this.outputs.values()]}),
-      sources:this.sourceDirectory(),revision:this.revision,intent:this.intent,gap:this.gap,clarification:this.clarification,interpretations:this.readings,hypotheses:this.hypotheses,
+      sources:this.sourceDirectory(),revision:this.revision,intent:this.intent,intent_origin:this.intentOrigin,gap:this.gap,clarification:this.clarification,interpretations:this.readings,hypotheses:this.hypotheses,
       ...(this.dateProblem?{review_date:null,date_source:'需确认',date_candidates:this.unclassifiedDates.length?this.unclassifiedDates:this.dateCandidates}:{review_date:this.date,date_source:this.aliasOf(this.facts.find(f=>f.active&&f.key==='review_date')?.source??'平台日期')}),
       declarations:this.declared.map(({ref,key,value,source,unit,original_unit,replaces})=>({ref,key,value,...(unit&&{unit,original_unit}),...(replaces&&{replaces}),source:source==='message'?source:this.aliasOf(source),source_ref:this.aliasOf(source)})),issues:this.issues,
       attachments:[...this.files.values()].filter(f=>!this.retired.has(f.id)).map(f=>({ref:attachmentRef(f.id),pages:f.pages,

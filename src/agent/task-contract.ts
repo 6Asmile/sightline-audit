@@ -27,7 +27,7 @@ export function taskContract(task:TaskContext,issue:string,constraints:ReturnTyp
       [f.key,f.value,f.spans,f.unit,f.quantity],f.spans.map(({offset,quote})=>[offset,quote.length]),f.active,t.facts.find(a=>a.replaces===f.ref)?.ref);
   }
   for(const o of s.observations) asserted(String(o.observation),'material_observation',[String(o.file)],o,{page:o.page,crop:o.crop});
-  const inferred={...t.objective,interpretations:t.readings.map(i=>i.ref),hypotheses:t.hypotheses.filter(h=>h.status!=='discarded')};
+  const inferred={...t.objective,intent:s.intent,origin:s.intent_origin,interpretations:t.readings.map(i=>i.ref),hypotheses:t.hypotheses.filter(h=>h.status!=='discarded')};
   for(const r of t.readings) asserted(r.ref,'model_hypothesis',[...r.spans.map(p=>t.aliasOf(p.source)),...r.observation_refs??[]],r);
   for(const h of inferred.hypotheses) asserted(identity(h),'model_hypothesis',h.refs,h);
   asserted('inferred_scope','model_hypothesis',requests,t.objective);
@@ -44,7 +44,9 @@ export function taskContract(task:TaskContext,issue:string,constraints:ReturnTyp
     objective:t.messages,requested_scope:requests,user_constraints:constraints,required_outputs:output?[output.format]:[],
     explicit_facts:s.declarations,required_checks:required,inferred_scope:inferred,open_questions:s.unresolved,
     output_contract:output,provenance,authorization_state:access,
-    digests:{user,matter,auth,auxiliary,document:identity([s.attachments,s.retired_files]),
+    digests:{user,matter,auth,auxiliary,objective:identity(t.objective),
+      declarations:identity(s.declarations),hypotheses:identity(inferred.hypotheses),plan:identity(s.plan),
+      delivery:identity(output??null),document:identity([s.attachments,s.retired_files]),
       rule:identity(required??null),observations:identity(s.observations),
       full:identity([s,provenance,access,t.facts,t.messages])}};
 }

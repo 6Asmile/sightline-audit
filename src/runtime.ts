@@ -12,11 +12,14 @@ import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpiso
 import type { ToolRegistry } from './react-tool-registry.ts';
 import { providerStatus, resilientStream } from './runtime-transport.ts';
 import { RunBudget, type PreviousUsage, estimateMessage, estimateText, isBudgetLimit } from './agent/budget.ts';
+import {callIdentity} from './agent/decision-trace.ts';
+import {canonicalJson} from './react-tool-registry.ts';
+import {ToolDelivery} from './agent/tool-delivery.ts';
 import {projectTask,reviewBoundary,reviewOpportunity,type CompletionCheck} from './agent/task-progress.ts';
 import { protocolFor } from './models/transport.ts';
 
 export type RunEvent = {
-  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'verdict_repair' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback' | 'completion_check' | 'request_meter' | 'budget_exhausted' | 'evidence_diagnosed' | 'evidence_disputed' | 'evidence_repair_attempted' | 'evidence_repair_verified' | 'verification_reused' | 'check_revision' | 'decision_budget' | 'tool_proposed' | 'tool_preflight' | 'repair_progress';
+  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'verdict_repair' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback' | 'completion_check' | 'request_meter' | 'budget_exhausted' | 'evidence_diagnosed' | 'evidence_disputed' | 'evidence_repair_attempted' | 'evidence_repair_verified' | 'verification_reused' | 'check_revision' | 'decision_budget' | 'tool_proposed' | 'tool_preflight' | 'repair_progress' | 'tool_feedback';
   time: string;
   trace_id?: string;
   run_id?: string;
@@ -26,6 +29,7 @@ export type RunEvent = {
   executed?:boolean;
   condition?:boolean|null;
   arg_digest?: string;
+  issue?:string;
   arg_fields?: string[];
   protocol?: string;
   reasoning_tokens?: number;
@@ -116,11 +120,18 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const protocol=protocolFor(cfg.model).protocol;
   const settings = SettingsManager.inMemory();
   const tools = options.toolRegistry?.definitions(options.terminalTool?.name) ?? options.tools ?? [];
+  const delivered=new ToolDelivery();
   const budget = new RunBudget({window:model.contextWindow, output:model.maxTokens, costRates:cfg.costRates,
     timeout:options.sessionTimeoutMs ?? cfg.modelTimeout,maxTokens:options.maxTokens,maxToolCalls:options.maxToolCalls,traceId:options.traceId,
     maxTurns:options.maxTurns??4,kind:options.subagent,pool:options.requestPool,previousUsage:options.previousUsage,
     onRequest:event=>emit({type:event.phase==='blocked'?'budget_exhausted':'request_meter',
-      turn:turns,code:event.reason,output:event}),observeRequest:options.observeRequest,
+      turn:turns,code:event.reason,output:event}),
+    observeRequest:body=>{
+      options.observeRequest?.(body);
+      if(!delivered.pending) return;
+      const outputs=delivered.received(body);
+      if(outputs.length) emit({type:'tool_feedback',turn:turns,output:{request:budget.meter.requestNumber,outputs}});
+    },
     reserveReview:!!options.completionCheck,reservePolicy:options.reservePolicy});
   const reader = tools.length ? options.toolRegistry?.pageReader(budget.pages) : undefined;
   if (reader) tools.push(reader);
@@ -169,9 +180,10 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     budget.calls++;
     return true;
   };
+  const identity=(id:string)=>callIdentity(protocol,id,budget.ids.run_id,turns);
   const preflight=(id:string,tool:string,code:string)=>{
     emit({type:'tool_preflight',turn:turns,tool,call_ref:sha256(id),code,ok:false,
-      output:{call_ref:sha256(id),stage:'preflight',code,dispatched:false,executed:false}});
+      output:{...identity(id),stage:'preflight',code,dispatched:false,executed:false}});
   };
   const unvalidated=new Map<string,unknown>();
   const rejected=new Map<string,string>();
@@ -364,7 +376,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     }
     if (event.type==='tool_execution_start') {
       toolStarted.set(event.toolCallId,performance.now());
-      if(options.completionCheck||options.toolRegistry?.get(event.toolName)?.feedback) unvalidated.set(event.toolCallId,event.args);
+      if(options.completionCheck||event.toolName==='read_context_page'||options.toolRegistry?.get(event.toolName)?.feedback) unvalidated.set(event.toolCallId,event.args);
       emit({type:'tool_start',tool:event.toolName,turn:turns,call_ref:sha256(event.toolCallId)});
     }
     if (event.type==='tool_execution_end') {
@@ -374,7 +386,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       let code=event.result.details?.code;
       if(unvalidated.has(event.toolCallId)&&event.isError) {
         const halted=signal.aborted||lastStop==='length';
-        const invalid=halted?undefined:options.toolRegistry?.rejectedByPi(event.toolName,unvalidated.get(event.toolCallId));
+        const invalid=halted?undefined:options.toolRegistry?.rejectedByPi(event.toolName,unvalidated.get(event.toolCallId),event.toolCallId);
         code=invalid?.error_code??(halted?(signal.aborted?'cancelled':'truncated_call'):
           options.toolRegistry?.get(event.toolName)?'invalid_tool_arguments':'unknown_tool');
         preflight(event.toolCallId,event.toolName,String(code));
@@ -404,8 +416,13 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       modelStarted=0;
       lastStop = event.message.stopReason;
       const calls = event.message.content.filter(part => part.type === 'toolCall');
-      for(const call of calls) emit({type:'tool_proposed',tool:call.name,turn:turns,call_ref:sha256(call.id),
-        output:{call_ref:sha256(call.id),position:calls.indexOf(call),batch_size:calls.length}});
+      for(const [position,call] of calls.entries()) {
+        const ids=identity(call.id);
+        delivered.proposed(ids.provider_call_ref,ids.invocation_ref);
+        emit({type:'tool_proposed',tool:call.name,turn:turns,call_ref:ids.call_ref,
+          output:{...ids,request:budget.meter.requestNumber,position,batch_size:calls.length,
+            issue:options.toolRegistry?.issueOf?.(call.arguments??{}),arg_digest:sha256(canonicalJson(call.arguments))}});
+      }
       if (terminalTool) {
         const attempted = calls.some(call => call.name === terminalTool.name);
         mixedTerminalCall = calls.length > 1 && attempted;

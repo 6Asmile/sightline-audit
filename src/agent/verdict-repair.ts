@@ -142,7 +142,9 @@ export class VerdictRepair {
     this.last={code,fixes,repeated};
     this.event(code,false,progress,repeated);
     const {errors,issues,...rest}=result;
-    return {...rest,repair:this.snapshot,available:{image_source_ids:index.slice(-32).map(s=>s.id),
+    const failed=code==='comparison_invalid'&&Array.isArray(issues)?issues.find(row=>row.cause===code)?.source_ref:undefined;
+    return {...rest,...(typeof failed==='string'&&/^C[1-9]\d*$/.test(failed)&&{failed_comparison:failed}),
+      repair:this.snapshot,available:{image_source_ids:index.slice(-32).map(s=>s.id),
       fact_refs:[...this.facts].slice(0,32),quote_ids:quotes.slice(0,32)},
       hint:repeated>1?'Same problem remains. Recheck the relevant source or revise the conclusion and explain the change.':
         'Correct the listed fields together. inspect_task_context returns the full source directory.'};

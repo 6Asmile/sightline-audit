@@ -2,7 +2,12 @@ import type { ChatMode } from './chat-store.ts';
 
 type Effect = 'read'|'attachment'|'audit'|'write'|'review';
 type Portal = 'employee'|'operator';
-export type Capability = {
+export type Target='task'|'attachment'|'draft'|'product'|'batch'|'run'|'supplier_case'|'rule'|'feedback'|'release'|'workspace';
+type Requirements={
+  target:Target;existing:boolean;persists:boolean;preview:boolean;
+  reference_types:readonly string[];modes:readonly ChatMode[];changes_existing:boolean;
+};
+export type Capability = Requirements & {
   effect:Effect; roles:readonly Portal[]; files:boolean; confirmation:boolean; external:boolean; draftOnly?:boolean;
 };
 export const capabilities = new Map<string,Capability>();
@@ -10,7 +15,8 @@ const employee:Portal[]=['employee'], operator:Portal[]=['operator'], both:Porta
 function group(roles:Portal[], effect:Effect, names:string[], options:Partial<Pick<Capability,'files'|'confirmation'|'external'|'draftOnly'>>={}) {
   for (const name of names) {
     if (capabilities.has(name)) throw new Error('Duplicate capability: '+name);
-    capabilities.set(name,{roles,effect,files:false,confirmation:false,external:false,...options});
+    capabilities.set(name,{roles,effect,files:false,confirmation:false,external:false,...options,
+      target:'task',existing:false,reference_types:[],modes:['full','llm','manual'],changes_existing:false,persists:['audit','write','review'].includes(effect),preview:!!options.draftOnly||['read','attachment'].includes(effect)});
   }
 }
 group(both,'read',['find_audit_rules','read_supplier_case']);
@@ -35,6 +41,47 @@ group(operator,'review',['operator_review_supplier_case'],{confirmation:true});
 group(operator,'write',['operator_remind_supplier_case','operator_submit_manual_review','operator_handle_rule_feedback'],{confirmation:true});
 group(operator,'write',['operator_propose_rule_correction'],{confirmation:true,external:true});
 
+// The object is a prerequisite of an action, never inferred from a user's verb.
+const targets=new Map<Target,string[]>([
+  ['task',['update_audit_task']],
+  ['workspace',['get_my_workbench_summary','list_releases','list_supplier_cases','list_all_supplier_cases','list_my_rule_feedback','list_rule_feedback']],
+  ['product',['run_product_audit','find_audit_units','create_audit_batch','open_supplier_case','read_audit_rule']],
+  ['draft',['inspect_audit_draft','commit_audit']],
+  ['attachment',['read_chat_attachment','audit_uploaded_product','save_catalog_product','import_catalog_products']],
+  ['supplier_case',['read_supplier_case','register_supplier_receipt','recheck_supplier_receipt','review_supplier_receipt',
+    'mark_supplier_case_sent','cancel_supplier_case','operator_recheck_supplier_case','operator_review_supplier_case','operator_remind_supplier_case']],
+  ['run',['read_audit_records','retry_audit_run','cancel_audit_run','read_audit_run','search_audit_runs','operator_submit_manual_review','operator_propose_rule_correction']],
+  ['rule',['find_audit_rules','analyze_rule_text','submit_rule_feedback']],
+  ['feedback',['operator_handle_rule_feedback']],
+  ['batch',['read_audit_batch','manage_audit_batch']]
+]);
+// The owning service validates the actual references and their relationships.
+const references=new Map<Target,string[]>([
+  ['task',['issue']],['workspace',['session']],['product',['unit']],['attachment',['file']],
+  ['draft',['draft_id']],['supplier_case',['case_id']],['run',['run_id']],['batch',['batch_id']],
+  ['rule',['rule','version']],['feedback',['feedback_id']],['release',['release_id']],
+]);
+const overrides=new Map<string,string[]>([
+  ['create_audit_batch',['unit_ids']],['open_supplier_case',['unit','artifact_version','material','page']],
+  ['register_supplier_receipt',['case_id','file']],['audit_uploaded_product',['file','rule_ref']],
+  ['inspect_audit_draft',['issue','revision']],['find_audit_rules',['query','ref']],['find_audit_units',['query']],
+  ['operator_propose_rule_correction',['run_id','unit']],['analyze_rule_text',['text']],
+  ['operator_handle_rule_feedback',['id']],['operator_submit_manual_review',['run_id']],
+]);
+const mutations=new Set(['commit_audit','manage_audit_batch','cancel_audit_run','register_supplier_receipt',
+  'mark_supplier_case_sent','cancel_supplier_case','review_supplier_receipt','recheck_supplier_receipt',
+  'operator_recheck_supplier_case','operator_review_supplier_case','operator_remind_supplier_case',
+  'operator_submit_manual_review','operator_handle_rule_feedback']);
+const lookups=new Set(['find_audit_rules','find_audit_units','search_audit_runs','read_audit_records','analyze_rule_text','operator_propose_rule_correction']);
+for(const [target,names] of targets) for(const name of names) {
+  const cap=capabilities.get(name);
+  if(!cap) throw new Error('Unknown capability: '+name);
+  cap.target=target;
+  cap.reference_types=overrides.get(name)??references.get(target)!;
+  cap.changes_existing=mutations.has(name);
+  cap.existing=!lookups.has(name)&&!['task','workspace'].includes(target);
+}
+
 // Negative constraints can only reduce existing access. They never select a tool,
 // grant permission, decide applicability, or supply arguments to the model.
 export function userLimits(text:string) {
@@ -46,7 +93,10 @@ export function userLimits(text:string) {
   const previewOnly=/(?:只|仅|先)(?:想|是|能|要|需|需要|做|看|给我)?(?:预览|草拟|试审|草稿)|(?:不要|先不|禁止|暂不|无需|别)(?:正式)?提交/.test(request);
   // Explicit revocation can only narrow permissions, never choose an action.
   const revoked=/(?:撤回|撤销|取消)(?:本次|刚才的|之前的)?(?:提交|登记|写入)?授权|(?:^|[，,。；;！!？?\n])\s*(?:请)?(?:先|立即|现在)?暂停(?:一下|办理|操作|审核|提交|登记)?(?:$|[，,。；;！!？?\n])/u.test(request);
-  const noTrial=revoked||prohibitions.some(c=>/审核|试审|预览|审了|审单|复核|核验|操作|识别|调用|分析|草拟/.test(c))
+  // Only explicit restrictions narrow access. A page qualifier alone does
+  // not forbid a permitted audit of that page.
+  const readOnly=clauses.some(c=>/(?:^|\s|请|本次|这次)(?:只读(?!取)|仅限查阅|仅供查阅|(?:只|仅)(?:要|需|需要)?(?:摘录|转录|抄录|看原文))/u.test(c));
+  const noTrial=revoked||readOnly||prohibitions.some(c=>/审核|试审|预览|审了|审单|复核|核验|操作|识别|调用|分析|草拟/.test(c))
     ||/(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论)/.test(request);
   return {
     previewOnly,noTrial,
@@ -60,7 +110,7 @@ export function userLimits(text:string) {
 }
 
 export function permitted(cap:Capability|undefined, role:Portal, mode:ChatMode, limits:ReturnType<typeof userLimits>, accept?:boolean) {
-  if (!cap || !cap.roles.includes(role) || mode==='dialogue') return false;
+  if (!cap || !cap.roles.includes(role) || !cap.modes.includes(mode)) return false;
   if (cap.effect==='audit' && (limits.noFiles || limits.page && !cap.files)) return false;
   if (cap.files && (limits.noFiles || limits.page && !['audit','attachment'].includes(cap.effect))) return false;
   if (cap.effect==='read' || cap.effect==='attachment') return true;

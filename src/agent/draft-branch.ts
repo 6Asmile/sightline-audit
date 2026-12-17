@@ -16,13 +16,20 @@ export const reasonSchema={type:'object',additionalProperties:false,required:['q
     effect:{type:'string',enum:['evidence','applicability','conclusion','uncertain','background']},
     gain:{type:'string',minLength:1,maxLength:200}},
   description:'追加核验可注明疑点、依据引用、可能影响与新信息。'};
+// Draft-local observations and checks never acquire declaration authority.
+export const draftFact=(draft:string,id:string)=>'F'+identity([draft,id]).slice(0,24);
+export function draftReferences(task:TaskContext,issue:string,graph?:DependencyRecord){
+  const draft=task.drafts.get(issue);
+  return new Map((draft?.current===false?[]:graph?.nodes??[]).filter(n=>['observation','calculation','clause','claim'].includes(n.kind))
+    .map(n=>[draftFact(String(draft?.id),n.id),n.id]));
+}
 export function reviewReason(task:TaskContext,issue:string,value:unknown,graph?:DependencyRecord){
   if(!value) return;
   const reason=value as Reason;
   const local=task.forIssue(issue);
-  const references=new Set(graph?.nodes.filter(n=>['observation','calculation','clause','claim'].includes(n.kind)).map(n=>n.id));
+  const references=draftReferences(task,issue,graph);
   local.resolveRefs(reason.refs.filter(r=>!references.has(r)),false,'investigate.refs');
-  return reason;
+  return {...reason,refs:reason.refs.map(r=>references.get(r)??r)};
 }
 export function proposalView(p?:Proposal) {
   if(!p) return;
@@ -47,6 +54,13 @@ export function stageReview(task:TaskContext,issue:string,raw:Amendment&{investi
   const reason=reviewReason(task,issue,raw.investigate,record);
   const local=task.forIssue(issue);
   const objective=local.objective;
+  if(stable&&record){
+    raw={...raw};
+    for(const field of ['goal','requested_scope'] as const){
+      const submitted=raw[field];
+      if(typeof submitted==='string'&&submitted.trim()===objective[field].trim()) delete raw[field];
+    }
+  }
   // Echoing an unchanged scope while updating progress is not a new hypothesis.
   // Never use an echo to discard an existing investigation.
   const exploring=!!reason||temporary.some(k=>{
@@ -78,6 +92,13 @@ export function stageReview(task:TaskContext,issue:string,raw:Amendment&{investi
   for(const k of temporary) if(raw[k]!==undefined){
     Object.assign(patch,{[k]:raw[k]});
     delete base[k];
+  }
+  if(old&&old.revision===task.version&&old.draft===stable.id&&identity(old.patch)===identity(patch)&&
+     (!reason||identity(reason)===identity(old.reason))){
+    // Keep a true pending concern without appending identical amendments.
+    const pending=task.stage(base,issue);
+    pending.apply();
+    return task.explorations.get(issue);
   }
   const proposal=task.stage({...base,...patch},issue,earlier).state;
   const changes=difference(previous,taskContract(proposal,issue,limits));

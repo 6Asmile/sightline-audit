@@ -15,6 +15,7 @@ type Checkpoint={
   task:ReturnType<TaskContext['checkpoint']>;
   attempts:[string,DraftInput][];
   versions:[string,string][];
+  receipts?:[string,string][];
   limits:Config['chatBudget'];
   usage?:PreviousUsage;
   rejections?:[string,number][];
@@ -31,14 +32,17 @@ const invalid=():never=>{throw new AuditError('revision_conflict','任务或材�
 /** Private server data. No Pi transcript, image bytes, provider settings, approvals or model-supplied restore payload. */
 export function saveResume(owner:Owner,task:TaskContext,attempts:Map<string,DraftInput>,versions:Map<string,string>,
   meter:Meter,isCurrent:(input?:DraftInput)=>boolean,rejections?:ReadonlyMap<string,number>,updates?:ReadonlyMap<string,PendingSupplement>) {
-  if(!task.drafts.size||task.committed.size||owner.turn.mode==='dialogue') return;
+  if(!task.drafts.size||task.committed.size>=task.drafts.size||owner.turn.mode==='dialogue') return;
+  for(const [issue,id] of task.committed) if(task.drafts.get(issue)?.id!==id) return;
   const latest:[string,DraftInput][]=[];
   const pending:NonNullable<Checkpoint['pending']>=[];
   for(const draft of task.drafts.values()){
     const id=String(draft.id),input=attempts.get(id);
     if(!input?.handoff) return;
     const item=updates?.get(String(draft.issue));
-    if(item) {
+    if(task.committed.has(String(draft.issue))){
+      if(item) return;
+    } else if(item) {
       if(item.id!==id||item.input!==input||!canReviewSupplement(task,item,userLimits(owner.turn.prompt))) return;
       const {input:prior,...info}=item;
       pending.push(info);
@@ -49,7 +53,7 @@ export function saveResume(owner:Owner,task:TaskContext,attempts:Map<string,Draf
   if(!Object.values(limits).every(n=>Number.isSafeInteger(n)&&n>0)||meter.requests.remaining===0) return;
   const {sent,unknown_usage,blocked}=meter.requests;
   const checkpoint:Checkpoint={version:1,usage:{task:meter.task,requests:{sent,unknown_usage,blocked}},task:task.checkpoint(),attempts:latest,versions:[...versions],limits,
-    ...(pending.length&&{pending}),
+    ...(pending.length&&{pending}),...(task.committed.size&&{receipts:[...task.committed]}),
     ...(rejections?.size&&{rejections:[...rejections]}),
     used:meter.requests.task_used,batch:meter.requests.batch_used,left:meter.requests.remaining};
   const body=JSON.stringify(checkpoint);
@@ -72,10 +76,15 @@ export function readResume(owner:Owner,text:string,task:TaskContext,budget:Confi
   task.restore(data.task);
   const awaiting=new Map((data.pending??[]).map(item=>[item.id,item]));
   if(awaiting.size!==(data.pending??[]).length) return invalid();
+  const accepted=new Map(data.receipts);
+  if(accepted.size!==(data.receipts??[]).length||accepted.size>=data.attempts.length||
+    new Set(data.attempts.map(([id])=>id)).size!==data.attempts.length) return invalid();
+  for(const [issue,id] of accepted) if(task.drafts.get(issue)?.id!==id||awaiting.has(id)) return invalid();
   for(const [id,input] of data.attempts) {
     const {scope}=input;
     if(!input.handoff||scope.owner!==owner.scope.owner||scope.conversation!==owner.scope.conversation||
        scope.turn!==owner.scope.turn||!scope.issue||task.drafts.get(scope.issue)?.id!==id) return invalid();
+    if(accepted.has(scope.issue)) continue;
     const item=awaiting.get(id);
     if(item) {
       if(item.issue!==scope.issue||item.summary.id!==id||input.promptDigest!==sha256(input.handoff.requests.join('\n\n'))||

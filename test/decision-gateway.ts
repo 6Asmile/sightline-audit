@@ -17,9 +17,14 @@ import {authPayload,testCaptcha} from './auth-fixture.ts';
 // Only this isolated loopback gateway chooses the next tool. The application, version
 // checks, Pi sessions, submitted drafts, receipts, images and PostgreSQL are real.
 export type Packet=Record<string,any>;
-type Call={name:string;args:object};
+type Call={name:string;args:object;next?:Call};
 export type Answer=Call|string;
 export const call=(name:string,args:object):Call=>({name,args});
+// Two independent Pi calls in one model response. The server must reject
+// the second operation if the first did not establish a valid revision.
+export function reviewThenCommit({draft_id,...review}:Packet):Call{
+  return {...call('update_audit_task',review),next:call('commit_audit',{draft_id})};
+}
 export function texts(content:unknown):string[] {
   if(typeof content==='string') return [content];
   return Array.isArray(content)?content.flatMap(c=>typeof c.text==='string'?[c.text]:[]):[];
@@ -45,13 +50,13 @@ export const exhibit=()=>{
   return {passage,seat,extra};
 };
 type Rules=ReturnType<typeof exhibit>;
-export function printTicket(line:string) {
+export function printTicket(line:string,top=54) {
   const result=spawnSync('python',['-B','-c',[
     'import sys','from PIL import Image,ImageDraw,ImageFont','img=Image.new("RGB",(480,200),"#ecf5ff")',
     'd=ImageDraw.Draw(img)','d.rectangle((12,12,468,188),outline="navy",width=4)',
-    'd.text((36,54),sys.argv[1],font=ImageFont.load_default(size=32),fill="navy")',
+    'd.text((36,int(sys.argv[2])),sys.argv[1],font=ImageFont.load_default(size=32),fill="navy")',
     'img.save(sys.stdout.buffer,format="PNG")',
-  ].join('\n'),line]);
+  ].join('\n'),line,String(top)]);
   assert.equal(result.status,0,result.stderr?.toString());
   return result.stdout;
 }
@@ -108,6 +113,8 @@ export type LabOptions={
   script?:(cases:Rules)=>Script; pool?:import('../src/agent/request-meter.ts').RequestPool;
   preparePool?:(url:string)=>import('../src/agent/request-meter.ts').RequestPool;
   standardLimits?:boolean;
+  documents?:ReadonlyMap<string,Buffer>;
+  ruleOrder?:(keyof Rules)[];
   beforeReply?:(driver:Script)=>Promise<void>|undefined;
   fault?:(packet:Packet)=>number|'disconnect'|undefined;
   usage?:{input_tokens:number;output_tokens:number;total_tokens:number;input_tokens_details:{cached_tokens:number}};
@@ -145,12 +152,14 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
     const item=typeof result==='string'
       ?{type:'message',id:'msg_'+randomUUID(),role:'assistant',status:'completed',content:[{type:'output_text',text:result,annotations:[]}]}
       :{type:'function_call',id:'fc_'+randomUUID(),call_id:'call_'+randomUUID(),name:result.name,arguments:JSON.stringify(result.args),status:'completed'};
+    const output=typeof result!=='string'&&result.next?[item,{...item,id:'fc_'+randomUUID(),call_id:'call_'+randomUUID(),
+      name:result.next.name,arguments:JSON.stringify(result.next.args)}]:[item];
     if(!streaming) {
-      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({status:'completed',output:[item],usage:options.usage}));
+      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({status:'completed',output,usage:options.usage}));
       return;
     }
-    const events=[{type:'response.output_item.done',output_index:0,item},
-      {type:'response.completed',response:{id:'resp_'+randomUUID(),status:'completed',output:[item],usage:options.usage}}];
+    const events=[...output.map((item,output_index)=>({type:'response.output_item.done',output_index,item})),
+      {type:'response.completed',response:{id:'resp_'+randomUUID(),status:'completed',output,usage:options.usage}}];
     res.writeHead(200,{'content-type':'text/event-stream'}).end(events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''));
   });
   const close=async()=>{
@@ -179,7 +188,7 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
     if(pool) Object.assign(cfg,{requestPool:pool});
     const src=join(root,'rules.jsonl'),settings=join(root,'config.json'),artifacts=join(root,'artifacts'),input=join(root,'tasks.jsonl');
     const ticket=printTicket(options.images?.primary??'GATE A   ZONE D'),score=printTicket(options.images?.secondary??'VIOLA');
-    await writeFile(src,jsonl([rules.passage,rules.seat,rules.extra]));
+    await writeFile(src,jsonl(options.ruleOrder?.map(k=>rules[k])??[rules.passage,rules.seat,rules.extra]));
     await writeFile(settings,JSON.stringify({general:options.general??'按剧场发出的条文核对凭证。'}));
     await writeFile(join(root,'separate.png'),score);
     await writeFile(input,jsonl([{audit_unit_id:'theatre-inventory',sample_id:'orchestra',rule_id:rules.extra.rule_id,
@@ -187,12 +196,13 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
         {material_id:'music',page_index:1,relative_path:'separate.png',media_type:'image/png',role:'package_photos'}]}]));
     await build(cfg,src,settings,artifacts);
     app=await startWorkbench(cfg,{input,artifacts,port:0,settingsFile:join(root,'empty.env'),captchaCode:testCaptcha});
-    const url=app.url,path='/api/auth/register';
+    let url=app.url;
+    const path='/api/auth/register';
     const profile={username:'stage-auditor',password:'Aa7-'+randomUUID()};
     const response=await fetch(url+path,{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify(await authPayload(url,path,profile))});
     assert.equal(response.status,201);
-    const cookie=response.headers.getSetCookie()[0].split(';',1)[0];
+    let cookie=response.headers.getSetCookie()[0].split(';',1)[0];
     async function api(route:string,data?:unknown) {
       const r=await fetch(url+route,{method:data===undefined?'GET':'POST',headers:{cookie,'content-type':'application/json'},
         body:data===undefined?undefined:JSON.stringify(data)});
@@ -205,7 +215,7 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
       const path='/api/chat/'+(await api('/api/chat',{mode,model:'vision'})).id;
       const files:Record<string,string>={};
       for(const name of names) {
-        const r=await fetch(url+path+'/upload?name='+name+'.png',{method:'POST',headers:{cookie},body:name==='ticket'||name.startsWith('primary-')?ticket:score});
+        const r=await fetch(url+path+'/upload?name='+name+'.png',{method:'POST',headers:{cookie},body:new Uint8Array(options.documents?.get(name)??(name==='ticket'||name.startsWith('primary-')?ticket:score))});
         assert.equal(r.status,201);files[name]=(await r.json()).id;
       }
       return {path,files,script,
@@ -226,12 +236,30 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
           throw Error('The isolated workbench did not finish');
         },
         async records(turn:string) {
-          return (await db.query('SELECT d.id,d.saved,d.revision,d.result,r.run_id,r.chat_task,r.prediction FROM '+schema+
+          return (await db.query('SELECT d.id,d.issue,d.saved,d.revision,d.result,d.committed_at IS NOT NULL AS committed,'+
+            " r.actor=d.actor AND r.trace=d.result->'trace' AND r.prediction=d.result->'prediction' AND r.chat_task=d.saved AS aligned,"+
+            ' r.run_id,r.chat_task,r.prediction FROM '+schema+
             '.o2_audit_drafts d LEFT JOIN '+schema+'.audit_runs r ON d.id=r.run_id WHERE d.turn_id=$1 ORDER BY d.revision',[turn])).rows;
         },
       };
     }
-    return {url,api,cookie,close,open,rules,ticket};
+    // Restart only the isolated workbench. Authentication and draft storage
+    // must survive; the mock, session permissions and request budget are distinct.
+    async function restart(fresh?:LabOptions['pool']){
+      app!.close();
+      await app!.closed;
+      if(fresh) Object.assign(cfg,{requestPool:fresh});
+      app=await startWorkbench(cfg,{input,artifacts,port:0,settingsFile:join(root,'empty.env'),captchaCode:testCaptcha});
+      url=app.url;
+      const login='/api/auth/login';
+      const signed=await fetch(url+login,{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify(await authPayload(url,login,profile))});
+      assert.equal(signed.status,200);
+      cookie=signed.headers.getSetCookie()[0].split(';',1)[0];
+    }
+    const ledger=async(turn:string)=>(await db.query('SELECT state,audit_receipts,audit_resume IS NOT NULL AS resumable FROM '+schema+
+      '.o2_chat_turns WHERE id=$1',[turn])).rows[0];
+    return {get url(){return url;},api,get cookie(){return cookie;},close,open,rules,ticket,restart,ledger};
   } catch(error) {await close();throw error;}
 }
 export type Lab=Awaited<ReturnType<typeof startLab>>;
