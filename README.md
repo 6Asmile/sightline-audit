@@ -2,31 +2,48 @@
 
 # sightline-audit
 
-**把商品申报、实拍图和质检报告放在一起审核，点开每条结论就能看到原图依据。**
+**商品审核助手，帮你从包装、申报单和检测报告中找出差异，把每条依据标回原图。**
 
-[第一次审单](#第一次审单) · [本地启动](#本地启动) · [批量审核](#批量审核) · [Docker 自检](#docker-自检) · [开发与测试](#开发与测试)
+[快速上手](#快速上手) · [主要功能](#主要功能) · [工作原理](#工作原理) · [本地部署](#本地部署) · [使用指南](docs/usage.md)
 
 </div>
 
-## 第一次审单
+## 快速上手
 
-> 这款商品的包装宽度和申报的一样吗？帮我核一下，告诉我差在哪一页。
+同一件商品，申报单和检测报告各写了一个宽度。哪一个对不上？
 
-在「审单助手」里上传申报单和检测报告，像跟同事交代工作一样说出要查什么。助手会从规则库里查找适用条款，读取材料，核对数字和单位，再把结论与出处放在一起。
+在「审单助手」里上传两份材料，直接提问。
+
+> 帮我核对包装正面的宽度。两边各写了多少？把原图位置也标出来。
 
 | 商品申报 · 第 1 页 | 检测结果 · 第 2 页 |
 | :---: | :---: |
 | [<img src="web/audit-record-declaration.webp" width="250" alt="申报单上的正面宽度">](web/audit-record-declaration.webp) | [<img src="web/audit-record-measurement.webp" width="250" alt="检测报告中的实测宽度">](web/audit-record-measurement.webp) |
 | 申报宽度 **48.0 mm** | 实测宽度 **63.0 mm** |
 
-两份材料相差 **15.0 mm**。在工作台点证据编号，可以直接查看数字在原页上的位置。想知道判定依据，再点开对应的规则原文。
+这两页上的数字相差 **15.0 mm**。点开证据编号，工作台会定位到原页，方便你核对数字、单位和对应的商品型号。
 
-### 还可以这样用
+第一次使用？先[启动本地工作台](#本地部署)，再打开[员工端](http://127.0.0.1:8792/login)。
 
-- **有几份材料要比对**　把包装、附签和证明一起上传，核对同一型号在不同文件里的规格、批次和有效期。
-- **审核中途收到更正**　在原对话补充新信息，继续核对受影响的内容。只想先看结果时，可以让助手保留草稿。
-- **照片看不清**　从问题页发起供应商补拍，生成中英双语说明。收到新图后，并排查看新旧材料，再按原规则复核。
-- **规则更新了**　在管理端对比新旧条文和历史商品的审核结果，决定是否发布新版本。需要时可以回滚。
+## 主要功能
+
+### 🔎 说清要查什么，助手来找规则
+
+上传商品材料，告诉助手你关心的是型号、规格、批次还是有效期。它会从规则库查找相关条款，比较适用条件，按需要放大图片、读取文字或换算单位。你可以直接对照原图、规则原句和审核结论。
+
+### 📝 审到一半，也能改口
+
+> 申报高度我填错了，改成 104 厘米。重新核一下，先给我看草稿。
+
+在原会话里补充信息，助手可以沿用已经核实的材料，重新检查受影响的部分。审核目标变了，也可以重新选规。需要正式登记时，在审单记录中查看最终结果。
+
+### 📷 把补拍要求发给供应商
+
+从有疑问的原页发起补拍，生成中英文说明。收到新图后，把两张图放在一起看，沿用原规则版本重新审核。
+
+### 📚 看清一条规则改了什么
+
+运营人员可以把员工反馈转成规则草稿，比较新旧条文，再用历史商品查看哪些结论发生变化。选定版本后发布，必要时回滚。
 
 <details>
 <summary><strong>支持哪些材料？</strong></summary>
@@ -39,22 +56,38 @@
 
 </details>
 
-## 本地启动
+## 工作原理
 
-准备 Node.js 24、Python 3、Pillow、Poppler、libarchive 和 PostgreSQL 16。示例使用 Bash，Windows 可使用 Git Bash。请先解压 O2 资料包，后续命令在同一个终端中执行。
+sightline-audit 基于 Pi 构建。助手根据用户要求和每次核对的结果决定下一步。遇到数字比较时，它可以调用计算工具。需要查历史记录或补拍进度时，再加载相应的工具。
 
-### 1. 安装项目
+```mermaid
+flowchart LR
+    A[用户要求与商品材料] --> B[审单助手]
+    B <-->|查找与比较| C[规则库]
+    B <-->|查看与核实| D[原图与计算工具]
+    B --> E[审核草稿]
+    E -->|补充材料或更正信息| B
+    E -->|确认登记| F[审单记录与原图证据]
+```
+
+## 本地部署
+
+**运行环境**　Node.js 24、Python 3、Pillow、Poppler、libarchive、PostgreSQL 16 或 17、Bash。
+
+准备好解压后的 SHEIN O2 资料包，在同一个终端中完成以下步骤。Windows 用户可使用 Git Bash。
+
+### 1. 获取源码
 
 ```bash
 git clone https://github.com/6Asmile/sightline-audit.git
 cd sightline-audit
 npm ci
-cp .env.example .env
+cp -n .env.example .env
 ```
 
-### 2. 连接数据库与模型
+### 2. 配置数据库和模型
 
-已有 PostgreSQL 可以直接使用。也可以用 Docker 启动一个本地数据库。
+已有 PostgreSQL 可直接填写连接信息。也可以用 Docker 启动本地数据库，按提示设置密码。
 
 ```bash
 read -rsp "数据库密码 " O2_DB_PASSWORD
@@ -73,11 +106,15 @@ docker run --name o2-postgres -d -p 127.0.0.1:55432:5432 \
 | `PGHOST`、`PGPORT`、`PGDATABASE`、`PGUSER`、`PGPASSWORD` | 数据库连接信息。使用上面的容器时，只需把密码填入 `PGPASSWORD` |
 | `DASHSCOPE_API_KEY` | 使用模板默认的百炼模型时填写。其他供应商可在管理端添加 |
 
+等数据库启动后，检查配置。
+
 ```bash
 ./run.sh doctor
 ```
 
-### 3. 导入规则与示例商品
+确认输出中 `package_configured` 和 `postgres.reachable` 都为 `true`。如果稍后在管理端配置模型，可以先继续启动。
+
+### 3. 准备规则和示例商品
 
 读取刚才设置的资料包路径，把基础规则与进阶规则合并，构建工作台使用的规则库。
 
@@ -94,126 +131,23 @@ cat "$KIT/01_规则包/基础规则版本.jsonl" \
 
 ### 4. 启动工作台
 
-首次使用时，把 `audit-admin` 换成你的管理账号名，生成邀请码并保存。
+首次启动时，先为管理员生成邀请码。将 `audit-admin` 换成你要注册的账号名。
 
 ```bash
 ./run.sh invite-operator --username audit-admin
 npm run web -- --input "$INPUT" --artifacts var/artifacts
 ```
 
-1. 打开 [管理端](http://127.0.0.1:8792/admin/login)，用刚才的账号名和邀请码注册。
-2. 在「设置 → 服务配置 → 模型接入」选择供应商，填写模型名、地址和密钥，测试连接后启用。
-3. 打开 [员工工作台](http://127.0.0.1:8792/login)，进入「审单助手」上传材料，或从「待审工作台」选择一件商品。
+1. 打开[管理端](http://127.0.0.1:8792/admin/login)，用刚才的账号名和邀请码注册。邀请码有效期为 15 分钟。
+2. 在「设置 → 服务配置 → 模型接入」选择供应商，测试连接后启用。
+3. 打开[员工端](http://127.0.0.1:8792/login)，注册并登录。进入「审单助手」上传材料，或从「待审工作台」选择示例商品。
 
-想先看看界面，可以打开 [产品介绍](http://127.0.0.1:8792/product)。如果修改了 `AUDIT_WEB_PORT`，请将链接中的端口换成对应值。
+默认端口为 `8792`，可在 `.env` 中修改 `AUDIT_WEB_PORT`。服务启动后也可以直接浏览[产品介绍](http://127.0.0.1:8792/product)。
 
-## 批量审核
+## 使用指南
 
-沿用本地启动时设置的资料包路径和规则库。整批审核会调用已配置的模型。
-
-### 审核商品
-
-```bash
-./run.sh infer --input "$INPUT" --artifacts var/artifacts --out var/predictions.jsonl
-```
-
-### 标注原图证据
-
-```bash
-ANNO="$KIT/03_公开开发集/标注样例/inputs"
-./run.sh annotate --input "$ANNO/tasks.jsonl" --targets "$ANNO/targets.jsonl" \
-  --artifacts var/artifacts --out var/annotations.jsonl
-```
-
-### 根据反馈修订规则
-
-复制反馈样例，将 `base_artifact_sha256` 填为构建时输出的 `digest`，再填写本次审核的单元编号和修改建议。
-
-```bash
-cp -n "$KIT/04_最小对接样例/feedback.example.json" var/feedback.json
-```
-
-编辑好 `var/feedback.json` 后，生成一份可与原规则对照的候选版本。
-
-```bash
-./run.sh iterate --base var/artifacts --feedback var/feedback.json \
-  --input "$INPUT" --out var/candidate
-```
-
-### 查看结论和证据质量
-
-用刚才的审核结果生成两份报告。`quality` 对比审核结论与参考答案，`evidence` 检查原图能否支持引用的内容。
-
-```bash
-GOLD="$KIT/03_公开开发集/references/audit_gold.jsonl"
-./run.sh evaluate --plugin quality --inputs "$INPUT" --outputs var/predictions.jsonl \
-  --references "$GOLD" --out var/quality.json
-./run.sh evaluate --plugin evidence --inputs "$INPUT" --outputs var/predictions.jsonl \
-  --references "$GOLD" --out var/evidence.json
-```
-
-## Docker 自检
-
-<details>
-<summary><strong>用资料包中的最小样例检查容器环境</strong></summary>
-
-在项目根目录运行，沿用前面设置的 `KIT`。容器离线执行，输出保存在 `var/container/`。推理和标注步骤会记录模型未连接的状态。
-
-```bash
-docker build --tag shein-o2-audit:local .
-OUT="$(pwd)/var/container"
-mkdir -p "$OUT"
-o2_offline() {
-  docker run --rm --network none --read-only --tmpfs /tmp \
-    --mount "type=bind,src=$KIT,dst=/kit,readonly" \
-    --mount "type=bind,src=$OUT,dst=/out" \
-    -e AUDIT_PACKAGE_DIR=/kit shein-o2-audit:local "$@"
-}
-SAMPLE=/kit/04_最小对接样例
-DEV=/kit/03_公开开发集
-ANNO="$DEV/标注样例/inputs"
-
-o2_offline build --rules "$SAMPLE/rules.jsonl" --config "$SAMPLE/config.json" \
-  --out /out/artifacts > "$OUT/build.json"
-python3 - "$KIT" "$OUT" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-kit, output = map(Path, sys.argv[1:3])
-template = kit / "04_最小对接样例" / "feedback.example.json"
-feedback = json.loads(template.read_text(encoding="utf-8"))
-feedback["base_artifact_sha256"] = json.loads((output / "build.json").read_text())["digest"]
-(output / "feedback.json").write_text(json.dumps(feedback, ensure_ascii=False), encoding="utf-8")
-PY
-
-o2_offline infer --input "$ANNO/tasks.jsonl" --artifacts /out/artifacts --out /out/predictions.jsonl
-o2_offline annotate --input "$ANNO/tasks.jsonl" --targets "$ANNO/targets.jsonl" \
-  --artifacts /out/artifacts --out /out/annotations.jsonl
-o2_offline iterate --base /out/artifacts --feedback /out/feedback.json \
-  --input "$ANNO/tasks.jsonl" --out /out/candidate
-o2_offline evaluate --plugin quality --inputs "$DEV/inputs/audit_inputs.jsonl" \
-  --outputs "$DEV/reference_predictions.jsonl" --references "$DEV/references/audit_gold.jsonl" \
-  --out /out/quality.json
-```
-
-</details>
-
-## 开发与测试
-
-要打开桌面客户端，请在项目根目录运行以下命令。
-
-```bash
-npm run desktop -- --input "$INPUT" --artifacts var/artifacts
-```
-
-运行项目测试和资料包自带的示例。
-
-```bash
-npm run typecheck
-npm test
-AUDIT_PRODUCT_ACCEPTANCE=1 node --env-file-if-exists=.env --test test/product-acceptance.test.ts
-python3 -B "$KIT/04_最小对接样例/smoke.py"
-```
-
-第三方依赖、模型服务与摄影来源见 [第三方组件与素材声明](THIRD_PARTY_NOTICES.md)。
+- [批量审核、原图标注、修订规则与评估结果](docs/usage.md#批量审核)
+- [Docker 容器自检](docs/usage.md#容器自检)
+- [桌面客户端](docs/usage.md#桌面客户端)
+- [开发与测试](docs/usage.md#开发与测试)
+- [第三方组件与素材声明](THIRD_PARTY_NOTICES.md)
