@@ -1,14 +1,14 @@
 import { sha256 } from '../protocol.ts';
-import { causeFor, problem, type Problem } from './tool-problems.ts';
+import { causeFor, inputType, problemCategory, problem, type Problem, type ProblemOrigin } from './tool-problems.ts';
 import type { ToolArgs, ToolResult } from '../react-tool-registry.ts';
 
 export type ProgressState={
   task:string; revision:number; scope:string; sources:string[]; facts:Record<string,string>; date?:string|null;
   tokens:string[]; rules:string[]; materials:string[];
-  matters?:Record<string,{facts:Record<string,string>;units:Record<string,string>}>;
+  matters?:Record<string,{draftRevision?:number;facts:Record<string,string>;units:Record<string,string>}>;
 };
-type Failure=Problem & {code:string;operation:string;task_revision:number;error_id:string;signature:string;attempts:number;issue:string;first_tool:string;history:string[];blocked:boolean};
-type Entry={issue:Failure;input:string;module:string;fact?:string;subject?:unknown};
+type Failure=Problem & Partial<ProblemOrigin> & {problem_id:string;parent_problem_id?:string;execution_scope:'main';draft_revision?:number;category:string;status:'opened'|'retry'|'paused';code:string;operation:string;task_revision:number;error_id:string;signature:string;attempts:number;issue:string;first_tool:string;history:string[];blocked:boolean};
+type Entry={issue:Failure;repeated:number;missing?:Problem;input:string;module:string;fact?:string;subject?:unknown};
 type Report=(type:string,tool:string,detail:Record<string,unknown>)=>void;
 const stable=(v:unknown):string=>Array.isArray(v)?'['+v.map(stable).join(',')+']':v&&typeof v==='object'?
   JSON.stringify(Object.entries(v).sort(([a],[b])=>a.localeCompare(b)).map(([k,p])=>[k,stable(p)])):JSON.stringify(v)??'null';
@@ -39,7 +39,9 @@ const subjectFor=(name:string,args:ToolArgs)=>{
     ['read_context_page',[args.ref,args.offset??0]],
   ]);
   const subject=coordinates.get(name);
-  return subject===undefined?'':key(subject);
+  if(subject!==undefined) return key(subject);
+  const object=[args.case_id,args.run_id,args.audit_unit_id,args.draft_id,args.product_id];
+  return object.some(k=>k!==undefined)?key(object):'';
 };
 const defaultPolicy={warn:2,pause:3,review:4};
 
@@ -48,8 +50,6 @@ export class RepairTracker {
   private readonly active=new Map<string,Entry>();
   // Keep unresolved value/source pairs across unrelated successful edits, including
   // a second attempted repair rejected for a different reason.
-  private readonly unpaired=new Map<string,{issue:string;problem:Problem}>();
-  private readonly repeated=new Map<string,number>();
   private usefulUnit(state:ProgressState,issue:string,path:string) {
     return !!state.matters?.[issue]?.units[path];
   }
@@ -76,25 +76,27 @@ export class RepairTracker {
   }
   get unresolved() {return [...this.active.values()].map(x=>x.issue);}
   missingValues(patch?:ToolArgs,tool='update_audit_task',matter=patch?issueOf(patch):undefined) {
-    return [...this.unpaired.values()].filter(({issue,problem:p})=>{
-      if(matter!==undefined&&issue!==matter) return false;
-      if(!patch) return true;
-      const field=taskField(patch,tool,p.field_path);
-      return field.value===undefined&&!field.defaultDate&&!field.removed;
-    }).map(p=>p.problem);
+    return [...this.active.values()].flatMap(({issue,missing})=>{
+      if(!missing||matter!==undefined&&issue.issue!==matter) return [];
+      if(!patch) return [missing];
+      const field=taskField(patch,tool,missing.field_path);
+      return field.value===undefined&&!field.defaultDate&&!field.removed?[missing]:[];
+    });
   }
   get stalled() {return this.idle>=this.policy.review||this.unresolved.some(f=>f.attempts>=this.policy.review&&f.blocked);}
   get lastCode() {return this.unresolved.at(-1)?.code;}
   summary() {
     const errors=this.unresolved;
-    return {...(errors.length&&{problems:errors.slice(-5).map(({error_id,field_path,cause,repair_options,attempts,source_ref,available_refs})=>
-        ({error_id,field_path,cause,repair_options,attempts,source_ref,available_refs})),problem_count:errors.length}),
+    return {...(errors.length&&{problems:errors.slice(-5).map(({error_id,issue,field_path,cause,repair_options,attempts,source_ref,available_refs,category,blocked})=>
+        ({error_id,issue,field_path,cause,category,blocked,repair_options,attempts,source_ref,available_refs})),problem_count:errors.length}),
       ...(this.stalled&&{no_progress:{count:this.idle,tools:this.last.slice(-5)}})};
   }
-  private resolve(entry:Entry,tool:string,reason:string) {
+  private resolve(entry:Entry,tool:string,reason:string,proof?:unknown,origin?:ProblemOrigin) {
     this.active.delete(entry.issue.signature);
-    this.repeated.delete(entry.issue.signature);
-    this.report('repair_resolved',tool,{signature:entry.issue.signature,error_id:entry.issue.error_id,
+    this.report('repair_resolved',tool,{...origin,signature:entry.issue.signature,error_id:entry.issue.error_id,
+      execution_scope:'main',problem_id:entry.issue.problem_id,draft_revision:entry.issue.draft_revision,resolution:reason,
+      status:reason,category:entry.issue.category,task_revision:entry.issue.task_revision,
+      ...(reason==='validated'&&{resolution_evidence:{operation:tool,digest:key(entry.issue.signature,proof)}}),
       field_path:entry.issue.field_path,issue:entry.issue.issue,reason,attempts:entry.issue.attempts,history:entry.issue.history});
   }
   changed() {
@@ -105,7 +107,6 @@ export class RepairTracker {
       const actual=issueFact(state,entry.issue.issue,field);
       if(entry.module==='fact'&&actual!==entry.fact) {
         if(needsUnit.has(entry.issue.cause)&&!this.usefulUnit(state,entry.issue.issue,field)) continue;
-        this.unpaired.delete(key(entry.issue.issue,field));
         this.resolve(entry,'steer',actual===undefined?'retired':'new_source');
       }
       else if(entry.module!=='fact') this.resolve(entry,'steer','new_request');
@@ -119,11 +120,12 @@ export class RepairTracker {
     if(entry.issue.cause==='issue_missing')
       return entry.module===tool&&entry.issue.available_refs?.includes(issueOf(args))===true;
     if(entry.issue.issue!==issueOf(args)) return false;
+    if(entry.module==='supplement') return !!(args.retain&&args.review_ref)&&tool==='update_audit_task';
     if(entry.module==='interpretation') return fields.has(tool)&&Array.isArray(args.interpretations);
     if(entry.module!=='fact') {
       if(entry.module!==tool||entry.subject!==subjectFor(tool,args)) return false;
       // A state read or a successful edit to a different field did not repair a malformed value.
-      if(entry.issue.code==='invalid_tool_arguments'&&entry.issue.field_path!==tool)
+      if(['invalid_tool_arguments','revision_conflict','permission_denied','output_mismatch'].includes(entry.issue.code)&&entry.issue.field_path!==tool)
         return at(args,entry.issue.field_path)!==undefined;
       return true;
     }
@@ -149,7 +151,7 @@ export class RepairTracker {
     // A previously unavailable reference can become valid after an authorized read.
     return key(field,typeof source==='string'&&state.sources.includes(source));
   }
-  before(tool:string,args:ToolArgs) {
+  before(tool:string,args:ToolArgs,origin?:ProblemOrigin) {
     const state=this.sample();
     const blocked:Problem[]=[];
     for(const entry of this.active.values()) {
@@ -157,8 +159,8 @@ export class RepairTracker {
       const {issue:f}=entry;
       const unchanged=entry.input===this.input(entry.module,f.field_path,tool,args,state)&&
         f.task_revision===state.revision&&this.signature(state,entry.module,f,f.issue,entry.subject)===f.signature;
-      this.report('repair_attempted',tool,{error_id:f.error_id,signature:f.signature,field_path:f.field_path,unchanged});
-      if(unchanged&&f.retryable&&(this.repeated.get(f.signature)??0)>=this.policy.pause-1&&
+      this.report('repair_attempted',tool,{...origin,problem_id:f.problem_id,error_id:f.error_id,signature:f.signature,field_path:f.field_path,unchanged});
+      if(unchanged&&f.retryable&&entry.repeated>=this.policy.pause-1&&
          (entry.module==='interpretation'||entry.module==='fact'&&(taskField(args,tool,f.field_path).value!==undefined||f.cause==='declaration_missing'))) blocked.push(f);
     }
     if(blocked.length) return {ok:false,error_code:'task_fact_invalid',issues:blocked,
@@ -168,19 +170,12 @@ export class RepairTracker {
     // Diagnostics may change on every repair. The owner and field do not.
     return key(s.task,issue,module,p.field_path,subject);
   }
-  after(tool:string,args:ToolArgs,result:ToolResult,turn:number) {
+  after(tool:string,args:ToolArgs,result:ToolResult,turn:number,origin?:ProblemOrigin) {
     const s=this.sample();
     const added=this.register(s);
     const code=String(result.error_code??'tool_error');
     let excluded=false;
     if(result.ok) {
-      if(fields.has(tool)) for(const [id,{issue,problem:p}] of this.unpaired) {
-        if(issue!==issueOf(args)) continue;
-        const field=taskField(args,tool,p.field_path);
-        const ready=field.value!==undefined&&issueFact(s,issue,p.field_path)!==undefined&&
-          (!needsUnit.has(p.cause)||this.usefulUnit(s,issue,p.field_path));
-        if(ready||field.removed||field.defaultDate&&s.date) this.unpaired.delete(id);
-      }
       for(const entry of this.active.values()) {
         if(this.relevant(entry,tool,args)) {
           const path=entry.issue.field_path;
@@ -192,19 +187,16 @@ export class RepairTracker {
           // withdraws it; validating a different item does not repair the first.
           const withdrawn=field.removed||entry.module==='interpretation'&&Array.isArray(args.interpretations)&&
             !args.interpretations.some(row=>row?.key===entry.subject);
-          this.resolve(entry,tool,withdrawn?'withdrawn':'validated');
+          this.resolve(entry,tool,withdrawn?'withdrawn':'validated',
+            [turn,s.revision,issueFact(s,entry.issue.issue,path),s.date,this.input(entry.module,path,tool,args,s),added],origin);
           if(!withdrawn) added.push('resolved');
         }
       }
     } else {
       const sourceIssues=(result.issues as Problem[]|undefined)??[];
-      for(const p of sourceIssues) if((p.cause==='declaration_missing'||needsUnit.has(p.cause))&&
-        fields.has(tool)&&!p.field_path.startsWith('field_bindings.')){
-        const issue=issueOf(args);
-        this.unpaired.set(key(issue,p.field_path),{issue,problem:p});
-      }
       const issues=(sourceIssues.length?sourceIssues:[problem(causeFor(code),tool)]).map((p):Failure=>{
-        const module=fields.has(tool)&&p.field_path.startsWith('interpretations.')&&p.cause!=='argument_invalid'
+        const module=['supplement_reference','supplement_sequence'].includes(p.cause)?'supplement':
+          fields.has(tool)&&p.field_path.startsWith('interpretations.')&&p.cause!=='argument_invalid'
           ?'interpretation':factCodes.has(code)&&fields.has(tool)&&
             !/^(supporting|gap\.checked|hypotheses|fact_refs)\./.test(p.field_path)?'fact':tool;
         const issue=issueOf(args);
@@ -213,18 +205,23 @@ export class RepairTracker {
         const signature=this.signature(s,module,p,issue,subject);
         const input=this.input(module,p.field_path,tool,args,s);
         const prior=this.active.get(signature);
+        const missing=fields.has(tool)&&!p.field_path.startsWith('field_bindings.')&&
+          (p.cause==='declaration_missing'||needsUnit.has(p.cause))?p:prior?.missing;
         const attempts=(prior?.issue.attempts??0)+1;
-        const repeated=prior?.input===input?(this.repeated.get(signature)??0)+1:1;
+        const repeated=prior?.input===input?prior.repeated+1:1;
         const offered=p.cause==='material_changed'?s.materials:p.cause==='rule_read_incomplete'?s.rules:
           module==='fact'?s.sources:[];
-        const f:Failure={...p,code,operation:tool,issue,task_revision:s.revision,signature,attempts,
+        const error_id=prior?.issue.error_id??'E'+(++this.sequence);
+        const actual=module==='fact'?taskField(args,tool,p.field_path).value:at(args,p.field_path);
+        const f:Failure={...p,...origin,execution_scope:'main',problem_id:prior?.issue.problem_id??key(signature,s.revision,error_id),
+          parent_problem_id:p.specialist?.outstanding.at(-1)?.problem_id,
+          draft_revision:s.matters?.[issue]?.draftRevision,received:p.received??inputType(actual),category:problemCategory(code,p.cause),status:result.paused?'paused':prior?'retry':'opened',code,operation:tool,issue,task_revision:s.revision,signature,attempts,
           first_tool:prior?.issue.first_tool??tool,history:[...prior?.issue.history??[],p.cause].slice(-6),
-          blocked:this.unpaired.has(key(issue,p.field_path)),
-          error_id:prior?.issue.error_id??'E'+(++this.sequence),available_refs:(p.available_refs??offered).slice(0,8)};
+          blocked:!!missing,
+          error_id,available_refs:(p.available_refs??offered).slice(0,8)};
         if(doNotRepeat.has(p.cause)) excluded=true;
         else {
-          this.repeated.set(signature,repeated);
-          this.active.set(signature,{issue:f,input,module,subject,fact:issueFact(s,issue,p.field_path)});
+          this.active.set(signature,{issue:f,repeated,missing,input,module,subject,fact:issueFact(s,issue,p.field_path)});
           if(attempts>=this.policy.warn) {
             this.report('loop_guard_triggered',tool,{signature,attempts,field_path:p.field_path,paused:!!result.paused});
             result.correction='该项仍未变化，请核对来源或采用其他可行方式。';
@@ -233,7 +230,7 @@ export class RepairTracker {
         return f;
       });
       result.issues=issues;
-      this.report('task_validation_failed',tool,{turn,code,issues});
+      this.report('task_validation_failed',tool,{...origin,turn,code,issues});
     }
     if(!excluded) {
       this.idle=added.length?0:this.idle+1;

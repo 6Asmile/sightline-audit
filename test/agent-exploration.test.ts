@@ -90,7 +90,7 @@ class Peer extends Script {
       return call('audit_uploaded_product',{ref:next.ref,basis:next.title,alternatives:[{
         ref:dropDuplicate?current.ref:next.ref,difference:current.title+'未涉及'+next.title}]});
     }
-    return call('commit_audit',{draft_id:draft.draft_id,basis:current.title,finish_task:true});
+    return call('commit_audit',{draft_id:draft.draft_id});
   }
   examine(p:Packet):Answer{
     const seen=returns(p),a=assignment(p);

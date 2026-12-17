@@ -3,6 +3,7 @@ import {sha256} from '../protocol.ts';
 import {captureHandoff,type TaskHandoff} from './audit-handoff.ts';
 import {strictOutput} from './output-contract.ts';
 import {problem,ValidationError} from './tool-problems.ts';
+import {competingMeasures,declarationConflicts} from './declaration-conflicts.ts';
 import {branchReady} from './draft-branch.ts';
 import {identity} from './task-contract.ts';
 import type {DraftInput} from './chat-audit.ts';
@@ -23,7 +24,7 @@ const reject=():never=>{throw new AuditError('revision_conflict','资料或要�
 export function pendingSupplement(task:TaskContext,issue:string,input:DraftInput){
   const t=task.forIssue(issue),summary=task.drafts.get(issue);
   if(!input.handoff||!summary||summary.current===false||!branchReady(task,issue)||task.committed.has(issue)||
-    task.explorations.has(issue)||task.readOnly.has(issue)||t.intent!=='audit'||t.gap||t.clarification||
+    task.explorations.has(issue)||strictOutput(task.outputs.get(issue))||t.intent!=='audit'||t.gap||t.clarification||
     t.unresolved.length||t.hypotheses.length||summary.disputed||input.context!==t.fingerprint()) return;
   return {input,issue,id:String(summary.id),summary:structuredClone(summary),selection:structuredClone(task.selections.get(issue))};
 }
@@ -33,10 +34,11 @@ export function canReviewSupplement(task:TaskContext,candidate:PendingSupplement
   if(!prev||prev.revision>=task.version||prev.requests.length!==prev.revision||
      identity(task.messages.slice(0,prev.revision))!==identity(prev.requests)||
      identity(task.requestRefs.slice(0,prev.revision))!==identity(prev.request_refs)||task.drafts.get(issue)?.id!==id||task.committed.has(issue)||
-     task.readOnly.has(issue)||!branchReady(task,issue)||limits.noFiles||limits.noTrial||limits.noChanges||limits.previewOnly||
-     wireIdentity(prev.constraints)!==wireIdentity(limits)||task.outputs.has(issue)) return false;
+     !branchReady(task,issue)||limits.noFiles||limits.noTrial||limits.noChanges||limits.previewOnly||
+     wireIdentity(prev.constraints)!==wireIdentity(limits)||strictOutput(task.outputs.get(issue))) return false;
   const local=task.forIssue(issue),now=local.snapshot();
-  return !!now.review_date&&now.review_date===prev.effective_date&&(!local.intent||local.intent==='audit')&&
+  return !declarationConflicts(local).length&&!competingMeasures(local,prev.revision).length&&
+    !!now.review_date&&now.review_date===prev.effective_date&&(!local.intent||local.intent==='audit')&&
     !local.gap&&!local.clarification&&!local.hypotheses.length&&!local.unresolved.length&&
     wireIdentity([local.metadata,now.attachments,now.retired_files])===wireIdentity([input.metadata,prev.available,prev.retired])&&
     identity(now.declarations.map(f=>f.ref))===identity(prev.declarations.map(f=>f.ref))&&
@@ -45,16 +47,26 @@ export function canReviewSupplement(task:TaskContext,candidate:PendingSupplement
     prev.observations.every(o=>identity(task.observations.get(String(o.observation))??null)===identity(o));
 }
 
+// This locator is a checksum of the outstanding review, never a permission.
+// Recompute it from authoritative state on every request, including retries.
+export function reviewWindow(task:TaskContext,candidate:PendingSupplement){
+  const {issue,id,input,summary}=candidate;
+  const checked_revision=input.handoff!.revision;
+  const pending_messages=task.requestRefs.slice(checked_revision);
+  const review_ref='S'+identity([task.turn,issue,id,summary.revision,input.context,task.version,
+    pending_messages,task.messages.slice(checked_revision)]).slice(0,24);
+  return {review_ref,checked_revision,pending_messages,supplement:task.messageRef};
+}
+
 export function stageSupplement(task:TaskContext,candidate:PendingSupplement,limits:Limits,prompt:string,
-  ref:unknown,reason:unknown,reviewed?:unknown) {
+  reason:unknown,reviewRef:unknown) {
   if(!canReviewSupplement(task,candidate,limits)||typeof reason!=='string'||!reason.trim()||reason.length>240)
     return reject();
   const {issue,id,input,selection,summary}=candidate,prev=input.handoff!;
-  const outstanding=task.requestRefs.slice(prev.revision);
-  if(ref!==task.messageRef)
-    throw new ValidationError('请核对最新补充消息的引用。',[problem('supplement_reference','supplement',undefined,[task.messageRef])],'revision_conflict');
-  if((outstanding.length>1||reviewed!==undefined)&&(!Array.isArray(reviewed)||identity(reviewed)!==identity(outstanding)))
-    throw new ValidationError('仅列出本次待核对的消息。',[problem('supplement_sequence','reviewed_messages',undefined,outstanding)],'revision_conflict');
+  const {review_ref,pending_messages:outstanding}=reviewWindow(task,candidate);
+  if(reviewRef!==review_ref) throw new ValidationError('补充范围与当前草稿不符，请重看待核内容。',[
+    problem('supplement_reference','review_ref',undefined,[review_ref,...outstanding])],'revision_conflict');
+  const ref=task.messageRef;
   const staged=task.stage({intent:'audit'},issue);
   if(selection) staged.state.selections.set(issue,structuredClone(selection));
   const h=captureHandoff(staged.state,issue,prev.selection,limits);
@@ -65,7 +77,7 @@ export function stageSupplement(task:TaskContext,candidate:PendingSupplement,lim
   validateSupplement(input,next);
   return {next,reason,ref,current:staged.current,apply(){
     staged.apply();
-    task.drafts.set(issue,{...summary,id,current:true});
+    task.drafts.set(issue,{...summary,id,current:true,reviewedRef:review_ref});
   }};
 }
 
@@ -80,9 +92,9 @@ export function validateSupplement(before:DraftInput,after:DraftInput) {
     before.promptDigest!==sha256(a.requests.join('\n\n'))||after.promptDigest!==sha256(b.requests.join('\n\n'))) return reject();
   // A new request clears the presentation format of a previous answer.
   // Never carry an exact extraction into an audit or accept a new output
-  // contract here. The caller must still explicitly review the supplement.
+  // contract with its own source requirements. Presentation may change.
   if((a.output_format&&strictOutput({format:a.output_format}))||
-    (b.output_format!==undefined&&b.output_format!==a.output_format)) return reject();
+    (b.output_format&&strictOutput({format:b.output_format}))) return reject();
   const signature=(input:DraftInput,h:TaskHandoff)=>wireIdentity([input.scope,input.target,input.metadata,input.date,input.retryOf,
     h.issue,h.constraints,h.available,h.retired,h.effective_date,h.goal,h.requested_scope,h.selection,
     h.declarations.map(d=>[d.ref,d.key,d.value,d.unit,d.quantity]),h.interpretations.map(r=>r.ref),h.observations]);

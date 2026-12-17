@@ -44,15 +44,20 @@ export class DraftFeedback {
   private readonly received=new Set<string>();
   private readonly pending=new Map<string,{id:string;actions:number}>();
   private readonly emit:Emit;
-  constructor(emit:Emit){this.emit=emit;}
+  private readonly onQueued?: (row:object)=>void;
+  constructor(emit:Emit,onQueued?:(row:object)=>void){this.emit=emit;this.onQueued=onQueued;}
   delivered(id:string) {return this.received.has(id);}
+  expectedDigest(id:string){return this.awaiting.get(id)?.digest;}
   expect(d:Draft){
     if(!d.review||this.received.has(d.draft_id)) return;
     // A different revision of the same issue supersedes undelivered feedback.
+    const digest=sha256(JSON.stringify(d.review));
+    const prior=this.awaiting.get(d.draft_id);
+    if(prior?.issue===d.issue&&prior.revision===d.revision&&prior.digest===digest) return;
     for(const [id,entry] of this.awaiting) if(entry.issue===d.issue) this.awaiting.delete(id);
     this.pending.delete(d.issue);
-    this.awaiting.set(d.draft_id,
-      {issue:d.issue,revision:d.revision,digest:sha256(JSON.stringify(d.review))});
+    this.awaiting.set(d.draft_id,{issue:d.issue,revision:d.revision,digest});
+    this.onQueued?.({draft:d.draft_id,issue:d.issue,revision:d.revision,digest});
   }
   sent(body:string) {
     if(!this.awaiting.size) return;
@@ -84,7 +89,7 @@ export class DraftFeedback {
     }
   }
   supplement(ids:ReadonlySet<string>){
-    this.pending.clear();
+    for(const [issue,item] of this.pending) if(!ids.has(item.id)) this.pending.delete(issue);
     for(const id of this.awaiting.keys()) if(!ids.has(id)) this.awaiting.delete(id);
     for(const id of this.received) if(!ids.has(id)) this.received.delete(id);
   }

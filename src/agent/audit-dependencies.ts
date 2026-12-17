@@ -1,3 +1,4 @@
+import {checkedParameterClauses} from './number-operands.ts';
 import {AuditError} from '../config.ts';
 import {bboxOk,type Task} from '../protocol.ts';
 import {AuditEvidenceRegistry} from '../audit-evidence-registry.ts';
@@ -103,6 +104,7 @@ export function buildDependencies(scope:string,task:Task,h:AuditHandoff,result:A
     for(const c of trace.checks.filter(c=>c.active&&c.result.ok)){
       const inputs=[...c.source_ids];
       if(c.quote_id) inputs.push(clause(c.quote_id));
+      for(const ref of checkedParameterClauses(c.result,quotes)) inputs.push(clause(ref));
       for(const key of c.fields??[]){
         const refs=fieldRefs(key,h.declarations);
         if(refs.length){inputs.push(...refs);continue;}

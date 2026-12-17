@@ -7,7 +7,16 @@ import type {AuditHandoff} from './audit-handoff.ts';
 
 type Selection={source_id:string; index?:number; pattern?:string; group?:number};
 type Part={start:number;end:number;digits:string;unit:string};
-type Operand={value:string;source_id?:string;index?:number;metadata_field?:string;literal?:string};
+type Parameter='expected'|'minimum'|'maximum'|'threshold';
+type Origin={quote_id:string;index:number;start?:number;end?:number};
+type Operand={value:string;source_id?:string;index?:number;metadata_field?:string;literal?:string;origin?:Origin};
+type Clauses=Record<string,string>;
+const rulePosition={type:'object',additionalProperties:false,properties:{
+  quote_id:{type:'string',pattern:'^Q[1-9][0-9]*$'},index:{type:'integer',minimum:1}},
+  required:['quote_id','index']};
+export const parameterRefs={type:'object',additionalProperties:false,
+  properties:Object.fromEntries(['expected','minimum','maximum','threshold'].map(k=>[k,rulePosition])),
+  description:'Disambiguate a rule constant by frozen clause and one-based position in that clause. Keep the literal in the matching argument.'};
 const fail=(code:string,message:string):never=>{throw new AuditError(code,message);};
 const operationDimensions=new Map<string,Dimension>([
   ['capacity_equal','capacity'],['net_le_gross','mass'],['relative_tolerance','mass'],['percent_sum_100','percent'],
@@ -45,6 +54,32 @@ function parts(source:string) {
 function partialNumber(text:string,row:Part) {
   const before=text.slice(Math.max(0,row.start-3),row.start),after=text.slice(row.end,row.end+5);
   return /(?:\d,|\.|\d[eE][+-]?)$/u.test(before)||/^(?:\.\d|,\d{3}\b|[eE][+-]?\d)/u.test(after);
+}
+
+/** Index every candidate in its own frozen sentence. Offsets refer to the
+ * normalized sentence, never to a fabricated crop of the uploaded page. */
+function completeConstant(text:string,row:Part) {
+  const left=text.slice(0,row.start),right=text.slice(row.end);
+  const date=[...text.matchAll(/\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?/gu)]
+    .some(m=>row.start<m.index+m[0].length&&m.index<row.end);
+  if(date||partialNumber(text,row)||/^[A-Za-z_]/.test(right)&&!row.unit) return false;
+  return !/(?:[A-Za-z]\d*[-_/]?|[A-Za-z][-_]\d+[-_/])$/u.test(left);
+}
+export function constantsFor(quotes:Clauses,values:unknown[]) {
+  const wanted=new Set(values.flatMap(v=>typeof v==='string'||typeof v==='number'?
+    normalize(String(v)).trim().match(/^[+-]?\d+(?:\.\d+)?/u)?.[0]??[]:[]));
+  if(!wanted.size) return [];
+  return Object.entries(quotes).flatMap(([quote_id,q])=>{
+    const text=normalize(q);
+    return parts(text).flatMap((row,i)=>wanted.has(row.digits)&&completeConstant(text,row)?
+      [{quote_id,index:i+1,...row}]:[]);
+  });
+}
+export function numericOptions(text:string) {
+  return parts(normalize(text)).slice(0,12).flatMap((_,i)=>{
+    try { return [{index:i+1,value:selected({source_id:'',index:i+1},text).value}]; }
+    catch { return []; }
+  });
 }
 
 function selected(s:Selection,text:string):Operand {
@@ -106,7 +141,7 @@ export function assertDimensions(values:string[],operation:string) {
 export const oneSided=new Map([['greater_than','minimum'],['at_least','minimum'],['less_than','maximum'],['at_most','maximum']]);
 
 export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,readField:(key:string)=>unknown,
-  frozenText:string,declarations:AuditHandoff['declarations']=[]) {
+  frozenText:string,declarations:AuditHandoff['declarations']=[],quotes?:Clauses) {
   const ids=args.source_ids as string[];
   const inputs=new Map(ids.map(id=>[id,source(id)]));
   const used=new Set<string>();
@@ -122,11 +157,20 @@ export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,rea
     used.add(s.source_id);
     return n;
   };
-  const literal=(value:unknown,dimension?:string):Operand=>{
+  const origins=(args.parameter_refs??{}) as Partial<Record<Parameter,Origin>>;
+  for(const k of Object.keys(origins)) if(args[k]===undefined||typeof args[k]==='object')
+    fail('rule_parameter_unbound','A rule position must accompany its literal argument, not an image.');
+  const literal=(key:Parameter,value:unknown,dimension?:string):Operand=>{
     const raw=scalar(value);
-    const text=normalize(frozenText);
-    const candidates=parts(text).filter(p=>p.digits===raw.digits&&!partialNumber(text,p)&&
-      (!raw.unit||canonicalUnit(p.unit)===canonicalUnit(raw.unit)));
+    const origin=origins[key];
+    if(origin) {
+      const located=constantsFor(quotes??{},[value]).find(r=>r.quote_id===origin.quote_id&&r.index===origin.index);
+      if(!located||raw.digits!==located.digits||raw.unit&&canonicalUnit(raw.unit)!==canonicalUnit(located.unit))
+        return fail('rule_parameter_unbound','The frozen position does not contain this complete quantity and unit.');
+      return {literal:String(value),value:display(located),origin:{...origin,start:located.start,end:located.end}};
+    }
+    const candidates=constantsFor(quotes??{'':frozenText},[value]).filter(p=>
+      !raw.unit||canonicalUnit(p.unit)===canonicalUnit(raw.unit));
     // Prefer an explicit unit matching this parameter over item numbers or unrelated dimensions.
     // Two scales in that dimension still need an explicit unit. Never override a supplied one.
     const typed=!raw.unit&&dimension?candidates.filter(p=>scale.get(p.unit)===dimension):[];
@@ -134,8 +178,13 @@ export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,rea
     if(!matches.length) fail('rule_parameter_unbound','Use an exact rule constant. For printed limits cite {source_id,index} in minimum and maximum.');
     if(!raw.unit&&new Set(matches.map(x=>canonicalUnit(x.unit))).size>1)
       fail('unit_missing','The rule uses this number with different units. Cite the unit with the literal.');
-    const unit=raw.unit||matches[0].unit;
-    return {literal:String(value),value:raw.digits+(unit?' '+unit:'')};
+    const local=matches.filter(m=>m.quote_id===args.quote_id);
+    const choices=local.length?local:matches;
+    if(choices.length!==1)
+      return fail('rule_parameter_unbound','Several positions match. Cite the intended clause and numeric position in parameter_refs.');
+    const {quote_id,index,start,end}=choices[0];
+    const unit=raw.unit||choices[0].unit;
+    return {literal:String(value),value:raw.digits+(unit?' '+unit:''),...(quote_id&&{origin:{quote_id,index,start,end}})};
   };
   const declaration=(key:string):Operand=>{
     const raw=readField(key);
@@ -163,16 +212,18 @@ export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,rea
     fail('operator_arguments','Use only one target. For ranges choose measured sources or metadata_field, without expected.');
   if(!range&&(args.minimum!==undefined||args.maximum!==undefined))
     fail('operator_arguments','Only a range uses minimum and maximum.');
-  const bound=(v:unknown)=>typeof v==='object'&&v?fromImage(v as Selection):literal(v);
-  const bounds=range?[args.minimum,args.maximum].filter(v=>v!==undefined).map(bound):[];
+  const bounds=range?(['minimum','maximum'] as const).flatMap(k=>{
+    const v=args[k];
+    return v===undefined?[]:[typeof v==='object'&&v?fromImage(v as Selection):literal(k,v)];
+  }):[];
   if(range&&!bounds.length) fail('range_incomplete','A closed interval needs both limits. Do not invent missing bounds.');
   const selectors=(args.selectors as Selection[]|undefined)??ids.filter(id=>!used.has(id)).map(source_id=>({source_id}));
   if(range&&key&&selectors.length) fail('operator_arguments','For a declared target list only the sources of the limits, without measured selectors.');
   const values=range&&key?[declaration(key)]:selectors.map(fromImage);
   if(!values.length||ids.some(id=>!used.has(id))) fail('source_required','Select each measured value and remove unused sources.');
-  const target=range?undefined:key?declaration(key):args.expected!==undefined?literal(args.expected,operationDimensions.get(String(args.operation))):undefined;
+  const target=range?undefined:key?declaration(key):args.expected!==undefined?literal('expected',args.expected,operationDimensions.get(String(args.operation))):undefined;
   const absolute=op==='absolute_tolerance';
-  const threshold=args.threshold!==undefined?literal(args.threshold,absolute?scale.get(scalar(values[0].value).unit):'percent'):undefined;
+  const threshold=args.threshold!==undefined?literal('threshold',args.threshold,absolute?scale.get(scalar(values[0].value).unit):'percent'):undefined;
   if(threshold&&!absolute) assertDimensions([threshold.value],'percent_sum_100');
   const ratio=op==='ratio_percent';
   if(ratio&&target) assertDimensions([target.value],'percent_sum_100');
@@ -193,6 +244,23 @@ export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,rea
   }
   assertDimensions(all.map(n=>n.value),String(args.operation));
   return {values,bounds,target,threshold};
+}
+
+// Keep the public operand shape stable for existing clients. New provenance
+// is recorded alongside the calculation; explicit selectors also travel with
+// their own operand so the caller can confirm the exact position it chose.
+export function measuredInputs(values:ReturnType<typeof resolveNumbers>,selected:unknown) {
+  const parameters:{path:string;origin:Origin;value:string}[]=[];
+  const describe=(item:Operand|undefined,path:string)=>{
+    if(!item?.origin) return item;
+    const {origin,...operand}=item;
+    parameters.push({path,origin,value:item.value});
+    return selected?item:operand;
+  };
+  const {bounds,target,threshold}=values;
+  const operands={...values,bounds:bounds.map((b,i)=>describe(b,'bounds.'+i)),
+    target:describe(target,'target'),threshold:describe(threshold,'threshold')};
+  return {operands,...(parameters.length&&{parameter_sources:parameters})};
 }
 
 // Capture the target even when a separate limit fails to parse. Positions,
@@ -220,4 +288,29 @@ export function rangeTarget(args:ToolArgs,source:(id:string)=>ImageSource) {
 export type PartialRange=NonNullable<ReturnType<typeof resolveNumbers>['partial']>;
 export function operandKey(n:Operand) {
   return JSON.stringify([n.source_id,n.index,n.metadata_field,n.value]);
+}
+
+// Reconstruct the rule side of each measured comparison when the dependency
+// graph is created and checked again. Positions are local to normalized clauses.
+export function checkedParameterClauses(result:Record<string,unknown>,quotes:Clauses) {
+  if(!Object.hasOwn(result,'parameter_sources')) return [];
+  const invalid=():never=>fail('rule_parameter_unbound','Recheck the frozen clause, numeric position, value and unit.');
+  const rows=result.parameter_sources;
+  if(!Array.isArray(rows)||!rows.length) return invalid();
+  const operands=result.operands as {bounds?:Operand[];target?:Operand;threshold?:Operand}|undefined;
+  const paths=new Set<string>();
+  return rows.map(row=>{
+    const {quote_id,index,start,end}=row?.origin??{};
+    if(typeof row?.path!=='string'||typeof row.value!=='string'||typeof quote_id!=='string'||
+      !Object.hasOwn(quotes,quote_id)||paths.has(row.path)) return invalid();
+    paths.add(row.path);
+    const operand=row.path==='target'?operands?.target:row.path==='threshold'?operands?.threshold:
+      /^bounds\.\d+$/.test(row.path)?operands?.bounds?.[Number(row.path.split('.')[1])]:undefined;
+    if(!operand||operand.value!==row.value||operand.literal===undefined) return invalid();
+    const position=constantsFor({[quote_id]:quotes[quote_id]},[row.value]).find(p=>p.index===index);
+    const value=scalar(row.value);
+    if(!position||position.start!==start||position.end!==end||position.digits!==value.digits||
+       canonicalUnit(position.unit)!==canonicalUnit(value.unit)) return invalid();
+    return quote_id as string;
+  });
 }

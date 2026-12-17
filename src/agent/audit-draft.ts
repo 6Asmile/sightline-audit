@@ -5,7 +5,7 @@ import {fallbackAllowed} from '../react-failure.ts';
 import { checkCompletedPrediction } from '../audit-output.ts';
 import { fieldNames } from '../chat-materials.ts';
 import { AuditError, config } from '../config.ts';
-import { pgTransaction } from '../postgres.ts';
+import { isDatabaseConnectionError, pgTransaction } from '../postgres.ts';
 import { sha256 } from '../protocol.ts';
 import {linkComparisons} from './comparison-links.ts';
 import {verifyMeasures} from './draft-review.ts';
@@ -14,7 +14,7 @@ import {validateClaims} from './evidence-scope.ts';
 import type { SavedAuditTask } from '../store.ts';
 
 /** The workbench assigns the turn and issue. Tool call ids and proposed rules never determine this key. */
-export type AuditScope = { owner: string; conversation: string; turn: string; issue?: string };
+export type AuditScope = { owner: string; conversation: string; turn: string; issue?: string; remainingIssues?:readonly string[] };
 export type AuditDraft = {
   id: string; issue: string; revision: number; committed: boolean;
   saved: SavedAuditTask; result: Awaited<ReturnType<typeof auditUnit>>;
@@ -101,7 +101,7 @@ async function lockActiveTask(db: PoolClient, scope: AuditScope, saved: SavedAud
 
 // Persist a minimal user-facing receipt in the same transaction as the official run.
 // A lost tool response or process restart cannot leave an accepted verdict looking unsubmitted.
-function recoveryReceipt({id, saved, result: {prediction: p, trace}}: AuditDraft) {
+function recoveryReceipt({id, issue, saved, result: {prediction: p, trace}}: AuditDraft, pending:readonly string[]=[]) {
   const label = p.applicability === 'not_applicable' ? '无需核验' :
     ({pass: '通过', reject: '驳回', ambiguous: '待确认'} as const)[p.label!];
   const reason = p.reason.replace(/\b[a-z][a-z_]+\b/g, word => Object.hasOwn(fieldNames, word) ? fieldNames[word] : word);
@@ -111,7 +111,7 @@ function recoveryReceipt({id, saved, result: {prediction: p, trace}}: AuditDraft
     reason, materials, artifact_sha256: trace.artifact_sha256,
     evidence: p.evidence.slice(0,8).map(proof => ({...proof, role: materials.find(source =>
       source.material_id === proof.material_id && source.page_index === proof.page_index)?.role}))});
-  return {run: id, answer: p.rule_id + ' · ' + label + '\n' + reason, step: {
+  return {run:id,issue,pending,answer: p.rule_id + ' · ' + label + '\n' + reason, step: {
     kind: 'audit_result', tool: '执行商品审核', ok: true, at: new Date().toISOString(), detail,
   }};
 }
@@ -215,6 +215,7 @@ export async function rebindDraft(pool:Pool,scope:AuditScope,original:AuditDraft
 
 export async function commitDraft(pool: Pool, scope: AuditScope, id: string, validate: (draft: AuditDraft) => Promise<void>,
   signal?: AbortSignal) {
+  let submitted=false;
   return pgTransaction(pool, async db => {
     const draft = await lockIssue(db, scope, signal);
     if (!draft || draft.id !== id) revisionConflict();
@@ -241,9 +242,25 @@ export async function commitDraft(pool: Pool, scope: AuditScope, id: string, val
     if (updated.rowCount !== 1) revisionConflict();
     const receipt = await db.query(`UPDATE o2_chat_turns SET audit_receipts=audit_receipts || $3::jsonb
       WHERE id=$1 AND session_id=$2 AND state='running' AND deadline>clock_timestamp()`,
-    [scope.turn, scope.conversation, JSON.stringify([recoveryReceipt(draft)])]);
+    [scope.turn, scope.conversation, JSON.stringify([recoveryReceipt(draft,scope.remainingIssues)])]);
     if (receipt.rowCount !== 1) revisionConflict();
     checkCancelled(signal);
+    submitted=true;
+    return id;
+  }).catch(async (error:unknown)=>{
+    if(!submitted||!isDatabaseConnectionError(error)) throw error;
+    // The connection can disappear after PostgreSQL commits. Never repeat
+    // the write. Prove all three records correspond on a fresh connection.
+    const check=await pool.query(`SELECT 1 FROM o2_audit_drafts d
+      JOIN audit_runs r ON r.run_id=d.id AND r.actor=d.actor AND r.state='completed'
+      JOIN o2_chat_turns t ON t.id=d.turn_id::uuid AND t.session_id=d.conversation::uuid
+      JOIN o2_chat_sessions s ON s.id=t.session_id AND s.owner=d.actor
+      WHERE d.actor=$1 AND d.conversation=$2 AND d.turn_id=$3 AND d.issue=$4 AND d.id=$5
+        AND d.committed_at IS NOT NULL AND d.saved=r.chat_task
+        AND (d.result->'prediction')=r.prediction AND (d.result->'trace')=r.trace
+        AND 1=(SELECT count(*) FROM jsonb_array_elements(t.audit_receipts) e
+          WHERE e->>'run'=d.id::text AND e->>'issue'=d.issue)`,[...scopeKey(scope),id]);
+    if(check.rowCount!==1) throw error;
     return id;
   });
 }

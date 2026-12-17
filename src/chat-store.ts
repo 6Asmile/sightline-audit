@@ -13,7 +13,7 @@ export type ChatFile = { id: string; name: string; media_type: string; size: num
 export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string; cancelled?: true };
 type TurnEnd={intent?:string;clarification:boolean;refused:string[];elapsed_ms:number;
   pending_issues?:string[];failure_code?:string};
-type AuditReceipt = {run: string; answer: string; step: ChatStep};
+type AuditReceipt = {run: string; issue?:string; pending?:string[]; answer: string; step: ChatStep};
 export type ApprovalPreview = { target: string; current_state: string; after_state: string; risk?: string };
 export type ChatApproval = { id: string; tool: string; detail: string; preview?: ApprovalPreview };
 export type ChatSession = {
@@ -60,10 +60,13 @@ const missing = () => new AuditError('chat_missing', '此会话已不存在。')
 
 // Recover only receipts atomically written to this very turn. A checkpoint may already contain some cards.
 function interruptedTurn(state: 'error' | 'cancelled', messageParameter: '$2' | '$3') {
-  return `state=CASE WHEN audit_receipts='[]' THEN '${state}' ELSE 'completed' END,
-    error=CASE WHEN audit_receipts='[]' THEN ${messageParameter}::text ELSE NULL END, finished_at=now(),
+  const unfinished="audit_receipts='[]' OR coalesce(jsonb_array_length(audit_receipts->-1->'pending'),0)>0";
+  return `state=CASE WHEN ${unfinished} THEN '${state}' ELSE 'completed' END,
+    error=CASE WHEN ${unfinished} THEN ${messageParameter}::text ELSE NULL END, finished_at=now(),
     answer=coalesce((SELECT string_agg(r->>'answer', E'\\n' ORDER BY n)
-      FROM jsonb_array_elements(audit_receipts) WITH ORDINALITY AS receipts(r,n)), answer),
+      FROM jsonb_array_elements(audit_receipts) WITH ORDINALITY AS receipts(r,n)), answer)
+      || CASE WHEN coalesce(jsonb_array_length(audit_receipts->-1->'pending'),0)>0
+         THEN E'\\n\\n还有 ' || jsonb_array_length(audit_receipts->-1->'pending')::text || ' 项未登记。' ELSE '' END,
     steps=steps || coalesce((SELECT jsonb_agg(r->'step' ORDER BY n)
       FROM jsonb_array_elements(audit_receipts) WITH ORDINALITY AS receipts(r,n)
       WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(steps) s
@@ -649,21 +652,25 @@ export class ChatStore {
       if ((await client.query("SELECT 1 FROM o2_chat_turns WHERE session_id=$1 AND state='running'", [id])).rowCount)
         throw new AuditError('chat_busy', '此会话已有回复在运行。');
 
-      let resume:string|undefined;
+      let resume:string|undefined,receiptIds:string[]|undefined;
       let seq: string | null = null;
       let files: ChatFile[];
       let mode: ChatMode, model: string, product: string | null;
       if (submission.kind === 'replace') {
         const { rows: [original] } = await client.query<Pick<ChatTurn,'mode'|'model'|'files'> & {
-          seq: string; replaced_by: string | null; product_ref: string | null; checkpoint:string|null;
+          seq: string; replaced_by: string | null; product_ref: string | null; checkpoint:string|null; audit_receipts:AuditReceipt[]; partial:boolean;
         }>(`SELECT seq,files,mode,model,product_ref,replaced_by,
-          CASE WHEN state='error' AND prompt=$3 AND audit_receipts='[]' THEN audit_resume END AS checkpoint
+          audit_receipts,(state IN ('error','cancelled') AND prompt=$3 AND audit_receipts<>'[]') AS partial,
+          CASE WHEN state='error' AND prompt=$3 THEN audit_resume END AS checkpoint
           FROM o2_chat_turns WHERE session_id=$1 AND id=$2 FOR UPDATE`,
           [id, submission.target,prompt]);
         if (!original) throw new AuditError('chat_missing', '找不到这条消息。');
         if (original.replaced_by) throw stale();
         ({ seq, files, mode, model, product_ref:product } = original);
+        // A replay of a partially written turn cannot start a second set of runs.
+        if(original.partial&&!original.checkpoint) throw stale();
         if(original.checkpoint) {
+          receiptIds=original.audit_receipts.map(r=>r.run);
           if(session.archived_at||session.mode!==mode||session.model!==model||
              (await client.query('SELECT 1 FROM o2_chat_turns WHERE session_id=$1 AND replaced_by IS NULL AND seq>$2 LIMIT 1',[id,seq])).rowCount)
             throw stale();
@@ -696,7 +703,7 @@ export class ChatStore {
            steps=CASE WHEN steps->-1->>'kind'='task_ended'
              THEN jsonb_set(steps,'{-1,kind}','"attempt_ended"') ELSE steps END,
            resume_ids=array_append(resume_ids,$3::uuid),audit_resume=NULL
-           WHERE session_id=$1 AND id=$2 AND state='error' AND replaced_by IS NULL AND audit_receipts='[]'
+           WHERE session_id=$1 AND id=$2 AND state='error' AND replaced_by IS NULL AND audit_resume IS NOT NULL
            RETURNING ${turnFields}`,[id,submission.target,turnId,lease,workerHost,process.pid])
         :await client.query<ChatTurn>(
         `INSERT INTO o2_chat_turns(id,session_id,prompt,files,mode,model,state,deadline,product_ref,seq,worker_host,worker_pid)
@@ -718,7 +725,7 @@ export class ChatStore {
       const selected = product ?? prior.find(row=>row.product_ref)?.product_ref;
       const change = prior.findIndex(row=>row.product_ref && row.product_ref!==selected);
       const context = change<0 ? prior : prior.slice(0,change);
-      return { turn, resume, prior:context.reverse(), product:product ?? undefined, grants:!resume&&mode === 'manual' ? session.read_grants : [] };
+      return { turn, resume, receiptIds, prior:context.reverse(), product:product ?? undefined, grants:!resume&&mode === 'manual' ? session.read_grants : [] };
     });
   }
 
@@ -791,6 +798,8 @@ export class ChatStore {
       if (!live) return undefined;
       const attempted = state;
       const receipts = live.audit_receipts;
+      const committed=new Set(receipts.map(r=>r.issue).filter(Boolean));
+      const pending=(end?.pending_issues??receipts.at(-1)?.pending??[]).filter(issue=>!committed.has(issue));
       if (receipts.length) {
         const missing = new Map(receipts.map(r => [r.run, r.step]));
         for (const step of steps) {
@@ -801,8 +810,11 @@ export class ChatStore {
         if (state !== 'completed' || !answer.trim() || missing.size)
           answer = receipts.map(r => r.answer).join('\n\n');
         steps = [...steps, ...missing.values()];
-        state = 'completed';
-        error = null;
+        if(pending.length) answer+='\n\n还有 '+pending.length+' 项未登记。';
+        if(!pending.length){
+          state = 'completed';
+          error = null;
+        }
       }
       if(end) {
         // Derive the final event under the receipt lock, after restoring any
@@ -814,8 +826,12 @@ export class ChatStore {
             if(typeof id==='string'&&id) runs.add(id);
           } catch { /* A malformed card does not create a receipt. */ }
         }
+        // A turn can finish normally with one declined or pending item.
+        // Keep the conversational state and the receipt-backed state distinct.
+        const delivery_state=receipts.length?(pending.length?'partial':'registered'):
+          pending.length?'unregistered':runs.size?'other_receipt':'no_receipt';
         steps=[...steps,{kind:'task_ended',at:new Date().toISOString(),ok:state==='completed',
-          detail:traceJson({...end,state,receipts:[...runs],...(attempted!==state&&{attempted_state:attempted})})}];
+          detail:traceJson({...end,state,...((end.pending_issues||pending.length)&&{delivery_state,pending_issues:pending,partial:!!(pending.length&&runs.size)}),receipts:[...runs],...(attempted!==state&&{attempted_state:attempted})})}];
       }
       const {rows: [turn]} = await client.query<ChatTurn>(
         `UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now(),audit_resume=$6

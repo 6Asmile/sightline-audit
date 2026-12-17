@@ -1,3 +1,4 @@
+import {checkUse} from './agent/comparison-links.ts';
 import { AuditError } from './config.ts';
 import { createCompactor, type ContextCompactor } from './context/compactor.ts';
 import { createMemoryProvider, isolatedMemory, type MemoryProvider, type MemoryScope } from './memory/provider.ts';
@@ -37,7 +38,8 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
       afterTurn:budget=>progress.afterTurn(budget) },
     contextCompactor: deps.contextCompactor ?? createCompactor(deps.cfg.contextCompactor),
     pinned: () => ({ system, documents, task:assignment,
-      quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks.map(({binding,...row})=>({...row,...binding?.replaces&&{replaces:binding.replaces}})),
+      quotes: state.evidence.context().quotes, evidence: state.evidence.index(), plan: state.plan, checks: state.checks.map(({binding,...row})=>({...row,...binding?.replaces&&{replaces:binding.replaces},
+        ...(row.active&&{allowed_uses:checkUse(row).allowed_uses})})),
       ...((repair.snapshot||pendingRanges.size||progress.snapshot)&&{repair:{...repair.snapshot,
         ...(progress.snapshot&&{recovery:progress.snapshot}),
         ...(pendingRanges.size&&{unresolved_ranges:rangeRepairs.snapshot})}}) }),

@@ -1,15 +1,17 @@
+import {revisionDigest} from './agent/draft-review.ts';
 import {incrementalVerification,calculationSources,type Refresh} from './agent/incremental-verification.ts';
 import type { MaterialCache } from './agent/material-cache.ts';
 import type {AuditHandoff} from './agent/audit-handoff.ts';
 import {checkNote,type Findings,type ReviewNote} from './agent/draft-review.ts';
 import {RangeRepairs} from './agent/range-repairs.ts';
 import {SpecialistProgress} from './agent/specialist-progress.ts';
-import {resolveNumbers} from './agent/number-operands.ts';
+import {availableReferences,textSpan,withReferences,type TextSelector} from './agent/tool-references.ts';
+import {resolveNumbers,parameterRefs,constantsFor,measuredInputs} from './agent/number-operands.ts';
 import {approveWithdrawals,withdrawalSchema} from './agent/check-withdrawal.ts';
 import {checkState,registerCheck,type RegisteredCheck} from './agent/check-identity.ts';
-import {comparisonSchema,linkComparisons,type ComparisonRef} from './agent/comparison-links.ts';
+import {checkUse,comparisonSchema,linkComparisons,type ComparisonRef} from './agent/comparison-links.ts';
 import {VerdictRepair} from './agent/verdict-repair.ts';
-import {claimSchema,validateClaims,type EvidenceClaim} from './agent/evidence-scope.ts';
+import {coverageGaps,claimSchema,validateClaims,type EvidenceClaim} from './agent/evidence-scope.ts';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import type { ImageContent } from '@earendil-works/pi-ai';
@@ -62,13 +64,15 @@ const box = { type: 'array', items: { type: 'number', minimum: 0, maximum: 1 }, 
 const page = { material_id: str, page_index: { type: 'integer', minimum: 1 } };
 const enumString = (values: string[]) => ({ type: 'string', enum: values });
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
+const textSelection={row:{type:'integer',minimum:1},column:{type:'integer',minimum:1},quote:{type:'string',minLength:1,maxLength:1500},start:{type:'integer',minimum:0},end:{type:'integer',minimum:1}};
 const selectors = { type: 'array', maxItems: 200, items: obj({ source_id: str, pattern: { type: 'string', maxLength: 160 }, group: { type: 'integer', minimum: 0, maximum: 20 } }, ['source_id']) };
 const index={type:'integer',minimum:1,description:'One-based position of the complete number within the cited row.'};
 const measurement=obj({source_id:str,index},['source_id']);
 const boundary={anyOf:[{type:['number','string']},measurement]};
 const measurements={...selectors,items:{...selectors.items,properties:{...selectors.items.properties,index}}};
 const calculation = {
-  source_ids: strings, selectors, metadata_field: str, quote_id: str,
+  source_ids: strings, selectors:{...selectors,description:'Select an exact quote, start/end (zero-based, exclusive end), row and column (one-based, tabs or vertical bars), or capture group.',
+    items:{...selectors.items,properties:{...selectors.items.properties,...textSelection}}}, metadata_field: str, quote_id: str,
   replaces_check_id: { type: 'string', description: 'Revise the reading of the same check. Keep its operation, clause, parameters and ordered locations. Use a new check for other objects.' },
   expected: {}, threshold: { type: ['string', 'number'] }, minimum: { type: ['string', 'number'] }, maximum: { type: ['string', 'number'] },
 };
@@ -93,6 +97,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     return ((bindings.get(id) as FrozenCapability<K> | undefined)?.parameters ?? capabilityParameters[id]) as (typeof capabilityParameters)[K];
   }
   const frozenText = [policy.rule.rule_text, policy.general, policy.supplement].join('\n').normalize('NFKC');
+  registry.issueOf=()=>deps.handoff?.issue.id;
   const state: ReactToolState = { evidence: new AuditEvidenceRegistry(task, [policy.rule.rule_text, policy.general, policy.supplement]),
     plan: [], ocrFailures: new Map(), grounding: [], checks: [] };
   const repair=new VerdictRepair(state.evidence,deps.handoff,deps.onEvent,deps.materialCache?.rejected,state.checks);
@@ -112,12 +117,14 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     if (value === undefined) return;
     quote(args);
     const token = String(value).normalize('NFKC');
-    if (!token || !frozenText.includes(token)) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + token);
+    const numeric=typeof value==='number';
+    const present=numeric?constantsFor(state.evidence.context().quotes,[value]).length>0:frozenText.includes(token);
+    if (!token || !present) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + token);
   };
   const selections=new WeakMap<ToolArgs,{source_id:string;span?:[number,number]}[]>();
   const sourceValues = (args: ToolArgs) => {
     const ids = (args.source_ids ?? []) as string[];
-    const requests = (args.selectors ?? ids.map(source_id => ({ source_id }))) as { source_id: string; pattern?: string; group?: number }[];
+    const requests = (args.selectors ?? ids.map(source_id => ({ source_id }))) as TextSelector[];
     if (!ids.length || requests.some(row => !ids.includes(row.source_id))) throw new AuditError('source_required', 'Every operand must refer to an explicit source_ids entry.');
     const selectedRows:{source_id:string;span?:[number,number]}[]=[];
     selections.set(args,selectedRows);
@@ -127,6 +134,11 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       const source = state.evidence.image(row.source_id);
       if (source.state !== 'readable') throw new AuditError('source_unreadable', row.source_id + ' is not readable. Inspect another region.');
       const source_id=row.source_id;
+      const literal=textSpan(source.fact,row);
+      if(literal) {
+        selectedRows.push(literal[0]===0&&literal[1]===source.fact.length?{source_id}:{source_id,span:literal});
+        return source.fact.slice(...literal);
+      }
       if (!row.pattern) {
         selectedRows.push({source_id});
         return source.fact;
@@ -164,20 +176,28 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
   };
   const rangeRepairs=new RangeRepairs(state,key=>field(task.metadata,key)!=null);
   const pendingRanges=rangeRepairs.pending;
-  const progress=new SpecialistProgress(state,rangeRepairs,deps.onEvent);
+  const progress=new SpecialistProgress(state,rangeRepairs,deps.onEvent,{
+    task:task.audit_unit_id,issue:deps.handoff?.issue.id,task_revision:deps.handoff?.revision,
+  });
   const revisionEvent=(phase:string,tool:string,data:object)=>deps.onEvent?.({type:'check_revision',tool,subagent:'audit_react',
     time:new Date().toISOString(),code:phase,output:data});
   const checkFeedback=(name:string,args:ToolArgs,result:ToolResult):ToolResult=>{
     if(args.replaces_check_id&&!result.ok) revisionEvent('rejected',name,{previous:args.replaces_check_id,cause:result.error_code});
     if(result.reused&&state.checks.some(c=>c.id===result.check_id&&!c.active))
       return {ok:false,error_code:'check_superseded',message:'This check was replaced. Use its active revision or verify the corrected sources.'};
-    return name==='check_unit_math'?rangeRepairs.feedback(args,result):result;
+    if(name!=='check_unit_math') return result;
+    const prior=[...pendingRanges.keys()];
+    const next=rangeRepairs.feedback(args,result);
+    const resolved=prior.filter(id=>!pendingRanges.has(id));
+    return next.ok&&resolved.length?{...next,resolved_ranges:resolved}:next;
   };
   function register(name: string, description: string, properties: Record<string, unknown>, required: string[],
     execute: (args: ToolArgs, signal: AbortSignal) => Promise<ToolResult>, timeoutMs = 2000, idempotent = true) {
     registry.register({ name, description, parameters: obj(properties, required), timeoutMs, idempotent,
-      feedback:(args,result)=>progress.observe(name,args,name==='submit_verdict'?repair.feedback(args,result):
-        name.startsWith('check_')||name==='analyze_image_geometry'?checkFeedback(name,args,result):result),
+      feedback:(args,result,origin)=>withReferences(state,args,progress.observe(name,args,name==='submit_verdict'?
+        repair.feedback(selected&&args.reuse_claims===selected.ref&&!args.claims?{...args,claims:selected.claims}:args,
+          selected&&!result.ok&&result.error_code==='comparison_invalid'?{...result,reuse_claims:selected.ref}:result):
+        name.startsWith('check_')||name==='analyze_image_geometry'?checkFeedback(name,args,result):result,origin)),
       execute: async (args, ctx) => {
         const previous = typeof args.replaces_check_id === 'string' ? state.checks.find(check => check.id === args.replaces_check_id) : undefined;
         if (args.replaces_check_id !== undefined && (!previous?.active || previous.name !== name || previous.quote_id !== args.quote_id ||
@@ -201,12 +221,13 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
           if(previous) previous.active=false;
           state.checks.push(check);
           revisionEvent(previous?'superseded':'registered',name,{id,previous:previous?.id,...check.binding,...checkState(check)});
-          return {...result,check_id:id};
+          return {...result,check_id:id,use:checkUse(check)};
         }
         return result;
       } });
   }
-  register('inspect_task_context', 'Read declarations, original assignment, source spans and frozen clauses. assignment=true retrieves the full handoff.', { metadata_field: str, assignment:{type:'boolean'} }, [], async args => ({ ok: true,
+  register('inspect_task_context', 'Read declarations, original assignment, source spans and frozen clauses. assignment=true retrieves the full handoff.', { metadata_field: str, assignment:{type:'boolean'},references:{type:'boolean',description:'Show available selectors, registered checks and their allowed uses.'} }, [], async args => ({ ok: true,
+    ...(args.references===true&&{available:availableReferences(state,args)}),
     ...(args.assignment===true&&deps.handoff&&{assignment:deps.handoff}),
     metadata: args.metadata_field ? field(task.metadata, String(args.metadata_field)) : task.metadata, review_date: task.review_date,
     ...(args.metadata_field ? { metadata_field: args.metadata_field } : {
@@ -346,13 +367,13 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       return reuse.checked(args,['date',values,reference],()=>dateOperator(String(args.operation),values,reference,args,parameters('date_calendar')));
     });
   register('check_unit_math', 'Exact quantities. Cite each O/V row once. Select by number index if needed. Predicates test each measurement. greater_than/at_least use minimum, less_than/at_most use maximum. value_in_range requires both bounds. Bounds are rule constants or {source_id,index}. Pairs use two measurements or one plus metadata_field/expected. Tolerances use threshold. sum_equals compares the sum with the target. ratio_percent compares 100 times the first divided by the second with a percentage target.',
-    { ...calculation, minimum:boundary,maximum:boundary,selectors:measurements,
+    { ...calculation, minimum:boundary,maximum:boundary,selectors:measurements,parameter_refs:parameterRefs,
       include_minimum:{type:'boolean'},include_maximum:{type:'boolean'},
       repairs_range:{type:'string',pattern:'^P[1-9][0-9]*$',description:'A pending range ID to retry with corrected sources or an explicit single-bound condition. Use the same clause and target.'},
       operation: enumString(unitOperations) }, ['operation', 'source_ids', 'quote_id'], async args => {
       quote(args);
       rangeRepairs.validate(args);
-      const numbers=resolveNumbers(args,id=>state.evidence.image(id),key=>readField(args,key),frozenText,deps.handoff?.declarations);
+      const numbers=resolveNumbers(args,id=>state.evidence.image(id),key=>readField(args,key),frozenText,deps.handoff?.declarations,state.evidence.context().quotes);
       if(numbers.partial) return {ok:false,error_code:'range_incomplete',partial:numbers.partial,
         message:'Only one bound was supplied. This attempt has not produced a check.'};
       const [minimum,maximum]=numbers.bounds;
@@ -363,7 +384,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         unitOperator(String(args.operation),values,bounds,parameters('unit_math'),numbers.target?.value));
       if(result.reason==='invalid_quantity'||result.passed===null)
         throw new AuditError('operator_arguments','Select enough complete measurements with compatible units.');
-      return {...result,operands:numbers};
+      return {...result,...measuredInputs(numbers,args.parameter_refs)};
     });
   register('check_carrier_and_conflict', 'Compute carrier size threshold and conflicts across registered sources; discard explicitly void sources before comparing.',
     { ...calculation, operation: enumString(['carrier_size_threshold', 'cross_page_consistency', 'void_and_conflict_resolution']), carrier_source_id: str,
@@ -422,6 +443,9 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       for (const item of args.items as AuditPlanItem[]) items.set(item.id, structuredClone(item));
       state.plan = [...items.values()]; return { ok: true, plan: state.plan };
     }, 2000, false);
+  // A validated selection belongs only to this specialist and its exact sources.
+  // Reuse the model's input, never the verification result.
+  let selected:{ref:string;claims:EvidenceClaim[]}|undefined;
   const imageRef={...str,pattern:'^[OV][1-9][0-9]*$',description:'An O or V source registered on this task.'};
   register('submit_verdict', 'Only terminal tool. Submit a verdict backed by registered O*/V* and exact Q* IDs. Invalid evidence returns actionable errors for same-session repair.',
     { label: enumString(['pass', 'reject', 'ambiguous']), applicability: enumString(['applicable', 'not_applicable', 'unknown']), reason_code: str, reason: str,
@@ -431,6 +455,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       review:obj({examined:brief,revision_reason:{...brief,description:'If revising a rejected claim, explain the change of evidence or conclusion.'},
         fact_refs:{type:'array',items:str,maxItems:64,uniqueItems:true,description:'Only refs from assignment.declarations or assignment.interpretations. Omit when unused.'},questions:notes,conflicts:notes}),
       comparison_refs:comparisonSchema,
+      reuse_claims:{type:'string',description:'Reuse unchanged claims by the reference returned on a failed submission. Keep evidence_refs unchanged and omit claims.'},
       claims:{type:'array',maxItems:32,description:'Only state what the original image can show. For comparisons with a declaration, keep the local observed claim here and cite the calculation in comparison_refs. Choose the observed extent. region takes only bbox, pages only pages, role only role. No extra selector for page, material or all.',
         items:claimSchema({kind:enumString(['observed','absent','exclusive','consistent','attribution','uncertain']),
           subject:brief,source_ids:{...strings,items:imageRef,uniqueItems:true}},{role:str,bbox:box,
@@ -464,7 +489,21 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         if(omitted.length) throw new AuditError('calculation_source_missing','Cite the measurement and limit sources: '+[...new Set(omitted)].join(', '));
       }
       const resolved = refs.map(ref => state.evidence.resolve(ref));
-      const verified=validateClaims(task,resolved.map(r=>r.source),(args.claims??[]) as EvidenceClaim[],deps.handoff);
+      const observations=resolved.map(r=>r.source);
+      const claimKey=(claims:EvidenceClaim[])=>revisionDigest([task.audit_unit_id,refs,observations,claims]).slice(0,24);
+      if(args.reuse_claims!==undefined){
+        if(!selected||args.claims!==undefined||selected.ref!==args.reuse_claims||claimKey(selected.claims)!==selected.ref)
+          throw new AuditError('claim_revision_required','The observation set changed. Provide current claims.');
+        args={...args,claims:structuredClone(selected.claims)};
+      }
+      const claims=(args.claims??[]) as EvidenceClaim[];
+      let verified:ReturnType<typeof validateClaims>;
+      try {verified=validateClaims(task,observations,claims,deps.handoff);}
+      catch(error){
+        if(!(error instanceof AuditError)||error.code!=='evidence_scope_mismatch') throw error;
+        return {ok:false,error_code:error.code,message:error.message,coverage:coverageGaps(task,observations,claims,deps.handoff)};
+      }
+      selected=claims.length?{ref:claimKey(claims),claims:structuredClone(claims)}:undefined;
       const comparisons=linkComparisons(state.checks,refs,(args.comparison_refs??[]) as ComparisonRef[]);
       repair.verifyRevision(args,verified,resolved.map(r=>r.source),note,comparisons);
       const limit = plan?.structured_checks?.carrier;

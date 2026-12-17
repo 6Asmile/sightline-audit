@@ -431,7 +431,7 @@ test('Pi controlled workbench | evidence, recovery, delivery and actual writes',
       assert.equal(d.task_state.drafts[0].conclusion,d.conclusion);
       assert.equal(d.task_state.drafts[0].reason,d.reason);
       assert.ok(d.task_state.choice_context.read.some((x:Packet)=>x.key===d.rule+'@'+d.version));
-      return call('commit_audit',{draft_id:d.draft_id,basis:'核对原页和已读条款，保留本版。'});
+      return call('commit_audit',{draft_id:d.draft_id});
     });
     await c.send(request);
     const {turn,records:rows}=await finish(c,'last-turn',1,true);
@@ -440,7 +440,7 @@ test('Pi controlled workbench | evidence, recovery, delivery and actual writes',
     assert.equal(c.script.main.length,12);
     assert.equal(steps(turn,'task_ended').length,1);
     assert.equal(steps(turn,'task_ended')[0].state,turn.state);
-    assert.equal(steps(turn,'draft_committed')[0].basis,'核对原页和已读条款，保留本版。');
+    assert.equal(steps(turn,'draft_committed')[0].basis,rows[0].prediction.reason);
     assert.deepEqual(steps(turn,'task_ended')[0].receipts,[rows[0].run_id]);
     assert.equal(turn.steps.at(-1).kind,'task_ended');
     assert.equal(steps(turn,'failure').length,0);
@@ -451,7 +451,7 @@ test('Pi controlled workbench | evidence, recovery, delivery and actual writes',
   });
   await t.test('an explicit finish after the final receipt needs no extra request',async()=>{
     const c=await lab.open();
-    c.script.actions.push(lookup,choose(c,seat.title),p=>call('commit_audit',{draft_id:latest(p).draft_id,finish_task:true}));
+    c.script.actions.push(lookup,choose(c,seat.title),p=>call('commit_audit',{draft_id:latest(p).draft_id}));
     await c.send(request);
     const {turn}=await finish(c,'receipt',1,true);
     assert.equal(c.script.main.length,3);
@@ -462,22 +462,19 @@ test('Pi controlled workbench | evidence, recovery, delivery and actual writes',
   });
   await t.test('the model can keep working after an explicit multi-step request, invalid supporting references never commit',async()=>{
     const c=await lab.open();
-    c.script.actions.push(lookup,choose(c,seat.title),
-      p=>call('commit_audit',{draft_id:latest(p).draft_id,supporting:['missing-reference']}),
+    c.script.actions.push(lookup,()=>call('update_audit_task',{output:{format:'explanation'}}),
+      p=>choose(c,seat.title,{supporting:['missing-reference']})(p),
       p=>{
         assert.ok(latest(p).error_code);
-        const draft=returns(p).find(v=>v.state==='draft');
-        assert.ok(draft);
-        return call('commit_audit',{draft_id:draft.draft_id,finish_task:false,
-          alternatives:[{ref:byTitle(p,passage.title).ref,difference:'条款要求核对的信息不同'}]});
-      },
+        return choose(c,seat.title,{alternatives:[{ref:byTitle(p,passage.title).ref,difference:'条款要求核对的信息不同'}]})(p);
+      },commit,
       p=>{assert.equal(latest(p).state,'completed');return lookup(p);},
       ()=>'已核对。');
     await c.send(request+'登记之后再查看相关的规定。');
     const {turn}=await finish(c,'post-commit',1,true);
-    assert.equal(c.script.main.length,6);
+    assert.equal(c.script.main.length,7);
     assert.equal(steps(turn,'draft_committed').length,1);
-    assert.equal(steps(turn,'draft_committed')[0].alternatives.length,1);
+    assert.equal(steps(turn,'draft_committed')[0].selection.alternatives.length,1);
     assert.equal(steps(turn,'task_ended')[0].receipts.length,1);
     assert.equal(steps(turn,'failure').length,0);
   });
@@ -708,7 +705,7 @@ test('Pi workbench recovers transport in place and resumes an interrupted draft 
     assert.equal(c.script.specialist.length,prior);
     assert.equal(steps(row,'draft_resumed')[0].task_used,before);
     assert.equal(steps(row,'draft_committed').length,1,JSON.stringify(row.steps.slice(-9)));
-    assert.equal(pool.used(turn.id),before+5);
+    assert.equal(pool.used(turn.id),before+4);
     assert.equal(steps(row,'attempt_ended').length,1);
     assert.equal(steps(row,'attempt_ended')[0].state,'error');
     assert.equal(steps(row,'task_ended').length,1);
@@ -729,7 +726,7 @@ test('Pi workbench recovers transport in place and resumes an interrupted draft 
     assert.deepEqual((await c.records(turn.id)).map(r=>r.run_id),[id]);
     assert.equal((await lab.api(c.path+'/send',retry)).id,turn.id);
     assert.equal((await lab.api(c.path)).turns.length,1);
-    assert.equal(pool.used(turn.id),before+5);
+    assert.equal(pool.used(turn.id),before+4);
   });
   await t.test('a live amendment survives a transient error and a later draft interruption, approval is requested again',async()=>{
     const c=await lab.open('llm');
@@ -913,10 +910,10 @@ test('Pi recovery | live candidate comparison, checked withdrawal and interrupte
       return compare(p);
     },p=>{
       review(p,true);
-      return call('commit_audit',{draft_id:id,supporting:[byTitle(p,seat.title).ref]});
+      return choose(c,passage.title,{supporting:[byTitle(p,seat.title).ref]})(p);
     },p=>{
       checkKind(p,'supporting');
-      return call('commit_audit',{draft_id:id,supporting:[observation],basis:'换算一致，另一项只涉及单位。'});
+      return call('commit_audit',{draft_id:id});
     });
     await c.send('请核实容量换算是否一致，确认后登记。');
     const {drafts,m}=await end(c,'retained',passage.rule_id,1);
@@ -1021,7 +1018,7 @@ test('Pi recovery | live candidate comparison, checked withdrawal and interrupte
       const current=latest(p).task_state.drafts.filter((d:Packet)=>d.current);
       assert.deepEqual(current.map((d:Packet)=>d.id),[original]);
       assert.equal(current[0].review_candidates.selected,byTitle(p,seat.title).key);
-      return call('commit_audit',{draft_id:original,basis:'请求只要求确认毫升单位，原结论有直接依据。'});
+      return call('commit_audit',{draft_id:original});
     });
     await c.send('核实刻度上有没有毫升单位，确认后帮我登记。');
     const {drafts,turn,m}=await end(c,'preserved',seat.rule_id,1);

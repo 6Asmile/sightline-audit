@@ -1,3 +1,4 @@
+import {declarationConflicts} from './declaration-conflicts.ts';
 import {proposalView} from './draft-branch.ts';
 import {sha256} from '../protocol.ts';
 import type {RepairTracker,ProgressState} from './repair-tracker.ts';
@@ -49,7 +50,8 @@ export function progressState(task:TaskContext,bindings:RuleBindings,grants:Set<
   const facts=Object.fromEntries(s.declarations.map(d=>[d.key,d.ref]));
   const matters=Object.fromEntries(s.issues.map(({id})=>{
     const rows=task.forIssue(id).declared;
-    return [id,{facts:Object.fromEntries(rows.map(f=>[f.key,f.ref])),
+    const revision=task.drafts.get(id)?.revision;
+    return [id,{...(typeof revision==='number'&&{draftRevision:revision}),facts:Object.fromEntries(rows.map(f=>[f.key,f.ref])),
       units:Object.fromEntries(rows.filter(f=>f.quantity).map(f=>[f.key,f.quantity!.unit]))}];
   }));
   return {matters,task:s.task,revision:s.revision,date:s.review_date,scope:sha256(JSON.stringify([s.requested_scope,s.retired_files])),
@@ -88,8 +90,9 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
     ...(s.deliveries&&{deliveries:s.deliveries.map(v=>[v.issue,v.format,v.parts?.map(p=>p.ref)])}),
     ...(task.explorations.size&&{proposals:[...task.explorations.values()].map(proposalView)}),
     source_refs:s.sources.slice(-10).map(r=>r.ref),fact_options:task.factOptions(!limits.noFiles),...tracker.summary(),
-    intent:s.intent, goal:short(s.goal), scope:short(s.requested_scope),
-    issues:s.issues.slice(-5),date:s.review_date,restricted:Object.keys(limits).filter(k=>limits[k as keyof typeof limits]),
+    intent:s.intent, intent_origin:s.intent_origin, goal:short(s.goal), scope:short(s.requested_scope),
+    issues:s.issues,date:s.review_date,
+    ...(s.revision>1&&{changed_assignments:s.issues.flatMap(({id})=>declarationConflicts(task.forIssue(id)).map(x=>({issue:id,...x})))}),restricted:Object.keys(limits).filter(k=>limits[k as keyof typeof limits]),
     permitted_page:limits.page,refused:[...refused],
     facts:s.declarations.slice(-10).map(({ref,key,value,unit})=>[ref,key,typeof value==='object'?'…':short(String(value),64),...(unit?[unit]:[])]),
     total_facts:s.declarations.length,
@@ -105,7 +108,7 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
     hypotheses:s.hypotheses.filter(h=>h.status!=='discarded').slice(-3).map(h=>[short(h.topic),h.status]),
     questions:s.unresolved.slice(0,4).map(x=>short(x)),clarification:short(s.clarification),gap:s.gap,
     plan:s.plan.slice(0,4).map(x=>short(x)),
-    drafts:s.drafts.slice(-4).map(d=>{
+    drafts:s.drafts.filter(d=>!Object.hasOwn(s.committed,String(d.issue))).map(d=>{
       const live=d.current!==false&&!!s.review_date&&current(String(d.id));
       const unused=new Set((d.unused as string[]|undefined)??[]);
       const choice=task.selections.get(String(d.issue));
@@ -117,7 +120,7 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
         ...(d.supplement?{state:'pending_update',supplement:d.supplement,pending_messages:d.pending_messages,
           options:['inspect_audit_draft','retain_with_reason','revise']}:{}),
         ...(review&&{review_candidates:review}),
-        ...(live&&{...openReview(d),review_date:d.review_date,date_source:d.date_source,examined:short(d.examined),
+        ...((live||!!d.supplement)&&{...openReview(d),review_date:d.review_date,date_source:d.date_source,examined:short(d.examined),
           unused:(d.unused as string[]|undefined)?.slice(0,8)})};
     }),
     committed:s.committed,
@@ -130,7 +133,9 @@ export function projectTask(messages:AgentMessage[],brief:unknown,budget:RunBudg
   onWindow?:(window:ReturnType<typeof decisionWindow>)=>void) {
   if(!brief&&!reconsider) return messages;
   const {remaining_calls,remaining_tokens,remaining_ms,window_left,requests,reserved_continuation}=budget.snapshot();
-  const task=brief as {intent?:string;drafts?:{current:boolean;supplement?:string}[];available?:number}|undefined;
+  type OfferedDraft={id:string;issue:string;revision:number;current:boolean;supplement?:string;authorization?:string;
+    approval?:boolean;awaiting_digest?:string};
+  const task=brief as {intent?:string;drafts?:OfferedDraft[];available?:number}|undefined;
   const presented=new Set<string>();
   // The wire-side receipt remains authoritative. This provisional view lets
   // the model review the draft it is about to see in this very request.
@@ -140,8 +145,10 @@ export function projectTask(messages:AgentMessage[],brief:unknown,budget:RunBudg
     for(const part of row.content) if(part.type==='text'&&/^[{[]/.test(part.text)) {
       try {
         const payload=JSON.parse(part.text);
-        for(const item of Array.isArray(payload)?payload:[payload]) if(item?.review&&item?.draft_id)
-          presented.add(item.draft_id);
+        for(const item of Array.isArray(payload)?payload:[payload]) if(item?.review&&item?.draft_id){
+          const expected=task?.drafts?.find(d=>d.id===item.draft_id&&d.issue===item.issue&&d.revision===item.revision);
+          if(expected?.awaiting_digest&&expected.awaiting_digest===sha256(JSON.stringify(item.review))) presented.add(item.draft_id);
+        }
       } catch { /* folded text is not a delivered draft */ }
     }
   }
@@ -149,6 +156,8 @@ export function projectTask(messages:AgentMessage[],brief:unknown,budget:RunBudg
   onWindow?.(plan);
   const decisions=plan.opportunities??Infinity;
   const task_state={...brief as object,turns_left:turnsLeft,
+    ...(task?.drafts&&{drafts:task.drafts.map(({awaiting_digest,...d})=>presented.has(d.id)?
+      {...d,presented:true,authorization:d.authorization==='review'?(d.approval?'confirmation':'request'):d.authorization}:d)}),
     ...(plan.drafts.length&&{decision_budget:compactWindow(plan)}),
     ...(task?.drafts?.some(d=>d.current||d.supplement)&&decisions<=reviewAllowance&&
       {review_window:{including_current:decisions,needs_decision:true}}),

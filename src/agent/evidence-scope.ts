@@ -51,12 +51,12 @@ export function scopeShape(c:Partial<EvidenceClaim>) {
     .filter(Boolean).join('. ')+'. Keep the extent consistent with the area actually checked.';
 }
 export function claimSchema(common:Record<string,unknown>,selectors:Record<'bbox'|'pages'|'role',unknown>) {
-  return {anyOf:[...new Set(scopeFields.values())].map(field=>({
-    type:'object',additionalProperties:false,
-    properties:{...common,extent:{type:'string',enum:[...scopeFields].filter(([,f])=>f===field).map(([e])=>e)},
-      ...(field&&{[field]:selectors[field]})},
-    required:[...Object.keys(common),'extent',...(field?[field]:[])],
-  }))};
+  return {type:'object',additionalProperties:false,properties:{...common,extent:{type:'string',enum:[...scopeFields.keys()]},...selectors},
+    required:[...Object.keys(common),'extent'],anyOf:[...new Set(scopeFields.values())].map(field=>({
+      properties:{extent:{enum:[...scopeFields].filter(([,f])=>f===field).map(([e])=>e)},
+        ...Object.fromEntries(Object.keys(selectors).map(k=>[k,k===field?{}:{not:{}}]))},
+      ...(field&&{required:[field]})
+    }))};
 }
 
 type ScopeCheck=(rows:ImageSource[],area:number[],all:ImageSource[])=>boolean;
@@ -70,6 +70,31 @@ const evidenceTests=new Map<Kind,ScopeCheck>([
   ['attribution',rows=>rows.some(s=>s.kind==='vision'&&clear(s))],
   ['uncertain',rows=>rows.length>0],
 ]);
+
+// Diagnostic only. Report every missing page for the requested extent, not
+// just the first rejecting page. Never promote an uncited or cropped reading.
+export function coverageGaps(task:Task,cited:ImageSource[],claims:EvidenceClaim[],handoff?:AuditHandoff) {
+  return claims.flatMap((c,index)=>{
+    const sources=cited.filter(s=>c.source_ids.includes(s.id));
+    const valid=sources.length&&c.source_ids.every(id=>sources.some(s=>s.id===id));
+    const test=evidenceTests.get(c.kind);
+    if(!valid||!test||scopeShape(c)) return [];
+    let pages:Page[];
+    try {pages=scopes.get(c.extent)!(c,sources,task);}
+    catch {return [];}
+    const missing:Page[]=[];
+    if(['all','role','material'].includes(c.extent)) for(const m of handoff?.materials??[]){
+      if(!pages.some(p=>p.material_id===m.id)) continue;
+      const n=handoff?.available.find(a=>a.ref===m.ref)?.pages??0;
+      for(let i=1;i<=n&&missing.length<24;i++) if(!pages.some(p=>p.material_id===m.id&&p.page_index===i))
+        missing.push({material_id:m.id,page_index:i});
+    }
+    const unsupported=pages.filter(p=>!test(sources.filter(s=>same(s,p)),c.bbox??full,sources))
+      .map(({material_id,page_index})=>({material_id,page_index}));
+    return [{claim:index,kind:c.kind,area:c.bbox??full,extent:c.extent,unsupported:unsupported.slice(0,24),
+      unavailable:missing,observed:sources.slice(0,12).map(s=>({ref:s.id,area:s.observed_region??full,state:s.state}))}];
+  }).slice(0,12);
+}
 
 /** Verify physical reach and membership. The specialist and independent page review judge meaning. */
 export function validateClaims(task:Task,cited:ImageSource[],claims:EvidenceClaim[],handoff?:AuditHandoff) {
@@ -100,7 +125,7 @@ export function validateClaims(task:Task,cited:ImageSource[],claims:EvidenceClai
       if(!task.materials.some(m=>same(m,p))) fail('Page outside this task: '+key(p));
       const local=rows.filter(s=>same(s,p));
       if(!evidenceTests.get(kind)!(local,area,rows)) fail('Insufficient '+kind+' evidence on '+key(p)+
-        '. Verify the object and view coverage, or narrow the claim to what is visible.');
+        '. Required '+JSON.stringify(area)+'; observed '+local.map(s=>s.id+':'+JSON.stringify(s.observed_region??full)).join(', ')+'. Check visibility or inspect the missing area.');
     }
     return {...claim,covered:required.map(({material_id,page_index})=>({material_id,page_index}))};
   });

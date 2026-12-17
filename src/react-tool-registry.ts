@@ -4,7 +4,8 @@ import {sha256} from './protocol.ts';
 import { currentBudget, type ContextPages } from './agent/budget.ts';
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { RepairTracker } from './agent/repair-tracker.ts';
-import { ValidationError, problem } from './agent/tool-problems.ts';
+import {invocationRef} from './agent/decision-trace.ts';
+import { ValidationError, inputType, problem, type ProblemOrigin } from './agent/tool-problems.ts';
 import { AuditError } from './config.ts';
 import type { RunEvent } from './runtime.ts';
 
@@ -16,7 +17,7 @@ export interface RegisteredTool {
   label?:string; native?:boolean; name: string; description: string; parameters: Record<string, unknown>;
   timeoutMs: number; idempotent: boolean;
   /** Same local feedback for Pi pre-validation and direct dispatch. Never executes an invalid call. */
-  feedback?:(args:ToolArgs,result:ToolResult)=>ToolResult;
+  feedback?:(args:ToolArgs,result:ToolResult,origin?:ProblemOrigin)=>ToolResult;
   execute(args: ToolArgs, context: ToolContext): Promise<ToolResult>;
 }
 export function canonicalJson(value: unknown): string {
@@ -38,6 +39,7 @@ export class ToolRegistry {
   turn = 0;
   private onEvent?: (event: RunEvent) => void;
   private readonly progress?:RepairTracker;
+  issueOf?:(args:ToolArgs)=>string|undefined;
   onAttempt?:(name:string,args:ToolArgs)=>void|AttemptEnd;
   constructor(onEvent?: (event: RunEvent) => void, progress?:RepairTracker) {
     this.onEvent = onEvent;
@@ -73,10 +75,17 @@ export class ToolRegistry {
         required:['ref'],additionalProperties:false},
       execute:async (_id,args:{ref:string;offset?:number}) => ({content:pages.read(args.ref,args.offset),details:{ok:true}}),
     }),{timeoutMs:1000});
-    return reader.definitions()[0];
+    this.contextReader=reader;
+    const definition=reader.definitions()[0];
+    return {...definition,execute:(...params:Parameters<typeof definition.execute>)=>{
+      reader.turn=this.turn;
+      reader.issueOf=this.issueOf;
+      return definition.execute(...params);
+    }};
   }
   private scope = new AbortController();
   private pages?: ContextPages;
+  private contextReader?:ToolRegistry;
   interrupt() {
     this.scope.abort();
     this.invalidateContext();
@@ -89,26 +98,46 @@ export class ToolRegistry {
     this.errors = this.repetitions = 0;
   }
   resume() { if (this.scope.signal.aborted) this.scope = new AbortController(); }
-  get(name: string) { return this.tools.get(name)?.tool; }
+  get(name: string):RegisteredTool|undefined { return this.tools.get(name)?.tool??this.contextReader?.get(name); }
   listSchemas() { return [...this.tools.values()].map(({ tool }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })); }
   private emit(event: Omit<RunEvent, 'time'>) { this.onEvent?.({ ...currentBudget()?.ids, ...event, time: new Date().toISOString() }); }
   /** Pi can reject malformed arguments before invoking execute. Mirror these failures
    * into the same task ledger without re-executing or accepting the proposed call. */
-  rejectedByPi(name:string,raw:unknown) {
+  private origin(id?:string):ProblemOrigin {
+    const budget=currentBudget(), run_id=budget?.ids.run_id, turn=this.turn;
+    const call_ref=id&&sha256(id);
+    const meter=budget?.snapshot();
+    return {turn,run_id,...(call_ref&&{call_ref,invocation_ref:invocationRef(run_id,turn,call_ref)}),
+      ...(meter&&{remaining:{requests:meter.requests.remaining,turns:meter.remaining_turns,calls:meter.remaining_calls}})};
+  }
+  // A draft can identify its own issue. Do not inject an inferred argument
+  // into the JSON schema or pass it to the tool implementation.
+  private trackingArgs(args:ToolArgs) {
+    const issue=this.issueOf?.(args);
+    return args.issue===undefined&&issue&&issue!=='single'?{...args,issue}:args;
+  }
+  rejectedByPi(name:string,raw:unknown,id?:string):ToolResult|undefined {
     if(this.scope.signal.aborted) return;
+    if(!this.tools.has(name)&&this.contextReader?.get(name)){
+      this.contextReader.turn=this.turn;
+      return this.contextReader.rejectedByPi(name,raw,id);
+    }
     const entry=this.tools.get(name);
     if(!entry||(!entry.tool.feedback&&!this.progress)||entry.validate(raw)) return;
     const args=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw as ToolArgs:{};
-    const invalid:ToolResult={ok:false,error_code:'invalid_tool_arguments',issues:this.schemaProblems(name,entry.validate)};
-    const result=entry.tool.feedback?.(args,invalid)??invalid;
-    return this.progress?.after(name,args,result,this.turn)??result;
+    const invalid:ToolResult={ok:false,error_code:'invalid_tool_arguments',issues:this.schemaProblems(name,entry.validate,raw)};
+    const origin=this.origin(id);
+    const result=entry.tool.feedback?.(args,invalid,origin)??invalid;
+    return this.progress?.after(name,this.trackingArgs(args),result,this.turn,origin)??result;
   }
-  private schemaProblems(name:string,validate:ValidateFunction) {
+  private schemaProblems(name:string,validate:ValidateFunction,raw:unknown) {
     return (validate.errors??[]).map(error=>{
-      const parts=error.instancePath.split('/').slice(1);
+      const parts=error.instancePath.split('/').slice(1).map(s=>s.replaceAll('~1','/').replaceAll('~0','~'));
       const key=error.params.missingProperty??error.params.additionalProperty;
       if(key) parts.push(key);
-      return problem('type_mismatch',parts.join('.')||name);
+      const value=parts.reduce<unknown>((row,k)=>row&&typeof row==='object'&&Object.hasOwn(row,k)?(row as ToolArgs)[k]:undefined,raw);
+      const expected=error.params.type??(error.keyword==='required'?'required field':error.keyword==='additionalProperties'?'declared properties only':error.keyword);
+      return {...problem('type_mismatch',parts.join('.')||name),expected:String(expected),received:inputType(value)};
     });
   }
   async dispatch(name: string, rawArgs: unknown, outerSignal?: AbortSignal, call?:PiCall): Promise<ToolResult> {
@@ -118,7 +147,9 @@ export class ToolRegistry {
     let finishAttempt:AttemptEnd|void=undefined;
     let result: ToolResult;
     const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs as ToolArgs : {};
-    const key = name + ':' + createHash('sha256').update(canonicalJson(rawArgs)).digest('hex');
+    let key='';
+    try {
+    key = name + ':' + createHash('sha256').update(canonicalJson(rawArgs)).digest('hex');
     this.repetitions = key === this.previousKey ? this.repetitions + 1 : 1;
     this.previousKey = key;
     if (outerSignal?.aborted) result = {ok:false,error_code:'cancelled'};
@@ -126,7 +157,7 @@ export class ToolRegistry {
     else if (!entry.validate(rawArgs)) result = { ok: false, error_code: 'invalid_tool_arguments', errors: structuredClone(entry.validate.errors), hint: 'Correct the listed JSON paths; do not repeat unchanged arguments.' };
     else {
       finishAttempt=this.onAttempt?.(name,args);
-      const paused=this.progress?.before(name,args);
+      const paused=this.progress?.before(name,this.trackingArgs(args),this.origin(call?.id));
       const controller = new AbortController();
       const signal = outerSignal ? AbortSignal.any([outerSignal, controller.signal]) : controller.signal;
       const execute = async (): Promise<ToolResult> => {
@@ -165,19 +196,29 @@ export class ToolRegistry {
         }
       }
     }
-    if(entry?.tool.feedback&&!outerSignal?.aborted) result=entry.tool.feedback(args,result);
-    if(this.progress&&!outerSignal?.aborted) {
-      if(entry&&Array.isArray(result.errors)) result.issues=this.schemaProblems(name,entry.validate);
-      // Registration of a new page or rule happens on delivery. Observe progress
-      // only after bounding the actual native content, including deferred page reads.
-      const budget=currentBudget();
-      if(result.ok&&entry?.tool.native&&result.response&&budget&&call) {
-        const response=result.response as Awaited<ReturnType<ToolDefinition['execute']>>;
-        result={...result,response:{...response,content:budget.prepareTool(call.id,response.content)}};
+    // Delivery and progress bookkeeping can throw after a successful native call.
+    // Preserve the call identity and report that failure through the same exit.
+      if(entry?.tool.feedback&&!outerSignal?.aborted) result=entry.tool.feedback(args,result,this.origin(call?.id));
+      if(this.progress&&!outerSignal?.aborted) {
+        if(entry&&Array.isArray(result.errors)) result.issues=this.schemaProblems(name,entry.validate,rawArgs);
+        // Registration of a new page or rule happens on delivery. Observe progress
+        // only after bounding the actual native content, including deferred page reads.
+        const budget=currentBudget();
+        if(result.ok&&entry?.tool.native&&result.response&&budget&&call) {
+          const response=result.response as Awaited<ReturnType<ToolDefinition['execute']>>;
+          result={...result,response:{...response,content:budget.prepareTool(call.id,response.content)}};
+        }
+        result=this.progress.after(name,this.trackingArgs(args),result,this.turn,this.origin(call?.id));
       }
-      result=this.progress.after(name,args,result,this.turn);
+      finishAttempt?.(result);
+      JSON.stringify(result);
+      if(!entry?.tool.native) structuredClone(result);
+    } catch(error) {
+      result=error instanceof AuditError
+        ?{ok:false,error_code:error.code,message:error.message}
+        :{ok:false,error_code:'tool_delivery_failed',message:'工具结果未能送达，请核对当前状态。'};
+      this.cache.delete(key);
     }
-    finishAttempt?.(result);
     const interrupted=outerSignal?.aborted||Array.isArray(result.issues)&&result.issues.some(p=>!p.retryable);
     if(interrupted) this.repetitions=0;
     this.errors = result.ok||interrupted ? 0 : this.errors + 1;
@@ -188,13 +229,13 @@ export class ToolRegistry {
     }
     const duration_ms = performance.now() - started;
     // Chat payloads may include private files and images. Keep them out of the trace.
-    const input = entry?.tool.native ? {} : args;
+    const input = entry?.tool.native || !key ? {} : args;
     const output = entry?.tool.native ? {ok:result.ok, error_code:result.error_code} : result;
     this.calls.push({ name, args: structuredClone(input), output: structuredClone(output), duration_ms, cached, turn: this.turn });
     this.emit({ type: 'registry_dispatch', tool: name, ok: result.ok, duration_ms, cached, input, output,
       subagent:currentBudget()?.limits.kind,call_ref:call&&sha256(call.id),dispatched:true,executed,
       ...(typeof result.passed==='boolean'||result.passed===null?{condition:result.passed}:{}),
-      arg_fields:Object.keys(entry?.tool.parameters.properties ?? {}).filter(key=>Object.hasOwn(args,key)),
+      issue:this.issueOf?.(args),arg_fields:Object.keys(entry?.tool.parameters.properties ?? {}).filter(key=>Object.hasOwn(args,key)),
       turn:this.turn, arg_digest:key.slice(-64), ...(result.error_code && typeof result.error_code === 'string' ? {code:result.error_code} : {}) });
     return result;
   }

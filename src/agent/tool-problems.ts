@@ -1,13 +1,22 @@
 import { AuditError } from '../config.ts';
 
+export type ProblemOrigin = {
+  turn:number; call_ref?:string; invocation_ref?:string; run_id?:string;
+  remaining?:{requests:number|null;turns:number|null;calls:number|null};
+};
+export const inputType=(v:unknown)=>v===undefined?'missing':v===null?'null':Array.isArray(v)?'array':
+  Number.isInteger(v)?'integer':typeof v;
+
 // Retain the public error code. The narrower cause is for the next Pi decision.
 export type Problem = {
   specialist?:import('./specialist-summary.ts').IncompleteReview;
-  cause:string; field_path:string; source_ref?:string; expected:string;
-  available_refs?:string[];reuse_readings?:string;reusable_indices?:number[]; repair_options:string[]; retryable:boolean;
+  cause:string; field_path:string; received?:string; source_ref?:string; expected:string;
+  available_refs?:string[];reuse_readings?:string;reusable_fields?:string[];reusable_indices?:number[]; repair_options:string[]; retryable:boolean;
 };
 type Remedy = [expected:string, options:string[], retryable?:boolean];
 const remedies=new Map<string,Remedy>([
+  ['intent_revision',['本次用户要求的准确原话',['核对操作对象与权限，修正初步理解时用 intent_basis 引用当前用户消息。用户限定的范围仍有效。']]],
+  ['case_unavailable',['本人可访问的现有补拍单',['核对当前业务对象。需要办理已有补拍单时使用其真实引用。']]],
   ['issue_missing',['已有事项编号',['单项省略 issue。多项从 issues 选择编号，不能填事项描述。']]],
   ['observation_missing',['当前可用的原话或同页观察',['引用已读观察编号或逐字引文','未查看该页时先读材料']]],
   ['observation_mismatch',['与观察引用一致的附件和页码',['每页分别记录理解','同页观察可以省略附件和页码']]],
@@ -49,8 +58,33 @@ const remedies=new Map<string,Remedy>([
   ['budget_exhausted',['剩余预算足够',['总结已完成的部分'],false]],
   ['argument_invalid',['符合工具定义的参数',['检查字段与有效引用']]],
 ]);
+// Both the Pi proposal / schema path and the executed tool path use
+// the same vocabulary. A valid negative check is never a failed tool.
+const categories=new Map<string,string>();
+for(const [category,list] of [
+  ['schema','argument_invalid type_mismatch invalid_tool_arguments'],
+  ['reference','reference_kind observation_as_text source_missing source_required fact_reference_invalid binding_unknown case_unavailable'],
+  ['selection','selector_no_match selector_ambiguous invalid_selector partial_quantity'],
+  ['measurement','unit_missing unit_mismatch unit_ambiguous invalid_quantity'],
+  ['rule_constant','rule_parameter_unbound quote_not_found'],
+  ['comparison','comparison_invalid wrong_subject'],
+  ['evidence','evidence_gap evidence_scope_mismatch recheck_incomplete claim_revision_required'],
+  ['unsupported','evidence_not_supported'],
+  ['applicability','applicability_unchecked applicability_mismatch'],
+  ['reference_type','wrong_reference_type'],
+  ['source','source_incomplete'],
+  ['quota','agent_request_budget agent_turn_limit agent_context_budget agent_token_budget agent_tool_budget'],
+  ['cancelled','cancelled user_cancelled chat_cancelled'],
+  ['consistency','stale_draft supplementary supplement_reference supplement_sequence material_changed version_unresolved source_retired'],
+  ['permission','permission_denied intent_revision'],['transport','transport timeout service_failure'],
+  ['stop','stopped budget_exhausted'],['progress','unchanged specialist_stalled'],
+]) for(const name of list.split(' ')) categories.set(name,category);
+export function problemCategory(code:string,cause=causeFor(code)){
+  return categories.get(code)??categories.get(cause)??cause;
+}
 const reasons=new Map<string,string>();
 for(const [cause,codes] of [
+  ['requirement_open','applicability_unchecked applicability_mismatch'],
   ['wrong_subject','check_replacement_invalid check_superseded range_repair_invalid geometry_page_mismatch'],
   ['requirement_open','check_withdrawal_invalid check_conflict range_withdrawal_invalid calculation_pending range_incomplete recheck_incomplete'],
   ['source_missing','source_required source_unreadable metadata_missing quote_not_found rule_parameter_unbound'],

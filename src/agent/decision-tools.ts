@@ -3,9 +3,11 @@ const text=(maxLength:number)=>({type:'string',minLength:1,maxLength});
 const citation={source:text(180),quote:text(1000)};
 const fragment={type:'object',properties:citation,required:['source','quote'],additionalProperties:false};
 export const refs={type:'array',maxItems:32,items:text(100),uniqueItems:true};
-export const factRefs={...refs,description:'引用 task_state.fact_options 中的事实或观察，勿填规则引用。'};
-export const issueRef={type:'string',maxLength:120,description:'已有事项编号，单项省略或填 single，多项取自 task_state.issues 的 id。事项标题放在 goal。'};
+export const factRefs={...refs,description:'事实或观察引用。'};
+export const issueRef={type:'string',maxLength:120,description:'单项省略，多项用 issues.id。'};
 export const intent={type:'string',enum:['consult','preview','audit'],description:'咨询、预览或正式审核。'};
+export const intentBasis={type:'object',properties:{...citation,reason:text(240)},required:['source','quote','reason'],
+  additionalProperties:false,description:'引用当前消息与改判依据。'};
 export const sourceSchema={
   type:'object',maxProperties:256,description:'与 declarations 或 metadata 同名的原文出处。用消息或已读申报引用，message 指最新消息，支持 fragments 和 .序号.字段。',
   additionalProperties:{...fragment,properties:{...citation,fragments:{type:'array',items:fragment,maxItems:24}}}

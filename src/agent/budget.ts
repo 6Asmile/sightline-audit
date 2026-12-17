@@ -225,7 +225,7 @@ export class RunBudget {
     const run_id=randomUUID();
     this.ids={run_id,trace_id:parent?.ids.trace_id ?? limits.traceId ?? run_id,...(parent && {parent_id:parent.ids.run_id})};
     const caller=activeMeter();
-    this.meter=caller?caller.child(limits.kind??'subagent',run_id,parent?.limits.reserveReview?1:0)
+    this.meter=caller?caller.child(limits.kind??'subagent',run_id,parent?.limits.reserveReview?1:0,limits.observeRequest)
       :new RequestMeter(this.ids.trace_id,run_id,limits.kind??'main',limits.pool,
         {onEvent:limits.onRequest,observeRequest:limits.observeRequest});
     this.inheritedRequests=this.meter.retained;

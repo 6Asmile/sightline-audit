@@ -83,9 +83,11 @@ export function checkProgress(previous:AuditDraft|undefined,digest:string|undefi
     '。当前草稿 '+previous.id+'。可核对已有发现，补充新证据或说明尚缺的信息。');
 }
 
-export function reviewForModel(review:DraftReview) {
+export function reviewForModel(review:DraftReview,ref:(id:string)=>string=id=>id) {
   const {attempts,dependencies,measurements,...data}=review;
-  return {...data,...measurements?.length&&{measures:measurements.map(({ref,key,value,unit,original_unit})=>({ref,key,value,unit,original_unit}))},history:attempts.map(({revision,rule,version})=>({revision,rule,version}))};
+  return {...data,materials:data.materials.map(m=>({...m,cited:m.cited.map(ref)})),
+    clauses:data.clauses.map(c=>({...c,source_id:ref(c.source_id)})),
+    calculations:data.calculations?.map(c=>({...c,id:ref(c.id)})),...measurements?.length&&{measures:measurements.map(({ref,key,value,unit,original_unit})=>({ref,key,value,unit,original_unit}))},history:attempts.map(({revision,rule,version})=>({revision,rule,version}))};
 }
 
 // Only send open issues and surviving declaration ids. No cross-rule judgment or proof bindings.

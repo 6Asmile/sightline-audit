@@ -197,6 +197,7 @@ export class RuleBindings {
   private readonly previewFields=new Map<string,string[]>();
   private readonly compared=new Map<string,Set<string>>();
   private lastComparison?:string[];
+  comparedPair(a:string,b:string) {return this.compared.get(a)?.has(b)??false;}
   comparisonKeys(items:string[]) {
     return items.map(value=>{
       const hit=this.read.get(value);
@@ -223,6 +224,8 @@ export class RuleBindings {
         return value==null||value==='';
       });
       return {key,ref,title:this.titles.get(key)?.slice(0,72),missing:missing.slice(0,12),roles:roles.slice(0,8),
+        known:fields.filter(field=>!missing.includes(field)).slice(0,12),
+        compared:[...this.compared.get(key)??[]].slice(-4),
         version_confirmed:this.versionBasis(ref,date).confirmed,
         distinct:at<0?undefined:{at:at+1,text:hit.clauses[at].trim().slice(0,120)}};
     });
