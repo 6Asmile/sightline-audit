@@ -10,8 +10,8 @@ function define(dimension:Dimension,name:string,factor:bigint,divisor:bigint,...
 define('mass','kg',1000n,1n,'千克','公斤','kilogram','kilograms');
 define('mass','g',1n,1n,'gram','grams','克');
 define('mass','mg',1n,1000n,'毫克','milligram','milligrams');
-define('length','mm',1n,1n,'毫米');
-define('length','cm',10n,1n,'厘米');
+define('length','mm',1n,1n,'毫米','millimeter','millimeters','millimetre','millimetres');
+define('length','cm',10n,1n,'厘米','centimeter','centimeters','centimetre','centimetres');
 define('length','m',1000n,1n,'米');
 define('capacity','ml',1n,1n,'毫升','milliliter','milliliters','millilitre','millilitres');
 define('capacity','l',1000n,1n,'升','liter','liters','litre','litres');
@@ -19,7 +19,7 @@ define('percent','%',1n,1n);
 
 export const scale=new Map([...units].map(([key,u])=>[key,u.dimension]));
 export const normalize=(s:string)=>s.normalize('NFKC').replaceAll('−','-');
-export const getUnit=(name:string)=>units.get(normalize(name).toLowerCase());
+export const getUnit=(name:string)=>units.get(normalize(name).trim().toLowerCase());
 export const canonicalUnit=(name:string)=>getUnit(name)?.name??name;
 export const fieldUnit=(path:string)=>path.includes('_')?getUnit(path.split('_').at(-1)!):undefined;
 const pattern=[...units.keys()].sort((a,b)=>b.length-a.length).map(n=>/^[a-z]/.test(n)?n+'(?![a-z0-9/])':n).join('|');

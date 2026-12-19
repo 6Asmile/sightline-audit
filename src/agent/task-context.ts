@@ -47,7 +47,9 @@ const normalize=(s:string)=>s.normalize('NFKC').trim();
 const secret=/(?:\bsk-[\w-]{12,}|\bbearer\s+[\w.~-]{8,}|(?:password|api[_-]?key|cookie|authorization)\s*[:=]\s*\S+)/i;
 const digest=(parts:unknown[])=>sha256(JSON.stringify(parts)).slice(0,16);
 const boolText=new Map([['true',true],['false',false],['是',true],['否',false],['有',true],['无',false],['没有',false],['不是',false],['未有',false],['并非',false],['不含',false],['不具备',false],['含有',true],['具备',true]]);
-const dates=/\b(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)/gu;
+const dates=/(?<![\dA-Za-z])(\d{4})[ \t]*[-/.年][ \t]*(\d{1,2})[ \t]*[-/.月][ \t]*(\d{1,2})(?:[ \t]*日)?(?!\d)/gu;
+const labelledDate=new RegExp(String.raw`(?:审[核单查]|核验|评审)(?:基准)?日期\s*[:为是]?\s*(`+dates.source+')','gu');
+const documentDate=/(?:生产日期|出厂日期|有效期至|作废日期|签发日期|到期日|失效日期|撤回日期)\s*[:为是]?\s*$/u;
 
 export function calendarDay(raw:string) {
   const m=Array.from(normalize(raw).matchAll(dates));
@@ -192,7 +194,7 @@ export class TaskContext {
     this.selections.clear();
     this.candidates.clear();
     // A labelled review date is a data field. Never infer one from arbitrary dates on a page.
-    const explicit=Array.from(normalize(prompt).matchAll(/(?:审[核单查]|核验|评审)(?:基准)?日期\s*[:为是]?\s*(\d{1,4}[-/.年]\d{1,2}[-/.月]\d{1,4}日?)/gu));
+    const explicit=Array.from(normalize(prompt).matchAll(labelledDate));
     if(explicit.length) {
       this.dateProblem=true;
       this.dateCandidates=[];
@@ -658,8 +660,13 @@ export class TaskContext {
         prior.quantity&&(prior.quantity.digits!==quantity?.digits||prior.quantity.original_unit!==quantity.original_unit)))
         return invalid('fact_conflict','字段转换不能更换原始出处或数值。',path);
       if(spans.some(s=>this.retired.has(s.source.split(':')[0]))||retired.some(id=>key.startsWith('material_context.'+id+'.')||JSON.stringify(value).includes(id))) return fail('请移除已停用的资料。');
-      if(key==='review_date'&&/(?:生产日期|出厂日期|有效期至|作废日期|签发日期|到期日|失效日期|撤回日期)\s*[:为是]?\s*$/u.test(normalize(text).slice(0,offset+normalize(quote).indexOf(String(raw)))))
-        return invalid('date_role_conflict','该日期属于商品或文件，请确认审核基准日期。');
+      if(key==='review_date'){
+        // Match the actual source span even when the proposed day is in ISO form.
+        const matching=[...normalize(quote).matchAll(dates)].filter(m=>calendarDay(m[0])===value);
+        if(matching.length!==1) return invalid('date_unresolved','请单独引用审核日期。');
+        if(documentDate.test(normalize(text).slice(0,offset+matching[0].index)))
+          return invalid('date_role_conflict','该日期属于商品或文件，请确认审核基准日期。');
+      }
       if(key==='review_date'&&(this.dateLocked||
          (this.dateCandidates.length&&!this.dateCandidates.includes(String(value)))))
         return invalid('date_unresolved','该日期与明确指定的审核日期冲突，请确认。');

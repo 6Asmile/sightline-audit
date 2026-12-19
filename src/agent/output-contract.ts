@@ -42,6 +42,27 @@ function lines(ref:string,text:string){
     return {ref:ref+'~'+digest+'~'+index,start:index!,end:index!+line.length,field:field?.[1],value:field?.[2]};
   });
 }
+// Use already delivered OCR only. Never infer a rule, rewrite text or authorize a read.
+export function readingHints(task:TaskContext) {
+  const labels=new Set<string>();
+  const groups=new Map<string,Map<string,string>>();
+  for(const ref of [...task.observations.keys()].slice(-12)){
+    const src=task.textSource(ref);
+    if(src?.kind!=='ocr'||!src.text||src.crop||!src.file) continue;
+    const page=JSON.stringify([src.file,src.page]);
+    for(const row of lines(ref,src.text).slice(0,100)){
+      const field=row.field?.trim();
+      if(!field||!row.value||field.length>40) continue;
+      labels.add(field);
+      const key=JSON.stringify([field,row.value.trim()]);
+      const seen=groups.get(key)??new Map<string,string>();
+      seen.set(page,row.ref);
+      groups.set(key,seen);
+    }
+  }
+  return {fields:[...labels].slice(-16),repeated:[...groups.values()].filter(g=>g.size>1)
+    .slice(0,6).map(g=>[...g.values()])};
+}
 export function excerpts(ref:string,text:string,offset=0){
   const rows=lines(ref,text);
   return {items:rows.slice(offset,offset+24).map(({ref,start,end,field})=>({ref,field,text:text.slice(start,end)})),
@@ -54,11 +75,26 @@ export function selectedLine(task:TaskContext,id:string){
   const row=lines(ref,source.text).find(r=>r.ref===id);
   if(row) return {...row,source:ref,text:source.text.slice(row.start,row.end)};
 }
-// Keep the first observation intact. A second reading has its own page-bound reference.
-export function lineRegion(task:TaskContext,id:string,file:string,page:number,size?:number[]){
+// Resolve before requesting access, then bind the same row again after approval.
+export function rereadTarget(task:TaskContext,id:string){
   const row=selectedLine(task,id);
   const source=row&&task.textSource(row.source);
-  if(!row||source?.kind!=='ocr'||source.crop||source.file!==file||source.page!==page||!size?.every(n=>n>0))
+  if(!row||source?.kind!=='ocr'||source.crop||!source.file||!source.page)
+    return reject('请选择当前文件原页中的文字行。');
+  return {row,source,file:source.file,page:source.page};
+}
+export function lineDifferences(first:string,second:string){
+  const a=Array.from(first),b=Array.from(second);
+  let i=0,j=0;
+  while(i<a.length&&a[i]===b[i]) i++;
+  if(i===a.length&&i===b.length) return;
+  while(j<Math.min(a.length,b.length)-i&&a[a.length-j-1]===b[b.length-j-1]) j++;
+  return {at:i+1,first:a.slice(i,a.length-j).join(''),second:b.slice(i,b.length-j).join('')};
+}
+// Keep the first observation intact. A second reading has its own page-bound reference.
+export function lineRegion(task:TaskContext,id:string,file:string,page:number,size?:number[]){
+  const {row,source}=rereadTarget(task,id);
+  if(source.file!==file||source.page!==page||!size?.every(n=>n>0))
     return reject('请选择当前文件原页中的文字行。');
   const index=source.text!.slice(0,row.start).split('\n').length-1;
   const box=source.boxes?.[index];
@@ -267,6 +303,17 @@ export function readyExcerpt(task:TaskContext,issue:string){
   if(!output||!strictOutput(output)) return false;
   try {return exactAnswer(task,output,'').source_matched;}
   catch {return false;}
+}
+// Surface only line references from the current, already delivered material.
+export function excerptOptions(task:TaskContext) {
+  return [...task.outputs.values()].filter(c=>strictOutput(c)&&c.request===task.messageRef&&c.revision===task.version)
+    .flatMap(c=>(c.parts??[]).flatMap(p=>{
+      const source=task.textSource(p.ref);
+      if(!source?.text||source.kind!=='ocr'||source.crop||bounded(p)) return [];
+      const fields=(p.scope??c.requirement)?.fields;
+      return lines(p.ref,source.text).filter(row=>!fields?.length||row.field&&fields.includes(row.field))
+        .map(row=>({line:row.ref,field:row.field,page:source.page}));
+    })).slice(0,12);
 }
 export function needsExcerptSelection(task:TaskContext,answer:string) {
   const eligible=[...task.outputs.values()].some(c=>strictOutput(c)&&(!!c.requirement||c.parts?.some(p=>p.scope)||c.parts?.some(p=>!bounded(p)&&

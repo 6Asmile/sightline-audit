@@ -52,11 +52,13 @@ export function scopeShape(c:Partial<EvidenceClaim>) {
 }
 export function claimSchema(common:Record<string,unknown>,selectors:Record<'bbox'|'pages'|'role',unknown>) {
   return {type:'object',additionalProperties:false,properties:{...common,extent:{type:'string',enum:[...scopeFields.keys()]},...selectors},
-    required:[...Object.keys(common),'extent'],anyOf:[...new Set(scopeFields.values())].map(field=>({
+    required:Object.keys(common),anyOf:[{
+      properties:{kind:{enum:['observed']},source_ids:{type:'array',maxItems:1},extent:{not:{}},bbox:{not:{}},pages:{not:{}},role:{not:{}}}
+    },...[...new Set(scopeFields.values())].map(field=>({
       properties:{extent:{enum:[...scopeFields].filter(([,f])=>f===field).map(([e])=>e)},
         ...Object.fromEntries(Object.keys(selectors).map(k=>[k,k===field?{}:{not:{}}]))},
-      ...(field&&{required:[field]})
-    }))};
+      required:field?['extent',field]:['extent']
+    }))]};
 }
 
 type ScopeCheck=(rows:ImageSource[],area:number[],all:ImageSource[])=>boolean;

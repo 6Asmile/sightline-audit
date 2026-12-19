@@ -83,9 +83,9 @@ export function searchRules(snapshot:Snapshot,query:string,options:RuleQuery={},
       if(!hit) throw new AuditError('rule_not_built','未找到要比较的版本，请核对规则目录。');
       return hit;
     });
-  } else matches=exact.length?exact:!search?rows:rankRules({text:q,fields,roles},index,retrievers).map(i=>rows[i]);
+  } else matches=exact.length?exact:!search?rows:rankRules({text:addressed,context:options.fact_text&&normalize(options.fact_text),fields,roles},index,retrievers).map(i=>rows[i]);
   const snapshotId=digest([id,ctx?.windows]);
-  const key=digest([snapshotId,q,fields,roles,compare,day,full,options.shared,matches.map(r=>r.key)]).slice(0,24);
+  const key=digest([snapshotId,addressed,q,fields,roles,compare,day,full,options.shared,matches.map(r=>r.key)]).slice(0,24);
   const offset=pageOffset(options,key);
   const limit=compare?matches.length:Math.min(options.limit??(full?5:search?10:rows.length),full?8:100);
   const page=matches.slice(offset,offset+limit);

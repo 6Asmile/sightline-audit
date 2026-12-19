@@ -116,8 +116,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   if (options.signal?.aborted) throw new AuditError('cancelled', '运行已取消');
   const agentDir = join(cfg.data, 'pi');
   await mkdir(agentDir, { recursive: true, mode: 0o700 });
+  let requireAction=false;
   const { runtime, model } = await openChatModel(cfg, options.role, options.modelId, {
-    reasoningMode: options.reasoningMode, promptCacheKey: options.promptCacheKey,
+    reasoningMode: options.reasoningMode, promptCacheKey: options.promptCacheKey, requireAction:()=>requireAction,
   });
   const protocol=protocolFor(cfg.model).protocol;
   const settings = SettingsManager.inMemory();
@@ -204,6 +205,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   let reviewPending:ReturnType<typeof reviewOpportunity>;
   session.agent.transformContext = async (messages, activeSignal) => {
     if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
+    requireAction=reviewPending==='authorization';
     const pinned = options.pinned?.();
     const checked=rejected.size?messages.map(row=>{
       if(row.role!=='toolResult'||!row.isError) return row;
@@ -239,9 +241,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
           output=>emit({type:'decision_budget',turn:turns,output}));
         if(reviewPending) {
           const content=reviewPending==='authorization'
-            ?'尚无审批请求。若操作目标已明确，提出相应工具调用，系统会在执行前展示确认卡。缺少必要信息时直接询问。'
+            ?'下一项操作还未发起。请调用实际工具提交审批；确实需要用户补充事实时，用 update_audit_task 的 clarification 记录具体问题。恢复会话不代表批准后续操作。'
             :reviewPending==='select_excerpt'
-            ?'摘录无法在已读来源中唯一定位。按用户要求重新选择原文，保留原有格式。重复片段可用 output.parts 指明范围。'
+            ?'原文位置未确认。用 read_chat_attachment 的 recheck_line 复读有疑问的行，或用 update_audit_task 的 output.items 按顺序选取已核实的行。请勿重复未定位的答案。'
             :'正式审核还没有回执。请对照用户要求补完仍可办理的事项。确实缺少关键信息时向用户提问。';
           result=[...result,{role:'system',content,timestamp:Date.now()}];
           reviewPending=undefined;
@@ -325,7 +327,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         turns>=budget.turnLimit||!budget.canReconsider()) return;
       const state=options.completionCheck!(session.getLastAssistantText());
       const reason=reviewOpportunity(state);
-      const checkpoint=state.progress??'initial';
+      const checkpoint=JSON.stringify([reason,state.progress]);
       if(!reason||reconsidered.has(checkpoint)) return;
       reconsidered.add(checkpoint);
       reviewPending=reason;

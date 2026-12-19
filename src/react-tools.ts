@@ -6,7 +6,7 @@ import {checkNote,type Findings,type ReviewNote} from './agent/draft-review.ts';
 import {RangeRepairs} from './agent/range-repairs.ts';
 import {SpecialistProgress} from './agent/specialist-progress.ts';
 import {availableReferences,textSpan,withReferences,type TextSelector} from './agent/tool-references.ts';
-import {resolveNumbers,parameterRefs,constantsFor,measuredInputs} from './agent/number-operands.ts';
+import {resolveNumbers,numericOptions,parameterRefs,constantsFor,measuredInputs} from './agent/number-operands.ts';
 import {approveWithdrawals,withdrawalSchema} from './agent/check-withdrawal.ts';
 import {checkState,registerCheck,type RegisteredCheck} from './agent/check-identity.ts';
 import {checkUse,comparisonSchema,linkComparisons,type ComparisonRef} from './agent/comparison-links.ts';
@@ -69,7 +69,12 @@ const selectors = { type: 'array', maxItems: 200, items: obj({ source_id: str, p
 const index={type:'integer',minimum:1,description:'One-based position of the complete number within the cited row.'};
 const measurement=obj({source_id:str,index},['source_id']);
 const boundary={anyOf:[{type:['number','string']},measurement]};
-const measurements={...selectors,items:{...selectors.items,properties:{...selectors.items.properties,index}}};
+const measurements={...selectors,description:'Ordered readings. For multiple numbers use index alone. Omit source_ids with selectors.',
+  items:{...selectors.items,properties:{...selectors.items.properties,index}}};
+function readings<T extends {fact:string;state?:string}>(row:T){
+  const numbers=row.state==='readable'?numericOptions(row.fact):[];
+  return numbers.length>1?{...row,numbers}:row;
+}
 const calculation = {
   source_ids: strings, selectors:{...selectors,description:'Select an exact quote, start/end (zero-based, exclusive end), row and column (one-based, tabs or vertical bars), or capture group.',
     items:{...selectors.items,properties:{...selectors.items.properties,...textSelection}}}, metadata_field: str, quote_id: str,
@@ -252,7 +257,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       state.ocrFailures.delete(index);
       const registered=state.evidence.addOcr(lines,material.role);
       reuse.bind(registered,key||undefined,!!cached);
-      return { ok: true, ...(cached&&{reused:true}), lines: registered, model: result.model, usage: result.usage,
+      return { ok: true, ...(cached&&{reused:true}), lines: registered.map(readings), model: result.model, usage: result.usage,
         ...(result.fallback && { fallback: result.fallback }) };
     } catch (error) {
       if(!(error instanceof AuditError&&isBudgetLimit(error.code)))
@@ -289,7 +294,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       if(key&&!cached&&!signal?.aborted) deps.materialCache?.put(key,response.text);
       reuse.bind(facts,key||undefined,!!cached);
       visualWitnesses.set(index, facts[0]);
-      return { ok: true, facts, ...(cached&&{reused:true}) };
+      return { ok: true, facts:facts.map(readings), ...(cached&&{reused:true}) };
     }, 60000);
   register('analyze_image_geometry', 'Compute actual frame, cell, polygon or bbox relations. Coordinates are derived from referenced source boxes. Python modes use original pixels.',
     { ...page, source_ids: strings, mode: enumString(['label_frames', 'frame_boundary', 'matrix_cell', 'polygon_containment', 'spatial_relation']),
@@ -368,12 +373,18 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       const reference=task[parameters('date_calendar').date_source];
       return reuse.checked(args,['date',values,reference],()=>dateOperator(String(args.operation),values,reference,args,parameters('date_calendar')));
     });
-  register('check_unit_math', 'Exact quantities. Cite each O/V row once. Select by number index if needed. Predicates test each measurement. greater_than/at_least use minimum, less_than/at_most use maximum. value_in_range requires both bounds. Bounds are rule constants or {source_id,index}. Pairs use two measurements or one plus metadata_field/expected. Tolerances use threshold. sum_equals compares the sum with the target. ratio_percent compares 100 times the first divided by the second with a percentage target.',
+  register('check_unit_math', 'Use source_ids for whole readings or selectors for positions. One target: metadata_field or expected. For ranges use minimum/maximum (constant or indexed source); omit measured selectors for a declared range target. Tolerance uses threshold.',
     { ...calculation, minimum:boundary,maximum:boundary,selectors:measurements,parameter_refs:parameterRefs,
       include_minimum:{type:'boolean'},include_maximum:{type:'boolean'},
       repairs_range:{type:'string',pattern:'^P[1-9][0-9]*$',description:'A pending range ID to retry with corrected sources or an explicit single-bound condition. Use the same clause and target.'},
-      operation: enumString(unitOperations) }, ['operation', 'source_ids', 'quote_id'], async args => {
+      operation: enumString(unitOperations) }, ['operation', 'quote_id'], async args => {
       quote(args);
+      if(args.source_ids===undefined){
+        const refs=[...(args.selectors as {source_id:string}[]??[]),args.minimum,args.maximum]
+          .flatMap(v=>v&&typeof v==='object'&&'source_id' in v?[String(v.source_id)]:[]);
+        if(!refs.length) throw new AuditError('source_required','Cite a reading or choose a numeric position.');
+        args.source_ids=[...new Set(refs)];
+      }
       rangeRepairs.validate(args);
       const numbers=resolveNumbers(args,id=>state.evidence.image(id),key=>readField(args,key),frozenText,deps.handoff?.declarations,state.evidence.context().quotes);
       if(numbers.partial) return {ok:false,error_code:'range_incomplete',partial:numbers.partial,
@@ -458,7 +469,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
         fact_refs:{type:'array',items:str,maxItems:64,uniqueItems:true,description:'Only refs from assignment.declarations or assignment.interpretations. Omit when unused.'},questions:notes,conflicts:notes}),
       comparison_refs:comparisonSchema,
       reuse_claims:{type:'string',description:'Reuse unchanged claims by the reference returned on a failed submission. Keep evidence_refs unchanged and omit claims.'},
-      claims:{type:'array',maxItems:32,description:'Only state what the original image can show. For comparisons with a declaration, keep the local observed claim here and cite the calculation in comparison_refs. Choose the observed extent. region takes only bbox, pages only pages, role only role. No extra selector for page, material or all.',
+      claims:{type:'array',maxItems:32,description:'For one observed reading give kind, subject and source_ids only; its registered box is used. For other claims specify extent. region adds bbox, pages adds pages, role adds role. Cite calculations in comparison_refs.',
         items:claimSchema({kind:enumString(['observed','absent','exclusive','consistent','attribution','uncertain']),
           subject:brief,source_ids:{...strings,items:imageRef,uniqueItems:true}},{role:str,bbox:box,
           pages:{type:'array',items:obj(page,['material_id','page_index']),minItems:1,maxItems:100,uniqueItems:true}})},
@@ -498,7 +509,13 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
           throw new AuditError('claim_revision_required','The observation set changed. Provide current claims.');
         args={...args,claims:structuredClone(selected.claims)};
       }
-      const claims=(args.claims??[]) as EvidenceClaim[];
+      const claims=((args.claims??[]) as EvidenceClaim[]).map(c=>{
+        if(c.extent!==undefined) return c;
+        const row=observations.find(s=>s.id===c.source_ids[0]);
+        if(c.kind!=='observed'||c.source_ids.length!==1||!row?.bbox)
+          throw new AuditError('evidence_scope_mismatch','Choose one cited observation with a registered box or specify its exact extent.');
+        return {...c,extent:'region' as const,bbox:[...row.bbox]};
+      });
       let verified:ReturnType<typeof validateClaims>;
       try {verified=validateClaims(task,observations,claims,deps.handoff);}
       catch(error){

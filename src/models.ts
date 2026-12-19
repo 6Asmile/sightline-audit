@@ -76,7 +76,7 @@ export async function fetchModelList(connection: ModelConnection, signal: AbortS
 }
 
 export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, modelId = cfg.model[role],
-  { reasoningMode = 'default', promptCacheKey }: { reasoningMode?: ReasoningMode; promptCacheKey?: string } = {}) {
+  { reasoningMode = 'default', promptCacheKey, requireAction }: { reasoningMode?: ReasoningMode; promptCacheKey?: string; requireAction?:()=>boolean } = {}) {
   const connection = cfg.model;
   const key = configuredKey(cfg);
   if (!modelId) throw new AuditError('model_not_configured', role === 'vision' ? '当前供应商未配置视觉模型。' : '当前供应商未配置文本模型。');
@@ -107,8 +107,13 @@ export async function openChatModel(cfg: Pick<Config, 'model'>, role: ChatRole, 
       fetch: (_url, init) => streamFetch(connection, target, init),
       onPayload: async (payload, selectedModel) => {
         const replacement = await options?.onPayload?.(payload, selectedModel) ?? payload;
-        return connection.extraBody || reasoningBody || cacheBody
-          ? { ...asRecord(replacement), ...connection.extraBody, ...reasoningBody, ...cacheBody } : replacement;
+        const body=asRecord(replacement);
+        // Only a stalled approval turn needs a decision. Pi still offers the full permitted tool set.
+        const decision=requireAction?.()&&adapter.protocol==='openai_responses'&&
+          Array.isArray(body?.tools)&&body.tools.length&&(!body.tool_choice||body.tool_choice==='auto')
+          ?{tool_choice:'required'}:undefined;
+        return connection.extraBody || reasoningBody || cacheBody || decision
+          ? { ...asRecord(replacement), ...connection.extraBody, ...reasoningBody, ...cacheBody, ...decision } : replacement;
       },
     }),
   });
