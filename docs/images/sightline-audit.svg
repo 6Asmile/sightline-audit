@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 584 102" width="584" height="102" role="img" aria-labelledby="brand">
+  <title id="brand">sightline-audit</title>
+  <style>
+    .word { fill: #111b30 }
+    @media (prefers-color-scheme: dark) { .word { fill: #e7efff } }
+  </style>
+  <defs>
+    <linearGradient id="blue" x2="0.9" y2="1">
+      <stop stop-color="#1867ee"/>
+      <stop offset="1" stop-color="#1244ba"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="6" width="90" height="90" rx="25" fill="url(#blue)"/>
+  <g fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M38 24H29Q23 24 23 30V39M62 24H71Q77 24 77 30V39M23 63V72Q23 78 29 78H38M62 78H71Q77 78 77 72V63" stroke="#fff" stroke-width="5"/>
+    <path d="m35 52 10 10 21-23" stroke="#91f3ef" stroke-width="7"/>
+  </g>
+  <text x="115" y="73" class="word" font-family="Inter,Arial,Helvetica,sans-serif" font-size="70" font-weight="700" letter-spacing="-3.2" textLength="460" lengthAdjust="spacingAndGlyphs">sightline-audit</text>
+</svg>

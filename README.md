@@ -1,153 +1,219 @@
 <div align="center">
-
-# sightline-audit
-
-**商品审核助手，帮你从包装、申报单和检测报告中找出差异，把每条依据标回原图。**
-
-[快速上手](#快速上手) · [主要功能](#主要功能) · [工作原理](#工作原理) · [本地部署](#本地部署) · [使用指南](docs/usage.md)
-
+  <a href="https://github.com/6Asmile/sightline-audit">
+    <img src="docs/images/sightline-audit.svg" width="460" alt="sightline-audit">
+  </a>
+  <p><strong>把商品材料交给审核 Agent，从每条结论点回原图。</strong></p>
+  <p>
+    <a href="#-快速开始"><strong>快速开始</strong></a> ·
+    <a href="#-主要功能">主要功能</a> ·
+    <a href="#-本地部署">本地部署</a> ·
+    <a href="docs/usage.md">使用指南</a> ·
+    <a href="https://github.com/6Asmile/sightline-audit/issues">问题反馈</a>
+  </p>
+  <p>
+    <a href="package.json"><img src="https://img.shields.io/badge/Node.js-24-417E38?logo=nodedotjs&amp;logoColor=white" alt="Node.js 24"></a>
+    <a href="package.json"><img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&amp;logoColor=white" alt="TypeScript"></a>
+    <a href="#-系统架构"><img src="https://img.shields.io/badge/Agent-Pi-6749C9" alt="Pi Agent"></a>
+    <a href="#-本地部署"><img src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&amp;logoColor=white" alt="PostgreSQL"></a>
+  </p>
 </div>
 
-## 快速上手
+<details open>
+<summary><b>📕 目录</b></summary>
 
-同一件商品，申报单和检测报告各写了一个宽度。哪一个对不上？
-
-在「审单助手」里上传两份材料，直接提问。
-
-> 帮我核对包装正面的宽度。两边各写了多少？把原图位置也标出来。
-
-| 商品申报 · 第 1 页 | 检测结果 · 第 2 页 |
-| :---: | :---: |
-| [<img src="web/audit-record-declaration.webp" width="250" alt="申报单上的正面宽度">](web/audit-record-declaration.webp) | [<img src="web/audit-record-measurement.webp" width="250" alt="检测报告中的实测宽度">](web/audit-record-measurement.webp) |
-| 申报宽度 **48.0 mm** | 实测宽度 **63.0 mm** |
-
-这两页上的数字相差 **15.0 mm**。点开证据编号，工作台会定位到原页，方便你核对数字、单位和对应的商品型号。
-
-第一次使用？先[启动本地工作台](#本地部署)，再打开[员工端](http://127.0.0.1:8792/login)。
-
-## 主要功能
-
-### 🔎 说清要查什么，助手来找规则
-
-上传商品材料，告诉助手你关心的是型号、规格、批次还是有效期。它会从规则库查找相关条款，比较适用条件，按需要放大图片、读取文字或换算单位。你可以直接对照原图、规则原句和审核结论。
-
-### 📝 审到一半，也能改口
-
-> 申报高度我填错了，改成 104 厘米。重新核一下，先给我看草稿。
-
-在原会话里补充信息，助手可以沿用已经核实的材料，重新检查受影响的部分。审核目标变了，也可以重新选规。需要正式登记时，在审单记录中查看最终结果。
-
-### 📷 把补拍要求发给供应商
-
-从有疑问的原页发起补拍，生成中英文说明。收到新图后，把两张图放在一起看，沿用原规则版本重新审核。
-
-### 📚 看清一条规则改了什么
-
-运营人员可以把员工反馈转成规则草稿，比较新旧条文，再用历史商品查看哪些结论发生变化。选定版本后发布，必要时回滚。
-
-<details>
-<summary><strong>支持哪些材料？</strong></summary>
-
-| 材料 | 可上传格式 |
-| --- | --- |
-| 商品照片与证明 | PNG、JPEG、单帧 WebP、BMP、PDF |
-| 商品申报 | DOCX、XLSX、TXT、Markdown、CSV、TSV、JSON、JSONL、XML、YAML |
-| 批量材料 | 文件夹、ZIP、7Z、RAR、TAR、GZ、BZ2、XZ |
+- [💡 sightline-audit 是什么？](#-sightline-audit-是什么)
+- [🎮 快速开始](#-快速开始)
+- [🔥 近期更新](#-近期更新)
+- [🌟 主要功能](#-主要功能)
+- [🔎 系统架构](#-系统架构)
+- [🏠 本地部署](#-本地部署)
+  - [🐳 用 Docker 启动 PostgreSQL](#-用-docker-启动-postgresql)
+  - [🔨 从源码启动工作台](#-从源码启动工作台)
+- [📚 技术文档](#-技术文档)
+- [🤝 参与贡献](#-参与贡献)
 
 </details>
 
-## 工作原理
+## 💡 sightline-audit 是什么？
 
-sightline-audit 基于 Pi 构建。助手根据用户要求和每次核对的结果决定下一步。遇到数字比较时，它可以调用计算工具。需要查历史记录或补拍进度时，再加载相应的工具。
+**sightline-audit** 是一款面向商品审核团队的多模态 AI 助手。把包装照片、申报单和检测报告放进同一段对话，告诉它要核对什么。助手会从规则库中查找相关条款，逐页检查材料，把有出入的地方标在原图上。
+
+审核员可以一边看证据一边追问，也可以先存草稿，等供应商补齐材料再继续。运营人员可以把一线反馈带回规则库，看看一条新规定会影响哪些商品。
+
+## 🎮 快速开始
+
+[启动本地工作台](#-本地部署) 后，打开 [审单助手](http://127.0.0.1:8792/login#chat)，上传这份 [商品申报单](web/audit-record-declaration.webp) 和 [检测记录](web/audit-record-measurement.webp)，试着问一句。
+
+> 这两份材料说的是同一个样品吗？帮我核对正面宽度，标出两边的原文。
+
+<div align="center">
+  <a href="http://127.0.0.1:8792/product#evidence">
+    <img src="docs/images/width-comparison.gif" width="1000" alt="切换商品申报和检测记录，在原页查看宽度 48.0 mm 与 63.0 mm">
+  </a>
+</div>
+
+两份材料的样品编号相同。申报单写的是 **48.0 mm**，检测记录写的是 **63.0 mm**，实测宽了 **15.0 mm**。打开 [尺寸核对案例](http://127.0.0.1:8792/product#evidence)，点击任一数字查看原页。
+
+## 🔥 近期更新
+
+- [按行复读原图](https://github.com/6Asmile/sightline-audit/pull/31) · 遇到相似的型号或编号，助手可以放大原文再读一次，保留每行文字来自哪份材料、哪一页。
+- [在原对话里续办草稿](https://github.com/6Asmile/sightline-audit/pull/29) · 补充信息后，接着上次的审核进度继续核对。
+- [从结论查到依据](https://github.com/6Asmile/sightline-audit/pull/28) · 对照审核草稿、规则原句和材料中的具体位置。
+
+## 🌟 主要功能
+
+### 🧭 说清要查什么，助手来找规则
+
+- 直接问「这份证明还有效吗？」或「外箱型号在证书的覆盖范围里吗？」
+- 助手结合商品信息查找候选规则，比较适用条件，再选择要读的材料和核对方法。
+
+### 🔍 从细节查到原页
+
+- 放大标签小字，逐行核对容易看错的字母和数字。点击证据编号，打开对应的图片或 PDF 页面。
+- 型号、日期、重量、容量和百分比各有对应的核对工具。遇到不同单位，可以换算后再比较。
+
+### 💬 审到一半，随时补充
+
+- 申报信息填错了？在原对话里更正，助手可以沿用已核实的材料，重新检查受影响的项目。
+- 需要先过目时，可以要求只留草稿。正式登记后，在「审单记录」中查看结论和原图依据。
+
+### 📷 和供应商一起补齐材料
+
+- 选中看不清的那一页，生成中英文补拍要求。
+- 收到新图后，并排查看前后两份材料，沿用原先的规则版本重新审核。
+
+### 📚 管理规则的每次变化
+
+- 将审核员的反馈转为规则草稿，逐条比较新旧版本。
+- 用历史商品试跑候选版本，查看哪些结论发生了变化，再决定发布或回滚。
+
+<details>
+<summary><b>📂 可以上传哪些材料？</b></summary>
+
+| 材料 | 支持的格式 |
+| --- | --- |
+| 包装、标签与证明 | PNG、JPEG、单帧 WebP、BMP、PDF |
+| 申报单与商品清单 | DOCX、XLSX、TXT、Markdown、CSV、TSV、JSON、JSONL、XML、YAML |
+| 成批材料 | 文件夹、ZIP、7Z、RAR、TAR、GZ、BZ2、XZ |
+
+</details>
+
+## 🔎 系统架构
+
+sightline-audit 基于 **Pi** 构建。模型根据用户要求和上一步取得的证据决定下一步。一次型号核对可能只需要读两行原文，一次有效期审核还要找到起止日期、核对审核日，再按条款计算。
 
 ```mermaid
-flowchart LR
-    A[用户要求与商品材料] --> B[审单助手]
-    B <-->|查找与比较| C[规则库]
-    B <-->|查看与核实| D[原图与计算工具]
-    B --> E[审核草稿]
-    E -->|补充材料或更正信息| B
-    E -->|确认登记| F[审单记录与原图证据]
+flowchart TB
+    U[审核要求与商品材料] --> A[Pi 审单助手]
+    A <-->|检索与比较| R[规则库与历史版本]
+    A <-->|读取与定位| V[原图、文字与表格]
+    A <-->|计算与核对| C[型号、日期与计量工具]
+    A --> D[审核草稿]
+    D -->|更正信息或补充材料| A
+    D -->|正式登记| H[审单记录与原页证据]
+    H -->|反馈条款问题| F[规则修订与发布]
+    F --> R
 ```
 
-## 本地部署
+<a name="本地部署"></a>
 
-**运行环境**　Node.js 24、Python 3、Pillow、Poppler、libarchive、PostgreSQL 16 或 17、Bash。
+## 🏠 本地部署
 
-准备好解压后的 SHEIN O2 资料包，在同一个终端中完成以下步骤。Windows 用户可使用 Git Bash。
+**运行环境**　Node.js 24、Python 3、Pillow、Poppler、libarchive、PostgreSQL 16 或 17、Bash。Windows 可使用 Git Bash。
 
-### 1. 获取源码
+### 🐳 用 Docker 启动 PostgreSQL
 
-```bash
-git clone https://github.com/6Asmile/sightline-audit.git
-cd sightline-audit
-npm ci
-cp -n .env.example .env
-```
-
-### 2. 配置数据库和模型
-
-已有 PostgreSQL 可直接填写连接信息。也可以用 Docker 启动本地数据库，按提示设置密码。
+已有 PostgreSQL 的用户可直接前往 [从源码启动工作台](#-从源码启动工作台)。首次创建数据库时，在终端输入密码，稍后将同一个密码填入 `.env`。
 
 ```bash
-read -rsp "数据库密码 " O2_DB_PASSWORD
+read -rsp "设置数据库密码 " POSTGRES_PASSWORD
 echo
-docker run --name o2-postgres -d -p 127.0.0.1:55432:5432 \
-  -e POSTGRES_USER=shein_o2_app -e POSTGRES_DB=shein_o2_audit \
-  -e "POSTGRES_PASSWORD=${O2_DB_PASSWORD:?请设置数据库密码}" \
-  -v o2-postgres-data:/var/lib/postgresql/data postgres:16
+export POSTGRES_PASSWORD
+docker run -d --name sightline-postgres \
+  -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_USER=shein_o2_app \
+  -e POSTGRES_DB=shein_o2_audit \
+  -e POSTGRES_PASSWORD \
+  -v sightline-pgdata:/var/lib/postgresql/data \
+  postgres:17-alpine
+unset POSTGRES_PASSWORD
 ```
 
-打开 [配置模板](.env.example) 对照填写根目录的 `.env`。
-
-| 配置项 | 填写内容 |
-| --- | --- |
-| `AUDIT_PACKAGE_DIR` | 解压后的资料包根目录，里面应有 `01_规则包` 和 `03_公开开发集` |
-| `PGHOST`、`PGPORT`、`PGDATABASE`、`PGUSER`、`PGPASSWORD` | 数据库连接信息。使用上面的容器时，只需把密码填入 `PGPASSWORD` |
-| `DASHSCOPE_API_KEY` | 使用模板默认的百炼模型时填写。其他供应商可在管理端添加 |
-
-等数据库启动后，检查配置。
+检查数据库是否已启动。
 
 ```bash
-./run.sh doctor
+docker exec sightline-postgres pg_isready -U shein_o2_app -d shein_o2_audit
 ```
 
-确认输出中 `package_configured` 和 `postgres.reachable` 都为 `true`。如果稍后在管理端配置模型，可以先继续启动。
+### 🔨 从源码启动工作台
 
-### 3. 准备规则和示例商品
+1. **下载源码，安装依赖。**
 
-读取刚才设置的资料包路径，把基础规则与进阶规则合并，构建工作台使用的规则库。
+   ```bash
+   git clone https://github.com/6Asmile/sightline-audit.git
+   cd sightline-audit
+   npm ci
+   cp -n .env.example .env
+   ```
 
-```bash
-KIT="$(node --env-file=.env -p 'process.env.AUDIT_PACKAGE_DIR')"
-INPUT="$KIT/03_公开开发集/inputs/audit_inputs.jsonl"
-mkdir -p var
-cat "$KIT/01_规则包/基础规则版本.jsonl" \
-    "$KIT/01_规则包/进阶规则60条.jsonl" > var/rules.jsonl
+2. **打开根目录的 `.env`，配置数据库与资料包。**
 
-./run.sh build --rules var/rules.jsonl \
-  --config "$KIT/04_最小对接样例/config.json" --out var/artifacts
-```
+   | 配置项 | 填写内容 |
+   | --- | --- |
+   | `PGPASSWORD` | 上一步设置的数据库密码 |
+   | `PGHOST`、`PGPORT`、`PGUSER`、`PGDATABASE` | 使用上面的容器时保留模板默认值。已有数据库请填写实际连接信息。 |
+   | `AUDIT_PACKAGE_DIR` | SHEIN O2 资料包解压后的根目录，包含 `01_规则包`、`03_公开开发集` 和 `04_最小对接样例` |
+   | `DASHSCOPE_API_KEY` | 使用默认百炼模型时填写。其他模型可在管理端配置。 |
 
-### 4. 启动工作台
+   对照 [配置模板](.env.example) 填写后，运行环境检查。
 
-首次启动时，先为管理员生成邀请码。将 `audit-admin` 换成你要注册的账号名。
+   ```bash
+   ./run.sh doctor
+   ```
 
-```bash
-./run.sh invite-operator --username audit-admin
-npm run web -- --input "$INPUT" --artifacts var/artifacts
-```
+   > 💡 只想浏览工作台？配置好数据库后，跳到第 4 步，把启动命令换成 `npm run web`。加载示例商品和规则库时再填写资料包路径。
 
-1. 打开[管理端](http://127.0.0.1:8792/admin/login)，用刚才的账号名和邀请码注册。邀请码有效期为 15 分钟。
-2. 在「设置 → 服务配置 → 模型接入」选择供应商，测试连接后启用。
-3. 打开[员工端](http://127.0.0.1:8792/login)，注册并登录。进入「审单助手」上传材料，或从「待审工作台」选择示例商品。
+3. **构建规则库。** 在同一个终端中合并基础规则与进阶规则。
 
-默认端口为 `8792`，可在 `.env` 中修改 `AUDIT_WEB_PORT`。服务启动后也可以直接浏览[产品介绍](http://127.0.0.1:8792/product)。
+   ```bash
+   KIT="$(node --env-file=.env -p 'process.env.AUDIT_PACKAGE_DIR')"
+   INPUT="$KIT/03_公开开发集/inputs/audit_inputs.jsonl"
+   mkdir -p var
+   cat "$KIT/01_规则包/基础规则版本.jsonl" \
+       "$KIT/01_规则包/进阶规则60条.jsonl" > var/rules.jsonl
+   ./run.sh build --rules var/rules.jsonl \
+     --config "$KIT/04_最小对接样例/config.json" --out var/artifacts
+   ```
 
-## 使用指南
+4. **启动工作台。** 首次注册管理员时，将 `audit-admin` 换成你的账号名，生成邀请码。
 
-- [批量审核、原图标注、修订规则与评估结果](docs/usage.md#批量审核)
-- [Docker 容器自检](docs/usage.md#容器自检)
-- [桌面客户端](docs/usage.md#桌面客户端)
-- [开发与测试](docs/usage.md#开发与测试)
-- [第三方组件与素材声明](THIRD_PARTY_NOTICES.md)
+   ```bash
+   ./run.sh invite-operator --username audit-admin
+   ```
+
+   启动服务并载入示例商品。
+
+   ```bash
+   npm run web -- --input "$INPUT" --artifacts var/artifacts
+   ```
+
+5. **接入模型，开始审单。**
+
+   - 打开 [管理端](http://127.0.0.1:8792/admin/login)，在 15 分钟内用刚才的账号名和邀请码注册。
+   - 前往「设置 → 服务配置 → 模型接入」，选择支持看图和工具调用的模型，测试连接后启用。
+   - 登录 [员工端](http://127.0.0.1:8792/login)，在「审单助手」上传材料，或从「待审工作台」挑选示例商品。
+
+   > 默认端口为 `8792`。如需修改，在 `.env` 中设置 `AUDIT_WEB_PORT`，重启后使用新端口访问。
+
+## 📚 技术文档
+
+- [批量审核商品](docs/usage.md#审核商品) · [标注原图证据](docs/usage.md#标注原图证据)
+- [根据反馈修订规则](docs/usage.md#根据反馈修订规则) · [评估审核结论与原图依据](docs/usage.md#查看结论和证据质量)
+- [Docker 容器自检](docs/usage.md#容器自检) · [桌面客户端](docs/usage.md#桌面客户端)
+- [开发与测试](docs/usage.md#开发与测试) · [第三方组件与素材](THIRD_PARTY_NOTICES.md)
+
+## 🤝 参与贡献
+
+欢迎在 [Issues](https://github.com/6Asmile/sightline-audit/issues) 分享商品审核中遇到的问题。说明要核对的内容、预期结果以及实际看到的差异。附图时请使用脱敏样例。
+
+想直接改进代码？从 [开发与测试](docs/usage.md#开发与测试) 开始，完成后提交 [Pull Request](https://github.com/6Asmile/sightline-audit/pulls)。
