@@ -27,7 +27,7 @@ function terms(text:string) {
 }
 
 type Document = {title:string;text:string;fields:string[];roles:string[];focus:string[]};
-export type DiscoveryQuery = {text:string;fields?:string[];roles?:string[]};
+export type DiscoveryQuery = {text:string;context?:string;fields?:string[];roles?:string[]};
 
 /** Source pointers only. A preview never carries a read proof or votes for a result. */
 export function describeMatches(query:DiscoveryQuery) {
@@ -142,22 +142,25 @@ export function defaultRetrievers() {
 // Equal scores share a rank. Identifiers, version numbers and input order confer no bonus.
 export function rankRules(query:DiscoveryQuery,index:RuleIndex,retrievers:ReadonlyMap<string,Retriever>) {
   const votes=new Map<number,number>();
-  for(const retriever of retrievers.values()) {
+  // A repeated header in background material must not drown out the user's search.
+  const {context,...focus}=query;
+  const channels=context&&focus.text ? [focus,{text:context}] : [{...focus,text:focus.text||context||''}];
+  for(const [channel,request] of channels.entries()) for(const retriever of retrievers.values()) {
     // Long OCR passages participate locally in overlapping windows. One vote per
     // strategy and document prevents repetitions on a page multiplying its rank.
     const best=new Map<number,number>();
     for(let offset=0;;offset+=1850) {
-      const text=query.text.slice(offset,offset+2000);
-      for(const [i,score] of retriever.score({...query,text},index))
+      const text=request.text.slice(offset,offset+2000);
+      for(const [i,score] of retriever.score({...request,text},index))
         if(Number.isFinite(score)&&score>(best.get(i)??0)) best.set(i,score);
-      if(offset+2000>=query.text.length) break;
+      if(offset+2000>=request.text.length) break;
     }
     const ranked=[...best].filter(([i,s])=>
       Number.isInteger(i) && index.entries[i] && Number.isFinite(s) && s>0).sort((a,b)=>b[1]-a[1]);
     let rank=0;
     ranked.forEach(([i,s],position)=>{
       if(position===0||ranked[position-1][1]!==s) rank=position+1;
-      votes.set(i,(votes.get(i)??0)+1/(60+rank));
+      votes.set(i,(votes.get(i)??0)+(channel===0?1:.5)*(s/ranked[0][1])/(60+rank));
     });
   }
   return [...votes.keys()].sort((a,b)=>votes.get(b)!-votes.get(a)! ||

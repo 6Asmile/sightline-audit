@@ -146,7 +146,7 @@ export class ToolRegistry {
     let cached = false,executed=false;
     let finishAttempt:AttemptEnd|void=undefined;
     let result: ToolResult;
-    const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs as ToolArgs : {};
+    const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? {...rawArgs as ToolArgs} : {};
     let key='';
     try {
     key = name + ':' + createHash('sha256').update(canonicalJson(rawArgs)).digest('hex');

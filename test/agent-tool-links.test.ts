@@ -123,3 +123,20 @@ test('tool links | row and column refer to the original source, including skippe
   assert.equal(moved.ok,false);
   assert.equal((await check(2,3,{replaces_check_id:actual.check_id})).ok,true);
 });
+
+test('compact measurements bind complete source spans and reject conflicting positions',async()=>{
+  const {registry,add,n}=linkedTools();
+  const source_id=add('3 / '+n+' cm');
+  const calc=(index:number,pattern?:string)=>{
+    const args={operation:'at_least',minimum:n,quote_id:'Q1',parameter_refs:{minimum:{quote_id:'Q2',index:1}},
+      selectors:[{source_id,index,...(pattern&&{pattern})}]};
+    return registry.dispatch('check_unit_math',args).then(result=>{
+      assert.equal('source_ids' in args,false);
+      return result;
+    });
+  };
+  const first=await calc(2);
+  assert.equal(first.passed,true,JSON.stringify(first));
+  assert.equal((await calc(2,'/ ([0-9]+)')).passed,true);
+  assert.equal((await calc(1,'/ ([0-9]+)')).error_code,'invalid_selector');
+});

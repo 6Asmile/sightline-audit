@@ -1,3 +1,4 @@
+import {excerptOptions,readingHints} from './output-contract.ts';
 import {declarationConflicts} from './declaration-conflicts.ts';
 import {proposalView} from './draft-branch.ts';
 import {sha256} from '../protocol.ts';
@@ -87,12 +88,16 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
   refused:Set<string>,current:(id:string)=>boolean,tracker:RepairTracker,
   reviewState?:(id:string,issue:string,live:boolean)=>{blockers:string[];delivered:boolean;approval?:boolean}) {
   const s=task.snapshot();
+  const hints=!limits.noFiles&&!refused.has('read_chat_attachment')&&task.observations.size?readingHints(task):undefined;
   return {
+    ...(hints?.fields.length&&{observed_fields:hints.fields}),
+    ...(hints?.repeated.length&&{same_text_on_different_pages:hints.repeated}),
     approval:limits.confirm,revision:s.revision,current_message:task.messageRef,date_source:s.date_source,
     ...(s.deliveries&&{deliveries:s.deliveries.map(v=>[v.issue,v.format,v.parts?.map(p=>p.ref)])}),
     ...(task.explorations.size&&{proposals:[...task.explorations.values()].map(proposalView)}),
     source_refs:s.sources.slice(-10).map(r=>r.ref),fact_options:task.factOptions(!limits.noFiles),...tracker.summary(),
     intent:s.intent, intent_origin:s.intent_origin, goal:short(s.goal), scope:short(s.requested_scope),
+    ...(task.drafts.size&&{original_request:short(task.messages[0],320),latest_request:task.messages.length>1?short(task.messages.at(-1),320):undefined}),
     issues:s.issues,date:s.review_date,
     outstanding:s.issues.flatMap(({id})=>{
       const local=task.forIssue(id),d=task.drafts.get(id);
@@ -105,6 +110,7 @@ export function taskBrief(task:TaskContext,bindings:RuleBindings,limits:ReturnTy
     total_facts:s.declarations.length,
     interpretations:s.interpretations.slice(-5).map(x=>[x.ref,x.key,short(x.meaning,60),x.file,x.role]),
     materials:s.attachments.slice(-10).map(a=>[a.ref,a.pages]),available:s.attachments.length,
+    ...(s.intent==='consult'&&!limits.noFiles&&task.outputs.size&&{excerpt_lines:excerptOptions(task)}),
     views:s.observations.slice(-6).map(o=>[o.observation,o.file,o.page,o.view,o.crop]),
     ...(s.observations.length>1&&{observation_sources:s.observations.slice(-8).map(o=>({ref:o.observation,attachment:attachmentRef(String(o.file)),page:o.page}))}),
     candidates:s.candidate_rules.slice(-8),read:bindings.references().slice(-6),

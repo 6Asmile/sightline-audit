@@ -209,3 +209,35 @@ test('OCR updates bind to the right page and model without double billing on cac
   deps.materialCache=new MaterialCache(randomUUID(),randomUUID());
   assert.ok((await read(1)).usage);
 });
+
+test('single local observation inherits its registered box and replacement still requires page verification',async()=>{
+  const {task,deps,base}=setup();
+  const {registry,state}=createReactTools(deps);
+  const add=(x:number)=>state.evidence.addVision({facts:[{fact:word,state:'readable',bbox_2d:[x,150,888,760]}]},task.materials[0])[0].id;
+  const claim=(id:string)=>({...base([id]),claims:[{kind:'observed',subject:word,source_ids:[id]}]});
+  const previous=add(10);
+  let calls=0;
+  deps.confirm=async()=>[++calls>1];
+  const failed=await registry.dispatch('submit_verdict',claim(previous));
+  assert.equal(failed.error_code,'evidence_not_supported',JSON.stringify(failed));
+  const unrelated=state.evidence.addVision({facts:[{fact:word,state:'readable',bbox_2d:[5,810,900,900]}]},task.materials[0])[0].id;
+  const moved=await registry.dispatch('submit_verdict',{...base([unrelated]),reason:'另一位置的读数',review:{revision_reason:'同页另一个区域'}});
+  assert.equal(moved.error_code,'claim_revision_required');
+  const id=add(30);
+  assert.equal((await registry.dispatch('submit_verdict',claim(id))).error_code,'claim_revision_required');
+  assert.equal(calls,1);
+  const result=await registry.dispatch('submit_verdict',{...claim(id),review:{revision_reason:'重新定位原页上的同一处标记。'}});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(calls,2);
+  assert.deepEqual(state.findings!.claims![0].bbox,state.evidence.image(id).bbox);
+});
+test('local shorthand cannot broaden absence or merge observations',async()=>{
+  const {task,deps,base}=setup();
+  const {registry,state}=createReactTools(deps);
+  const ids=task.materials.slice(0,2).map(m=>state.evidence.addVision({facts:[{fact:word,state:'readable',bbox_2d:[5,10,950,800]}]},m)[0].id);
+  for(const c of [{kind:'absent',source_ids:[ids[0]]},{kind:'observed',source_ids:ids}]){
+    const result=await registry.dispatch('submit_verdict',{...base(ids),claims:[{...c,subject:word}]});
+    assert.equal(result.error_code,'invalid_tool_arguments');
+  }
+  assert.equal(state.verdict,undefined);
+});

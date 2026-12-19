@@ -87,7 +87,7 @@ function selected(s:Selection,text:string):Operand {
   const list=parts(source);
   let i=s.index===undefined?0:s.index-1;
   if(s.pattern) {
-    if(s.index!==undefined||/[+*}]\s*[+*{]|\([^)]*[+*][^)]*\)[+*{]/u.test(s.pattern))
+    if(/[+*}]\s*[+*{]|\([^)]*[+*][^)]*\)[+*{]/u.test(s.pattern))
       fail('invalid_selector','Use an index or one bounded pattern with a capture group.');
     let span:[number,number]|undefined;
     try {span=new RegExp(s.pattern,'du').exec(source.slice(0,1500))?.indices?.[s.group??1];}
@@ -95,6 +95,8 @@ function selected(s:Selection,text:string):Operand {
     if(!span) return fail('selector_no_match','No capture in '+s.source_id+'. Choose the numeric index instead.');
     const left=span[0],right=span[1];
     i=list.findIndex(p=>p.start<right&&p.end>left);
+    if(s.index!==undefined&&s.index!==i+1)
+      fail('invalid_selector','The index and capture select different spans. Use one numeric index.');
     const row=list[i];
     if(!row||left>row.start||right<row.end||source.slice(left,row.start).trim()||
       !['',row.unit].includes(source.slice(row.end,right).trim().toLowerCase()))

@@ -74,9 +74,20 @@ export class VerdictRepair {
       check.passed&&comparesField(check.source_ids,prior.claim_sources,sources,
         this.checks.find(c=>c.id===check.check_id)?.result.values));
   }
+  // A candidate is only a pointer. The submitted claim still goes through page review.
+  private candidates(id:string,prior:{cited:Set<string>}) {
+    const original=this.evidence.image(id);
+    return this.evidence.index().filter(s=>!prior.cited.has(s.id)&&pageKey(s)===pageKey(original)&&
+      s.state==='readable'&&s.bbox&&original.bbox&&
+      s.bbox[0]<original.bbox[2]&&s.bbox[2]>original.bbox[0]&&
+      s.bbox[1]<original.bbox[3]&&s.bbox[3]>original.bbox[1]);
+  }
   get snapshot() {
     if(!this.last) return;
-    return {...this.last,attempts:this.attempts,...(this.diagnostics.length&&{diagnostics:this.diagnostics.slice(0,8)}),obligations:[...this.pending].slice(-8)
+    const disputed=[...this.disputed].slice(-12).map(([source_id,prior])=>({
+      source_id,quote_ids:prior.quotes,overlapping:this.candidates(source_id,prior).slice(-6).map(s=>s.id)
+    }));
+    return {...this.last,attempts:this.attempts,...(disputed.length&&{disputed}),...(this.diagnostics.length&&{diagnostics:this.diagnostics.slice(0,8)}),obligations:[...this.pending].slice(-8)
       .map(([id,p])=>{
         const options=this.alternatives(p);
         return {id,kind:p.kind,extent:p.extent,subject:p.subject,...(options.length&&{
@@ -130,7 +141,9 @@ export class VerdictRepair {
     if([...this.pending.values()].some(p=>this.alternatives(p).length)){
       hint('comparison_refs','If comparing against a declaration, keep the original local readings as observed claims. Link a matching check_id and passed result to replaces_claim using the obligation id, revise reason and explain the change in review.revision_reason. Recheck unsupported observations.');
     }
-    if(!fixes.length&&code==='invalid_tool_arguments') {
+    if(this.disputed.size) hint('review.revision_reason',
+      'Replace the disputed reading in citations and claims. Keep the same page, object and clause. Explain the correction here. Overlapping IDs are candidates only.');
+    if(code==='invalid_tool_arguments') {
       for(const e of list(result.issues??result.errors).slice(0,6).map(record))
         hint(String(e.field_path??e.instancePath??'').slice(0,140),String(e.message??'Check the field type and allowed keys.'));
     }
@@ -159,12 +172,18 @@ export class VerdictRepair {
     for(const [id,prior] of this.disputed) {
       if(sources.some(s=>s.id===id)) continue;
       const original=this.evidence.image(id);
-      const replacement=sources.some(s=>!prior.cited.has(s.id)&&
-        list(args.evidence_refs).some(r=>record(r).source_id===s.id&&prior.quotes.includes(String(record(r).quote_id)))&&
-        (pageKey(s)===pageKey(original)||claims.some(c=>c.source_ids.includes(s.id)&&
-          this.diagnostics.some(d=>d.source_id===id&&d.scopes.some(v=>v.kind===c.kind&&v.subject===c.subject)))));
-      if(note.revision_reason?.trim()&&args.reason!==prior.reason&&
-          (replacement||args.label!==prior.label&&sources.length&&sources.every(s=>prior.cited.has(s.id)))) continue;
+      const quotesFor=(source:string)=>list(args.evidence_refs).filter(r=>record(r).source_id===source)
+        .map(r=>String(record(r).quote_id));
+      const overlaps=new Set(this.candidates(id,prior).map(s=>s.id));
+      const replacements=sources.filter(s=>!prior.cited.has(s.id)&&pageKey(s)===pageKey(original)&&
+        quotesFor(s.id).some(q=>prior.quotes.includes(q))&&
+        (overlaps.has(s.id)||claims.some(c=>c.source_ids.includes(s.id)&&this.diagnostics.some(d=>
+          d.source_id===id&&d.scopes.some(v=>v.kind===c.kind&&v.subject===c.subject)))));
+      const sameReading=replacements.filter(s=>overlaps.has(s.id)&&
+        s.fact.normalize('NFKC').trim()===original.fact.normalize('NFKC').trim());
+      // Correcting a box for the same literal does not require paraphrasing a valid reason.
+      if(note.revision_reason?.trim()&&(sameReading.length===1||args.reason!==prior.reason&&
+          (replacements.length||args.label!==prior.label&&sources.length&&sources.every(s=>prior.cited.has(s.id))))) continue;
       throw new AuditError('claim_revision_required','An unsupported observation was dropped: '+id+
         '. Replace it with verified evidence or change the decision, and explain the revision in review.revision_reason.');
     }
