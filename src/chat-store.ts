@@ -10,9 +10,12 @@ import { pgTransaction, poolOptions } from './postgres.ts';
 
 export type ChatMode = 'full' | 'llm' | 'manual' | 'dialogue';
 export type ChatFile = { id: string; name: string; media_type: string; size: number; pages?: number };
-export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string; cancelled?: true };
+export type ChatStep = { kind: string; at: string; tool?: string; ok?: boolean; detail?: string; cancelled?: true;
+  approval?:{origin:'operation'|'pause'|'policy';call_ref:string;binding?:string;issue?:string;revision?:number;
+    arg_digest?:string;invocation_ref?:string;outcome?:'allowed'|'skipped'|'expired'|'blocked'} };
 type TurnEnd={intent?:string;clarification:boolean;refused:string[];elapsed_ms:number;
-  pending_issues?:string[];failure_code?:string};
+  pending_issues?:string[];failure_code?:string;saved_drafts?:string[];
+  delivery?:{id:string;intent?:string;status:string}[]};
 type AuditReceipt = {run: string; issue?:string; pending?:string[]; answer: string; step: ChatStep};
 export type ApprovalPreview = { target: string; current_state: string; after_state: string; risk?: string };
 export type ChatApproval = { id: string; tool: string; detail: string; preview?: ApprovalPreview };
@@ -316,8 +319,8 @@ export class ChatStore {
     });
   }
 
-  async openSupplierCase(owner: string, key: string, brief: SupplierBrief) {
-    return this.transaction(async client => {
+  async openSupplierCase(owner: string, key: string, brief: SupplierBrief, transaction?:PoolClient) {
+    const save=async (client:PoolClient) => {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[owner + ':' + key]);
       const existing = (await client.query<SupplierCase>(`SELECT ${caseFields} FROM o2_supplier_cases WHERE owner=$1 AND request_key=$2`,[owner,key])).rows[0];
       if (existing) return existing;
@@ -347,7 +350,9 @@ export class ChatStore {
         [id,owner,key,JSON.stringify(brief)])).rows[0];
       await logCaseTurn(client,id,'根据选定原页起草供应商补件要求',brief.letter,'open_supplier_case');
       return row;
-    });
+    };
+    if(transaction) await this.open();
+    return transaction?save(transaction):this.transaction(save);
   }
 
   async linkRecheck(owner: string, id: string, revision: number, runId: string, conclusion: string, failed: boolean) {
@@ -375,12 +380,6 @@ export class ChatStore {
     await this.open();
     await this.pool.query("UPDATE o2_supplier_cases SET recheck_error=$4,recheck_until=NULL WHERE owner=$1 AND id=$2 AND revision=$3 AND state='review'",
       [owner,id,revision,message]);
-  }
-
-  async grantRead(owner: string, id: string, tool: string) {
-    await this.open();
-    await this.pool.query(`UPDATE o2_chat_sessions SET read_grants=array_append(read_grants,$3::text)
-      WHERE id=$1 AND owner=$2 AND NOT $3::text=ANY(read_grants)`,[id,owner,tool]);
   }
 
   async priorSupplierChange(owner: string, id: string, revision: number, change: SupplierChange) {
@@ -735,8 +734,22 @@ export class ChatStore {
       VALUES($1,$2,$3,$4,$5,$6,now()+interval '2 minutes')`,[turnId,approval.id,approval.tool,approval.detail,rememberable,approval.preview ?? null]);
   }
 
-  async decideApproval(turnId:string,id:string,state:'allowed'|'skipped'|'expired') {
-    await this.pool.query(`UPDATE o2_chat_approvals SET state=$3,decided_at=now() WHERE turn_id=$1 AND request_id=$2 AND state='pending'`,[turnId,id,state]);
+  async decideApproval(turnId:string,id:string,state:'allowed'|'skipped'|'expired',prompt?:string,remember=false) {
+    // Claim the pending decision exactly once. A stale request cannot grant
+    // today's operation or a remembered read for a later turn.
+    return this.transaction(async client=>{
+      const {rows:[decision]}=await client.query<{state:string;tool:string;session_id:string;rememberable:boolean}>(`
+        UPDATE o2_chat_approvals a SET decided_at=now(),
+          state=CASE WHEN t.state='running' AND a.expires_at>clock_timestamp() AND t.prompt=$4
+                     THEN $3::text ELSE 'expired' END
+        FROM o2_chat_turns t WHERE a.turn_id=t.id AND t.id=$1 AND a.request_id=$2 AND a.state='pending'
+        RETURNING a.state,a.tool,t.session_id,a.rememberable`,[turnId,id,state,prompt]);
+      if(!decision||decision.state==='expired') return false;
+      if(remember&&decision.rememberable&&decision.state==='allowed')
+        await client.query(`UPDATE o2_chat_sessions SET read_grants=array_append(read_grants,$2::text)
+          WHERE id=$1 AND deleted_at IS NULL AND NOT $2::text=ANY(read_grants)`,[decision.session_id,decision.tool]);
+      return true;
+    });
   }
 
   async recoverLocal() {
@@ -829,9 +842,9 @@ export class ChatStore {
         // A turn can finish normally with one declined or pending item.
         // Keep the conversational state and the receipt-backed state distinct.
         const delivery_state=receipts.length?(pending.length?'partial':'registered'):
-          pending.length?'unregistered':runs.size?'other_receipt':'no_receipt';
+          pending.length?'unregistered':runs.size?'other_receipt':end.saved_drafts?.length?'draft_saved':'no_receipt';
         steps=[...steps,{kind:'task_ended',at:new Date().toISOString(),ok:state==='completed',
-          detail:traceJson({...end,state,...((end.pending_issues||pending.length)&&{delivery_state,pending_issues:pending,partial:!!(pending.length&&runs.size)}),receipts:[...runs],...(attempted!==state&&{attempted_state:attempted})})}];
+          detail:traceJson({...end,delivery:end.delivery?.map(i=>committed.has(i.id)?{...i,status:'registered'}:i),state,...((end.pending_issues||pending.length)&&{delivery_state,pending_issues:pending,partial:!!(pending.length&&runs.size)}),receipts:[...runs],...(attempted!==state&&{attempted_state:attempted})})}];
       }
       const {rows: [turn]} = await client.query<ChatTurn>(
         `UPDATE o2_chat_turns SET state=$2,answer=$3,steps=$4,error=$5,finished_at=now(),audit_resume=$6

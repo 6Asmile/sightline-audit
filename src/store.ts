@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { workerHost, exitedWorkers } from './worker-owner.ts';
-import { Pool, type PoolConfig, type QueryConfig, type QueryResult } from 'pg';
+import { Pool, type PoolClient, type PoolConfig, type QueryConfig, type QueryResult } from 'pg';
 import { AuditError } from './config.ts';
 import type { Prediction, Task } from './protocol.ts';
 import type { auditUnit } from './audit.ts';
@@ -398,13 +398,25 @@ export class PgRuns {
   async recordRunReview(input: {
     id: string; runId: string; reviewer: string; reviewerName: string;
     decision: ManualReviewDecision; note: string; supplierCaseId?: string | null;
-  }): Promise<AuditRunReview> {
+  },openCase?:(client:PoolClient)=>Promise<{id:string}>): Promise<AuditRunReview> {
     await this.ensureTable();
-    const { rows: [row] } = await this.pool.query<AuditRunReview>(
-      `INSERT INTO audit_run_reviews(id, run_id, reviewer, reviewer_name, decision, note, supplier_case_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [input.id, input.runId, input.reviewer, input.reviewerName, input.decision, input.note, input.supplierCaseId ?? null]);
-    return row;
+    const write=async (client:PoolClient|Pool,supplierCaseId?:string|null)=>{
+      const {rows:[row]}=await client.query<AuditRunReview>(
+        `INSERT INTO audit_run_reviews(id,run_id,reviewer,reviewer_name,decision,note,supplier_case_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [input.id,input.runId,input.reviewer,input.reviewerName,input.decision,input.note,supplierCaseId??null]);
+      return row;
+    };
+    if(!openCase) return write(this.pool,input.supplierCaseId);
+    return pgTransaction(this.pool,async client=>{
+      await client.query('SELECT run_id FROM audit_runs WHERE run_id=$1 FOR UPDATE',[input.runId]);
+      const {id}=await openCase(client);
+      const previous=(await client.query<AuditRunReview>(
+        `SELECT * FROM audit_run_reviews WHERE run_id=$1 AND supplier_case_id=$2
+           AND reviewer=$3 AND decision=$4 AND note=$5 ORDER BY created_at DESC LIMIT 1`,
+        [input.runId,id,input.reviewer,input.decision,input.note])).rows[0];
+      return previous??write(client,id);
+    });
   }
 
   async runReviews(runId: string): Promise<AuditRunReview[]> {

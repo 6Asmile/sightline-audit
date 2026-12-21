@@ -19,7 +19,7 @@ function group(roles:Portal[], effect:Effect, names:string[], options:Partial<Pi
       target:'task',existing:false,reference_types:[],modes:['full','llm','manual'],changes_existing:false,persists:['audit','write','review'].includes(effect),preview:!!options.draftOnly||['read','attachment'].includes(effect)});
   }
 }
-group(both,'read',['find_audit_rules','read_supplier_case']);
+group(both,'read',['find_audit_rules','read_supplier_case','read_context_page']);
 group(both,'attachment',['read_chat_attachment'],{files:true,external:true});
 group(employee,'read',['find_audit_units','list_my_rule_feedback','get_my_workbench_summary','list_supplier_cases',
   'read_audit_batch','read_audit_records','read_audit_rule']);
@@ -43,7 +43,7 @@ group(operator,'write',['operator_propose_rule_correction'],{confirmation:true,e
 
 // The object is a prerequisite of an action, never inferred from a user's verb.
 const targets=new Map<Target,string[]>([
-  ['task',['update_audit_task','discover_tools']],
+  ['task',['update_audit_task','discover_tools','read_context_page']],
   ['workspace',['get_my_workbench_summary','list_releases','list_supplier_cases','list_all_supplier_cases','list_my_rule_feedback','list_rule_feedback']],
   ['product',['run_product_audit','find_audit_units','create_audit_batch','open_supplier_case','read_audit_rule']],
   ['draft',['inspect_audit_draft','commit_audit']],
@@ -84,14 +84,21 @@ for(const [target,names] of targets) for(const name of names) {
 
 // Negative constraints can only reduce existing access. They never select a tool,
 // grant permission, decide applicability, or supply arguments to the model.
+function limitedPage(value?:string) {
+  if(!value) return;
+  const digit=(v:string)=>'零一二三四五六七八九'.indexOf(v);
+  if(/^\d+$/.test(value)) return Number(value);
+  const [tens,units]=value.split('十');
+  return units===undefined?digit(tens):(tens?digit(tens):1)*10+(units?digit(units):0);
+}
 export function userLimits(text:string) {
   const request = text.normalize('NFKC').trim()
     .replace(/(?:原文|示例|引文|条款|原话)\s*[:为是]?\s*(?:“[^”]*”|「[^」]*」|"[^"]*")/gu,'');
   const clauses = request.split(/[，,。；;！!？?\n]+/);
   const prohibitions = clauses.flatMap(c=>[...c.matchAll(/(?:不要|(?<![识分区特类])别|无需|不必|暂不|暂缓|先不|禁止|不用|不准|不允许|不可以|请勿|取消授权)([^，。；！？]*)/gu)].map(m=>m[1]));
-  const page = /(?:只|仅)(?:看|核对|检查|读|读取|审核|审)?第?\s*([一二三四五六七八九十]|\d+)\s*页/u.exec(request);
+  const page = /(?:只|仅)(?:看|核对|检查|读|读取|审核|审)?第?\s*([一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九]|\d+)\s*页/u.exec(request);
   // Restrict writes independently from the model's choice to prepare a draft.
-  const previewOnly=prohibitions.some(c=>/^(?:正式)?(?:登记|提交|入库|留档)/u.test(c))||/(?:只|仅|先)(?:想|是|能|要|需|需要|做|看|给我)?(?:预览|草拟|试审|草稿)|(?:不要|先不|禁止|暂不|无需|别)(?:正式)?提交/.test(request);
+  const previewOnly=prohibitions.some(c=>/^(?:正式)?(?:登记|提交|入库|入账|留档)/u.test(c))||/(?:只|仅|先)(?:想|是|能|要|需|需要|做|看|给我)?(?:预览|草拟|试审|草稿)|(?:不要|先不|禁止|暂不|无需|别)(?:正式)?提交/.test(request);
   // Explicit revocation can only narrow permissions, never choose an action.
   const revoked=/(?:撤回|撤销|取消)(?:本次|刚才的|之前的)?(?:提交|登记|写入)?授权|(?:^|[，,。；;！!？?\n])\s*(?:请)?(?:先|立即|现在)?暂停(?:一下|办理|操作|审核|提交|登记)?(?:$|[，,。；;！!？?\n])/u.test(request);
   // Only explicit restrictions narrow access. A page qualifier alone does
@@ -99,14 +106,17 @@ export function userLimits(text:string) {
   const readOnly=clauses.some(c=>/(?:^|\s|请|本次|这次)(?:只读(?!取)|仅限查阅|仅供查阅|(?:只|仅)(?:要|需|需要)?(?:摘录|转录|抄录|看原文))/u.test(c));
   const noTrial=revoked||readOnly||prohibitions.some(c=>/审核|试审|预览|审了|审单|复核|核验|操作|识别|调用|分析|草拟|草稿/.test(c))
     ||/(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论)/.test(request);
+  const each=/(?<!前)(?:每(?:一)?[项次步个]|逐[项次步])(?:操作|调用|执行)?(?:前)?(?:都)?(?:需(?:要)?|要|等|经|由|先|请|征求)?(?:我|本人|用户)?(?:的)?(?:确认|批准|同意|授权)/.test(request);
+  const confirmWrite=clauses.some(c=>/(?:登记|提交|写入|入账|入库)(?:之)?前.{0,12}(?:确认|批准|同意|授权)/u.test(c));
   return {
+    ...(confirmWrite&&{confirmWrite}),...(each&&{each}),
     previewOnly,noTrial,
     noFiles:prohibitions.some(c=>/读|打开|识别|分析|看|访问|附件|图片|文件/.test(c)) || /不读取附件|不看附件/.test(request),
     noChanges:previewOnly||noTrial||prohibitions.some(c=>/审核|审了|审单|复核|核验|交卷|提交|登记|发出|发送|已发|标记|入库|保存|导入|取消|操作|修改|变更|重试|督办|终审|写入|留档|建单|下单|补证|补拍/.test(c))
       || /(?:只|仅)(?:想|是|能)?(?:咨询|了解|查看|解释|问问|讨论|预览|草拟)/.test(request),
     noClose:prohibitions.some(c=>/结单/.test(c)),
-    confirm:/请确认|先确认|先问我|先征求/.test(request),
-    page: page ? Number(page[1]) || '一二三四五六七八九十'.indexOf(page[1])+1 : undefined
+    confirm:each||/请确认|先确认|先问我|先征求/.test(request),
+    page:limitedPage(page?.[1])
   };
 }
 
@@ -124,7 +134,7 @@ export function permitted(cap:Capability|undefined, role:Portal, mode:ChatMode, 
 export function accessDecision(cap:Capability|undefined, role:Portal, mode:ChatMode, limits:ReturnType<typeof userLimits>,
     phase:'propose'|'execute', approved?:boolean, accept?:boolean) {
   if (!cap || !permitted(cap,role,mode,limits,accept)) return 'denied';
-  if (cap.confirmation || limits.confirm) {
+  if (cap.confirmation || limits.confirm || limits.confirmWrite&&cap.effect==='write') {
     if (phase==='propose') return 'confirm';
     if (approved!==true) return 'denied';
   }
@@ -145,6 +155,16 @@ for(const [name,cap] of capabilities){
   if(section&&cap.roles.includes('employee')) toolGroups.get(section)!.push(name);
 }
 export const directory=[...shelves].map(([key,label])=>key+' '+label).join('，');
+// Availability describes prerequisites, not the model's choice or permission.
+export function toolRequirements(names:readonly string[],objects:Partial<Record<Target,'unknown'|'available'|'empty'>>={},
+    access?:(name:string)=>string) {
+  return names.map(name=>{
+    const cap=capabilities.get(name)!;
+    return {name,target:cap.target,needs_existing:cap.existing,refs:cap.reference_types,
+      ...(cap.existing&&{objects:objects[cap.target]??'unknown'}),permission:access?.(name),
+      effect:cap.effect,changes_existing:cap.changes_existing};
+  });
+}
 export function toolShelf(allowed:(name:string)=>boolean=()=>true){
   const hidden=new Set([...toolGroups.values()].flat());
   return {

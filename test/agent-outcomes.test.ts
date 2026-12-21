@@ -1068,3 +1068,29 @@ test('Pi | echoing the existing objective while clearing an open question does n
   assert.equal(row.run_id,row.id);
   assert.equal(row.saved.review.goal,goal.goal);
 });
+
+test('an explicit OCR crop returns page coordinates, repeated reads reuse it, and only the selected span is delivered',
+  {skip:!active,timeout:60000},async t=>{
+    const lab=await create();t.after(lab.close);
+    const c=await lab.open();
+    const script=c.script as CabinetScript;
+    script.transcript=[panel,memo];
+    const crop=[.125,.25,.875,.75];
+    const readRegion=()=>call('read_chat_attachment',{id:c.files.ticket,view:'ocr',crop,intent:'consult',output:'verbatim',selection:'excerpt'});
+    c.script.actions.push(readRegion,p=>{
+      const item=latest(p);
+      assert.equal(item.view,'ocr');
+      assert.deepEqual(item.ocr[0].lines[0].bbox,[.125+.75*.05,.25+.5*.05,.125+.75*.9,.25+.5*.15]);
+      assert.equal(item.declaration_source,undefined);
+      return readRegion();
+    },p=>{
+      assert.equal(latest(p).reused,true);
+      return panel;
+    });
+    const {id}=await c.send('只提取选中区域的首行原文。');
+    const turn=await c.wait();
+    assert.equal(turn.answer,panel);
+    assert.equal(steps(turn,'output_validated')[0]?.source_matched,true);
+    assert.equal(script.packets.filter(p=>p.stream!==true).length,1);
+    assert.equal((await c.records(id)).length,0);
+});

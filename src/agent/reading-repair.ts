@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from 'node:util';
 import {identity} from './task-contract.ts';
 import {randomUUID} from 'node:crypto';
 import type {Amendment,Interpretation,TaskContext} from './task-context.ts';
@@ -8,6 +9,7 @@ import {invalid,ValidationError} from './tool-problems.ts';
 type Pending={key:string;revision:number;context:string;rows:Interpretation[];declarations:NonNullable<Amendment['declarations']>;sources:NonNullable<Amendment['sources']>};
 export class ReadingRepair {
   private pending=new Map<string,Pending>();
+  get available(){return this.pending.size>0;}
   clear(){this.pending.clear();}
   stage<T>(task:TaskContext,issue:string,args:Record<string,unknown>,apply:(patch:Amendment)=>T):T {
     const patch={...args} as Amendment;
@@ -21,14 +23,24 @@ export class ReadingRepair {
     if(args.reuse_readings!==undefined){
       if(!context||!previous||args.reuse_readings!==previous.key||task.version!==previous.revision||context!==previous.context)
         return invalid('source_retired','上次整理的材料已经变化，请核对当前引用。','reuse_readings');
-      if(Object.keys(previous.declarations).some(k=>Object.hasOwn(patch.declarations??{},k)||patch.remove?.includes(k))||
-        Object.keys(previous.sources).some(k=>Object.hasOwn(patch.sources??{},k)))
-        return invalid('fact_conflict','复用的字段与新修改重复，请单独指定最新的完整修改。','reuse_readings');
+      // A field can be repeated only with the same value and provenance.
+      const citations=(sources:Pending['sources'],name:string)=>Object.fromEntries(Object.entries(sources).filter(([path])=>{
+        const field=path.replace(/^(?:metadata|declarations)\./,'');
+        return field===name||field.startsWith(name+'.');
+      }));
+      for(const [name,value] of Object.entries(previous.declarations)){
+        const supplied=Object.hasOwn(patch.declarations??{},name);
+        const refs=citations(patch.sources??{},name);
+        if(patch.remove?.includes(name)||(supplied||Object.keys(refs).length)&&
+          (!isDeepStrictEqual(value,patch.declarations?.[name])||!isDeepStrictEqual(citations(previous.sources,name),refs)))
+          return invalid('fact_conflict','修正该字段时请单独提交完整修改，勿同时复用其他来源。','reuse_readings');
+      }
       if(Object.keys(previous.declarations).length) {
         patch.declarations={...previous.declarations,...patch.declarations};
         patch.sources={...previous.sources,...patch.sources};
       }
-      if(previous.rows.length) patch.interpretations=[...previous.rows,...patch.interpretations??[]];
+      if(previous.rows.length) patch.interpretations=[...new Map([...previous.rows,...patch.interpretations??[]]
+        .map(row=>[identity(row),row])).values()];
       if((patch.interpretations?.length??0)>32) return invalid('argument_invalid','请减少本次合并的材料条目。','interpretations');
     }
     try{

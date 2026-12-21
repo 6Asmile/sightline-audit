@@ -113,10 +113,12 @@ export type LabOptions={
   script?:(cases:Rules)=>Script; pool?:import('../src/agent/request-meter.ts').RequestPool;
   preparePool?:(url:string)=>import('../src/agent/request-meter.ts').RequestPool;
   standardLimits?:boolean;
+  initialTurns?:number;
   documents?:ReadonlyMap<string,Buffer>;
   ruleOrder?:(keyof Rules)[];
   beforeReply?:(driver:Script)=>Promise<void>|undefined;
   fault?:(packet:Packet)=>number|'disconnect'|undefined;
+  breakStream?:(result:Answer)=>'headers'|'partial'|'output'|undefined;
   usage?:{input_tokens:number;output_tokens:number;total_tokens:number;input_tokens_details:{cached_tokens:number}};
 };
 export async function startLab(compactor='sliding',options:LabOptions={}) {
@@ -160,6 +162,24 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
     }
     const events=[...output.map((item,output_index)=>({type:'response.output_item.done',output_index,item})),
       {type:'response.completed',response:{id:'resp_'+randomUUID(),status:'completed',output,usage:options.usage}}];
+    const phase=options.breakStream?.(result);
+    if(phase) {
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      res.flushHeaders();
+      const push=(event:unknown)=>res.write('data: '+JSON.stringify(event)+'\n\n');
+      if(phase==='output') push(events[0]);
+      if(phase==='partial') {
+        push({type:'response.output_item.added',output_index:0,item:{...item,status:'in_progress',arguments:'',content:[]}});
+        if(item.type==='function_call') push({type:'response.function_call_arguments.delta',output_index:0,delta:'{"open":'});
+        else {
+          push({type:'response.content_part.added',output_index:0,content_index:0,part:{type:'output_text',text:'',annotations:[]}});
+          push({type:'response.output_text.delta',output_index:0,content_index:0,delta:'正在核对'});
+        }
+      }
+      await sleep(45);
+      res.destroy();
+      return;
+    }
     res.writeHead(200,{'content-type':'text/event-stream'}).end(events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''));
   });
   const close=async()=>{
@@ -184,6 +204,7 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
       OPENAI_BASE_URL:local,DASHSCOPE_BASE_URL:local,AUDIT_MODEL_PROTOCOL:'openai_responses',AUDIT_OCR_ADAPTER:'vision',
       AUDIT_CONTEXT_COMPACTOR:compactor,AUDIT_VISION_MODEL:'stage-vision',AUDIT_RULE_MODEL:'stage-reader',
       ...(!options.standardLimits&&{AUDIT_CHAT_MAX_TURNS:'23',AUDIT_CHAT_MAX_CALLS:'50'})});
+    if(options.initialTurns!==undefined) cfg.chatInitialTurns=options.initialTurns;
     const pool=options.preparePool?.(local+'/responses')??options.pool;
     if(pool) Object.assign(cfg,{requestPool:pool});
     const src=join(root,'rules.jsonl'),settings=join(root,'config.json'),artifacts=join(root,'artifacts'),input=join(root,'tasks.jsonl');
@@ -259,7 +280,9 @@ export async function startLab(compactor='sliding',options:LabOptions={}) {
     }
     const ledger=async(turn:string)=>(await db.query('SELECT state,audit_receipts,audit_resume IS NOT NULL AS resumable FROM '+schema+
       '.o2_chat_turns WHERE id=$1',[turn])).rows[0];
-    return {get url(){return url;},api,get cookie(){return cookie;},close,open,rules,ticket,restart,ledger};
+    const approvals=async(turn:string)=>(await db.query('SELECT request_id,tool,state,decided_at FROM '+schema+
+      '.o2_chat_approvals WHERE turn_id=$1 ORDER BY expires_at',[turn])).rows;
+    return {get url(){return url;},api,get cookie(){return cookie;},close,open,rules,ticket,restart,ledger,approvals};
   } catch(error) {await close();throw error;}
 }
 export type Lab=Awaited<ReturnType<typeof startLab>>;

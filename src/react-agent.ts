@@ -45,7 +45,14 @@ export async function runReactAuditAgent(deps: ReactToolDependencies & ReactDepe
         ...(pendingRanges.size&&{unresolved_ranges:rangeRepairs.snapshot})}}) }),
     memoryProvider: memory, memoryScope: scope,
     memoryEpisode: () => ({ audit_unit_id: deps.task.audit_unit_id, summary: state.verdict?.reason ?? '', outcome: state.verdict?.label ?? 'error', tools_used: registry.calls.map(call => call.name) }),
-    sessionManager: deps.sessionManager, onTurnBeforeModel: (turn,state)=>budgetReminder(turn)??specialistWindow(state), signal: deps.signal, onEvent: deps.onEvent,
+    sessionManager: deps.sessionManager, onTurnBeforeModel: (turn,budget)=>{
+      // Before the selection is final this is advice only. Actual review
+      // capacity is checked against the exact page groups after cache lookup.
+      const checked=new Map(state.grounding.map(g=>[g.source_id,g.supported]));
+      const pages=new Set(state.evidence.index().filter(s=>s.kind==='vision'&&!checked.get(s.id))
+        .map(s=>JSON.stringify([s.material_id,s.page_index])));
+      return [budgetReminder(turn),specialistWindow(budget,pages.size)].filter(Boolean).join(' ')||undefined;
+    }, signal: deps.signal, onEvent: deps.onEvent,
   });
   if (!state.verdict) throw new AuditError('agent_submission_missing', 'Agent 未通过提交校验');
   return { ...result, verdict: state.verdict, state, registry };

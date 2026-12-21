@@ -5,9 +5,9 @@ import {AuditDependencyGraph,type DependencyRecord} from './agent/audit-dependen
 import {branchReady,narrationOnly,stageReview,stageRevision,draftFact,draftReferences,reviewReason,reasonSchema,proposalView} from './agent/draft-branch.ts';
 import {referenceIndex} from './agent/reference-index.ts';
 import {taskContract} from './agent/task-contract.ts';
-import {canDraft,submissionState,restrictEffect} from './agent/review-decision.ts';
+import {canDraft,deliveryView,submissionState,restrictEffect} from './agent/review-decision.ts';
 import {protectReview} from './agent/budget-policy.ts';
-import {readingHints,rereadTarget,lineDifferences,lineRegion,originalBox,excerpts,deliveryRequirementSchema,type DeliveryRequirement,outputSchema,readOutputSchema,excerptSelectionSchema,hasExactOutput,recordRead,deliveries,needsExcerptSelection,readyExcerpt,type ExcerptSelection,type DeliveryFormat} from './agent/output-contract.ts';
+import {strictOutput,readingHints,rereadTarget,lineDifferences,lineRegion,originalBox,excerpts,deliveryRequirementSchema,type DeliveryRequirement,outputSchema,readOutputSchema,excerptSelectionSchema,hasExactOutput,recordRead,deliveries,needsExcerptSelection,readyExcerpt,type ExcerptSelection,type DeliveryFormat} from './agent/output-contract.ts';
 import {bindDeclarations,bindingSchema,type FieldBinding} from './agent/field-binding.ts';
 import { TaskContext, attachmentRef, type Amendment } from './agent/task-context.ts';
 import {captureHandoff,recordedFacts,type Choice} from './agent/audit-handoff.ts';
@@ -20,7 +20,7 @@ import {RepairTracker} from './agent/repair-tracker.ts';
 import {ValidationError,problem as toolProblem} from './agent/tool-problems.ts';
 import {taskBrief,progressState,reviewOpportunity,type CompletionState} from './agent/task-progress.ts';
 import {deliveredText,factTrail,traceJson,invocationRef} from './agent/decision-trace.ts';
-import {gap,inquiries, intent,intentBasis, issueRef, interpretations, choiceProperties, sourceSchema, factRefs} from './agent/decision-tools.ts';
+import {factEntries,normalizeEdit,gap,inquiries, intent,intentBasis, issueRef, interpretations, choiceProperties, sourceSchema, factRefs} from './agent/decision-tools.ts';
 import { MaterialCache } from './agent/material-cache.ts';
 import {saveResume,readResume} from './agent/audit-resume.ts';
 import {RequestPool} from './agent/request-meter.ts';
@@ -28,11 +28,11 @@ import { currentBudget, isBudgetLimit } from './agent/budget.ts';
 import type { chatAudits, DraftInput } from './agent/chat-audit.ts';
 import type { AuditDraft } from './agent/audit-draft.ts';
 import { actionId } from './action-id.ts';
-import { capabilities, accessDecision, userLimits, toolShelf, toolGroups, directory } from './chat-intent.ts';
+import { capabilities, accessDecision, userLimits, toolShelf, toolGroups, toolRequirements, directory } from './chat-intent.ts';
 import { rulePage, RuleBindings, type RuleHit, type RuleQuery } from './rule-directory.ts';
 import { ToolRegistry } from './react-tool-registry.ts';
 import { createCompactor } from './context/compactor.ts';
-import { sha256 } from './protocol.ts';
+import { bboxOk, sha256 } from './protocol.ts';
 import { cropChatImage, readCatalogTable, readDeclaration, receiveFiles, renderChatPage, textMedia } from './chat-intake.ts';
 import { catalogRequirement, fieldNames, materialRoles, pdfPageCount, type Selection } from './chat-materials.ts';
 import type { OperatorSupplierCase, SupplierCase } from './chat-store.ts';
@@ -53,7 +53,7 @@ import type { Telemetry } from './telemetry.ts';
 const supplierStates = { to_send: '待发出', waiting: '待供应商回件', review: '待复核', closed: '已结单', cancelled: '已取消' };
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 type Body = Record<string, unknown>;
-type Pending = ChatApproval & { rememberable: boolean; settle: (allow: boolean) => void };
+type Pending = ChatApproval & { rememberable: boolean; settle: (allow: boolean,remember?:boolean) => Promise<boolean> };
 type Active = {
   resume?:string;
   receiptIds?:readonly string[];
@@ -176,7 +176,7 @@ export function chatHistory(prior: ChatTurn[]) {
           return ['规则纠偏候选 ' + (item.candidate || '') + (item.run_id ? ' · 记录 ' + item.run_id : '')];
         } catch { return []; }
       }
-      if (step.kind==='approval_decision' && !step.ok) return ['已拒绝 '+step.tool];
+      if (step.kind==='approval_decision' && !step.ok && !step.cancelled && step.approval?.origin!=='policy') return ['已拒绝 '+step.tool];
       if (step.kind==='rule_selection' && step.detail) return [step.detail];
       if (step.kind !== 'audit_result' || !step.detail) return [];
       try {
@@ -213,7 +213,7 @@ export class EmployeeChat {
   supplierCases(owner: string) { return this.store.supplierCases(owner); }
   allSupplierCases(options?: { state?: string; employee?: string; query?: string }) { return this.store.allSupplierCases(options); }
   supplierCaseSummary() { return this.store.supplierCaseSummary(); }
-  openSupplierCaseForOwner(owner: string, key: string, brief: SupplierBrief) { return this.store.openSupplierCase(owner, key, brief); }
+  openSupplierCaseForOwner(...args:Parameters<ChatStore['openSupplierCase']>) {return this.store.openSupplierCase(...args);}
   translateNote(cfg: Config, note: string, signal?: AbortSignal) { return translateSupplier(cfg, note, signal); }
   async operatorSupplierCase(id: string): Promise<OperatorSupplierCase & { rechecking: boolean }> {
     const row = await this.store.supplierCaseById(id);
@@ -296,10 +296,10 @@ export class EmployeeChat {
     return true;
   }
 
-  private step(run: Active, kind: string, tool?: string, ok?: boolean, detail?: string, cancelled?: true) {
+  private step(run: Active, kind: string, tool?: string, ok?: boolean, detail?: string, cancelled?: true, approval?:ChatStep['approval']) {
     const index = run.turn.steps.length;
     if (index >= 320 && ['audit_progress','context_budget','model_start','registry_dispatch'].includes(kind)) return;
-    const step = { kind, tool, ok, detail, cancelled, at: new Date().toISOString() };
+    const step = { kind, tool, ok, detail, cancelled, ...(approval&&{approval}), at: new Date().toISOString() };
     run.turn.steps.push(step);
     publish(run, 'step', { index, step });
   }
@@ -311,34 +311,51 @@ export class EmployeeChat {
     publish(run, 'delta', answer.startsWith(previous) ? { delta: answer.slice(previous.length) } : { answer });
   }
 
-  private async permission(run: Active, id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal, force = false, preview?: ApprovalPreview) {
+  private async permission(run: Active, id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal, force = false, preview?: ApprovalPreview, pause=false) {
     const runSignal = signal ? AbortSignal.any([signal, run.abort.signal]) : run.abort.signal;
     if (runSignal.aborted) throw new AuditError('cancelled', '运行已停止。');
     const revision=run.turn.prompt;
     const rememberable = !force && !external && run.turn.mode === 'manual';
     if (!force && (run.turn.mode === 'full' || (run.turn.mode === 'llm' && !external) ||
         (rememberable && run.grants.has(tool)))) return true;
-    this.step(run, 'approval_wait', tool, undefined, detail);
+    const call_ref=sha256(id);
+    const proposal=run.turn.steps.findLast(s=>s.kind==='tool_proposed'&&s.tool===tool&&s.detail?.includes(call_ref));
+    const {issue,task_revision,arg_digest,invocation_ref}=JSON.parse(proposal?.detail??'{}');
+    const binding={origin:pause?'pause' as const:'operation' as const,call_ref,
+      issue,revision:task_revision,arg_digest,invocation_ref,
+      binding:revisionDigest([run.owner,run.id,run.turn.id,revision,tool,id,detail,preview,arg_digest,issue])};
+    this.step(run, 'approval_wait', tool, undefined, detail,undefined,binding);
     await this.store.waitApproval(run.turn.id,{id,tool,detail,preview},rememberable);
     await this.store.checkpoint(run.turn.id,run.turn.steps);
-    if (runSignal.aborted) {
+    if (runSignal.aborted||run.turn.prompt!==revision) {
+      this.step(run,'approval_decision',tool,false,detail,true,{...binding,outcome:'expired'});
       await this.store.decideApproval(run.turn.id,id,'expired');
       return false;
     }
-    return new Promise<boolean>((resolve) => {
+    return new Promise<boolean>((resolve,reject) => {
       const timeout = setTimeout(() => run.abort.abort(new Error('等待确认已超时，请重新发送。')),120000);
       timeout.unref();
-      const stop = () => settle(false, true);
-      const settle = (allow: boolean, cancelled?: true) => {
-        if(run.pending.get(id)?.settle!==settle) return;
-        if(run.turn.prompt!==revision||runSignal.aborted){allow=false;cancelled=true;}
+      const stop = () => { void settle(false); };
+      const settle = async (allow:boolean,remember=false) => {
+        if(run.pending.get(id)?.settle!==settle) return false;
         clearTimeout(timeout);
         runSignal.removeEventListener('abort', stop);
         run.pending.delete(id);
-        this.step(run, 'approval_decision', tool, allow, detail, cancelled);
         publish(run, 'approval', { approvals: approvalsFor(run) });
-        void Promise.all([this.store.decideApproval(run.turn.id,id,cancelled?'expired':allow?'allowed':'skipped'),
-          this.store.checkpoint(run.turn.id,run.turn.steps)]).then(()=>resolve(allow),()=>resolve(false));
+        try {
+          const stale=()=>run.turn.prompt!==revision||runSignal.aborted;
+          const decision=stale()?'expired':allow?'allowed':'skipped';
+          // AbortSignal can finish the Pi turn before the database round trip.
+          if(decision==='expired') this.step(run,'approval_decision',tool,false,detail,true,{...binding,outcome:'expired'});
+          const accepted=await this.store.decideApproval(run.turn.id,id,decision,revision,remember&&rememberable);
+          const expired=!accepted||stale();
+          if(decision!=='expired') this.step(run,'approval_decision',tool,!expired&&allow,detail,expired||undefined,
+            {...binding,outcome:expired?'expired':decision});
+          await this.store.checkpoint(run.turn.id,run.turn.steps);
+          if(accepted&&!stale()&&allow&&remember&&rememberable) run.grants.add(tool);
+          resolve(accepted&&!stale()&&allow);
+          return accepted;
+        } catch(error) {reject(error);return false;}
       };
       run.pending.set(id, { id, tool, detail, preview, rememberable, settle });
       runSignal.addEventListener('abort', stop, { once: true });
@@ -371,14 +388,21 @@ export class EmployeeChat {
     const conversationFiles = new Set(files.keys());
     const role = run.operator ? 'operator':'employee';
     let limits = userLimits(turn.prompt);
-    let confirmEach=false;
+    // The portal's permission mode applies even if the message says nothing about consent.
+    const approvalMode=()=>turn.mode==='manual'||limits.confirm;
+
     const bindings = new RuleBindings();
     const requestedVersions=new Map<string,string>();
+    const versionKey=(issue:string,rule:string)=>issue==='single'?rule:issue+':'+rule;
     this.step(run,'task_input',undefined,true,JSON.stringify({prompt_digest:sha256(turn.prompt),materials:turn.files.map(file=>({
       ref:attachmentRef(file.id),size:file.size,type:file.media_type,pages:file.pages}))}));
     const task=new TaskContext(turn.id,turn.prompt,[...files.values()]);
     const dependencies=new Map<string,DependencyRecord>();
     const logDecision=(kind:string,data:Record<string,unknown>)=>this.step(run,kind,undefined,true,traceJson(data));
+    const initialGoal=(issue:string,requested?:Amendment['intent'])=>{
+      const initial=task.initialIntent(issue,requested);
+      if(initial) task.stage({intent:initial},issue).apply();
+    };
     const amend=(patch:Amendment,tool:string,issue:string)=>{
       try {
         if(!canDraft(task,issue)||patch.intent==='consult') throw new AuditError('permission_denied','当前事项仅允许查阅。');
@@ -434,12 +458,15 @@ export class EmployeeChat {
         this.step(run,'budget_exhausted',name,false,traceJson({reason:detail.code,turn:detail.turn}));
       this.step(run,kind,name,kind==='task_validation_failed'?false:undefined,traceJson(detail));
     });
-    let extracted:string[]=[];
+    let extracted:ReturnType<typeof deliveries>=[];
     const dispatchEvent=(event:RunEvent)=>{
       if(event.type!=='registry_dispatch') return;
+      const decision=event.call_ref&&turn.steps.findLast(s=>s.kind==='approval_decision'&&s.approval?.call_ref===event.call_ref)?.approval;
       this.step(run,'tool_dispatch',event.tool,event.ok,traceJson({turn:event.turn,run:event.run_id,kind:event.subagent,
+        ...(decision&&{approval_origin:decision.origin,decision:decision.outcome}),
         call_ref:event.call_ref,invocation_ref:event.call_ref&&event.turn!==undefined?invocationRef(event.run_id,event.turn,event.call_ref):undefined,
-        issue:event.issue,arg_digest:event.arg_digest,arg_fields:event.arg_fields,executed:event.executed,cached:event.cached,
+        issue:event.issue,arg_digest:event.arg_digest,arg_fields:event.arg_fields,
+        executed:decision&&decision.outcome!=='allowed'||event.code==='denied'?false:event.executed,cached:event.cached,
         condition:event.condition,code:event.code}));
     };
     const registry=new ToolRegistry(event=>{
@@ -454,31 +481,52 @@ export class EmployeeChat {
     registry.onAttempt=(name,args)=>feedback.decision(name,args);
     const refused = new Set<string>();
     const deniedEffects = new Set<string>();
-    const answered=(issue:string)=>receipts.has(task.committed.get(issue)??'')||
-      receiptReady&&readyExcerpt(task,issue);
-    const completion=(answer?:string):CompletionState=>({
-      readyToDecide:task.issues.every(({id})=>{
-        const draft=task.drafts.get(id);
-        return answered(id)||!!draft&&!supplements.has(id)&&isCurrent(attempts.get(String(draft.id)));
-      }),
-      waiting:!!run.pending.size,
-      approvalMissing:answer!==undefined&&(limits.confirm||turn.mode==='manual')&&!limits.noFiles&&!task.gap?.user_required&&
-        task.issues.some(({id})=>{
-          const local=task.forIssue(id);
-          if(answered(id)||local.clarification||local.gap?.user_required||local.intent==='consult') return false;
-          if(!local.intent) return limits.confirm&&!turn.steps.some(s=>s.kind==='approval_decision'&&s.tool!=='update_audit_task');
-          return !limits.noTrial&&(local.intent==='preview'?!task.drafts.has(id):!limits.noChanges);
-        }),
+    const concreteDecision=(issue:string)=>turn.steps.some(s=>s.kind==='approval_decision'&&s.ok&&!s.cancelled&&
+      s.approval?.origin==='operation'&&s.approval.revision===task.version&&(s.approval.issue??'single')===issue);
+    // A file still in the conversation cannot reopen a restricted discussion.
+    const needsOperation=(issue:string)=>approvalMode()&&!limits.noFiles&&!!(turn.files.length||run.product)&&
+      (!limits.noTrial||limits.confirm||task.outputs.has(issue))&&!concreteDecision(issue);
+    const draftState=(key:string,issue:string)=>{
+      const input=attempts.get(key);
+      const current=task.drafts.get(issue)?.id===key&&isCurrent(input);
+      const missing=!!tracker.missingValues(undefined,undefined,issue).length||!!declarationConflicts(task.forIssue(issue)).length;
+      const binding=bindingIssue(input);
+      const supplement=supplements.has(issue);
+      return {current,missing,binding,supplement,ready:current&&!missing&&!binding&&!supplement};
+    };
+    const delivery=(final=false)=>deliveryView(task,{
+      current:(id,issue)=>draftState(id,issue).ready,
+      receipt:id=>receipts.has(id),
+      excerpt:id=>final?extracted.some(item=>item.issue===id):receiptReady&&readyExcerpt(task,id),
+      answered:issue=>final&&!!turn.answer.trim()&&!tracker.missingValues(undefined,undefined,issue).length&&
+        !run.pending.size&&!refused.size&&!needsOperation(issue)
+    });
+    const completion=(answer?:string):CompletionState=>{
+      const view=delivery();
+      const missingPreview=!limits.noTrial&&!limits.noFiles&&view.pending.some(i=>
+        i.intent==='preview'&&!i.blocked&&canDraft(task,i.id));
+      return {
+      readyToDecide:view.pending.every(i=>i.current),
+      waiting:!!run.pending.size,missingPreview,planned:task.plan.length>0,
+      // A read does not settle the requested delivery. Reconsider once
+      // without changing intent, permissions or the chosen rule.
+      reviewGoal:answer!==undefined&&!limits.noTrial&&!limits.noFiles&&
+        view.pending.some(i=>!i.blocked&&i.intent==='consult'&&!task.outputs.has(i.id)&&
+          !task.forIssue(i.id).objective.goal&&!task.drafts.has(i.id)&&
+          (limits.previewOnly||approvalMode()&&concreteDecision(i.id)&&task.observations.size>0)),
+      approvalMissing:answer!==undefined&&approvalMode()&&!limits.noFiles&&
+        (missingPreview||view.pending.some(i=>!i.blocked&&(i.intent==='audit'?!limits.noTrial&&!limits.noChanges:
+          i.intent!=='preview'&&needsOperation(i.id)))),
       excerptMismatch:answer!==undefined&&task.intent==='consult'&&!receipts.size&&!limits.noFiles&&
         needsExcerptSelection(task,answer),
       intent:task.intent,clarification:task.clarification,refused:!!(refused.size||deniedEffects.size),
       restricted:limits.noChanges||limits.noFiles||turn.mode==='dialogue',changing,
-      completed:task.issues.every(i=>answered(i.id)),
+      completed:view.completed,remainingWork:view.pending.map(i=>i.status),
       finishRequested:task.issues.every(({id})=>{
         const local=task.forIssue(id);
         return !local.unresolved.length&&!local.clarification&&!local.gap&&
           (!local.outputs.has(id)||local.outputs.get(id)?.format==='receipt'||readyExcerpt(task,id));
-      }),receiptReady:receiptReady&&!run.pending.size&&task.issues.every(i=>answered(i.id)),
+      }),receiptReady:receiptReady&&!run.pending.size&&view.completed,
       stalled:tracker.stalled,
       checkpointable:tracker.stalled&&!resumed.size&&receipts.size===task.committed.size&&
         task.drafts.size>task.committed.size&&!run.pending.size&&!tracker.missingValues().length&&
@@ -493,14 +541,15 @@ export class EmployeeChat {
       candidates:!!task.candidates.size,issue:!!(task.unresolved.length||task.hypotheses.some(h=>h.status==='conflict')),
       reconsider:!!task.gap?.can_investigate&&!task.gap.user_required&&
         (!!task.snapshot().attachments.length||task.hypotheses.some(h=>h.status==='conflict')),
-      error:tracker.lastCode,
-    });
+      error:tracker.lastCode,repairKey:tracker.repairKey,
+      };
+    };
     const approve = async (id: string, tool: string, detail: string, external: boolean, signal?: AbortSignal, accepts?: boolean, force = false, preview?: ApprovalPreview) => {
       const cap=capabilities.get(tool);
       const proposal=accessDecision(cap,role,turn.mode,limits,'propose',undefined,accepts);
       if (!cap || proposal==='denied' || refused.has(tool)
           || deniedEffects.has(cap.effect) || (cap.files && deniedEffects.has('attachment'))) {
-        this.step(run, 'approval_decision', tool, false, '本轮未授权这项操作。');
+        this.step(run, 'approval_decision', tool, false, '本轮未授权这项操作。',undefined,{origin:'policy',call_ref:sha256(id),outcome:'blocked'});
         await this.store.checkpoint(turn.id, turn.steps);
         return false;
       }
@@ -525,7 +574,7 @@ export class EmployeeChat {
     };
     const denied = () => ({...toolResult({state:'denied',message:'按你的要求，本次操作已跳过。'}),details:{ok:false,code:'denied'}});
     const subagentProgress:Progress = event => {
-      if (!event.subagent || run.abort.signal.aborted) return;
+      if (!event.subagent || run.abort.signal.aborted&&!['tool_preflight','tool_end','tool_proposed'].includes(event.type)) return;
       dispatchEvent(event);
       if(['verdict_repair','tool_proposed','tool_preflight','tool_feedback','check_revision','repair_progress'].includes(event.type)||event.type==='loop_guard_triggered'||event.type.startsWith('evidence_')||event.type==='verification_reused') this.step(run,event.type,event.tool,event.ok,
         traceJson({...event.output as object,code:event.code??(event.output as {code?:string}|undefined)?.code,problem:(event.output as {code?:string}|undefined)?.code,
@@ -560,16 +609,41 @@ export class EmployeeChat {
         }),
       });
     };
+    // A miss is local to the catalog queried. Other visible resources keep
+    // their real references and permissions, even when the catalog is empty.
+    const offeredAccess=(name:string)=>{
+      const cap=capabilities.get(name);
+      const access=accessDecision(cap,role,turn.mode,limits,'propose');
+      if(!cap||access==='denied'||refused.has(name)||deniedEffects.has(cap.effect)||
+        (cap.files&&deniedEffects.has('attachment'))) return 'denied';
+      return approvalMode()?'confirm':access;
+    };
+    const emptyLookup=(target:'supplier_case'|'product',filtered:boolean)=>{
+      const materials=task.snapshot().attachments.length;
+      const names=materials?[...capabilities].flatMap(([name,cap])=>
+        cap.target==='attachment'&&cap.preview&&offeredAccess(name)!=='denied'&&
+        task.issues.some(i=>!restrictEffect(task,cap.effect,i.id,cap.draftOnly))?[name]:[]):[];
+      return {target,scope:filtered?'filtered':'owner',state:'empty',materials,read_rules:bindings.references().length,
+        other_targets:toolRequirements(names,{attachment:'available'},offeredAccess)};
+    };
+    // Empty filtered results do not establish that the owner has no cases.
+    let caseInventory:'available'|'empty'|'unknown'='unknown';
+    const ownCases=(rows:unknown[],filtered=false)=>{
+      if(rows.length) caseInventory='available';
+      else if(!filtered) caseInventory='empty';
+      return toolResult(rows.length?rows:{items:[],...emptyLookup('supplier_case',filtered)});
+    };
     const recordCase = async (tool:string,id:string) => {
+      caseInventory='available';
       this.step(run,'supplier_case',tool,true,id);
       await this.store.checkpoint(turn.id,turn.steps);
     };
     const caseRow = (value: unknown) => {
-      const target = String(value || run.id);
-      if (!uuid.test(target)) throw new AuditError('bad_request', '补证单标识无效。');
+      const target = String(value ?? run.id);
+      if (!uuid.test(target)) throw new ValidationError('请核对已有补拍单的编号。',[toolProblem('case_unavailable','case_id')],'bad_request');
       return this.store.supplierCase(run.owner, target).catch(error=>{
         if(error instanceof AuditError&&error.code==='chat_missing') throw new ValidationError(
-          '当前没有关联的补拍单，请核对要办理的事项。',[toolProblem('case_unavailable','case_id')],'chat_missing');
+          '当前没有可用的补拍单。请核对目标和现有材料。',[toolProblem('case_unavailable','case_id')],'chat_missing');
         throw error;
       });
     };
@@ -593,8 +667,8 @@ export class EmployeeChat {
         items:batch.items.map(({audit_unit_id,run_id,state,prediction})=>({audit_unit_id,run_id,state,conclusion:prediction?.label,error:prediction?.error_code}))});
     };
     const readAttachmentTool = defineTool({
-      name: 'read_chat_attachment', label: '读取会话附件', description: '按附件读取，页码从 1 起。info 查页数，image 看图，crop 用归一化角点放大。默认识字。recheck_line 单独传行引用可定位并复读，优先于 view；选定原文用 output.items。文本按 next_offset 续读。申报页用 declaration_source 引用完整字段行。',
-      parameters: { type: 'object', properties: { id: { type: 'string' }, intent,issue:issueRef,recheck_line:{type:'string',minLength:1},item_offset:{type:'integer',minimum:0},output:readOutputSchema,selection:excerptSelectionSchema,requirement:deliveryRequirementSchema,refresh:{type:'boolean'},view:{type:'string',enum:['image','ocr','info']},crop:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},offset: {type:'integer',minimum:0}, page: { type: 'integer', minimum: 1, maximum: 2000 } },
+      name: 'read_chat_attachment', label: '读取会话附件', description: '页码从1起。info 查页数，image 看图，ocr 取原文行和位置。逐字摘录选 output，复读可传 recheck_line。文本按 next_offset 续读。',
+      parameters: { type: 'object', properties: { id: { type: 'string' }, intent,issue:issueRef,recheck_line:{type:'string',minLength:1},item_offset:{type:'integer',minimum:0},output:readOutputSchema,selection:excerptSelectionSchema,requirement:deliveryRequirementSchema,refresh:{type:'boolean'},view:{type:'string',enum:['image','ocr','info']},crop:{type:'array',description:'原页左、上、右、下边界。默认放大看图，view=ocr 局部识字。',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},offset: {type:'integer',minimum:0}, page: { type: 'integer', minimum: 1, maximum: 2000 } },
         additionalProperties: false },
       execute: async (id, args, signal) => {
         const target=args.recheck_line?rereadTarget(task,String(args.recheck_line)):undefined;
@@ -618,13 +692,14 @@ export class EmployeeChat {
         const isText = textMedia.has(file.media_type);
         if(target&&(isText||args.crop||args.view==='info'||args.offset!==undefined))
           throw new AuditError('output_mismatch','请单独指定原页文字行。');
+        if(args.crop&&!bboxOk(args.crop)) throw new ValidationError('请按左、上、右、下填写原页比例，右边应大于左边，下边应大于上边。',
+          [toolProblem('argument_invalid','crop')],'invalid_bbox');
         const key = isText ? file.id : file.id+':'+page;
         const provided = turn.files.some(upload=>upload.id===file.id);
-        const confirmFirst = limits.confirm;
         // Offsets are pages of the same text read unless the user requests per-call approval.
-        if (confirmEach || (confirmFirst&&!isText) || !approvedReads.has(key)) {
+        if (turn.mode==='manual'||limits.each||limits.confirm&&!isText||!approvedReads.has(key)) {
           if (!await approve(id,'read_chat_attachment',file.name+(file.media_type==='application/pdf'?' · 第 '+page+' 页':''),
-            !provided || confirmFirst || turn.mode==='manual',signal,undefined,confirmFirst)) return denied();
+            !provided || approvalMode(),signal,undefined,approvalMode())) return denied();
           approvedReads.add(key);
         }
         const data = await this.store.file(run.owner, file.id);
@@ -656,7 +731,7 @@ export class EmployeeChat {
         const source=await cache.render(file.id,sha256(data.bytes),file.media_type,page,()=>renderChatPage(data.bytes,file.media_type,page));
         const check=args.recheck_line?lineRegion(task,String(args.recheck_line),file.id,page,imageSize(source)):undefined;
         const crop=check?.crop??args.crop as number[]|undefined;
-        const view=check?'ocr':crop?'image':args.view??'ocr';
+        const view=check?'ocr':args.view??(crop?'image':'ocr');
         const scope=sha256(JSON.stringify([turn.id,file.id,page,crop,view])).slice(0,16);
         const observed={file:file.id,page,view,crop,observation:sha256(scope+sha256(source.data)).slice(0,16)};
         const record=(text?:string,boxes?:number[][])=>{
@@ -682,7 +757,8 @@ export class EmployeeChat {
         let cached=false;
         let recognition:Awaited<ReturnType<typeof recognizeImage>>|ReturnType<typeof cache.ocr>;
         try {
-          const runtime=resolveChatModel(cfg,turn.model).cfg;
+          const model=resolveChatModel(cfg,turn.model);
+          const runtime=model.cfg;
           const key=cache.key(runtime,image,page,'ocr',file.id);
           const hit=cache.ocr(key,args.refresh===true);
           cached=!!hit;
@@ -692,19 +768,24 @@ export class EmployeeChat {
           if(!hit&&typeof usage?.input==='number'&&typeof usage.output==='number')
             currentBudget()?.add(recognition.model,{...usage,input:usage.input,output:usage.output});
           const raw=textLines(image,recognition.content);
-          const lines=check?raw.map(row=>({...row,bbox:originalBox(check.crop,row.bbox)})):raw;
-          if(check&&!lines.length) throw new AuditError('ocr_no_coordinates','未能复读这行文字，请核对原图。');
+          const lines=crop?raw.map(row=>({...row,bbox:originalBox(crop,row.bbox)})):raw;
+          if(crop&&!lines.length) throw new AuditError('ocr_no_coordinates','未能复读这行文字，请核对原图。');
           if(!hit&&!signal?.aborted&&lines.length) cache.put(key,recognition);
           observed.observation=sha256(observed.observation+JSON.stringify(recognition.content)).slice(0,16);
           const summary=lines.map(line=>line.text).join('\n'),boxes=lines.map(line=>line.bbox);
           const declaration_source=task.declarationSource(observed.observation,observed,summary,boxes);
-          const result=toolResult({name:file.name,...observed,ref:attachmentRef(file.id),ocr:check?[{lines}]:recognition.content,
-            ...(check?{comparison:{...check,identical:summary===check.original,difference:lineDifferences(check.original,summary)}}:
-              {reading:'逐字核对有疑问时，把 items 中的 ref 传给 recheck_line，比较后再选取原文。'}),...excerpts(observed.observation,summary,Number(args.item_offset??0)),declaration_source,reused:!!hit});
+          const exactRead=intentUpdate==='consult'&&output&&strictOutput({format:output});
+          const result=toolResult({name:file.name,...observed,ref:attachmentRef(file.id),ocr:crop?[{lines}]:recognition.content,
+            ...(check?{comparison:{...check,independent:!hit,identical:summary===check.original,difference:lineDifferences(check.original,summary)}}:
+              {reading:'精确值请对照原图。复读只传 recheck_line，值取 items 中的 ref。'}),...excerpts(observed.observation,summary,Number(args.item_offset??0)),declaration_source,reused:!!hit});
           const receive=()=>record(summary,boxes);
           const budget=currentBudget();
           if(budget) budget.pages.track(result.content[0],receive);
           else receive();
+          // Show the requested crop alongside the second reading, without
+          // substituting a new transcript or widening the approved page.
+          if(model.role==='vision'&&(check||exactRead&&!args.item_offset&&image.data.length<=1024*1024))
+            return {...result,content:[...result.content,image]};
           return result;
         } finally {
           this.step(run,'tool_end','OCR',Boolean(recognition),file.name);
@@ -716,7 +797,7 @@ export class EmployeeChat {
     const ruleTool=defineTool({
       name:'find_audit_rules',label:'查阅合规规则',
       description:'按目标检索或留空浏览。fact_refs 选用消息、申报、观察或解释，use 可选择信息类别。用返回的 key 查原文或传给 compare 查看差异。完整阅读取得 ref。shared 附总则，cursor 翻页，quote_start 指定起句。',
-      parameters:{type:'object',properties:{query:{type:'string',maxLength:500},fact_refs:factRefs,...explorationProperties,intent,full:{type:'boolean'},shared:{type:'boolean'},
+      parameters:{type:'object',properties:{query:{type:'string',maxLength:500},fact_refs:factRefs,...explorationProperties,intent,issue:issueRef,full:{type:'boolean'},shared:{type:'boolean'},
         cursor:{type:'string',maxLength:128},quote_start:{type:'integer',minimum:1},quote_limit:{type:'integer',minimum:1,maximum:64},
         fields:{type:'array',items:{type:'string'},maxItems:64},roles:{type:'array',items:{type:'string'},maxItems:32},
         compare:{type:'array',description:'可传候选的 key 或已读版本的 ref。对照原文差异、现有申报和未核实项。',items:{type:'string'},minItems:2,maxItems:5},
@@ -727,15 +808,15 @@ export class EmployeeChat {
       execute:async(id,args,signal)=>{
         const query=String(args.query).trim();
         if (!await approve(id,'find_audit_rules',query||'当前规则目录',false,signal)) return denied();
-        const {requested,fact_refs,intent:purpose,use,full_text,...options}=args as RuleQuery & Exploration & {requested?:{quote:string;rule:string;version:string};fact_refs?:string[];intent?:Amendment['intent']};
+        const {requested,fact_refs,intent:purpose,issue='single',use,full_text,...options}=args as RuleQuery & Exploration & {issue?:string;requested?:{quote:string;rule:string;version:string};fact_refs?:string[];intent?:Amendment['intent']};
         if(options.compare) options.compare=bindings.comparisonKeys(options.compare);
-        const {fact_text,fields,roles}=explorationContext(task,{...options,fact_refs,use,full_text},
+        const subject=task.forIssue(issue);
+        const {fact_text,fields,roles}=explorationContext(subject,{...options,fact_refs,use,full_text},
           !limits.noFiles&&!deniedEffects.has('attachment'),ref=>bindings.knows(ref));
         const observedFields=!op&&!limits.noFiles&&!deniedEffects.has('attachment')&&
           query&&!requested&&!options.compare&&use===undefined&&fact_refs===undefined
-          ?readingHints(task).fields:[];
+          ?readingHints(subject).fields:[];
         const context=[fact_text,...observedFields].filter(Boolean).join('\n');
-        if(purpose&&!op) task.update({intent:purpose});
         // Version provenance annotates search results. Only a verified quote can
         // contribute an explicit preference. It never supplies the read proof.
         const tokens=new Set(requested?.quote.normalize('NFKC').match(/[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*/gu));
@@ -744,25 +825,38 @@ export class EmployeeChat {
         const provenance=requested?{version_hint:cited?'verified':'ignored'}:{};
         const day=task.snapshot();
         const selected=run.product&&!op?{owner:run.owner,unit:run.product}:undefined;
-        const preferences=new Map(requestedVersions);
+        const preferences=new Map<string,string>();
+        for(const [key,value] of requestedVersions) {
+          if(issue==='single'?!key.includes(':'):key.startsWith(issue+':'))
+            preferences.set(issue==='single'?key:key.slice(issue.length+1),value);
+        }
         if(cited) preferences.set(cited.rule,cited.version);
         const rows=await sources.rules(query,{...options,fields,roles,fact_text:context,
           review_date:selected&&day.date_source==='平台日期'?undefined:day.review_date??undefined,
           version_context:preferences.size?{requested:Object.fromEntries(preferences)}:undefined} as RuleQuery,selected);
         const candidates=rows.map(row=>row.rule+'@'+row.version);
-        const observations=task.observationRoles();
-        const page=rulePage(rows,task.metadata,{facts:task.declared,observedRoles:[...new Set(observations.map(o=>o.role).filter(Boolean))],
-          observations,questions:task.unresolved});
+        const observations=subject.observationRoles();
+        const page=rulePage(rows,subject.metadata,{facts:subject.declared,observedRoles:[...new Set(observations.map(o=>o.role).filter(Boolean))],
+          observations,questions:subject.unresolved});
         const requirements=Object.fromEntries(rows.flatMap(r=>r.required_metadata??[]).map(key=>[key,catalogRequirement(key)]));
-        const result=toolResult({...page,requirements,...provenance,...(!rows.length&&{hint:'可换用其他描述或浏览目录。'})});
+        // Common documents can be much longer than all rule texts combined.
+        // Page them independently. The normal receipt still requires the
+        // complete rule payload and every requested clause, not a preview.
+        const budget=currentBudget();
+        const document=(text?:string)=>text&&budget&&text.length>1200?
+          budget.pages.fold({type:'text',text}).text:text;
+        const matches=options.shared?rows.map(r=>({...r,general:document(r.general),
+          supplement:document(r.supplement)})):rows;
+        const result=toolResult({...page,matches,requirements,...provenance,...(!rows.length&&{hint:'可换用其他描述或浏览目录。'})});
         const delivered=()=>{
           if(signal?.aborted||run.abort.signal.aborted||changing) return;
           bindings.remember(rows);
-          if(cited) requestedVersions.set(cited.rule,cited.version);
+          if(!op) initialGoal(issue,purpose);
+          if(cited) requestedVersions.set(versionKey(issue,cited.rule),cited.version);
           const read=rows.filter(row=>row.ref&&bindings.hasRead(row.ref)).map(row=>row.rule+'@'+row.version);
           for(const key of candidates) task.candidates.add(key);
           this.step(run,'rule_lookup','find_audit_rules',true,traceJson({candidates,read,
-            query:query.slice(0,200),fields,roles,delivered:deliveredText(rows),intent:task.intent,
+            query:query.slice(0,200),fields,roles,delivered:deliveredText(rows),issue,intent:task.forIssue(issue).intent,
             partial:rows.filter(row=>row.partial).map(row=>[row.rule,row.version,row.quote_start,row.next_quote]),
             snapshot:page.snapshot,total:page.total,versions:page.versions,...provenance,query_digest:sha256(JSON.stringify([query,context])),parameters:Object.keys(args),
             fact_refs,use,full_text,local_characters:fact_text.length,compared:options.compare,differences:page.comparison?.map(r=>[r.rule,r.version,r.different_clauses])}));
@@ -770,7 +864,6 @@ export class EmployeeChat {
             traceJson({keys:options.compare,compact:!!options.compact,revision:task.version,differences:page.comparison}));
           explore(options.compare?'compare':'lookup',{candidates,read});
         };
-        const budget=currentBudget();
         if(budget) budget.pages.track(result.content[0],delivered);
         else delivered();
         return result;
@@ -798,27 +891,29 @@ export class EmployeeChat {
       if(!bindings.hasRead(target.ref)) return 'rule_unread';
       try {
         bindings.assertCommittable(target.ref,task.date);
-        if(requestedVersions.has(target.rule)&&requestedVersions.get(target.rule)!==target.version) return 'requested_version';
+        const preferred=requestedVersions.get(versionKey(input.scope.issue??'single',target.rule));
+        if(preferred&&preferred!==target.version) return 'requested_version';
         if(bindings.resolve(target.ref,task.date).artifact!==target.artifact) return 'rule_updated';
       } catch(error){
         if(error instanceof AuditError) return error.code;
         throw error;
       }
     };
-    const submission=(key:string,issue:string,signal?:AbortSignal)=>{
-      const input=attempts.get(key),candidate=supplements.get(issue);
+    const submission=(key:string,issue:string,signal?:AbortSignal,view=delivery())=>{
+      const status=draftState(key,issue),candidate=supplements.get(issue);
       const access=accessDecision(capabilities.get('commit_audit'),role,turn.mode,limits,'propose');
       const active=task.drafts.get(issue)?.id===key;
       const canRetain=active&&(candidate?candidate.id===key&&canReviewSupplement(task,candidate,limits):
         !!task.explorations.has(issue)&&!task.explorations.get(issue)!.blocking);
-      const review=submissionState(task,issue,dependencies.get(issue),active&&isCurrent(input),{
-        denied:access==='denied'||refused.has('commit_audit')||deniedEffects.has('write')||deniedEffects.has('audit')||
-          limits.noChanges||limits.noFiles||deniedEffects.has('attachment'),
-        missing:!!tracker.missingValues(undefined,undefined,issue).length||!!declarationConflicts(task.forIssue(issue)).length,pending:!!run.pending.size,
-        changing:!!(run.abort.signal.aborted||signal?.aborted||changing),binding:bindingIssue(input),
-        supplement:!!candidate,canRetain,confirmation:access==='confirm'||turn.mode!=='full',delivered:feedback.delivered(key),
-      },currentBudget()?.snapshot());
-      return {...review,...(candidate&&review.can_retain&&reviewWindow(task,candidate))};
+      const review=submissionState(task,issue,dependencies.get(issue),status.current,{
+        denied:deniedEffects.has('audit')||limits.noFiles||limits.noTrial||deniedEffects.has('attachment')||
+          (task.forIssue(issue).intent!=='preview'&&(access==='denied'||refused.has('commit_audit')||deniedEffects.has('write')||limits.noChanges)),
+        missing:status.missing,pending:!!run.pending.size,
+        changing:!!(run.abort.signal.aborted||signal?.aborted||changing),binding:status.binding,
+        supplement:status.supplement,canRetain,confirmation:access==='confirm'||turn.mode!=='full',delivered:feedback.delivered(key),
+      },view,currentBudget()?.snapshot());
+      return {...review,
+        ...(candidate&&review.can_retain&&reviewWindow(task,candidate))};
     };
     const retainSupplement=async(issue:string,key:string,args:Body,signal?:AbortSignal)=>{
       const item=supplements.get(issue);
@@ -840,31 +935,46 @@ export class EmployeeChat {
     };
     const updateTool=defineTool({
       name:'update_audit_task',label:'整理核验事项',
-      description:'按需更新目标和事实。保留原稿仅传 retain 理由与 review_ref；摘录仅传 output。新事项用 add_issue。',
-      parameters:{type:'object',properties:{...factProperties,intent,intent_basis:intentBasis,interpretations,hypotheses:inquiries,gap,
+      description:'只提交变化项。保留原稿仅传 retain 与 review_ref。已启用逐项审批时直接提出实际操作。',
+      parameters:{type:'object',properties:{...factProperties,facts:factEntries,
+        sources:{...sourceSchema,deprecated:true},review_date:{...factProperties.review_date,deprecated:true},intent,intent_basis:intentBasis,interpretations,hypotheses:inquiries,gap,
         confirm_each:{type:'boolean',enum:[true],description:'用户要求逐次确认时收紧本次权限。'},
         references:{type:'boolean',description:'需要核对本事项的引用类型、来源位置、版本与可用参数时展开清单。'},
         binding_rule:{type:'string',description:'用 field_bindings 关联已有申报时填写已读规则的 ref。'},
         reuse_readings:{type:'string',maxLength:64,description:'仅引用上一次校验返回的可复用组，修正条目另放 interpretations。'},
-        issue:draftOptions.issue,investigate:reasonSchema,output:outputSchema,...retention,withdraw_readings:strings,
+        issue:draftOptions.issue,investigate:reasonSchema,output:outputSchema,...retention,withdraw_readings:{...strings,description:'只传当前事项仍有效的材料解释引用。'},
         clarification:{type:'string',maxLength:300,description:'只有用户能补充且影响结果的问题，空串表示已解决。'},
         goal:{type:'string',maxLength:600},requested_scope:{type:'string',maxLength:400},
-        declarations:{type:'object',additionalProperties:true},plan:strings,unresolved:strings,remove:strings,retire_files:strings,
-        wait_for_user:{type:'boolean',description:'仅员工明确要求暂停时使用。逐项授权用 confirm_each，直接提出实际操作。'},
-        add_issue:{type:'string',minLength:1,maxLength:120,description:'仅另建独立事项，单独提交并等待授权。'}},additionalProperties:false},
+        declarations:{type:'object',additionalProperties:true,deprecated:true},plan:strings,unresolved:strings,remove:strings,retire_files:strings,
+        wait_for_user:{type:'boolean',description:'仅按用户要求暂停。授权直接发起操作。'},
+        add_issue:{type:'string',minLength:1,maxLength:120,description:'另建独立事项，须获批准。其余字段只更新当前事项。'}},additionalProperties:false},
       execute:async(id,args,signal)=>{
-        if(args.retain!==undefined||args.review_ref!==undefined){
-          const extra=Object.keys(args).filter(k=>!['issue','retain','review_ref','intent','intent_basis'].includes(k));
-          if(extra.length||args.intent&&(args.intent!=='audit'||task.forIssue(String(args.issue??'single')).intent!=='audit')||args.intent_basis&&!args.intent)
-            throw new AuditError('revision_conflict','保留与修改请分开。保留只传 retain 和 review_ref；修改时去掉这两项。冲突字段：'+extra.join('、'));
-          args={...args};
-          delete args.intent;
-          delete args.intent_basis;
+        // An explicit restriction survives unrelated invalid edits.
+        if(args.confirm_each===true){
+          const already=turn.mode==='manual'||limits.each;
+          limits.each=limits.confirm=true;
+          if(already&&Object.keys(args).every(k=>k==='issue'||k==='confirm_each'))
+            return toolResult({state:'unchanged',remaining:delivery().pending.map(p=>[p.id,p.status]),
+              next:'逐项确认已开启。选择尚未完成的业务操作，工作台会请求批准。'});
         }
+        const currentMatter=task.forIssue(String(args.issue??'single'));
+        const pending=supplements.get(String(args.issue??'single'));
+        // A pending audited draft can echo its existing intent. This does not
+        // set intent; stageSupplement still verifies the exact review token.
+        const checked=pending&&args.review_ref&&canReviewSupplement(task,pending,limits)?pending:undefined;
+        args=normalizeEdit(args,currentMatter.intent??checked?.input.handoff?.intent,
+          checked?reviewWindow(task,checked).review_ref:undefined);
+        // Clarification supplies a missing fact. A pending request for
+        // permission belongs to the actual operation, not an unanswered gap.
+        const missing=args.gap as {user_required?:boolean;can_investigate?:boolean}|undefined;
+        if(approvalMode()&&turn.files.length&&!concreteDecision(String(args.issue??'single'))&&!refused.size&&
+          typeof args.clarification==='string'&&args.clarification.trim()&&
+          (!missing?.user_required||missing.can_investigate)&&!args.wait_for_user)
+          throw new ValidationError('请用实际操作申请授权。缺少用户资料时注明具体缺口。',[
+            toolProblem('approval_required','clarification')],'permission_denied');
         const resumedFromWait=args.wait_for_user===true;
-        if(args.confirm_each===true) confirmEach=limits.confirm=true;
         if(args.wait_for_user){
-          if(!await this.permission(run,id,'update_audit_task','本次核验已暂停，确认后继续。',false,signal,true)){
+          if(!await this.permission(run,id,'update_audit_task','本次核验已暂停，确认后继续。',false,signal,true,undefined,true)){
             if(!signal?.aborted&&!run.abort.signal.aborted) run.abort.abort();
             return denied();
           }
@@ -876,8 +986,6 @@ export class EmployeeChat {
             return toolResult({state:'resumed',next:'继续原任务。需要审批的操作直接调用工具，由工作台逐项询问。'});
         }
         const title=String(args.add_issue??'').trim();
-        if(title&&Object.keys(args).some(k=>k!=='add_issue'&&k!=='issue'))
-          throw new AuditError('invalid_scope','更新当前事项请省略 add_issue。另建独立事项时单独提交目标。');
         const extra=title&&title!==task.forIssue(String(args.issue??'single')).objective.goal&&!task.issues.some(i=>i.title===title);
         if(extra&&(limits.noChanges||!await approve(id,'update_audit_task','另行核验「'+title+'」',true,signal,undefined,true))) return denied();
         if(changing||signal?.aborted) throw new AuditError('revision_conflict','请按最新要求核对。');
@@ -911,10 +1019,12 @@ export class EmployeeChat {
           const draft=task.drafts.get(name);
           if(draft) delete draft.supplement;
         }
+        // Publish the independent matter only after the accompanying edit succeeds.
+        if(extra) task.issues.push({id:'item-'+(task.issues.length+1),title});
         const local=task.forIssue(issue);
         const contract=taskContract(local,issue,limits,{mode:turn.mode,denied:[...deniedEffects],approved:[...run.grants]});
         if(args.intent_basis&&local.intentOrigin) logDecision('intent_reconsidered',{issue,from:local.intentOrigin.previous,
-          to:local.intent,message:local.intentOrigin.message,offset:local.intentOrigin.offset,length:local.intentOrigin.length});
+          to:local.intent,message:local.intentOrigin.message,revision:task.version,offset:local.intentOrigin.offset,length:local.intentOrigin.length});
         logDecision('task_contract_updated',{issue,revision:task.version,intent:local.intent,digests:contract.digests,
           requests:contract.requested_scope,inferred:contract.inferred_scope.interpretations});
         if(args.output) logDecision('output_contract_updated',{issue,format:contract.output_contract?.format,intent:local.intent});
@@ -924,13 +1034,17 @@ export class EmployeeChat {
           approvedReads.clear();
           for(const key of [...conversationFiles]) if(args.retire_files.includes(key)||args.retire_files.includes(attachmentRef(key))) conversationFiles.delete(key);
         }
-        if(extra) task.issues.push({id:'item-'+(task.issues.length+1),title});
         const snapshot=local.snapshot();
         this.step(run,'task_update','update_audit_task',true,traceJson({...factTrail(local),issue}));
         if(args.clarification!==undefined) this.step(run,'clarification',undefined,true,
           traceJson({issue,question:local.clarification,gap:local.gap,open:!!local.clarification,revision:snapshot.revision}));
         await this.store.checkpoint(turn.id,turn.steps);
-        return toolResult({...snapshot,...(resumedFromWait&&{state:'resumed',next:'继续原任务。直接提出下一项实际操作，工作台会单独请求授权。'}),...(args.references===true&&{references:referenceIndex(local,contract,bindings)}),proposal:proposalView(tentative),history_sources:snapshot.sources.filter(s=>s.kind==='message'&&!s.current)});
+        // The original result holds the amended sources. The transient task
+        // view supplies progress and current drafts on the next decision.
+        const {drafts,candidate_rules,selected_rules,...amended}=snapshot;
+        const result=Object.fromEntries(Object.entries(amended).filter(([key,value])=>
+          !Array.isArray(value)||value.length||['declarations','interpretations','observations','issues'].includes(key)));
+        return toolResult({...result,...(resumedFromWait&&{state:'resumed',next:'继续原任务。直接提出下一项实际操作，工作台会单独请求授权。'}),...(args.references===true&&{references:referenceIndex(local,contract,bindings)}),proposal:proposalView(tentative),history_sources:snapshot.sources.filter(s=>s.kind==='message'&&!s.current)});
       },
     });
     const viewDraft=(d:AuditDraft)=>({
@@ -974,7 +1088,9 @@ export class EmployeeChat {
       const thought=reviewReason(task,issue,args.investigate,dependencies.get(issue));
       if(Array.isArray(args.verify)){
         const parent=String(task.drafts.get(issue)?.id??'');
-        if(!thought||!parent||!feedback.delivered(parent)||!isCurrent(attempts.get(parent))) throw new AuditError('revision_conflict','请根据当前草稿指明需要重新核验的原因。');
+        if(!parent) throw new ValidationError('尚无草稿。请省略 verify，使用当前材料和规则继续核验。',
+          [toolProblem('stale_draft','verify')],'revision_conflict');
+        if(!thought||!feedback.delivered(parent)||!isCurrent(attempts.get(parent))) throw new AuditError('revision_conflict','请根据当前草稿指明需要重新核验的原因。');
         const refs=draftReferences(task,issue,dependencies.get(issue));
         input.verify={parent,refs:args.verify.map(id=>{
           const ref=refs.get(String(id));
@@ -1077,13 +1193,15 @@ export class EmployeeChat {
       const remaining=currentBudget()?.snapshot();
       const decision=submission(draft.id,issue,signal);
       return toolResult({...summary,reused,remaining_calls:remaining?.remaining_calls,
-        ...(decision&&{decision:{blockers:decision.blockers,estimated_requests:decision.estimated_requests,remaining:decision.remaining}}),
+        ...(decision&&{decision:{authorization:decision.authorization,blockers:decision.blockers,estimated_requests:decision.estimated_requests,remaining:decision.remaining}}),
         ...('ref' in target&&{version_basis:bindings.versionBasis(target.ref,input.date)})});
     };
+    const hasDraft=()=>task.drafts.size>0||attempts.size>0;
     const inspectDraft=defineTool({
       name:'inspect_audit_draft',label:'核对审核草稿',description:'查看当前任务各事项的最新核验范围、遗漏、疑点和提交状态。可用 revision 回顾同一事项早期草稿，旧版仅供对照。',
       parameters:{type:'object',properties:{issue:draftOptions.issue,dependencies:{type:'boolean',description:'展开已核验引用与依赖关系。'},revision:{type:'integer',minimum:1,maximum:2147483647}},additionalProperties:false},
       execute:async(id,args,signal)=>{
+        if(!hasDraft()) throw new AuditError('draft_missing','本次尚无草稿可查看。');
         if(!await approve(id,'inspect_audit_draft','当前审核草稿',false,signal)) return denied();
         const rows=args.revision===undefined?await sources.drafts.list(scope):
           [await sources.drafts.revision({...scope,issue:String(args.issue??'single')},Number(args.revision))];
@@ -1111,7 +1229,18 @@ export class EmployeeChat {
             return [{...viewDraft(d),current:false,state:'pending_update',...reviewWindow(task,candidate),decision:submission(d.id,d.issue,signal)}];
           const scopeChanged=!input||!task.snapshot().review_date||input.context!==task.forIssue(d.issue).fingerprint()||
             limits.noFiles||deniedEffects.has('attachment');
-          if(scopeChanged) return [{draft_id:d.id,issue:d.issue,revision:d.revision,current:false,state:'unavailable'}];
+          if(scopeChanged){
+            const visible=input?.handoff&&!limits.noFiles&&!deniedEffects.has('attachment')&&!deniedEffects.has('audit')&&
+              !run.abort.signal.aborted&&!signal?.aborted&&!changing&&task.drafts.get(d.issue)?.id===d.id&&
+              input.handoff.revision<task.version&&d.saved.task.materials.every(m=>
+                task.snapshot().attachments.some(f=>f.ref===attachmentRef(m.material_id))&&
+                (!limits.page||limits.page===m.page_index));
+            return [{draft_id:d.id,issue:d.issue,revision:d.revision,current:false,state:'unavailable',
+              ...(visible&&{rule:d.saved.task.rule_id,version:d.saved.task.rule_version,metadata:d.saved.task.metadata,
+                conclusion:d.result.prediction.label,reason:employeeReply(d.result.prediction.reason),
+                evidence:d.result.prediction.evidence,latest:task.messageRef,history_only:true,
+                next:'上版仅供对照。按最新要求核对变化，可修订事实或重新选择规则。'})}];
+          }
           const latest=task.drafts.get(d.issue)?.id===d.id;
           const current=!!d.committed||!!latest&&isCurrent(input);
           return [{...viewDraft(d),current,...(!current&&{state:'superseded'}),
@@ -1144,12 +1273,14 @@ export class EmployeeChat {
         const ready=()=>submission(key,issue,signal).eligible_for_submit_check;
         const decision=submission(key,issue,signal);
         logDecision('submission_requested',{issue,draft:key,revision:draft.revision,blockers:decision.blockers});
+        if(decision.blockers.includes('clarification')) throw new ValidationError(
+          '当前事项还有待核问题。核实后更新未决项，缺少资料时向用户询问。',[
+            toolProblem('open_question',task.forIssue(issue).unresolved.length?'unresolved':'clarification')],'revision_conflict');
         if(!decision.eligible_for_submit_check) throw new AuditError('revision_conflict',task.explorations.has(issue)?'仍有待判断的修订。请核对其影响，补查依据或说明保留原稿的理由。':'要求或材料已变化，请重新核验。');
         if(!await approve(id,'commit_audit',draft.saved.task.rule_id+' · '+employeeReply(draft.result.prediction.reason).slice(0,160),true,signal)) return denied();
         const usage=currentBudget()?.snapshot();
         logDecision('action_cost_estimated',{issue,draft:key,cost:{action:'commit',requests:0,tools:1}});
-        const pending=task.issues.map(i=>i.id).filter(i=>i!==issue&&!task.committed.has(i)&&
-          !readyExcerpt(task,i));
+        const pending=delivery().pending.map(i=>i.id).filter(i=>i!==issue&&!readyExcerpt(task,i));
         await sources.drafts.commit(input,key,ready,signal,pending);
         task.committed.set(issue,key);
         const record=dependencies.get(issue);
@@ -1256,7 +1387,7 @@ export class EmployeeChat {
           const rows=await this.store.supplierCases(run.owner,state,true);
           for (const row of rows.slice(0,5)) this.step(run,'supplier_case','list_supplier_cases',true,row.id);
           if (rows.length) await this.store.checkpoint(turn.id,turn.steps);
-          return toolResult(rows);
+          return ownCases(rows,!!state);
         },
       }),
       defineTool({
@@ -1341,31 +1472,31 @@ export class EmployeeChat {
       }),
       ruleTool,updateTool,inspectDraft,commitTool,
       defineTool({
-        name: 'audit_uploaded_product', label: '审核上传商品', description: '试审或修订同一事项的草稿，返回候选结论和证据。正式办理由 commit_audit 提交。已确认的日期和申报自动沿用。首次选材料和完整读过的规则 ref，也可指定已完整读过的准确编号和版本。同一事项可只传变更，省略 files 或 ref 沿用上次选择。basis 简述选择依据，多个候选时指出关键差异。PDF 默认处理全部页，只有员工限定范围才指定 page。',
-        parameters: { type: 'object', properties: { ...factProperties,...draftOptions,...choiceProperties,intent,ref:{type:'string'}, basis:{type:'string',maxLength:400}, rule: {type:'string'}, version:{type:'string'}, artifact:{type:'string'},
+        name: 'audit_uploaded_product', label: '审核上传商品', description: '生成或修订草稿。首次传 files 和已读条文 ref，basis 说明选规依据。PDF 默认全页。材料解释在 update_audit_task 更新。正式登记用 commit_audit。',
+        parameters: { type: 'object', properties: { ...factProperties,...draftOptions,...choiceProperties,intent,ref:{type:'string',description:'已读条文引用，自动绑定生效版本。'}, basis:{type:'string',maxLength:400},
+          rule:{type:'string'}, version:{type:'string'}, artifact:{type:'string',deprecated:true},
           metadata:{type:'object',description:'仅填用户申报或文本附件明确提供的商品字段，可为空。',additionalProperties:true},
-          files:{type:'array',minItems:1,maxItems:12,items:{type:'object',properties:{id:{type:'string'},role:{type:'string',enum:materialRoles},page:{type:'integer',minimum:1}},required:['id','role'],additionalProperties:false}}
+          files:{...selectionSchema,description:'首次必填。id 用附件编号或已读观察编号，观察仅选该页。role 选用途。沿用原稿材料可省略。'}
         }, additionalProperties:false },
         execute: async (id,args,signal) => {
           const issue=String(args.issue??'single');
           const previous=attempts.get(String(task.drafts.get(issue)?.id))?.target;
           const inherited=previous&&'files' in previous?previous.files:[];
-          const selected:Selection[]=(args.files??inherited).map(f=>({id:task.file(String(f.id)).id,role:String(f.role),page:f.page as number|undefined}));
-          if(!selected.length) throw new AuditError('chat_file_missing','请选择本次核验的材料。');
-          if (!Array.isArray(selected) || selected.some(f => !files.has(f.id))) throw new AuditError('chat_file_missing','应从当前会话已发送的附件中选择。');
+          const selected=task.auditPages((args.files as Selection[]|undefined)??inherited);
+          if (selected.some(f => !files.has(f.id))) throw new AuditError('chat_file_missing','应从当前会话已发送的附件中选择。');
           if (limits.page && selected.some(f=>(f.page ?? (files.get(f.id)?.media_type==='application/pdf' ? null : 1))!==limits.page)) return denied();
-          const ref=String(args.ref??(args.rule&&args.version?bindings.exactReference(String(args.rule),String(args.version))??'':
-            previous&&'ref' in previous?previous.ref:''));
-          this.step(run,'rule_proposed','audit_uploaded_product',undefined,traceJson({issue,ref,basis:args.basis,
+          const prior=previous&&'ref' in previous?previous.ref:undefined;
+          const pair=args.rule!==undefined&&args.version!==undefined;
+          const requested=String(args.ref??(pair?bindings.exactReference(String(args.rule),String(args.version)):prior)??'');
+          this.step(run,'rule_proposed','audit_uploaded_product',undefined,traceJson({issue,ref:requested,basis:args.basis,
             supporting:args.supporting,alternatives:args.alternatives,clauses:args.clauses,revision:task.version}));
-          const bound=bindings.requireRead(ref);
-          if (args.rule && args.rule!==bound.rule || args.version && args.version!==bound.version || args.artifact && args.artifact!==bound.artifact)
-            throw new AuditError('revision_conflict','所选规则版本与已查看的条款不同，请重新核对。');
+          const ref=bindings.readReference(requested,args.ref===undefined&&pair?'rule':'ref');
+          const bound=bindings.select(ref,args);
           const detail = selected.map(f => {
             const file = files.get(f.id)!;
             return file.name + (f.page ? ' · 第 ' + f.page + ' 页' : file.media_type === 'application/pdf' ? ' · 全部页' : '');
           }).join('、');
-          bindings.verifyAlternatives(ref,(args as Choice).alternatives??[]);
+          if(args.alternatives) args={...args,alternatives:bindings.verifyAlternatives(ref,(args as Choice).alternatives!)};
           bindings.verifyClauses(ref,(args as Choice).clauses??[]);
           const patch=bindDeclarations(task.forIssue(issue),{declarations:args.metadata,review_date:args.review_date,
             use_default_date:args.use_default_date,sources:args.sources,intent:args.intent} as Amendment,
@@ -1446,7 +1577,7 @@ export class EmployeeChat {
           if (!await approve(id, 'find_audit_units', query.slice(0, 100) || '查看可审核的商品', false, signal)) return denied();
           const matches = await sources.units(run.owner,query);
           for (const row of matches.slice(0,35)) knownUnits.add(row.audit_unit_id);
-          return toolResult({ count: matches.length, units: matches.slice(0, 35) });
+          return toolResult({count:matches.length,units:matches.slice(0,35),...(!matches.length&&emptyLookup('product',!!query))});
         },
       }),
       defineTool({
@@ -1467,12 +1598,12 @@ export class EmployeeChat {
         execute: async (id,args,signal) => {
           if (args.list === true) {
             if (!await approve(id, 'read_supplier_case','查看我的补件单',false,signal)) return denied();
-            return toolResult((await this.store.supplierCases(run.owner)).slice(0,50));
+            return ownCases((await this.store.supplierCases(run.owner)).slice(0,50));
           }
           const target = String(args.id ?? run.id);
-          if (!uuid.test(target)) throw new AuditError('bad_request','补证单标识无效。');
+          if (!uuid.test(target)) throw new ValidationError('请选择已有补拍单。',[toolProblem('case_unavailable','id')],'bad_request');
           if (!await approve(id, 'read_supplier_case',target,false,signal)) return denied();
-          const row = await this.store.supplierCase(run.owner,target);
+          const row = await caseRow(target);
           if (row.receipt) {files.set(row.receipt.id,row.receipt);task.include(row.receipt);}
           await recordCase('read_supplier_case',row.id);
           return toolResult(row);
@@ -1498,7 +1629,8 @@ export class EmployeeChat {
         execute: async (id, args, signal) => {
           const unit = String(args.id ?? '');
           if (!knownUnits.has(unit) && !await sources.ownsProduct(run.owner,unit)) {
-            this.step(run,'approval_decision','run_product_audit',false,'请先核对商品。');
+            this.step(run,'approval_decision','run_product_audit',false,'请先核对商品。',undefined,
+              {origin:'policy',call_ref:sha256(id),outcome:'blocked'});
             return {...toolResult({message:'请从可用商品或历史记录中确认目标。'}),details:{ok:false,code:'unknown_product'}};
           }
           if (run.product && run.product!==unit) throw new AuditError('product_scope','请核对当前选中的商品。');
@@ -1767,13 +1899,29 @@ export class EmployeeChat {
         this.step(run,'draft_resumed',undefined,true,traceJson({drafts:[...resumed],revision:task.version,
           task_used:requestPool.used(turn.id),remaining:requestPool.left(turn.id)}));
       }
-      const shelf=toolShelf(name=>accessDecision(capabilities.get(name),role,turn.mode,limits,'propose')!=='denied');
+      const shelf=toolShelf(name=>offeredAccess(name)!=='denied');
       const discover=defineTool({
         name:'discover_tools',label:'查找更多操作',
         description:'查看能力目录，按需传 group 展开操作：'+directory,
         parameters:{type:'object',properties:{group:{type:'string',enum:[...toolGroups.keys()]}},additionalProperties:false},
-        execute:async(_id,args)=>toolResult(args.group?{available:shelf.reveal(String(args.group))}:{groups:shelf.catalog()}),
+        execute:async(_id,args)=>{
+          if(!args.group) return toolResult({groups:shelf.catalog()});
+          const available=shelf.reveal(String(args.group));
+          return toolResult({available,requirements:toolRequirements(available,{
+            supplier_case:caseInventory,attachment:task.snapshot().attachments.length?'available':'empty',
+            draft:hasDraft()?'available':'empty',run:receipts.size?'available':'unknown'
+          },offeredAccess)});
+        },
       });
+      const taskFields=new Map<string,()=>boolean>([
+        ['reuse_readings',()=>readingRepair.available],
+        ['withdraw_readings',()=>task.issues.some(({id})=>task.forIssue(id).readings.length>0)],
+        ['review_ref',()=>supplements.size>0],['retain',hasDraft],
+        ['intent_basis',()=>task.issues.some(({id})=>!!task.forIssue(id).intent)],
+        ['binding_rule',()=>bindings.references().length>0],['field_bindings',()=>bindings.references().length>0],
+        ['remove',()=>task.issues.some(({id})=>task.forIssue(id).declared.length>0)],
+        ['retire_files',()=>files.size>0],['confirm_each',()=>!approvalMode()],
+      ]);
       const available=turn.mode==='dialogue' ? [] : (op ? operatorTools : [...tools,discover]);
       for (const tool of available) {
         const cap=capabilities.get(tool.name);
@@ -1782,10 +1930,13 @@ export class EmployeeChat {
           const args=params[1] as Body;
           const issue=attempts.get(String(args.draft_id))?.scope.issue??(cap.draftOnly?String(args.issue??'single'):'single');
           if(restrictEffect(task,cap.effect,issue,cap.draftOnly)) {
-            this.step(run,'approval_decision',tool.name,false,'当前事项只允许查看。');
+            this.step(run,'approval_decision',tool.name,false,'当前事项只允许查看。',undefined,{origin:'policy',call_ref:sha256(params[0]),outcome:'blocked'});
             return Promise.resolve({...denied(),content:toolResult({state:'denied',target:cap.target,requires_existing:cap.existing,
               message:'此事项只允许查看。初步理解有误时可用用户原话修正意图，授权范围仍然有效。'}).content});
           }
+          // Keep the declared objective separate from the proposed changes.
+          // Failed drafts publish neither a choice nor unverified facts.
+          if(cap.draftOnly&&(args.intent==='audit'||args.intent==='preview')) initialGoal(issue,args.intent);
           return tool.execute(...params);
         }};
         registry.registerPi(allowedTool,{timeoutMs:cfg.chatBudget.timeout,cache:false});
@@ -1804,11 +1955,15 @@ export class EmployeeChat {
         traceId:turn.id,requestPool,previousUsage,observeRequest:body=>feedback.sent(body),toolExecution:'sequential',role:selection.role,modelId:selection.id,maxTurns:budget.turns,
         initialTurns:run.resume||op||turn.mode==='dialogue'?undefined:initialTurns,maxToolCalls:budget.calls,maxTokens:budget.tokens,sessionTimeoutMs:budget.timeout,
         onTurnBeforeModel:(_n,state)=>(state.remaining_turns??Infinity)>1&&(state.requests.remaining??Infinity)>2&&(state.remaining_calls??Infinity)>2?undefined:
-          !op&&task.intent==='audit'&&task.drafts.size&&!completion().completed?
+          !op&&task.drafts.size&&delivery().pending.some(i=>i.intent==='audit')?
             '本轮计入可用决策次数。查看、检索和重核后还需下一轮作决定。按最新要求和草稿依据选择保留、补查、请求登记或说明未决问题。登记回执可直接答复。':
             '请依据已取得的结果完成答复。确实缺少关键信息时，说明具体缺什么。',
         signal:run.abort.signal,
-        toolRegistry:registry,visibleTool:op?undefined:shelf.visible,history:chatHistory(prior),system:systemPrompt,prompt:input,
+        toolRegistry:registry,authorizePage:(id,_ref,offset,signal)=>approve(id,'read_context_page',
+            '回看本轮已读资料'+(offset?'，从第 '+(offset+1)+' 个字开始':''),false,signal,undefined,approvalMode()),
+        visibleField:(name,key)=>name!=='update_audit_task'||(taskFields.get(key)?.()??true),
+        visibleTool:op?undefined:name=>shelf.visible(name)&&
+          (name!=='inspect_audit_draft'||hasDraft()),history:chatHistory(prior),system:systemPrompt,prompt:input,
         promptCacheKey:'chat-'+sha256(systemPrompt).slice(0,16),
         contextCompactor:createCompactor(cfg.contextCompactor),
         completionCheck:op||turn.mode==='dialogue'?undefined:completion,
@@ -1817,13 +1972,16 @@ export class EmployeeChat {
           task:{...task.snapshot(),active_facts:task.declared,explorations:[...task.explorations.values()],
             other_issues:task.issues.slice(1).map(i=>{const s=task.forIssue(i.id);return {issue:i.id,intent:s.intent,facts:s.declared,readings:s.readings};}),read:bindings.references(),approvals:[...run.grants],
             denied:[...deniedEffects],receipts:[...receipts.keys()]},
-          ...(!op&&turn.mode!=='dialogue'&&{live:taskBrief(task,bindings,limits,refused,
-            id=>isCurrent(attempts.get(id)),tracker,(id,issue)=>{
-              const decision=submission(id,issue);
+          ...(!op&&turn.mode!=='dialogue'&&{live:{...(approvalMode()&&{
+            approvals:{waiting:run.pending.size,
+              decisions:turn.steps.filter(s=>s.kind==='approval_decision').slice(-5).map(s=>[s.tool,s.approval?.origin,s.approval?.outcome]),
+              completed:turn.steps.filter(s=>s.kind==='tool_end'&&s.ok&&s.tool&&capabilities.has(s.tool)).slice(-5).map(s=>s.tool)}}),
+            ...taskBrief(task,bindings,{...limits,confirm:approvalMode()},refused,tracker,delivery(),(id,issue,view)=>{
+              const decision=submission(id,issue,undefined,view);
               const {delivered,blockers,approval,review_ref,checked_revision,can_retain,authorization,intent}=decision;
               return {delivered,blockers,approval,review_ref,checked_revision,can_retain,authorization,intent,
                 awaiting_digest:feedback.expectedDigest(id),incremental_cost:decision.estimated_requests?.incremental};
-            })}),
+            })}}),
           quotes:{scope:JSON.stringify({product:run.product,attachments:[...files.keys()],limits,
             refused:[...refused],selections:turn.steps.filter(s=>s.kind==='rule_selection').map(s=>s.detail)})},
         }),
@@ -1849,9 +2007,11 @@ export class EmployeeChat {
                 const candidate=pendingSupplement(task,issue,previous);
                 if(candidate) eligible.push(candidate);
               }
-              const priorConfirmation=limits.confirm;
+              const previousLimits=limits;
               limits=userLimits(next.prompt);
-              limits.confirm ||= priorConfirmation;
+              limits.confirm ||= previousLimits.confirm;
+              if(previousLimits.each) limits.each=true;
+              registry.invalidateContext();
               task.addMessage(text,next.added);
               if(turn.answer) this.answer(run,'');
               supplements.clear();
@@ -1875,6 +2035,7 @@ export class EmployeeChat {
                 logDecision('draft_update_pending',{draft:item.id,issue:item.issue,supplement:task.messageRef,revision:task.version});
               }
               // Read proofs can be rechecked, but grants do not survive a message.
+              caseInventory='unknown';
               if(!supplements.size){bindings.clear();requestedVersions.clear();}
               for(const issue of dependencies.keys()) if(!supplements.has(issue)) dependencies.delete(issue);
               receiptReady=false;
@@ -1882,7 +2043,9 @@ export class EmployeeChat {
               tracker.changed();
               this.step(run,'user_update',undefined,true,traceJson({revision:task.snapshot().revision,
                 request:sha256(text),added:next.added.map(f=>attachmentRef(f.id)),limits,facts:factTrail(task)}));
-              await session.steer(['用户补充',text,next.added.length ? '本次新增附件：'+JSON.stringify(next.added):''].filter(Boolean).join('\n'));
+              const input=['用户补充',text,next.added.length ? '本次新增附件：'+JSON.stringify(next.added):''].filter(Boolean).join('\n');
+              feedback.expectUpdate(task.version,task.messageRef,input);
+              await session.steer(input);
               registry.interrupt();
             } finally { changing=false; }
           });
@@ -1893,7 +2056,7 @@ export class EmployeeChat {
           if(event.type==='tool_end'&&event.tool_tokens&&event.tool_tokens.original!==event.tool_tokens.delivered)
             this.step(run,'tool_result_folded',event.tool,undefined,traceJson({turn:event.turn,...event.tool_tokens}));
           this.step(run,event.type,event.tool,event.ok,['request_meter','budget_exhausted','decision_budget','tool_preflight','tool_proposed','tool_feedback'].includes(event.type)?
-            traceJson({turn:event.turn,run:event.run_id,...event.output as object}):event.code);
+            traceJson({turn:event.turn,run:event.run_id,...(event.type==='tool_proposed'&&{task_revision:task.version}),...event.output as object}):event.code);
           if(event.type==='model_end'||event.type==='finish') this.step(run,'usage',event.tool,event.ok,
             JSON.stringify({...event.budget,tokens:event.usage,reasoning_tokens:event.reasoning_tokens,turn:event.turn,duration_ms:event.duration_ms}));
           this.telemetry?.runtime('chat.agent',event,turn.id);
@@ -1905,29 +2068,22 @@ export class EmployeeChat {
         try {
           const items=deliveries(task,result.text);
           for(const {text,...meta} of items) logDecision('output_validated',meta);
-          extracted=items.map(i=>i.text);
+          extracted=items;
         } catch(error) {
           this.step(run,'output_mismatch','read_chat_attachment',false,traceJson({revision:task.version}));
           throw error;
         }
       }
-      if(!receipts.size&&extracted.length) this.answer(run,extracted.join('\n\n'));
-      else if(!receipts.size) {
-        const preview=[...task.drafts.values()].filter(d=>task.snapshot().review_date&&branchReady(task,String(d.issue))&&
-          isCurrent(attempts.get(String(d.id)))).map(d=>d.conclusion);
-        const status=new Map([['pass','通过'],['reject','驳回'],['ambiguous','待确认']]);
-        const summary=preview.map(value=>status.get(String(value))).filter(Boolean).join('、');
+      if(!receipts.size&&!extracted.length) {
         if(!drafting&&task.intent==='audit'&&task.clarification) this.answer(run,task.clarification);
-        else if(drafting||task.intent==='audit') this.answer(run,[summary?'草稿结论为'+summary+'。':task.explorations.size?'草稿仍有待核实的内容，尚未提交。':'审核尚未提交。',
-          ...new Set([task.clarification,...task.unresolved])].filter(Boolean).join(' '));
-        else this.answer(run,replyText(result.text));
+        else if(!drafting&&task.intent!=='audit'&&task.intent!=='preview') this.answer(run,replyText(result.text));
       }
     } catch (error) {
       state = run.abort.signal.aborted ? 'cancelled' : 'error';
       failureCode=state==='cancelled'?'cancelled':error instanceof AuditError?error.code:'agent_error';
       if(state==='error'&&meter&&!op&&!changing&&receipts.size===task.committed.size&&!run.pending.size&&!refused.size&&
           !deniedEffects.size&&!tracker.missingValues().length&&error instanceof AuditError&&
-          ['model_failed','model_timeout','agent_incomplete','model_rate_limited','agent_review_paused'].includes(error.code)) {
+          ['model_failed','model_connection_failed','model_timeout','agent_incomplete','model_rate_limited','agent_review_paused'].includes(error.code)) {
         try {
           checkpoint=saveResume(recovery,task,attempts,requestedVersions,meter,isCurrent,cache.rejected,supplements);
         } catch {
@@ -1942,7 +2098,7 @@ export class EmployeeChat {
     }
     if(!checkpoint&&state==='error'&&isBudgetLimit(failureCode)){
       const saved=[...task.drafts.values()].filter(d=>!task.committed.has(String(d.issue))&&
-        branchReady(task,String(d.issue))&&isCurrent(attempts.get(String(d.id))));
+        branchReady(task,String(d.issue))&&draftState(String(d.id),String(d.issue)).ready);
       if(saved.length){
         problem='已保留'+(saved.length>1?saved.length+'份':'')+'草稿，尚未提交。'+problem;
         logDecision('draft_unsubmitted',{cause:failureCode,drafts:saved.map(d=>d.id)});
@@ -1950,15 +2106,38 @@ export class EmployeeChat {
     }
     if(checkpoint) problem=failureCode==='agent_review_paused'?'草稿已保存，尚未提交。点重试可继续核对。':
       '本次回复中断，草稿已保存。点重试可继续核对。';
-    if(receipts.size) {
-      const labels=new Map([['pass','通过'],['reject','驳回'],['ambiguous','待确认']]);
-      this.answer(run,[...extracted,...[...receipts.values()].map(p=>[p.rule_id+' · '+(p.applicability==='not_applicable'?'无需核验':labels.get(p.label!)),
-        employeeReply(p.reason)].join('\n'))].join('\n\n'));
+    const final=delivery(state==='completed');
+    const saved=final.items.filter(i=>i.status==='draft_saved').map(i=>i.id);
+    const labels=new Map([['pass','通过'],['reject','驳回'],['ambiguous','待确认']]);
+    if(state==='completed'||receipts.size) {
+      const answers=[...extracted.map(i=>i.text),...[...receipts.values()].map(p=>[p.rule_id+' · '+(p.applicability==='not_applicable'?'无需核验':labels.get(p.label!)),
+        employeeReply(p.reason)].join('\n'))];
+      const previews=final.items.flatMap(i=>{
+        if(!['draft_saved','needs_commit','draft_available'].includes(i.status)) return [];
+        const draft=task.drafts.get(i.id);
+        const verdict=draft?.applicability==='not_applicable'?'无需核验':labels.get(String(draft?.conclusion));
+        return verdict?[verdict]:[];
+      });
+      if(previews.length) answers.push('草稿结论为'+previews.join('、')+'。');
+      if(!answers.length&&task.intent==='preview'&&!refused.size)
+        answers.push(task.clarification||task.unresolved[0]||(task.drafts.size?'已保留原草稿，最新修改尚未核验完成。':'草稿尚未生成，请核对当前材料和规则。'));
+      if(!answers.length&&(drafting||task.intent==='audit')&&!turn.answer)
+        answers.push(task.explorations.size?'草稿仍有待核实的内容，尚未提交。':'审核尚未提交。');
+      if(answers.length&&final.pending.length){
+        const open=final.pending.flatMap(({id})=>{
+          const local=task.forIssue(id);
+          return [local.clarification,...local.unresolved];
+        });
+        answers.push(...new Set(open.filter((s):s is string=>!!s&&!answers.includes(s))));
+      }
+      if(answers.length) this.answer(run,answers.join('\n\n'));
     }
     try {
       const published=turn.steps.length;
       const finished = await this.store.finish(turn.id, state, turn.answer, turn.steps, problem,checkpoint,{
-        pending_issues:drafting?task.issues.map(i=>i.id).filter(issue=>!answered(issue)):[],
+        pending_issues:final.pending.filter(i=>drafting||i.intent==='audit'||i.intent==='preview'||i.status==='needs_excerpt'||needsOperation(i.id)).map(i=>i.id),
+        ...(saved.length&&{saved_drafts:saved}),
+        delivery:final.items.map(({id,intent,status})=>({id,intent,status})),
         intent:task.intent,clarification:!!task.clarification,refused:[...refused],elapsed_ms:Math.round(performance.now()-started),
         failure_code:failureCode});
       if(finished) {
@@ -2232,13 +2411,9 @@ export class EmployeeChat {
         const decision = await body();
         const prompt = typeof decision.id === 'string' ? active.pending.get(decision.id) : undefined;
         if (!prompt || typeof decision.allow !== 'boolean') throw new AuditError('chat_missing', '该权限请求已失效。');
-        if (decision.remember === true) {
-          if (!decision.allow || !prompt.rememberable) throw new AuditError('bad_request', '本次操作只能逐次授权。');
-          await this.store.grantRead(owner,id,prompt.tool);
-          if(active.pending.get(prompt.id)!==prompt) throw new AuditError('chat_missing','该权限请求已失效。');
-          active.grants.add(prompt.tool);
-        }
-        if (active.pending.get(prompt.id) === prompt) prompt.settle(decision.allow);
+        if (decision.remember===true&&(!decision.allow||!prompt.rememberable))
+          throw new AuditError('bad_request','本次操作只能逐次授权。');
+        if(!await prompt.settle(decision.allow,decision.remember===true)) throw new AuditError('chat_missing','该权限请求已失效。');
       }
       return send(200, { accepted: true });
     }

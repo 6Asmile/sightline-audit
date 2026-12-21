@@ -225,7 +225,7 @@ export class WorkbenchAuth {
 
   private async requireAccount(cookie: string | undefined, role: Role) {
     const found = await this.sessions.user(cookie, role, (identity) => this.resolve(identity));
-    if (!found) throw new AuditError('auth_required', '请登录 O2 审核 Agent。');
+    if (!found) throw new AuditError('auth_required', '请登录 sightline-audit。');
     return found;
   }
 
@@ -289,7 +289,7 @@ export class WorkbenchAuth {
     const secret = newPassword(input.password, input.password_confirm);
     await this.serialize(role, found.account.username, async () => {
       const current = await this.resolve({ username: found.account.username, role, revision: revision(found) });
-      if (!current) throw new AuditError('auth_required', '请登录 O2 审核 Agent。');
+      if (!current) throw new AuditError('auth_required', '请登录 sightline-audit。');
       await this.requirePassword(current, input.current_password);
       await atomicWrite(current.file, JSON.stringify({ ...current.account, ...await passwordFields(secret) }));
     });
@@ -369,7 +369,7 @@ export class WorkbenchAuth {
     const found = await this.requireAccount(cookie, role);
     return this.serialize(role, found.account.username, async () => {
       const current = await this.resolve({ username: found.account.username, role, revision: revision(found) });
-      if (!current) throw new AuditError('auth_required', '请登录 O2 审核 Agent。');
+      if (!current) throw new AuditError('auth_required', '请登录 sightline-audit。');
       current.account.display_name = displayName(input.display_name);
       await atomicWrite(current.file, JSON.stringify(current.account));
       return publicProfile(current);

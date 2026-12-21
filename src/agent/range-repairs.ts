@@ -3,7 +3,7 @@ import type {ToolArgs,ToolResult} from '../react-tool-registry.ts';
 import type {ReactToolState} from '../react-tools.ts';
 import type {EvidenceRef} from '../audit-evidence-registry.ts';
 import {normalize} from './quantity.ts';
-import {oneSided,operandKey,rangeTarget,type PartialRange,type resolveNumbers} from './number-operands.ts';
+import {constantsFor,oneSided,operandKey,rangeTarget,type PartialRange,type resolveNumbers} from './number-operands.ts';
 
 type Attempt={quote_id:string;field?:string;sources:string[];code:string;targets?:string[];partial?:PartialRange;mixedLimits?:boolean};
 type Check=ReactToolState['checks'][number];
@@ -128,7 +128,13 @@ export class RangeRepairs {
       }
       return result;
     }
-    if(!previous&&(!next.sources.length||!next.targets&&!next.field&&next.code!=='metadata_missing'||
+    // A rejected attempt with only unresolved rule literals has no bound
+    // interval. Never demote a prior obligation or a partially computed bound.
+    const exploratory=!next.field&&!args.metadata_field&&!result.partial&&
+      (next.code==='unit_missing'||next.code==='rule_parameter_unbound')&&
+      [args.minimum,args.maximum].every(v=>typeof v==='string'||typeof v==='number')&&
+      !constantsFor(this.state.evidence.context().quotes,[args.minimum,args.maximum]).length;
+    if(!previous&&(exploratory||!next.sources.length||!next.targets&&!next.field&&next.code!=='metadata_missing'||
       next.code==='invalid_tool_arguments')) {
       const possible=[...this.pending].filter(([,p])=>p.quote_id===next.quote_id&&same(p.sources,next.sources)&&p.field===next.field);
       if(possible.length===1) return {...result,retry_for:possible[0][0],pending_ranges:this.snapshot};

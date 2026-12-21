@@ -21,7 +21,7 @@ function cancelFrame(job) {
   }
 }
 
-// A machined annulus and a swept numeral share a small indexed mesh.
+// The S and L share a swept, indexed mesh with two material groups.
 function makeEmblem() {
   const points = [],
     indices = [];
@@ -37,61 +37,42 @@ function makeEmblem() {
       }
     }
   }
-  const profile = [
-    [0.77, -0.13],
-    [0.8, -0.1],
-    [0.81, -0.065],
-    [0.81, 0.085],
-    [0.803, 0.12],
-    [0.779, 0.15],
-    [0.752, 0.161],
-    [0.475, 0.161],
-    [0.453, 0.153],
-    [0.434, 0.13],
-    [0.425, 0.098],
-    [0.425, -0.074],
-    [0.437, -0.112],
-    [0.464, -0.14],
-    [0.747, -0.14],
-    [0.77, -0.13],
-  ];
-  const ringSegments = 84;
-  grid(profile.length - 1, ringSegments, (i, j) => {
-    const a = (j / ringSegments) * Math.PI * 2,
-      c = Math.cos(a),
-      s = Math.sin(a);
-    const before = profile[(i + profile.length - 2) % (profile.length - 1)],
-      after = profile[(i + 1) % (profile.length - 1)];
-    const dr = after[0] - before[0],
-      dz = after[1] - before[1],
-      len = Math.hypot(dr, dz);
-    const [r, z] = profile[i];
-    return [r * c - 0.1, r * s * 1.09 + 0.04, z, (c * dz) / len, (s * dz) / len, -dr / len, 0];
-  });
-  const path = [];
-  function curve(a, b, c, d) {
-    for (let i = path.length ? 1 : 0; i <= 18; i++) {
-      const t = i / 18,
-        u = 1 - t;
-      path.push(a.map((v, k) => u * u * u * v + 3 * u * u * t * b[k] + 3 * u * t * t * c[k] + t * t * t * d[k]));
+  function sweep(curves, radius, depth, z, part) {
+    const path = [];
+    for (const [a, b, c, d] of curves) {
+      for (let i = path.length ? 1 : 0; i <= 18; i++) {
+        const t = i / 18,
+          u = 1 - t;
+        path.push(a.map((v, k) => u * u * u * v + 3 * u * u * t * b[k] + 3 * u * t * t * c[k] + t * t * t * d[k]));
+      }
     }
+    const tubeSegments = 24;
+    grid(path.length + 1, tubeSegments, (row, col) => {
+      const i = Math.min(path.length - 1, Math.max(0, row - 1));
+      const [x, y] = path[i];
+      const before = path[Math.max(0, i - 1)],
+        after = path[Math.min(path.length - 1, i + 1)];
+      const dx = after[0] - before[0],
+        dy = after[1] - before[1],
+        len = Math.hypot(dx, dy);
+      if (row === 0) return [x, y, z, -dx / len, -dy / len, 0, part];
+      if (row === path.length + 1) return [x, y, z, dx / len, dy / len, 0, part];
+      const angle = (col / tubeSegments) * Math.PI * 2;
+      const nx = (-dy / len) * Math.cos(angle),
+        ny = (dx / len) * Math.cos(angle),
+        nz = Math.sin(angle);
+      return [x + nx * radius, y + ny * radius, z + nz * depth, nx / radius, ny / radius, nz / depth, part];
+    });
   }
-  curve([0.43, -0.34], [0.46, -0.1], [0.84, -0.13], [0.84, -0.35]);
-  curve([0.84, -0.35], [0.84, -0.48], [0.53, -0.63], [0.46, -0.73]);
-  curve([0.46, -0.73], [0.6, -0.73], [0.78, -0.73], [0.91, -0.73]);
-  const tubeSegments = 12;
-  grid(path.length - 1, tubeSegments, (i, j) => {
-    const before = path[Math.max(0, i - 1)],
-      after = path[Math.min(path.length - 1, i + 1)];
-    const dx = after[0] - before[0],
-      dy = after[1] - before[1],
-      len = Math.hypot(dx, dy),
-      a = (j / tubeSegments) * Math.PI * 2;
-    const nx = (-dy / len) * Math.cos(a),
-      ny = (dx / len) * Math.cos(a),
-      nz = Math.sin(a);
-    return [path[i][0] + nx * 0.065, path[i][1] + ny * 0.065, 0.245 + nz * 0.075, nx, ny, nz, 1];
-  });
+  sweep([
+    [[-0.04, 0.55], [-0.85, 0.98], [-0.97, 0.2], [-0.43, 0.06]],
+    [[-0.43, 0.06], [0.28, -0.1], [-0.04, -0.95], [-0.79, -0.56]],
+  ], 0.15, 0.135, 0, 0);
+  sweep([
+    [[0.3, 0.51], [0.3, 0.21], [0.3, -0.13], [0.3, -0.42]],
+    [[0.3, -0.42], [0.3, -0.53], [0.35, -0.58], [0.46, -0.58]],
+    [[0.46, -0.58], [0.57, -0.58], [0.7, -0.58], [0.83, -0.58]],
+  ], 0.11, 0.11, 0.14, 1);
   return { points: new Float32Array(points), indices: new Uint16Array(indices) };
 }
 

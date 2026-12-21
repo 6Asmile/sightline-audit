@@ -6,7 +6,7 @@ import type {VerifiedClaim} from './evidence-scope.ts';
 type Checks=ReactToolState['checks'];
 export type ComparisonRef={check_id:string;passed?:boolean;replaces_claim?:string};
 export const comparisonSchema={type:'array',maxItems:32,uniqueItems:true,
-  description:'Only for a direct image-to-declaration comparison with use.comparison. Cite all its image inputs under the same clause. Outcome is read from the check. A corrected visual claim can reference its repair obligation id.',
+  description:'仅用于直接申报比对，原图输入须引用同一条款。修订视觉主张时可引用原修复编号。',
   items:{type:'object',additionalProperties:false,required:['check_id'],properties:{
     check_id:{type:'string',pattern:'^C[1-9][0-9]*$'},passed:{type:'boolean'},replaces_claim:{type:'string',pattern:'^[a-f0-9]{24}$'}
   }}};
@@ -41,7 +41,48 @@ export function checkUse(c:Checks[number]) {
     c.target?'measurement':c.name==='check_applicability'?'applicability':'condition',
     ...(link&&{comparison:{check_id:c.id,passed:link.passed}}),
     active:c.active,operation:c.operation??c.name,field:c.target,evidence_refs,positions:c.binding?.slots,
-    allowed_uses:!c.active?[]:link?['calculation','comparison_refs']:['calculation']};
+    allowed_uses:!c.active?[]:link?['calculation','comparison_refs','evidence_refs']:['calculation','evidence_refs']};
+}
+
+// Normalize the model's choices once. Only the registered operands may
+// establish a link to a page. A calculation without a page adds no witness.
+type Citation=string|EvidenceRef|{source_ids:string[];quote_id:string}|{check_id:string};
+export function resolveCitations(state:ReactToolState,items:Citation[],requested:ComparisonRef[]=[]) {
+  const {checks,evidence}=state;
+  const images=evidence.index().map(r=>r.id),quotes=Object.keys(evidence.context().quotes);
+  const valid=checks.filter(c=>c.active&&c.result.ok&&c.result.passed!==null);
+  const links=new Map<string,EvidenceRef>(),comparisons=[...requested],issues:ReturnType<typeof problem>[]=[],cited=new Set<string>();
+  let expanded=0;
+  const add=(source_id:string,quote_id:string)=>{ expanded++;links.set(source_id+'@'+quote_id,{source_id,quote_id}); };
+  for(const [i,entry] of items.entries()){
+    const path='evidence_refs.'+i;
+    const check=typeof entry==='string'?entry.startsWith('C')?entry:undefined:'check_id' in entry?entry.check_id:undefined;
+    if(check){
+      const c=valid.find(x=>x.id===check);
+      if(!c) {issues.push(problem('evidence_gap',path+'.check_id',check,valid.map(x=>x.id)));continue;}
+      cited.add(c.id);
+      const use=checkUse(c);
+      if(use.comparison&&!comparisons.some(r=>r.check_id===check)) comparisons.push({check_id:check});
+      for(const {source_id,quote_id} of use.evidence_refs) {
+        if(quote_id&&quotes.includes(quote_id)&&images.includes(source_id)) add(source_id,quote_id);
+        else issues.push(problem('evidence_gap',path,source_id,quotes));
+      }
+      continue;
+    }
+    const row=typeof entry==='string'?{source_id:entry.split('@')[0],quote_id:entry.split('@')[1]}:entry;
+    if('check_id' in row) continue;
+    for(const source of 'source_ids' in row?row.source_ids:[row.source_id]){
+      if(!images.includes(source)){issues.push(problem('evidence_gap',path+'.source_id',source,images));continue;}
+      const bound=new Set(valid.filter(c=>c.source_ids.includes(source)&&c.quote_id).map(c=>c.quote_id!));
+      const quote=row.quote_id??(bound.size===1?[...bound][0]:quotes.length===1?quotes[0]:undefined);
+      if(!quote||!quotes.includes(quote))issues.push(problem('evidence_gap',path+'.quote_id',quote,quotes));
+      else add(source,quote);
+    }
+  }
+  if(issues.length)throw new ValidationError('请核对本单引用，原图有多个可用条款时请明确指定。',issues,
+    issues.every(p=>p.field_path.endsWith('.check_id'))?'comparison_invalid':'evidence_invalid');
+  if(expanded>100||comparisons.length>32)throw new ValidationError('引用超过上限。',[problem('evidence_gap','evidence_refs')],'evidence_invalid');
+  return {refs:[...links.values()],comparisonsRequested:comparisons,cited};
 }
 
 export function linkComparisons(checks:Checks,refs:EvidenceRef[],requested:ComparisonRef[]) {

@@ -1,3 +1,4 @@
+import {deliveryView} from '../src/agent/review-decision.ts';
 import {strict as assert} from 'node:assert';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
@@ -33,7 +34,7 @@ function session(text:string) {
       },
     });
   }
-  return {t,events,tracker,registry,entries:()=>entries,brief:()=>taskBrief(t,b,userLimits(''),new Set(),()=>true,tracker)};
+  return {t,events,tracker,registry,entries:()=>entries,brief:()=>taskBrief(t,b,userLimits(''),new Set(),tracker,deliveryView(t,{current:()=>true,receipt:()=>false}))};
 }
 test('a failed value remains pending across unrelated reads, reordered arguments and different originating tools',async()=>{
   const {t,events,tracker,registry:r,entries}=session('荷载 18 千克，队名泉水。');

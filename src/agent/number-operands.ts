@@ -175,17 +175,17 @@ export function resolveNumbers(args:ToolArgs,source:(id:string)=>ImageSource,rea
       !raw.unit||canonicalUnit(p.unit)===canonicalUnit(raw.unit));
     // Prefer an explicit unit matching this parameter over item numbers or unrelated dimensions.
     // Two scales in that dimension still need an explicit unit. Never override a supplied one.
-    const typed=!raw.unit&&dimension?candidates.filter(p=>scale.get(p.unit)===dimension):[];
-    const matches=typed.length?typed:candidates;
+    const local=candidates.filter(m=>m.quote_id===args.quote_id);
+    const scope=local.length?local:candidates;
+    const typed=!raw.unit&&dimension?scope.filter(p=>scale.get(p.unit)===dimension):[];
+    const matches=typed.length?typed:scope;
     if(!matches.length) fail('rule_parameter_unbound','Use an exact rule constant. For printed limits cite {source_id,index} in minimum and maximum.');
     if(!raw.unit&&new Set(matches.map(x=>canonicalUnit(x.unit))).size>1)
       fail('unit_missing','The rule uses this number with different units. Cite the unit with the literal.');
-    const local=matches.filter(m=>m.quote_id===args.quote_id);
-    const choices=local.length?local:matches;
-    if(choices.length!==1)
+    if(matches.length!==1)
       return fail('rule_parameter_unbound','Several positions match. Cite the intended clause and numeric position in parameter_refs.');
-    const {quote_id,index,start,end}=choices[0];
-    const unit=raw.unit||choices[0].unit;
+    const {quote_id,index,start,end}=matches[0];
+    const unit=raw.unit||matches[0].unit;
     return {literal:String(value),value:raw.digits+(unit?' '+unit:''),...(quote_id&&{origin:{quote_id,index,start,end}})};
   };
   const declaration=(key:string):Operand=>{

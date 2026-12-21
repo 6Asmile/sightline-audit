@@ -12,7 +12,7 @@ const actions=new Map([
 
 // Inspect only actual tool-output envelopes at the provider boundary. Never retain the body,
 // treat a preview or the user quoting an ID as delivery, or collect hidden reasoning.
-function outputs(body:string):Row[] {
+function outputs(body:string,user?:(parts:Row[])=>void):Row[] {
   const parsed=(data:string)=>{try{return JSON.parse(data);}catch{return undefined;}};
   const document=parsed(body);
   const result:Row[]=[];
@@ -29,6 +29,10 @@ function outputs(body:string):Row[] {
     if(!Array.isArray(item)) continue;
     for(const message of item){
       if(message?.type==='function_call_output'||message?.role==='tool') visit(message);
+      else if(user&&message?.role==='user') {
+        const parts=message.content??message.parts;
+        if(Array.isArray(parts)) user(parts);
+      }
       for(const part of [message?.content,message?.parts]) if(Array.isArray(part))
         for(const block of part) {
           if(block?.type==='tool_result') visit(block);
@@ -59,9 +63,26 @@ export class DraftFeedback {
     this.awaiting.set(d.draft_id,{issue:d.issue,revision:d.revision,digest});
     this.onQueued?.({draft:d.draft_id,issue:d.issue,revision:d.revision,digest});
   }
+  private update?:{revision:number;ref:string;digest:string};
+  expectUpdate(revision:number,ref:string,text:string){
+    this.update={revision,ref,digest:sha256(text)};
+  }
   sent(body:string) {
-    if(!this.awaiting.size) return;
-    for(const row of outputs(body)) {
+    if(!this.awaiting.size&&!this.update) return;
+    // Only acknowledge a provider-accepted request with both the original
+    // user text and this revision's live projection. Never log the raw text.
+    const check=this.update?(parts:Row[])=>{
+      const expected=this.update;
+      if(!expected||!parts.some(p=>typeof p?.text==='string'&&sha256(p.text)===expected.digest)) return;
+      const projection=parts.at(-1)?.text;
+      if(typeof projection!=='string') return;
+      let state;
+      try { state=JSON.parse(projection)?.task_state; } catch { return; }
+      if(state?.revision!==expected.revision||state.current_message!==expected.ref) return;
+      this.update=undefined;
+      this.emit('user_update_delivered',undefined,expected);
+    }:undefined;
+    for(const row of outputs(body,check)) {
       const id=String(row.draft_id);
       const d=this.awaiting.get(id);
       if(!d||d.issue!==row.issue||d.revision!==row.revision||sha256(JSON.stringify(row.review))!==d.digest) continue;
@@ -93,5 +114,5 @@ export class DraftFeedback {
     for(const id of this.awaiting.keys()) if(!ids.has(id)) this.awaiting.delete(id);
     for(const id of this.received) if(!ids.has(id)) this.received.delete(id);
   }
-  clear(){this.pending.clear();this.awaiting.clear();this.received.clear();}
+  clear(){this.update=undefined;this.pending.clear();this.awaiting.clear();this.received.clear();}
 }

@@ -113,9 +113,19 @@ export function specialistView(h:AuditHandoff) {
     available_count:h.available.length,unselected:h.available.filter(a=>!materials.some(m=>m.ref===a.ref)).map(a=>a.ref)};
 }
 
+// A model may keep many competing readings. Only the references it actually
+// chose for this assignment need a disposition from the specialist.
+export function selectedReadings(h:TaskHandoff) {
+  const selected=new Set(h.selection.supporting);
+  return h.interpretations.map(i=>i.ref).filter(ref=>selected.has(ref)).sort();
+}
+
 // Exclude narration, hypotheses and search order from result identity. A changed task, selection
 // or verified observation can be rechecked. Rewording an explanation cannot buy another run.
 export function handoffKey(h?:TaskHandoff,materials?:Task['materials']) {
   const observations=h?.observations.filter(o=>!materials||materials.some(m=>m.material_id===o.file&&m.page_index===o.page));
-  return h && sha256(JSON.stringify([h.issue,h.constraints,h.declarations.map(d=>[d.ref,d.key,d.unit,d.quantity]),observations?.map(o=>o.observation).sort()]));
+  if(!h) return;
+  const selected=selectedReadings(h);
+  return sha256(JSON.stringify([h.issue,h.constraints,h.declarations.map(d=>[d.ref,d.key,d.unit,d.quantity]),
+    observations?.map(o=>o.observation).sort(),...(selected.length?[selected]:[])]));
 }

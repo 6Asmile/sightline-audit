@@ -72,5 +72,5 @@ export function impact(record:DependencyRecord,changes:ChangeSet,conflicts:strin
   else if(changes.output?.length) kind='presentation';
   return {kind,invalid:[...affected],reusable,unresolved,decisive,
     requires_confirmation:kind==='authority'||!!conflicts.length,conflicts,
-    recheck:invalid.filter(n=>required.has(n.id)&&['verification','calculation','claim','clause'].includes(n.kind)).map(n=>n.id)};
+    recheck:invalid.filter(n=>required.has(n.id)&&['verification','calculation','claim','clause','interpretation'].includes(n.kind)).map(n=>n.id)};
 }

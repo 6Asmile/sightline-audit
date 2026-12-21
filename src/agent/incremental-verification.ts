@@ -64,6 +64,14 @@ export function incrementalVerification(deps:ReactToolDependencies,state:ReactTo
   const scope=[issue,rule,handoff?.constraints,identity(deps.cfg.model)];
   const bindings=new Map<string,string>();
   const fresh=new Set<string>();
+  // Invalidate the previous draft's confirmation once per exact request.
+  // Other pages can fail without erasing this revision's new positive result.
+  const refreshed=new Set<string>();
+  const refreshSupport=(key:string,s:ImageSource)=>{
+    if(!refresh?.support.includes(observationIdentity(s))||refreshed.has(key)) return false;
+    refreshed.add(key);
+    return true;
+  };
   const bind=(observations:ImageSource[],key?:string,cached=false)=>{
     for(const o of observations){
       if(key) bindings.set(o.id,key);
@@ -80,7 +88,7 @@ export function incrementalVerification(deps:ReactToolDependencies,state:ReactTo
     if(!refresh) return;
     const seen=state.evidence.index();
     const missing=refresh.regions.filter(r=>!seen.some(s=>{
-      if(!fresh.has(s.id)||r.material_id!==s.material_id||r.page_index!==s.page_index) return false;
+      if(!fresh.has(s.id)||r.material_id!==s.material_id||r.page_index!==s.page_index||r.kind!==s.kind) return false;
       const box=r.bbox??r.observed_region;
       return !s.observed_region||!!box&&s.observed_region.every((n,i)=>i<2?n<=box[i]:n>=box[i]);
     }));
@@ -112,5 +120,5 @@ export function incrementalVerification(deps:ReactToolDependencies,state:ReactTo
     if(answer.ok&&answer.passed!==null) store.put(key,answer);
     return answer;
   };
-  return {scope,store,source,bind,checked,refreshRegion,verifyRequested};
+  return {scope,store,source,bind,checked,refreshRegion,refreshSupport,verifyRequested};
 }
