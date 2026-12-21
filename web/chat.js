@@ -53,6 +53,24 @@ const button = (label, run, name = 'chat-action') => {
   item.addEventListener('click', run);
   return item;
 };
+const deliveryNames = new Map([
+  ['registered', '已登记'], ['partial', '部分已登记'], ['unregistered', '尚未登记'],
+  ['draft_saved', '草稿已保存'], ['needs_excerpt', '待核对原文'], ['needs_input', '待补充资料'],
+  ['pending_update', '草稿待更新'], ['needs_review', '草稿待复核'], ['needs_commit', '草稿待登记']
+]);
+
+export function deliveryLabel(steps) {
+  const end = steps.findLast(step => step.kind === 'task_ended');
+  if (!end?.detail) return '';
+  try {
+    const { delivery_state, delivery = [], refused = [] } = JSON.parse(end.detail);
+    if (delivery_state === 'registered' || delivery_state === 'partial') return deliveryNames.get(delivery_state);
+    if (refused.length && delivery_state !== 'draft_saved') return '已跳过授权操作';
+    const pending = delivery.find(item => !['answered', 'excerpt', 'draft_saved', 'registered'].includes(item.status));
+    return deliveryNames.get(pending?.status) || deliveryNames.get(delivery_state) || '';
+  } catch { return ''; }
+}
+
 export function installChat({ preferences, getTemplate, onReply, isOperator = () => false }) {
   const layout = $('view-chat');
   const prompt = $('chat-prompt');
@@ -621,6 +639,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     const audited = visited.size > 0;
     const running = turn.state === 'running';
     const compact = !isOperator();
+    const outcome = running ? '' : deliveryLabel(turn.steps);
     activity.region.hidden = turn.mode === 'dialogue' ? !running : (!compact && !running && !audited);
     if (activity.region.hidden) return;
     const pending = running ? approvals[0] : undefined;
@@ -631,8 +650,8 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
         : '正在读消息';
       const seconds = Math.max(0, (+new Date(turn.finished_at || Date.now()) - +new Date(turn.started_at)) / 1000);
       const duration = '用时 ' + seconds.toFixed(1) + ' 秒';
-      const title = running ? action : turn.state === 'completed' ? duration
-        : (turn.state === 'cancelled' ? '已停止' : '已中断') + ' · ' + duration;
+      const title = running ? action : [outcome, turn.state === 'completed' ? '' :
+        turn.state === 'cancelled' ? '已停止' : '已中断', duration].filter(Boolean).join(' · ');
       activity.update(0, turn.state, '', title);
       activity.time(running ? '· ' + elapsed(turn.started_at) : '');
       return;
@@ -646,7 +665,7 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
       : modelReply ? '整理核验说明' : '核对审单要求';
     const title = running ? pending ? '等待你确认' : waiting ? '正在' + action : turn.answer ? '正在回复' : '正在审单'
       : turn.state === 'error' ? '审单中断' : turn.state === 'cancelled' ? '审单已停止'
-      : '已完成' + (readFiles.size ? ' · 查阅 ' + readFiles.size + ' 份材料' : '');
+      : (outcome || '已完成') + (readFiles.size ? ' · 查阅 ' + readFiles.size + ' 份材料' : '');
     activity.update(!running && turn.state === 'completed' ? 4 : visiblePhase,
       running ? 'running' : turn.state, running ? [action, file].filter(Boolean).join(' · ') : '本轮执行详情', title,
       running || verdict ? undefined : visited);
@@ -999,9 +1018,9 @@ export function installChat({ preferences, getTemplate, onReply, isOperator = ()
     const assistant = element('div', '', 'chat-message chat-agent');
     const assistantMeta = element('div', '', 'chat-msg-meta chat-identity');
     const finishTime = element('time');
-    const mark = element('span', 'O', 'chat-brand-mark');
+    const mark = element('span', 'S', 'chat-brand-mark');
     mark.setAttribute('aria-hidden', 'true');
-    mark.append(element('span', '2'));
+    mark.append(element('span', 'L'));
     const live = element('span', '', 'chat-live-dot');
     live.setAttribute('aria-label', '回复中');
     assistantMeta.append(mark, element('span', isOperator() ? '运营助手' : '审单助手', 'chat-voice'), finishTime, live);

@@ -1,4 +1,5 @@
 import { AuditError } from './config.ts';
+import {problem,ValidationError} from './agent/tool-problems.ts';
 import {fieldHints} from './agent/field-binding.ts';
 import { fieldNames } from './chat-materials.ts';
 import { sha256 } from './protocol.ts';
@@ -300,23 +301,42 @@ export class RuleBindings {
   knows(ref:string) {return this.titles.has(ref)||this.parts.has(ref)||this.read.has(ref);}
   hasRead(ref:string) {return this.read.has(ref);}
   references() {return [...this.read.values()].map(({ref,rule,version})=>({ref,rule,version}));}
+  // A display key is usable only if it identifies one fully read entry in this snapshot.
+  readReference(value:string,path='ref') {
+    if(this.read.has(value)) return value;
+    const hits=this.references().filter(r=>r.rule+'@'+r.version===value);
+    if(hits.length===1) return hits[0].ref;
+    throw new ValidationError('该项尚无完整正文引用，请核对对应版本。',[
+      problem('rule_read_incomplete',path,undefined,this.references().map(r=>r.ref))],'rule_reference_missing');
+  }
+  // Keep accepting older clients that supplied explicit binding fields.
+  // A reference never overrides a conflicting assertion, even on amendment.
+  select(id:string,input:{rule?:unknown;version?:unknown;artifact?:unknown}) {
+    const bound=this.requireRead(id);
+    const conflicts=(['rule','version','artifact'] as const)
+      .filter(k=>input[k]!==undefined&&input[k]!==bound[k])
+      .map(k=>problem('rule_binding_mismatch',k,id,[id]));
+    if(conflicts.length) throw new ValidationError('所传字段与已读条文不一致，请核对引用。',conflicts,'revision_conflict');
+    return bound;
+  }
   verifyAlternatives(ref:string,others:readonly {ref:string;difference:string}[]) {
-    const identity=(value:string)=>{
-      const {rule,version}=this.requireRead(value);
-      return JSON.stringify([rule,version]);
-    };
-    const seen=new Set([identity(ref)]);
-    for(const entry of others) {
-      const key=identity(entry.ref);
-      if(seen.has(key)||!entry.difference.trim())
-        throw new AuditError('rule_comparison_invalid','请只列其他已读的候选，每个版本列一次，写明具体差异。');
-      seen.add(key);
-    }
+    this.requireRead(ref);
+    const seen=new Set([ref]);
+    return others.map((entry,index)=>{
+      const path='alternatives.'+index+'.';
+      const other=this.readReference(entry.ref,path+'ref');
+      if(seen.has(other)||!entry.difference.trim())
+        throw new ValidationError('请只列其他已读的候选，每个版本列一次，写明具体差异。',[
+          problem('comparison_invalid',path+(seen.has(other)?'ref':'difference'))],'rule_comparison_invalid');
+      seen.add(other);
+      return {...entry,ref:other};
+    });
   }
   verifyClauses(ref:string,parts:number[]) {
     const {clauses}=this.requireRead(ref);
-    for(const part of parts) if(!Number.isInteger(part)||!clauses[part-1]?.trim())
-      throw new AuditError('rule_clause_invalid','条款序号超出当前规则正文，请核对原句。');
+    const invalid=parts.flatMap((part,i)=>Number.isInteger(part)&&clauses[part-1]?.trim()?[]:
+      [problem('rule_read_incomplete','clauses.'+i,ref)]);
+    if(invalid.length) throw new ValidationError('条款序号超出当前规则正文，请核对原句。',invalid,'rule_clause_invalid');
   }
   // Resolve only an explicit, exact pair that Pi has already read in full.
   // Never choose a default version, a partial match, or the first search hit.

@@ -3572,7 +3572,7 @@ function navigate(event) {
   if (wasChat && !embedded && page !== 'chat') chat.leave();
   document.body.dataset.page = embedded ? 'chat' : page;
   $('workspace-role').textContent = operator ? '管理端' : '';
-  set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || 'O2 Agent');
+  set('employee-page-title', page==='profile' ? '设置' : employeePages[page] || 'sightline-audit');
   $('chat-rail').hidden = operator && page !== 'chat';
   if (previousPage !== page) {
     for (const id of ['employee-inbox', 'employee-account']) {
@@ -3877,7 +3877,7 @@ export async function startWorkbench(user, scope) {
   mountPaneResizers();
   const brand = document.querySelector('.topbar .brand');
   brand.href = operator ? '#overview' : '#chat';
-  brand.lastElementChild.textContent = operator ? 'O2 Agent 管理' : 'O2 审核 Agent';
+  brand.lastElementChild.textContent = operator ? 'sightline-audit 管理' : 'sightline-audit';
   for (const element of document.querySelectorAll('[data-operator]')) element.hidden = !operator;
   window.addEventListener('hashchange', navigate);
   navigate();

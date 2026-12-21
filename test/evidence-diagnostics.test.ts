@@ -8,6 +8,9 @@ import {parseDiagnostics,type EvidenceVerificationResult} from '../src/agent/evi
 import {refreshScope} from '../src/agent/incremental-verification.ts';
 import {MaterialCache} from '../src/agent/material-cache.ts';
 import type {RunEvent} from '../src/runtime.ts';
+import {TaskContext} from '../src/agent/task-context.ts';
+import {userLimits} from '../src/chat-intent.ts';
+import {captureHandoff,forSpecialist} from '../src/agent/audit-handoff.ts';
 import {printTicket} from './decision-gateway.ts';
 
 const word='BAY '+randomUUID().slice(0,4);
@@ -231,6 +234,30 @@ test('single local observation inherits its registered box and replacement still
   assert.equal(calls,2);
   assert.deepEqual(state.findings!.claims![0].bbox,state.evidence.image(id).bbox);
 });
+test('a revised description can be checked again on the same full pages without dropping sources',async()=>{
+  const {task,deps,base}=setup();
+  const {registry,state}=createReactTools(deps);
+  const ids=task.materials.map(m=>state.evidence.addVision({facts:[
+    {fact:'未见'+word,state:'absent',bbox_2d:[0,0,1000,1000]},
+  ]},m)[0].id);
+  const original={kind:'absent',extent:'material',subject:word,source_ids:ids};
+  let calls=0;
+  deps.confirm=async(_c,_i,rows)=>{calls++;return rows.map(()=>calls>ids.length);};
+  const data={...base(ids),reason:'整份资料未见标记。',label:'reject'};
+  const submit=(claims:object[],patch:object={})=>registry.dispatch('submit_verdict',{...data,claims,...patch});
+  assert.equal((await submit([original])).error_code,'evidence_not_supported');
+  const pages=ids.map(id=>({...original,extent:'page',subject:'该页未见'+word,source_ids:[id]}));
+  const revision={reason:'各页分别核对，均未见标记。',review:{revision_reason:'只陈述每页可见范围。'}};
+  assert.equal((await submit(pages)).error_code,'claim_revision_required');
+  assert.equal((await submit(pages.slice(1),revision)).error_code,'claim_revision_required');
+  assert.equal((await submit(pages,{...revision,evidence_refs:ids.map(source_id=>({source_id,quote_id:'Q2'}))})).error_code,'claim_revision_required');
+  assert.equal((await submit(pages.map(c=>({...c,extent:'region',bbox:[0,0,.8,.8]})),revision)).error_code,'claim_revision_required');
+  assert.equal((await submit(pages.map(c=>({...c,kind:'uncertain'})),revision)).error_code,'claim_revision_required');
+  assert.equal(calls,ids.length);
+  const fixed=await submit(pages,revision);
+  assert.equal(fixed.accepted,true,JSON.stringify(fixed));
+  assert.equal(calls,ids.length*2);
+});
 test('local shorthand cannot broaden absence or merge observations',async()=>{
   const {task,deps,base}=setup();
   const {registry,state}=createReactTools(deps);
@@ -240,4 +267,190 @@ test('local shorthand cannot broaden absence or merge observations',async()=>{
     assert.equal(result.error_code,'invalid_tool_arguments');
   }
   assert.equal(state.verdict,undefined);
+});
+
+test('literal repair offers live declaration paths without silently substituting one',async()=>{
+  const {deps,task,field}=setup();
+  const {registry,state}=createReactTools(deps);
+  const source=state.evidence.addVision({facts:[{fact:word,state:'readable',bbox_2d:[40,200,810,630]}]},task.materials[0])[0].id;
+  const target={quote_id:'Q1',source_ids:[source],operation:'exact_equals'};
+  for(const value of [word,[word,randomUUID()]]){
+    const bad=await registry.dispatch('check_text_and_id',{...target,expected:value});
+    assert.equal(bad.error_code,'rule_parameter_unbound');
+    assert.deepEqual((bad.issues as {field_path:string}[]).map(x=>x.field_path),
+      Array.isArray(value)?['expected.0','expected.1']:['expected']);
+    assert.deepEqual((bad.issues as {available_refs:string[]}[])[0].available_refs,[field]);
+    assert.equal(state.checks.length,0);
+  }
+  const repaired=await registry.dispatch('check_text_and_id',{...target,metadata_field:field});
+  assert.equal(repaired.passed,true);
+  assert.deepEqual(state.checks[0].fields,[field]);
+});
+
+test('a disputed association does not invalidate a transcription or justify changing the decision by itself',async()=>{
+  const {deps,task,base,events}=setup();
+  let reviewed=0;
+  deps.confirm=async(_c,_img,_claims,_s,_e,_i,_scope,diagnose)=>{
+    const ok=++reviewed>1;
+    diagnose?.([ok?{confirmed:word}:{code:'wrong_material',confirmed:word,uncertain:randomUUID()}]);
+    return [ok];
+  };
+  const {registry,state}=createReactTools(deps);
+  const id=state.evidence.addVision({facts:[{fact:word,state:'readable',bbox_2d:[40,200,810,630]}]},task.materials[0])[0].id;
+  const failed=await registry.dispatch('submit_verdict',base([id]));
+  assert.equal(failed.error_code,'evidence_not_supported');
+  const [detail]=failed.diagnostics as EvidenceVerificationResult[];
+  assert.equal(detail.confirmed,word);
+  assert.equal(detail.supported,false);
+  assert.equal(detail.action,'check_material');
+  assert.ok((failed.repair as {fixes:{path:string}[]}).fixes.some(f=>f.path==='claims'));
+  const revision={...base([id]),label:'ambiguous',reason:'资料所指的范围尚待核实。'};
+  assert.equal((await registry.dispatch('submit_verdict',revision)).error_code,'claim_revision_required');
+  assert.equal(reviewed,1);
+  assert.equal(state.verdict,undefined);
+  const result=await registry.dispatch('submit_verdict',{...revision,
+    review:{revision_reason:'保留原文，撤回先前的归属判断。'}});
+  assert.equal(result.ok,true,JSON.stringify(result).slice(0,220));
+  assert.equal(reviewed,2);
+  const trace=events.findLast(e=>e.type==='evidence_repair_attempted')!.output;
+  assert.deepEqual(trace,{reconsidered:[id],revision:true,
+    disputes:[{source:id,code:'wrong_material',confirmed:true,retained:true,changed_label:true}]});
+});
+
+test('scope repair stays in the same specialist session, keeps the original observations and rechecks the page once',async()=>{
+  const {deps,task,base}=setup();
+  const request=randomUUID();
+  const t=new TaskContext(randomUUID(),request,[],new Date(task.review_date+'T06:00:00Z'));
+  const readings=Array.from({length:4},()=>({key:randomUUID(),meaning:randomUUID(),
+    citations:[{source:'message',quote:request}],rationale:randomUUID()}));
+  t.update({intent:'audit',interpretations:readings});
+  const selected=t.readings.slice(1).map(i=>i.ref);
+  deps.handoff=forSpecialist(captureHandoff(t,'single',{supporting:selected},userLimits(request)),task,false);
+  let calls=0;
+  deps.confirm=async(_cfg,_image,claims)=>{calls++;return claims.map(()=>true);};
+  const {registry,state}=createReactTools(deps);
+  const id=state.evidence.addVision({facts:[{fact:word,state:'readable',bbox_2d:[40,200,810,630]}]},task.materials[0])[0].id;
+  const partial=await registry.dispatch('submit_verdict',{...base([id]),review:{fact_refs:selected.slice(1)}});
+  assert.equal(partial.error_code,'fact_reference_invalid');
+  assert.equal(state.verdict,undefined);
+  const [issue]=partial.issues as {field_path:string;available_refs:string[]}[];
+  assert.equal(issue.field_path,'review.fact_refs');
+  assert.deepEqual(issue.available_refs,[selected[0]]);
+  assert.equal(calls,0);
+  const retry=await registry.dispatch('submit_verdict',{...base([id]),review:{fact_refs:selected}});
+  assert.equal(retry.ok,true);
+  assert.equal(calls,1);
+  assert.equal(state.evidence.index().length,1);
+});
+
+test('page admission coalesces sources and protects the parent without paying for an incomplete batch',async()=>{
+  const {RunBudget}=await import('../src/agent/budget.ts');
+  const {RequestPool}=await import('../src/agent/request-meter.ts');
+  for(const credits of [1,2,3,4]){
+    const {deps,task,base}=setup();
+    const {registry,state}=createReactTools(deps);
+    const ids=task.materials.flatMap(m=>[10,60].map(y=>state.evidence.addVision({
+      facts:[{fact:word,state:'readable',bbox_2d:[5,y,950,y+30]}]},m)[0].id));
+    let calls=0;
+    const cfg={window:64000,output:4096,timeout:15000,maxTurns:8};
+    const parent=new RunBudget({...cfg,reserveReview:true,pool:new RequestPool(credits,credits)});
+    await parent.run(async()=>{
+      const child=new RunBudget({...cfg,kind:'audit_react'});
+      deps.confirm=async(_c,_i,claims)=>{
+        assert.equal(claims.length,2);
+        assert.ok(child.meter.retained>=3-calls);
+        calls++;
+        return claims.map(()=>true);
+      };
+      const result=await child.run(()=>registry.dispatch('submit_verdict',base(ids)));
+      if(credits<4){
+        assert.equal(result.error_code,'agent_request_budget');
+        assert.ok((result.diagnostics as EvidenceVerificationResult[]).every(r=>r.supported===null));
+        assert.equal(state.verdict,undefined);
+        assert.equal(calls,0);
+      }else{
+        assert.equal(result.accepted,true);
+        assert.equal(calls,3);
+      }
+      assert.equal(child.meter.retained,1);
+    });
+  }
+});
+
+test('page review receives only local observations while the final relationship still spans both originals',async()=>{
+  const {deps,task,base}=setup();
+  const {registry,state}=createReactTools(deps);
+  const labels=[randomUUID(),randomUUID()];
+  const ids=labels.map((fact,i)=>state.evidence.addVision({facts:[{fact,state:'readable',bbox_2d:[10,20,810,670]}]},task.materials[i])[0].id);
+  const relationship=labels.join(' / ');
+  const views:string[]=[];
+  deps.confirm=async(_cfg,_img,rows,_sig,_events,_obs,view)=>{
+    views.push(JSON.stringify([rows,view]));
+    return rows.map(()=>true);
+  };
+  const claim={kind:'consistent',extent:'pages',pages:[1,2].map(i=>({material_id:task.materials[0].material_id,page_index:i})),
+    source_ids:ids,subject:relationship};
+  const submit=(claims:object[])=>registry.dispatch('submit_verdict',{...base(ids),claims});
+  assert.equal((await submit([{...claim,source_ids:ids.slice(1)}])).error_code,'evidence_scope_mismatch');
+  assert.equal((await submit([claim])).accepted,true);
+  assert.equal(views.length,2);
+  for(const [i,v] of views.entries()){
+    assert.ok(v.includes(labels[i]));
+    assert.ok(!v.includes(labels[1-i]),'another page was presented to the local reviewer');
+  }
+  assert.equal(state.findings!.claims![0].subject,relationship);
+  assert.deepEqual(state.findings!.claims![0].covered,claim.pages);
+});
+
+test('a local failure cannot create a dispute about a different verified claim or force a fresh check of its page',async()=>{
+  const {deps,task,base}=setup();
+  const {registry,state}=createReactTools(deps);
+  const ids=task.materials.slice(0,2).map(m=>state.evidence.addVision({facts:[
+    {fact:randomUUID(),state:'readable',bbox_2d:[11,12,766,808]}]},m)[0].id);
+  const claims=ids.map(id=>({kind:'attribution',extent:'page',subject:randomUUID(),source_ids:[id]}));
+  const calls:string[]=[];
+  deps.confirm=async(_cfg,_img,rows)=>rows.map(r=>{calls.push(r.fact);return calls.length!==2;});
+  const submit=()=>registry.dispatch('submit_verdict',{...base(ids),claims});
+  const failed=await submit();
+  assert.equal(failed.error_code,'evidence_not_supported');
+  assert.deepEqual((failed.repair as {obligations:{subject:string}[]}).obligations.map(x=>x.subject),[claims[1].subject]);
+  assert.equal((await registry.dispatch('submit_verdict',{...base(ids),claims:claims.slice(0,1)})).error_code,'claim_revision_required');
+  assert.equal((await submit()).accepted,true);
+  assert.deepEqual(calls,[ids[0],ids[1],ids[1]].map(id=>state.evidence.image(id).fact));
+});
+
+test('compact citation errors have one actionable path and do not misdiagnose adjacent valid references',async()=>{
+  const {deps,task}=setup();
+  const {registry,state}=createReactTools(deps);
+  const id=state.evidence.addVision({facts:[{fact:word,state:'readable',bbox_2d:[90,100,460,600]}]},task.materials[0])[0].id;
+  const args={label:'pass',applicability:'applicable',reason:'核对完成',reason_code:'ok',evidence_refs:[id+'@Q1','???']};
+  const direct=await registry.dispatch('submit_verdict',args);
+  const pi=registry.rejectedByPi('submit_verdict',args);
+  for(const result of [direct,pi!]){
+    assert.equal(result.error_code,'invalid_tool_arguments');
+    assert.deepEqual((result.issues as {field_path:string}[])?.map(i=>i.field_path),['evidence_refs.1']);
+    assert.deepEqual((result.repair as {fixes:{path:string}[]}).fixes.map(i=>i.path),['evidence_refs.1']);
+  }
+  assert.equal(state.verdict,undefined);
+});
+
+test('targeted review refreshes old support once and keeps that new result during correction of a different page',async()=>{
+  const {deps,source,task,base}=setup();
+  const first=createReactTools(deps);
+  const question=randomUUID();
+  const observe=(page:number)=>({...source(page),question});
+  await first.registry.dispatch('inspect_image_region',observe(1));
+  assert.ok((await first.registry.dispatch('submit_verdict',base(['V1']))).accepted);
+  const trace={evidence_index:first.state.evidence.index(),checks:first.state.checks};
+  deps.refresh=refreshScope({committed:false,result:{trace}},['V1']);
+  const {registry}=createReactTools(deps);
+  const calls:number[]=[];
+  deps.confirm=async(_cfg,_img,rows)=>rows.map(r=>{calls.push(r.page_index);return calls.length!==2;});
+  await registry.dispatch('ocr_material',source(1));
+  assert.equal((await registry.dispatch('submit_verdict',base(['O1']))).error_code,'recheck_incomplete');
+  for(const m of task.materials.slice(0,2)) await registry.dispatch('inspect_image_region',observe(m.page_index));
+  const submit=()=>registry.dispatch('submit_verdict',base(['V1','V2']));
+  assert.equal((await submit()).error_code,'evidence_not_supported');
+  assert.equal((await submit()).accepted,true);
+  assert.deepEqual(calls,[1,2,2]);
 });

@@ -135,12 +135,15 @@ class ReadingPeer extends Script {
   asImage=false;
   file="";
   readings=0;
+  sawCrop=false;
   override respond(p:Packet){
     if(!p.stream){
       this.readings++;
       return JSON.stringify({lines:[{text:this.readings===1?'AB-07Q':'AB-070',bbox_2d:[105,250,854,676]}]});
     }
     assert.ok(hasTool(p,'read_chat_attachment'));
+    if(this.main.length===3)this.sawCrop=p.input.some((m:Packet)=>m.type==='function_call_output'&&
+      Array.isArray(m.output)&&m.output.some((part:Packet)=>part.type==='input_image'));
     const history=returns(p);
     this.main.push(history);
     if(this.main.length===1)return call('read_chat_attachment',{id:this.file,view:'ocr',intent:'consult'});
@@ -162,6 +165,7 @@ for(const asImage of [false,true])test('original page, reject mismatch, only lin
  const history=c.script.main.at(-1) as Packet[];
  assert.equal(turn.state,'completed');
  assert.equal((c.script as ReadingPeer).readings,2);
+ assert.equal((c.script as ReadingPeer).sawCrop,true);
  assert.equal(history[0].items[0].text,'AB-07Q');
  assert.equal(history[1].ok,false);
  const result=history.find(h=>h.comparison)!;
@@ -263,4 +267,46 @@ test('repeated OCR values preserve distinct page references without cross-file r
   assert.deepEqual(readingHints(t),{fields:['编号'],repeated:[refs]});
   t.update({retire_files:[files[0].id]});
   assert.deepEqual(readingHints(t).repeated,[]);
+});
+
+test('a missing preview is revisited independently of registration permission',()=>{
+ const state:CompletionState={material:true,draft:false,refused:false,restricted:true,
+   changing:false,completed:false,candidates:true,issue:false,missingPreview:true,intent:'preview'};
+ assert.equal(reviewOpportunity(state),'prepare_draft');
+ for(const change of [{waiting:true},{refused:true},{clarification:'请确认来源'},{changing:true},{completed:true},{missingPreview:false}])
+   assert.equal(reviewOpportunity({...state,...change}),undefined);
+});
+test('manual consultation | hide empty draft and ask for a real read before reporting a decision',
+ {skip:process.env.AUDIT_AGENT_ACCEPTANCE!=='1'},async t=>{
+  const lab=await startLab();
+  t.after(lab.close);
+  const c=await lab.open('manual',['ticket']);
+  c.script.actions.push(p=>{
+    assert.equal(hasTool(p,'inspect_audit_draft'),false);
+    return call('update_audit_task',{intent:'consult',confirm_each:true,goal:'查看上传材料'});
+  },()=>'请允许查看。',p=>{
+    assert.equal(hasTool(p,'inspect_audit_draft'),false);
+    assert.equal(p.tool_choice,'required');
+    return call('read_chat_attachment',{id:c.files.ticket,view:'image'});
+  },()=>'已停止。');
+  const start=await c.send('请查看附页，每次操作请先确认。');
+  const card=(await c.wait(true)).approvals[0];
+  assert.equal(card.tool,'read_chat_attachment');
+  await lab.api(c.path+'/approval',{id:card.id,allow:false});
+  const turn=await c.wait();
+  assert.equal(turn.steps.filter((s:Packet)=>s.kind==='approval_wait').length,1);
+  assert.equal(turn.steps.some((s:Packet)=>s.kind==='material_view'),false);
+  assert.equal((await c.records(start.id)).length,0);
+});
+
+test('direct empty draft inspection cannot create an approval or draft',
+ {skip:process.env.AUDIT_AGENT_ACCEPTANCE!=='1'},async t=>{
+  const lab=await startLab();
+  t.after(lab.close);
+  const c=await lab.open('manual',['ticket']);
+  c.script.actions.push(()=>call('inspect_audit_draft',{}),()=>'没有可查记录。');
+  const start=await c.send('查看有无审核草稿。');
+  const turn=await c.wait();
+  assert.equal(turn.steps.filter((s:Packet)=>s.kind==='approval_wait').length,0);
+  assert.equal((await c.records(start.id)).length,0);
 });

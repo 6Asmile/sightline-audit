@@ -141,7 +141,7 @@ function authDocument(html:string, path:string, mail:boolean) {
   const switchLabel = register || recovery ? '返回登录' : admin ? '邀请码注册' : '注册账号';
   return html
     .replace('<html lang="zh-CN">','<html lang="zh-CN"'+(admin ? ' data-admin-portal' : '')+'>')
-    .replaceAll('O2 审核 Agent', admin ? 'O2 Agent 管理' : 'O2 审核 Agent')
+    .replaceAll('>sightline-audit<', admin ? '>sightline-audit 管理<' : '>sightline-audit<')
     .replace(/(<section class="auth-screen" id="auth-screen")/, '$1 data-recovery="'+mail+'"')
     .replace(/(<h1 id="auth-title">)[^<]*/, '$1'+title)
     .replace(/(<form id="(login-form|register-form|reset-request)"[^>]*?)(?: hidden)?>/g, (_,tag,id)=>tag+(id===form ? '' : ' hidden')+'>')
@@ -369,15 +369,20 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
     const run = await store.get(runId);
     if (!run) throw new AuditError('run_missing', '找不到这条审单记录。');
     if (run.state === 'running') throw new AuditError('revision_conflict', '请等待这条审单结束后再进行人工终审。');
-    let supplierCaseId: string | null = null;
+    let openCase:Parameters<typeof store.recordRunReview>[1];
     if (decision === 'return_for_supplement') {
       const targetOwner = run.actor ?? reviewer;
       const task: Task | undefined = run.chat_task?.task ?? tasks.get(run.audit_unit_id)?.[0];
       if (!task || !task.materials.length) throw new AuditError('task_missing', '这条审单没有可发起补拍的原页材料。');
       const artifactVersion = run.chat_task?.artifact ?? run.prediction?.artifact_version;
-      const snapshot = await activeArtifacts(artifactVersion).catch(() => activeArtifacts());
+      if(!artifactVersion) throw new AuditError('rule_not_built','该记录缺少审核时使用的规则版本。');
+      const snapshot = await activeArtifacts(artifactVersion);
       if (!snapshot) throw new AuditError('rule_not_built', '找不到对应规则版本。');
       const { entry, policy } = snapshot.resolve(task.rule_id, task.rule_version);
+      if(entry.artifact_version!==artifactVersion||
+         run.prediction?.artifact_version&&run.prediction.artifact_version!==entry.artifact_version||
+         run.trace?.artifact_sha256&&run.trace.artifact_sha256!==entry.sha256)
+        throw new AuditError('revision_conflict','审核时使用的规则与当前记录不一致，请核对原版本。');
       const evidence = Array.isArray(run.prediction?.evidence) ? run.prediction.evidence : [];
       const fallbackMaterial = evidence.length
         ? task.materials.find((m) => m.material_id === evidence[0].material_id && m.page_index === evidence[0].page_index) ?? task.materials[0]
@@ -396,12 +401,11 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
         ...(noteEn ? { note_en: noteEn, note_source: shortNote } : {}),
       });
       const product = run.chat_task?.product ?? run.chat_task?.receipt?.product ?? run.audit_unit_id;
-      const created = await chat.openSupplierCaseForOwner(targetOwner, actionId('operator return supplement', runId, materialId, pageNum, shortNote), { ...brief, product });
-      supplierCaseId = created.id;
+      const key=actionId('operator return supplement',runId,materialId,pageNum,shortNote);
+      openCase=client=>chat.openSupplierCaseForOwner(targetOwner,key,{...brief,product},client);
     }
-    const review = await store.recordRunReview({
-      id: randomUUID(), runId, reviewer, reviewerName, decision, note, supplierCaseId,
-    });
+    const review=await store.recordRunReview({id:randomUUID(),runId,reviewer,reviewerName,decision,note},openCase);
+    const supplierCaseId=review.supplier_case_id;
     telemetry.record({ level: 'info', action: 'audit.manual_review', message: '运营提交人工终审', trace_id: runId, unit_id: run.audit_unit_id });
     const manual_reviews = await store.runReviews(runId);
     return { review, manual_reviews, supplier_case_id: supplierCaseId };
@@ -975,7 +979,7 @@ export async function startWorkbench(cfg: Config, options: WebOptions = {}) {
       if (path === '/api/auth/setup') return json(response, 404, { code: 'not_found', message: '请选择对应角色的注册入口。' });
       if (!path.startsWith('/api/')) return json(response, 404, { code: 'not_found', message: '找不到该入口' });
       const identity = await auth.authenticated(cookie, portal);
-      if (!identity) return json(response, 401, { code: 'auth_required', message: '请登录 O2 审核 Agent。' });
+      if (!identity) return json(response, 401, { code: 'auth_required', message: '请登录 sightline-audit。' });
       const { user, dataKey } = identity;
       operator = user.role === 'operator';
       const draftOwner = operator ? undefined : dataKey;

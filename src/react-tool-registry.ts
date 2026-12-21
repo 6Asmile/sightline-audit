@@ -66,15 +66,20 @@ export class ToolRegistry {
     });
   }
   /** The page reader only resolves data returned in this execution. Never opens external resources. */
-  pageReader(pages:ContextPages) {
+  pageReader(pages:ContextPages,authorize?:(id:string,ref:string,offset:number,signal?:AbortSignal)=>Promise<boolean>) {
     this.pages = pages;
     const reader = new ToolRegistry(this.onEvent,this.progress);
     reader.registerPi(defineTool({
       name:'read_context_page',label:'读取之前的内容',description:'按折叠引用读取本任务已有的内容。后续页使用返回的 next 作为 offset。',
       parameters:{type:'object',properties:{ref:{type:'string',pattern:'^[0-9a-f]{24}$'},offset:{type:'integer',minimum:0}},
         required:['ref'],additionalProperties:false},
-      execute:async (_id,args:{ref:string;offset?:number}) => ({content:pages.read(args.ref,args.offset),details:{ok:true}}),
-    }),{timeoutMs:1000});
+      execute:async (id,args:{ref:string;offset?:number},signal) => {
+        const ok=!authorize||await authorize(id,args.ref,args.offset??0,signal);
+        signal?.throwIfAborted();
+        return {content:ok?pages.read(args.ref,args.offset):[{type:'text' as const,text:'本次查阅未获授权。'}],
+          details:ok?{ok}:{ok,code:'denied'}};
+      },
+    }),{timeoutMs:authorize?125_000:1000});
     this.contextReader=reader;
     const definition=reader.definitions()[0];
     return {...definition,execute:(...params:Parameters<typeof definition.execute>)=>{
@@ -131,14 +136,25 @@ export class ToolRegistry {
     return this.progress?.after(name,this.trackingArgs(args),result,this.turn,origin)??result;
   }
   private schemaProblems(name:string,validate:ValidateFunction,raw:unknown) {
-    return (validate.errors??[]).map(error=>{
+    // Ajv reports every failed alternative, including legacy input shapes.
+    // Describe each invalid field once, preferring the shape exposed to Pi.
+    const fields=new Map<string,ReturnType<typeof problem>>();
+    for(const error of validate.errors??[]){
+      if(error.keyword==='anyOf') continue;
       const parts=error.instancePath.split('/').slice(1).map(s=>s.replaceAll('~1','/').replaceAll('~0','~'));
       const key=error.params.missingProperty??error.params.additionalProperty;
       if(key) parts.push(key);
       const value=parts.reduce<unknown>((row,k)=>row&&typeof row==='object'&&Object.hasOwn(row,k)?(row as ToolArgs)[k]:undefined,raw);
-      const expected=error.params.type??(error.keyword==='required'?'required field':error.keyword==='additionalProperties'?'declared properties only':error.keyword);
-      return {...problem('type_mismatch',parts.join('.')||name),expected:String(expected),received:inputType(value)};
-    });
+      const path=parts.join('.')||name;
+      if(fields.has(path)) continue;
+      const allowed=error.params.allowedValues;
+      const expected=Array.isArray(allowed)?allowed.join(' | '):error.params.pattern??error.params.type??
+        (error.keyword==='required'?'required field':error.keyword==='additionalProperties'?'declared properties only':error.keyword);
+      const issue=problem('type_mismatch',path);
+      if(Array.isArray(allowed)) issue.repair_options=[String(expected).slice(0,240)];
+      fields.set(path,{...issue,expected:String(expected).slice(0,240),received:inputType(value)});
+    }
+    return [...fields.values()];
   }
   async dispatch(name: string, rawArgs: unknown, outerSignal?: AbortSignal, call?:PiCall): Promise<ToolResult> {
     const started = performance.now();
@@ -154,7 +170,7 @@ export class ToolRegistry {
     this.previousKey = key;
     if (outerSignal?.aborted) result = {ok:false,error_code:'cancelled'};
     else if (!entry) result = { ok: false, error_code: 'unknown_tool', available_tools: this.listSchemas().map(tool => tool.name) };
-    else if (!entry.validate(rawArgs)) result = { ok: false, error_code: 'invalid_tool_arguments', errors: structuredClone(entry.validate.errors), hint: 'Correct the listed JSON paths; do not repeat unchanged arguments.' };
+    else if (!entry.validate(rawArgs)) result = { ok: false, error_code: 'invalid_tool_arguments', issues:this.schemaProblems(name,entry.validate,rawArgs), hint: 'Correct the listed JSON paths; do not repeat unchanged arguments.' };
     else {
       finishAttempt=this.onAttempt?.(name,args);
       const paused=this.progress?.before(name,this.trackingArgs(args),this.origin(call?.id));
@@ -200,7 +216,6 @@ export class ToolRegistry {
     // Preserve the call identity and report that failure through the same exit.
       if(entry?.tool.feedback&&!outerSignal?.aborted) result=entry.tool.feedback(args,result,this.origin(call?.id));
       if(this.progress&&!outerSignal?.aborted) {
-        if(entry&&Array.isArray(result.errors)) result.issues=this.schemaProblems(name,entry.validate,rawArgs);
         // Registration of a new page or rule happens on delivery. Observe progress
         // only after bounding the actual native content, including deferred page reads.
         const budget=currentBudget();

@@ -2,6 +2,7 @@ import { randomUUID,randomInt } from 'node:crypto';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {sha256} from '../src/protocol.ts';
+import {ValidationError} from '../src/agent/tool-problems.ts';
 import {RuleBindings,rulePage,searchRules} from '../src/rule-directory.ts';
 import {defaultRetrievers,vectorRetriever} from '../src/agent/rule-retriever.ts';
 import type {Rule,RulePolicy,loadArtifacts} from '../src/artifacts.ts';
@@ -324,4 +325,39 @@ test('a new page cannot hide earlier links to uncovered declarations or silently
   assert.deepEqual(review.other_links,[{key:earlier[0].key,read:false,compared:false,related_facts:[refs[0].ref]}]);
   assert.ok(!bindings.reviewContext(recent[0].key,[])?.other_links);
   assert.equal(bindings.progress().filter(s=>s.startsWith('comparison:')).length,0);
+});
+
+test('comparison references require the exact fully read snapshot, including aliases and versions',()=>{
+  const fails=(code:string,...fields:string[])=>(error:unknown)=>{
+    assert.ok(error instanceof ValidationError);
+    assert.equal(error.code,code);
+    assert.deepEqual(error.issues.map(issue=>issue.field_path),fields);
+    return true;
+  };
+  const same=randomUUID(),rev=randomUUID();
+  const entries=Array.from({length:5},(_,i)=>({rule:{
+    rule_id:i<2?same:randomUUID(),version:i?randomUUID():rev,
+    title:randomUUID(),rule_text:randomUUID()+'。'+randomUUID()+'。'
+  }}));
+  const first=snapshot(entries),bindings=new RuleBindings();
+  const previews=bindings.remember(searchRules(first,'',{limit:5}));
+  for(const r of previews) assert.throws(()=>bindings.readReference(r.key),{code:'rule_reference_missing'});
+  const rows=bindings.remember(searchRules(first,'',{full:true,limit:5}));
+  for(const a of rows){
+    assert.equal(bindings.readReference(a.key),a.ref);
+    assert.equal(bindings.readReference(a.ref!),a.ref);
+    assert.throws(()=>bindings.readReference(a.rule),{code:'rule_reference_missing'});
+    assert.throws(()=>bindings.readReference(a.rule+'@'+randomUUID()),{code:'rule_reference_missing'});
+    const difference=randomUUID(),b=rows.find(v=>v.ref!==a.ref)!;
+    assert.throws(()=>bindings.verifyAlternatives(a.ref!,[{ref:a.key,difference}]),{code:'rule_comparison_invalid'});
+    assert.throws(()=>bindings.verifyAlternatives(a.ref!,[{ref:b.key,difference},{ref:b.ref!,difference}]),
+      fails('rule_comparison_invalid','alternatives.1.ref'));
+    assert.deepEqual(bindings.verifyAlternatives(a.ref!,[{ref:b.key,difference}]),[{ref:b.ref,difference}]);
+    assert.throws(()=>bindings.verifyClauses(a.ref!,[1,0,100]),fails('rule_clause_invalid','clauses.1','clauses.2'));
+  }
+  bindings.remember(searchRules(snapshot(entries.map(e=>({rule:{...e.rule,rule_text:randomUUID()}}))),'',{limit:5}));
+  for(const a of rows){
+    assert.throws(()=>bindings.readReference(a.ref!),{code:'rule_reference_missing'});
+    assert.throws(()=>bindings.readReference(a.key),{code:'rule_reference_missing'});
+  }
 });

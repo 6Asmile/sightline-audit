@@ -10,7 +10,7 @@ import type { ReasoningMode } from './models/dialect-registry.ts';
 import { NoopCompactor, assertPinnedState, type ContextCompactor, type PinnedState } from './context/compactor.ts';
 import { isolatedMemory, type MemoryProvider, type MemoryScope, type MemoryEpisode } from './memory/provider.ts';
 import type { ToolRegistry } from './react-tool-registry.ts';
-import { providerStatus, resilientStream } from './runtime-transport.ts';
+import { providerStatus, resilientStream, transientRequest } from './runtime-transport.ts';
 import { RunBudget, type PreviousUsage, estimateMessage, estimateText, isBudgetLimit } from './agent/budget.ts';
 import {callIdentity} from './agent/decision-trace.ts';
 import {canonicalJson} from './react-tool-registry.ts';
@@ -19,7 +19,7 @@ import {projectTask,reviewBoundary,reviewOpportunity,type CompletionCheck} from 
 import { protocolFor } from './models/transport.ts';
 
 export type RunEvent = {
-  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'verdict_repair' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback' | 'completion_check' | 'request_meter' | 'budget_exhausted' | 'evidence_diagnosed' | 'evidence_disputed' | 'evidence_repair_attempted' | 'evidence_repair_verified' | 'verification_reused' | 'check_revision' | 'decision_budget' | 'tool_proposed' | 'tool_preflight' | 'repair_progress' | 'tool_feedback';
+  type: 'start' | 'tool_start' | 'tool_end' | 'model_start' | 'model_end' | 'finish' | 'failure' | 'registry_dispatch' | 'context_compacted' | 'context_budget' | 'memory_recalled' | 'memory_recorded' | 'loop_guard_triggered' | 'verdict_repair' | 'fallback_triggered' | 'model_retry' | 'ocr_fallback' | 'completion_check' | 'completion_blocked' | 'request_meter' | 'budget_exhausted' | 'evidence_diagnosed' | 'evidence_disputed' | 'evidence_repair_attempted' | 'evidence_repair_verified' | 'verification_reused' | 'check_revision' | 'decision_budget' | 'tool_proposed' | 'tool_preflight' | 'repair_progress' | 'tool_feedback';
   time: string;
   trace_id?: string;
   run_id?: string;
@@ -72,7 +72,9 @@ export type RunOptions = {
   images?: ImageContent[];
   tools?: ToolDefinition[];
   toolRegistry?: ToolRegistry;
+  authorizePage?:Parameters<ToolRegistry['pageReader']>[1];
   visibleTool?:(name:string)=>boolean;
+  visibleField?:(name:string,key:string)=>boolean;
   contextCompactor?: ContextCompactor;
   pinned?: () => PinnedState;
   completionCheck?:CompletionCheck;
@@ -109,6 +111,7 @@ function modelFailure(message: string) {
   if (status==='429'||status==='402'||/rate_limit|insufficient_quota/i.test(message)) {
     return new AuditError('model_rate_limited', '模型服务限流或额度不足。');
   }
+  if(!status&&transientRequest(message)) return new AuditError('model_connection_failed','模型连接中断，请查看已完成的操作。');
   return new AuditError('model_failed', '模型服务执行失败。');
 }
 
@@ -136,7 +139,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if(outputs.length) emit({type:'tool_feedback',turn:turns,output:{request:budget.meter.requestNumber,outputs}});
     },
     reserveReview:!!options.completionCheck,reservePolicy:options.reservePolicy});
-  const reader = tools.length ? options.toolRegistry?.pageReader(budget.pages) : undefined;
+  const reader = tools.length ? options.toolRegistry?.pageReader(budget.pages,options.authorizePage) : undefined;
   if (reader) tools.push(reader);
   const skills = [...new Set([...(options.skill ? [options.skill] : []), ...options.skills ?? []])];
   if (skills.some(name => !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)))
@@ -185,9 +188,16 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     return true;
   };
   const identity=(id:string)=>callIdentity(protocol,id,budget.ids.run_id,turns);
-  const preflight=(id:string,tool:string,code:string)=>{
+  // A failed stream may contain tool calls without a Pi execution event.
+  // Keep the identity from the originating turn, even on cancellation.
+  const pendingCalls=new Map<string,{ids:ReturnType<typeof identity>;tool:string;turn:number}>();
+  const preflight=(id:string,tool:string,code:string,issues?:unknown)=>{
+    const fields=Array.isArray(issues)?issues.slice(0,8).map(({cause,field_path})=>({
+      cause,field_path:String(field_path??'').replace(/[^a-zA-Z0-9_.[\]-]/g,'').slice(0,100)
+    })):[];
+    pendingCalls.delete(id);
     emit({type:'tool_preflight',turn:turns,tool,call_ref:sha256(id),code,ok:false,
-      output:{...identity(id),stage:'preflight',code,dispatched:false,executed:false}});
+      output:{...identity(id),stage:'preflight',code,dispatched:false,executed:false,...(fields.length&&{issues:fields})}});
   };
   const unvalidated=new Map<string,unknown>();
   const rejected=new Map<string,string>();
@@ -201,8 +211,9 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
   const fixed = estimateText(system) + estimateText(JSON.stringify(tools.map(({name,description,parameters})=>({name,description,parameters}))));
   let contextCompacted = false;
   const reconsidered=new Set<string>();
-  let receiptCompleted=false;
+  let localReply:string|undefined;
   let reviewPending:ReturnType<typeof reviewOpportunity>;
+  let remainingWork:string[]=[];
   session.agent.transformContext = async (messages, activeSignal) => {
     if (activeSignal?.aborted) throw new AuditError('cancelled', '运行已取消');
     requireAction=reviewPending==='authorization';
@@ -238,14 +249,23 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         ...(contextCompacted && { quotes: snapshot.quotes, task:snapshot.task }) };
       if(live) {
         result=projectTask(result,snapshot.live,budget,budget.turnLimit-turns,!!reviewPending,
-          output=>emit({type:'decision_budget',turn:turns,output}));
+          output=>{
+            // A second text answer cannot deliver a receipt. Pi still owns
+            // the decision, including clarification or changing its proposal.
+            if(reviewPending==='pending_draft'&&output.opportunities===1&&output.eligible.length) requireAction=true;
+            emit({type:'decision_budget',turn:turns,output});
+          });
         if(reviewPending) {
           const content=reviewPending==='authorization'
-            ?'下一项操作还未发起。请调用实际工具提交审批；确实需要用户补充事实时，用 update_audit_task 的 clarification 记录具体问题。恢复会话不代表批准后续操作。'
+            ?'逐项确认已开启。结合已获结果继续未完成的事项，直接提出所需操作。仅缺用户事实时说明缺口。'
+            :reviewPending==='review_goal'
+            ?'对照用户原话核对最终交付目标。查阅材料是一次操作。按需修正理解，保留用户的权限限制。'
+            :reviewPending==='prepare_draft'
+            ?'仍需有效草稿。检查未解决的问题，复用已有材料。'
             :reviewPending==='select_excerpt'
             ?'原文位置未确认。用 read_chat_attachment 的 recheck_line 复读有疑问的行，或用 update_audit_task 的 output.items 按顺序选取已核实的行。请勿重复未定位的答案。'
             :'正式审核还没有回执。请对照用户要求补完仍可办理的事项。确实缺少关键信息时向用户提问。';
-          result=[...result,{role:'system',content,timestamp:Date.now()}];
+          result=[...result,{role:'system',content:[content,...remainingWork].join(' '),timestamp:Date.now()}];
           reviewPending=undefined;
         }
       } else if (indexes.evidence.length || indexes.plan.length || indexes.checks.length || snapshot.repair || contextCompacted) {
@@ -259,8 +279,20 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
     if (reminder) result = [...result, { role: options.completionCheck?'system':'user', content: [{ type: 'text', text: reminder }], timestamp: Date.now() }];
     // Pi declares executable tools in system messages. Expose recovery only once
     // there is something to read and leave the normal tool prefix untouched.
-    if (options.visibleTool||reader) result=result.map(m=>m.role==='system' && m.toolsAdded
-      ? {...m,toolsAdded:m.toolsAdded.filter(t=>t.name===reader?.name?budget.pages.size>0:options.visibleTool?.(t.name)??true)} : m);
+    if (options.visibleTool||options.visibleField||reader) result=result.map(m=>m.role==='system' && m.toolsAdded
+      ? {...m,toolsAdded:m.toolsAdded.filter(t=>t.name===reader?.name?budget.pages.size>0:options.visibleTool?.(t.name)??true)
+        .map(t=>{
+          // Retain the original Pi validator for in-flight legacy calls.
+          type Variant={deprecated?:boolean};
+          const fields=Object.entries((t.parameters as {properties?:Record<string,Variant&{items?:{anyOf?:Variant[]}}>}).properties??{});
+          const visible=fields.filter(([key,f])=>!f.deprecated&&options.visibleField?.(t.name,key)!==false).map(([key,f])=>{
+            const choices=f.items?.anyOf;
+            if(!choices?.some(v=>v.deprecated))return [key,f];
+            const active=choices.filter(v=>!v.deprecated);
+            return [key,{...f,items:active.length===1?active[0]:{...f.items,anyOf:active}}];
+          });
+          return {...t,parameters:{...t.parameters,properties:Object.fromEntries(visible)}};
+        })} : m);
     const tokens = size(result);
     try { budget.checkRequest(tokens); }
     catch (error) { if (error instanceof AuditError) budgetError=error; throw error; }
@@ -302,15 +334,17 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       if(signal.aborted||activeSignal?.aborted||session.agent.hasQueuedMessages()) return;
       if(end.toolResults.length) {
         const state=options.completionCheck!();
-        if(options.initialTurns && !state.readyToDecide && state.progress!==lastProgress && !state.stalled && !state.refused &&
-           !state.completed && !state.clarification && (state.intent==='audit'||state.draft||state.changing)){
-          budget.allowContinuation(options.maxTurns??4);
+        if(options.initialTurns && state.progress!==lastProgress && !state.stalled && !state.refused &&
+           !state.completed && !state.clarification && (state.intent==='audit'||state.draft||state.missingPreview)){
+          // A draft first seen on the last exploration turn still needs a
+          // decision. Do not extend a ready draft for unrelated searches.
+          const ceiling=options.maxTurns??4;
+          budget.allowContinuation(state.readyToDecide?Math.min(turns+1,ceiling):ceiling);
         }
         lastProgress=state.progress;
         const boundary=reviewBoundary(state,budget.snapshot());
-        if(boundary==='receipt'&&end.toolResults.every(row=>!row.isError)) {
-          // A durable receipt already supplies the reply. Do not start a synthetic turn.
-          receiptCompleted=true;
+        if(boundary&&boundary!=='pause'&&end.toolResults.every(row=>!row.isError)) {
+          localReply=boundary==='clarification'?state.clarification:'';
           return {action:'end'};
         }
         if(boundary==='pause') {
@@ -323,12 +357,27 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         }
         return;
       }
-      if(reconsidered.size>=3||end.message.stopReason!=='stop'||end.message.content.some(c=>c.type==='toolCall')||
-        turns>=budget.turnLimit||!budget.canReconsider()) return;
+      if(end.message.stopReason!=='stop'||end.message.content.some(c=>c.type==='toolCall'))return;
       const state=options.completionCheck!(session.getLastAssistantText());
       const reason=reviewOpportunity(state);
-      const checkpoint=JSON.stringify([reason,state.progress]);
-      if(!reason||reconsidered.has(checkpoint)) return;
+      // One bounded retry after the first plan. Rewording it cannot
+      // manufacture progress or count as an actual authorization.
+      const checkpoint=reason==='review_goal'?reason:JSON.stringify([reason,state.progress,reason==='authorization'&&state.planned,reason==='authorization'&&state.repairKey,state.remainingWork]);
+      const stop=(code:string)=>{emit({type:'completion_blocked',code,turn:turns,budget:budget.snapshot()});return undefined;};
+      if(!reason){
+        if(!state.completed&&state.remainingWork?.some(s=>s!=='open'))
+          stop(state.refused?'refused':state.waiting?'waiting':state.clarification?'clarification':'no_action');
+        return;
+      }
+      if(!budget.canReconsider())return stop('budget');
+      if(reconsidered.has(checkpoint))return stop('no_change');
+      if(reconsidered.size>=3)return stop('retry_limit');
+      remainingWork=state.remainingWork??[];
+      // A freshly delivered draft can land at the soft window boundary.
+      // Reuse at most one remaining decision within the original hard limits.
+      if(turns===budget.turnLimit&&options.initialTurns&&state.readyToDecide&&!state.stalled&&reason==='pending_draft')
+        budget.allowContinuation(Math.min(turns+1,options.maxTurns??4));
+      if(turns>=budget.turnLimit) return stop('turns');
       reconsidered.add(checkpoint);
       reviewPending=reason;
       emit({type:'completion_check',code:reason,turn:turns,budget:budget.snapshot()});
@@ -391,6 +440,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       }
     }
     if (event.type==='tool_execution_start') {
+      pendingCalls.delete(event.toolCallId);
       toolStarted.set(event.toolCallId,performance.now());
       if(options.completionCheck||event.toolName==='read_context_page'||options.toolRegistry?.get(event.toolName)?.feedback) unvalidated.set(event.toolCallId,event.args);
       emit({type:'tool_start',tool:event.toolName,turn:turns,call_ref:sha256(event.toolCallId)});
@@ -405,7 +455,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
         const invalid=halted?undefined:options.toolRegistry?.rejectedByPi(event.toolName,unvalidated.get(event.toolCallId),event.toolCallId);
         code=invalid?.error_code??(halted?(signal.aborted?'cancelled':'truncated_call'):
           options.toolRegistry?.get(event.toolName)?'invalid_tool_arguments':'unknown_tool');
-        preflight(event.toolCallId,event.toolName,String(code));
+        preflight(event.toolCallId,event.toolName,String(code),invalid?.issues);
         if(invalid) rejected.set(event.toolCallId,JSON.stringify(invalid));
         if(!halted&&!takeTool()) abort();
       }
@@ -434,6 +484,7 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       const calls = event.message.content.filter(part => part.type === 'toolCall');
       for(const [position,call] of calls.entries()) {
         const ids=identity(call.id);
+        pendingCalls.set(call.id,{ids,tool:call.name,turn:turns});
         delivered.proposed(ids.provider_call_ref,ids.invocation_ref);
         emit({type:'tool_proposed',tool:call.name,turn:turns,call_ref:ids.call_ref,
           output:{...ids,request:budget.meter.requestNumber,position,batch_size:calls.length,
@@ -484,21 +535,38 @@ export async function runAgent(cfg: Pick<Config, 'model' | 'modelTimeout' | 'dat
       emit({ type: 'memory_recalled', summary: memory.name, output: { count: items.length, scope: options.memoryScope } });
       if (items.length) memoryText = '\n<scoped_memory>' + JSON.stringify(items) + '</scoped_memory>';
     }
-    options.onSession?.(session);
-    await budget.run(()=>session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false }));
+    options.onSession?.(options.initialTurns&&options.completionCheck?{
+      abort:session.abort.bind(session),followUp:session.followUp.bind(session),
+      // Pi drains steering before turn_start. finishTurn may be skipped or
+      // observe an already empty queue, so update the budget at enqueue time.
+      steer:async (...args)=>{
+        const result=await session.steer(...args);
+        if(result==='queued') budget.acceptUpdate(options.maxTurns??4);
+        return result;
+      },
+    }:session);
+    try {
+      await budget.run(()=>session.prompt(options.prompt + memoryText, { images: options.images, expandPromptTemplates: false }));
+    } finally {
+      for(const {ids,tool,turn} of pendingCalls.values()) {
+        const code='interrupted_before_dispatch';
+        emit({type:'tool_preflight',turn,tool,call_ref:ids.call_ref,code,ok:false,dispatched:false,executed:false,
+          output:{...ids,stage:'interrupted',code,dispatched:false,executed:false}});
+      }
+    }
     if (budgetError||budget.meter.denied) throw budgetError??budget.meter.denied;
     if (turnLimit) throw new AuditError('agent_turn_limit', `工具调用达到 ${budget.turnLimit} 轮上限`);
     if (providerError) throw providerError;
     if (signal.aborted || lastStop === 'aborted' || lastStop === 'length') {
       throw new AuditError('agent_incomplete', lastStop === 'length' ? '模型输出截断（finish_reason=length）。' : '模型运行未完成');
     }
-    if (receiptCompleted || terminalTool?.accepted()) {
+    if (localReply!==undefined || terminalTool?.accepted()) {
       if (memory && options.memoryScope && options.memoryEpisode) {
         await memory.record({ ...options.memoryEpisode(), scope: options.memoryScope, timestamp: new Date().toISOString() }, signal);
         emit({ type: 'memory_recorded', summary: memory.name });
       }
       emit({ type:'finish',budget:budget.snapshot() });
-      return {sessionId:manager.getSessionId(),modelId:model.id,text:'',turns};
+      return {sessionId:manager.getSessionId(),modelId:model.id,text:localReply??'',turns};
     }
     const raw=session.getLastAssistantText();
     const text=options.preserveText?.()?raw:raw?.trim();

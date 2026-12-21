@@ -25,7 +25,7 @@ const math=new Map<string,RegExp>([
   ['negative',/(?:为|是|取|须|要求)负数|(?:小于|<)\s*(?:零|0)(?![\d.])/u],
 ]);
 const fail=():never=>{throw new AuditError('check_withdrawal_invalid',
-  'Keep unresolved checks. An extra integer restriction needs the exact numeric condition in the frozen clause, a cited passing check of that condition and identical readings.');};
+  'Keep the disputed check active. Verify the cited requirement, both check IDs and the exact operands before withdrawing an unsupported extra constraint.');};
 
 function predicateFor(quote:string,rule:string) {
   if(!quote||!rule.includes(quote)) return;

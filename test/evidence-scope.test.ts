@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {AuditEvidenceRegistry,type ImageSource} from '../src/audit-evidence-registry.ts';
-import {validateClaims,type EvidenceClaim} from '../src/agent/evidence-scope.ts';
+import {coverageGaps,validateClaims,type EvidenceClaim} from '../src/agent/evidence-scope.ts';
 import {config} from '../src/config.ts';
 import type {Task} from '../src/protocol.ts';
 import {createReactTools} from '../src/react-tools.ts';
@@ -65,6 +65,11 @@ test('a transcription cannot prove attribution to an object on its own',()=>{
   const visible=add(0,'readable'),text={...visible,id:'O1',kind:'ocr' as const};
   assert.throws(()=>validateClaims(task,[text],[claim('attribution','page',[text])]),mismatch);
   validateClaims(task,[text,visible],[claim('attribution','page',[text,visible])]);
+  const claims=[claim('observed','page',[text]),claim('absent','page',[text])];
+  assert.throws(()=>validateClaims(task,[text],claims),mismatch);
+  const gaps=coverageGaps(task,[text],claims);
+  assert.deepEqual(gaps.map(g=>g.claim),[1]);
+  assert.equal(gaps[0].observed[0].kind,'ocr');
 });
 
 test('a scope error is repairable in the same registry before the original page check, without changing the public verdict',async()=>{

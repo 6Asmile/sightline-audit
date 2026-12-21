@@ -100,9 +100,21 @@ export function stageReview(task:TaskContext,issue:string,raw:Amendment&{investi
     pending.apply();
     return task.explorations.get(issue);
   }
+  // A second edit can repeat a withdrawal already applied inside this very
+  // branch. Validate against the original, never resurrect a retired reading.
+  if(patch.withdraw_readings?.length&&earlier.length&&old?.revision===task.version&&old.draft===stable.id) {
+    const staged=task.stage({},issue,earlier).state;
+    patch.withdraw_readings=patch.withdraw_readings.filter(ref=>
+      !local.readings.some(r=>r.ref===ref)||staged.readings.some(r=>r.ref===ref));
+  }
   const proposal=task.stage({...base,...patch},issue,earlier).state;
   const changes=difference(previous,taskContract(proposal,issue,limits));
   const conflicts=proposal.hypotheses.filter(h=>h.status==='conflict').flatMap(h=>h.refs.length?h.refs:['unresolved']);
+  // Re-explaining the same interpretation changes no source or dependency.
+  if(!old&&!reason&&!conflicts.length&&!Object.keys(changes).length) {
+    task.stage(base,issue).apply();
+    return;
+  }
   const assessment=impact(record,changes,conflicts);
   const critical=reason&&['evidence','applicability','conclusion'].includes(reason.effect)&&
     reason.refs.some(r=>record.nodes.some(n=>n.id===r));
@@ -133,10 +145,18 @@ export function narrationOnly(before:import('./chat-audit.ts').DraftInput,after:
     const target='files' in input.target?{...input.target,files:input.target.files.map(identity).sort()}:input.target;
     return identity([target,input.promptDigest,input.date,input.metadata,input.scope,input.retryOf,h.constraints,h.revision,
       h.declarations.map(f=>f.ref).sort(),h.observations.map(o=>o.observation).sort(),h.retired,
-      h.interpretations.map(r=>identity([r.file,r.page,r.role,r.spans,r.observation_refs,r.related_files,r.uncertain])).sort()]);
+      h.interpretations.map(r=>identity([r.key,r.meaning,r.file,r.page,r.role,r.spans,r.observed_text,r.observation_refs,r.related_files,r.uncertain])).sort()]);
   };
   return key(before)===key(after);
 }
+export function branchBlockers(task:TaskContext,issue:string,local=task.forIssue(issue)) {
+  const pending=task.explorations.get(issue);
+  return [
+    ...(task.drafts.get(issue)?.disputed?['disputed']:[]),
+    ...(pending?[pending.blocking?'evidence_conflict':'review_open']:[]),
+    ...(local.hypotheses.some(h=>h.status==='conflict')?['conflict']:[]),
+  ];
+}
 export function branchReady(task:TaskContext,issue:string) {
-  return !task.explorations.has(issue)&&!task.drafts.get(issue)?.disputed&&!task.forIssue(issue).hypotheses.some(h=>h.status==='conflict');
+  return !branchBlockers(task,issue).length;
 }

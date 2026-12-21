@@ -66,16 +66,19 @@ export function textOperator(operation: string, values: string[], expected: unkn
 export function dateOperator(operation: string, values: string[], reviewDate: string, args: ToolArgs, settings = capabilityParameters.date_calendar): ToolResult {
   const dates = values.map(isoDate);
   const clock = isoDate(reviewDate);
+  if(['date_order','in_closed_interval','elapsed_days','cutoff_date_compare'].includes(operation)&&
+      (!dates.length||dates.some(d=>!d)))
+    return finish(null,{reason:'invalid_date'});
   switch (operation) {
     case 'valid_gregorian': return finish(dates.every(Boolean));
     case 'batch_code_date': return finish(values.every(value => {
       const match = /^(\d{4})(\d{2})(\d{2})(?:-\d+)?$/u.exec(value);
       return Boolean(match && isoDate(match.slice(1, 4).join('-')));
     }));
-    case 'date_order': return finish(dates.length < 2 ? null : dates.every(Boolean) && dates.slice(1).every((value, i) => dates[i]! <= value!));
+    case 'date_order': return finish(dates.length < 2 ? null : dates.slice(1).every((value, i) => dates[i]! <= value!));
     case 'in_closed_interval': return finish(dates.length < 2 || !clock ? null : Boolean(dates[0] && dates[1] && dates[0] <= clock && clock <= dates[1]), { review_date: reviewDate });
     case 'elapsed_days': {
-      if (!dates[0] || !clock) return finish(false, { reason: 'invalid_date' });
+      if (!dates[0] || !clock) return finish(null, { reason: 'invalid_date' });
       const days = (Date.parse(clock) - Date.parse(dates[0])) / settings.milliseconds_per_day;
       const threshold = Number(args.threshold);
       if (!Number.isFinite(threshold)) invalid('Provide rule-quoted threshold days.');

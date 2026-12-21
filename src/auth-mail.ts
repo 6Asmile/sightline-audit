@@ -32,11 +32,11 @@ export function smtpMailer(env: NodeJS.ProcessEnv): AuthMailer | undefined {
   });
   return async (recipient, purpose, code) => {
     if (purpose==='test') {
-      await client.sendMail({from,to:recipient,subject:'O2 审核 Agent · 邮件服务测试',text:'O2 审核 Agent已连接邮件服务。'});
+      await client.sendMail({from,to:recipient,subject:'sightline-audit · 邮件服务测试',text:'sightline-audit 已连接邮件服务。'});
       return;
     }
     const action = purpose === 'bind' ? '绑定恢复邮箱' : '重置密码';
-    await client.sendMail({ from, to: recipient, subject: 'O2 审核 Agent · ' + action,
+    await client.sendMail({ from, to: recipient, subject: 'sightline-audit · ' + action,
       text: `你的${action}验证码是 ${code}，10 分钟内有效，仅可使用一次。请勿向他人提供验证码。` });
   };
 }

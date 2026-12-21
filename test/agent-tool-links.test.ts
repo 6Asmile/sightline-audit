@@ -25,6 +25,18 @@ export function linkedTools(){
   return {...lab,add,task,key,n,mark,events,after};
 }
 
+test('tool links | a unique selector can identify its own source and cannot contradict an explicit reference',async()=>{
+  const {registry,state,add,key,mark}=linkedTools();
+  const src=add(randomUUID()+' | '+mark),other=add(randomUUID());
+  const args={operation:'exact_equals',metadata_field:key,quote_id:'Q1',selectors:[{source_id:src,quote:mark}]};
+  const result=await registry.dispatch('check_text_and_id',args);
+  assert.equal(result.passed,true);
+  assert.equal(state.checks.length,1);
+  const wrong=await registry.dispatch('check_text_and_id',{...args,source_ids:[other]});
+  assert.equal(wrong.ok,false);
+  assert.equal(state.checks.length,1);
+});
+
 test('tool links | unambiguous literal and offset selectors preserve the precise operation subject',async()=>{
   const {registry,state,add,key,mark,task}=linkedTools();
   const prefix='索引 '+randomUUID()+' — ',src=add(prefix+mark+' / '+mark);
@@ -42,6 +54,31 @@ test('tool links | unambiguous literal and offset selectors preserve the precise
   verifyChecks(task,state.checks,state.evidence.index(),true);
   assert.equal((await check({pattern:'(.)',quote:mark})).error_code,'invalid_selector');
   assert.equal((await check({start:0,end:3,quote:mark})).error_code,'selector_no_match');
+});
+
+test('tool links | an echoed declaration does not change the identity of a correction',async()=>{
+  for(const echoFirst of [false,true]){
+    const {registry,state,add,key,mark,task}=linkedTools();
+    const src=add(randomUUID()+' = '+mark);
+    const common={operation:'exact_equals',quote_id:'Q1',metadata_field:key};
+    const first=await registry.dispatch('check_text_and_id',{...common,source_ids:[src],...echoFirst&&{expected:mark}});
+    assert.equal(first.passed,false);
+    const correct={...common,replaces_check_id:first.check_id,selectors:[{source_id:src,quote:mark}]};
+    const moved=await registry.dispatch('check_text_and_id',{...correct,selectors:[{source_id:src,quote:mark.slice(1)}]});
+    assert.equal(moved.error_code,'check_replacement_invalid');
+    const different=await registry.dispatch('check_text_and_id',{...correct,expected:randomUUID()});
+    assert.equal(different.error_code,'check_replacement_invalid');
+    assert.equal(state.checks[0].active,true);
+    const fixed=await registry.dispatch('check_text_and_id',{...correct,...!echoFirst&&{expected:mark}});
+    assert.equal(fixed.passed,true,JSON.stringify(fixed));
+    assert.deepEqual(state.checks.map(c=>c.active),[false,true]);
+    assert.equal(state.checks[0].binding!.subject,state.checks[1].binding!.subject);
+    const stale=await registry.dispatch('check_text_and_id',{...common,source_ids:[src],...echoFirst&&{expected:mark}});
+    assert.equal(stale.error_code,'check_superseded');
+    verifyChecks(task,state.checks,state.evidence.index(),true);
+    task.metadata[key]=randomUUID();
+    assert.throws(()=>verifyChecks(task,state.checks,state.evidence.index(),true),{code:'audit_snapshot_mismatch'});
+  }
 });
 
 test('tool links | a frozen position identifies a constant across clauses and units; an unrelated position cannot',async()=>{
@@ -139,4 +176,105 @@ test('compact measurements bind complete source spans and reject conflicting pos
   assert.equal(first.passed,true,JSON.stringify(first));
   assert.equal((await calc(2,'/ ([0-9]+)')).passed,true);
   assert.equal((await calc(1,'/ ([0-9]+)')).error_code,'invalid_selector');
+});
+
+test('direct comparison citations recover only the executed operands and clause',async()=>{
+  for(const equal of [true,false]){
+    const {registry,state,add,key,mark}=linkedTools();
+    const source=add(equal?mark:randomUUID());
+    const check=await registry.dispatch('check_text_and_id',{operation:'exact_equals',metadata_field:key,quote_id:'Q1',source_ids:[source]});
+    assert.equal(check.passed,equal);
+    const submit=(check_id:unknown)=>registry.dispatch('submit_verdict',{label:equal?'pass':'reject',applicability:'applicable',
+      reason_code:'comparison',reason:'已按原始来源比对。',evidence_refs:[{check_id}]});
+    assert.equal((await submit('C987')).error_code,'comparison_invalid');
+    assert.equal((await submit(check.check_id)).accepted,true);
+    assert.equal(state.findings?.comparisons?.[0].passed,equal);
+    assert.deepEqual(state.findings?.comparisons?.[0].source_ids,[source]);
+    assert.equal(state.verdict?.evidence[0].rule_quote,state.evidence.context().quotes.Q1);
+  }
+});
+
+test('an unsupported visual absence preserves the comparison and identifies the failing claim',async()=>{
+  const {registry,add,key}=linkedTools(),source=add(randomUUID());
+  const check=await registry.dispatch('check_text_and_id',{operation:'exact_equals',metadata_field:key,quote_id:'Q1',source_ids:[source]});
+  const args={label:'reject',applicability:'applicable',reason_code:'difference',reason:'值不同。',
+    evidence_refs:[{source_id:source,quote_id:'Q1'}],comparison_refs:[{check_id:check.check_id}]};
+  const invalid=await registry.dispatch('submit_verdict',{...args,claims:[{kind:'absent',subject:randomUUID(),extent:'page',source_ids:[source]}]});
+  assert.equal(invalid.error_code,'evidence_scope_mismatch');
+  assert.ok((invalid.issues as any[])?.some(p=>p.field_path==='claims.0'&&p.available_refs.includes(check.check_id)));
+  assert.equal((await registry.dispatch('submit_verdict',args)).accepted,true);
+});
+
+test('fact review reports every invalid reference with its exact index',async()=>{
+  const {registry,add}=linkedTools();
+  const reply=await registry.dispatch('submit_verdict',{label:'pass',applicability:'applicable',reason_code:'read',reason:'核对原文。',
+    evidence_refs:[{source_id:add(randomUUID()),quote_id:'Q1'}],review:{fact_refs:[randomUUID(),randomUUID()]}});
+  assert.equal(reply.error_code,'fact_reference_invalid');
+  assert.deepEqual((reply.issues as any[])?.map(r=>r.field_path),['review.fact_refs.0','review.fact_refs.1']);
+});
+
+test('ordinary comparisons expand to observations without inventing a declared field',async()=>{
+  const {registry,add,state}=linkedTools();
+  const ids=[add(randomUUID()),add(randomUUID())];
+  const check=await registry.dispatch('check_text_and_id',{operation:'exact_equals',source_ids:ids,quote_id:'Q1'});
+  assert.equal(check.passed,false);
+  const outcome=await registry.dispatch('submit_verdict',{label:'reject',reason_code:'distinct',reason:'对照内容不同。',
+    applicability:'applicable',evidence_refs:[check.check_id,{check_id:check.check_id},ids[0]+'@Q1']});
+  assert.equal(outcome.accepted,true,JSON.stringify(outcome).slice(0,400));
+  assert.equal(state.verdict?.evidence.length,2);
+  assert.ok(!state.findings?.comparisons?.length);
+});
+
+test('all unresolved citations reported together; an ambiguous raw observation needs a clause',async()=>{
+  const {registry,add,state}=linkedTools();
+  const id=add(randomUUID());
+  const send=(evidence_refs:unknown[])=>registry.dispatch('submit_verdict',{label:'pass',reason_code:'verified',
+    reason:'核对存根。',applicability:'applicable',evidence_refs});
+  const bad=await send([id,'C916','O783@Q2',id+'@Q904']);
+  assert.equal(bad.ok,false);
+  const paths=(bad.issues as {field_path:string}[]).map(i=>i.field_path);
+  for(let i=0;i<4;i++) assert.ok(paths.some(p=>p.startsWith('evidence_refs.'+i)),JSON.stringify(paths));
+  assert.equal(Boolean(state.verdict),false);
+  assert.equal((await send([id+'@Q1',id+'@Q2'])).accepted,true);
+  assert.equal(state.verdict?.evidence.length,2);
+});
+
+test('an explicit frozen clause outranks identical numerals from unrelated dimensions',async()=>{
+  const {registry,add,n}=linkedTools();
+  const input={operation:'at_least',minimum:n,quote_id:'Q2',source_ids:[add(n+' cm')]};
+  assert.equal((await registry.dispatch('check_unit_math',input)).passed,true);
+  const other=await registry.dispatch('check_unit_math',{...input,quote_id:'Q3',minimum:n+' cm',parameter_refs:{minimum:{quote_id:'Q3',index:1}}});
+  assert.equal(other.error_code,'rule_parameter_unbound');
+});
+
+test('an unbound exploratory literal is repairable without manufacturing a required calculation',async()=>{
+  const {registry,add,pendingRanges}=linkedTools();
+  const ids=[add('43'),add('71')];
+  const wrong=await registry.dispatch('check_unit_math',{operation:'value_in_range',minimum:'883431',maximum:'941105',source_ids:ids,quote_id:'Q1'});
+  assert.equal(wrong.error_code,'rule_parameter_unbound');
+  assert.equal(wrong.blocking,false);
+  assert.equal(pendingRanges.size,0);
+  const fact=await registry.dispatch('check_text_and_id',{operation:'exact_equals',source_ids:ids,quote_id:'Q1'});
+  assert.equal(fact.passed,false);
+  assert.equal((await registry.dispatch('submit_verdict',{label:'reject',reason_code:'different',reason:'两个编码不同。',applicability:'applicable',evidence_refs:[fact.check_id]})).accepted,true);
+});
+
+test('a value correction across readers requires the same labelled field and physical location, including replay',async()=>{
+  for(const same of [true,false]){
+    const {state,registry,task,add,key,mark}=linkedTools();
+    const fact='片号：'+mark,ocr=add(fact);
+    const visual=state.evidence.addVision({facts:[{fact,state:'readable',bbox_2d:same?[102,198,402,299]:[100,550,400,650]}]},task.materials[0])[0].id;
+    const args={operation:'exact_equals',metadata_field:key,quote_id:'Q1'};
+    const first=await registry.dispatch('check_text_and_id',{...args,source_ids:[visual]});
+    assert.equal(first.passed,false);
+    const next=await registry.dispatch('check_text_and_id',{...args,selectors:[{source_id:ocr,quote:mark}],replaces_check_id:first.check_id});
+    assert.equal(next.ok,same,JSON.stringify(next).slice(0,360));
+    assert.equal(state.checks[0].active,!same);
+    if(same){
+      assert.equal(next.passed,true);
+      verifyChecks(task,state.checks,state.evidence.index(),true);
+      const stale=await registry.dispatch('submit_verdict',{label:'pass',reason_code:'test',reason:'已核对。',applicability:'applicable',evidence_refs:[first.check_id]});
+      assert.equal(stale.ok,false);
+    }
+  }
 });

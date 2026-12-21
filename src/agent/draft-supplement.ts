@@ -24,8 +24,8 @@ const reject=():never=>{throw new AuditError('revision_conflict','资料或要�
 export function pendingSupplement(task:TaskContext,issue:string,input:DraftInput){
   const t=task.forIssue(issue),summary=task.drafts.get(issue);
   if(!input.handoff||!summary||summary.current===false||!branchReady(task,issue)||task.committed.has(issue)||
-    task.explorations.has(issue)||strictOutput(task.outputs.get(issue))||t.intent!=='audit'||t.gap||t.clarification||
-    t.unresolved.length||t.hypotheses.length||summary.disputed||input.context!==t.fingerprint()) return;
+    strictOutput(task.outputs.get(issue))||!['preview','audit'].includes(t.intent??'')||t.gap||t.clarification||
+    t.unresolved.length||t.hypotheses.length||input.context!==t.fingerprint()) return;
   return {input,issue,id:String(summary.id),summary:structuredClone(summary),selection:structuredClone(task.selections.get(issue))};
 }
 
@@ -34,11 +34,12 @@ export function canReviewSupplement(task:TaskContext,candidate:PendingSupplement
   if(!prev||prev.revision>=task.version||prev.requests.length!==prev.revision||
      identity(task.messages.slice(0,prev.revision))!==identity(prev.requests)||
      identity(task.requestRefs.slice(0,prev.revision))!==identity(prev.request_refs)||task.drafts.get(issue)?.id!==id||task.committed.has(issue)||
-     !branchReady(task,issue)||limits.noFiles||limits.noTrial||limits.noChanges||limits.previewOnly||
+     !branchReady(task,issue)||limits.noFiles||limits.noTrial||
+     (prev.intent!=='preview'&&(limits.noChanges||limits.previewOnly))||
      wireIdentity(prev.constraints)!==wireIdentity(limits)||strictOutput(task.outputs.get(issue))) return false;
   const local=task.forIssue(issue),now=local.snapshot();
   return !declarationConflicts(local).length&&!competingMeasures(local,prev.revision).length&&
-    !!now.review_date&&now.review_date===prev.effective_date&&(!local.intent||local.intent==='audit')&&
+    !!now.review_date&&now.review_date===prev.effective_date&&(!local.intent||local.intent===prev.intent)&&
     !local.gap&&!local.clarification&&!local.hypotheses.length&&!local.unresolved.length&&
     wireIdentity([local.metadata,now.attachments,now.retired_files])===wireIdentity([input.metadata,prev.available,prev.retired])&&
     identity(now.declarations.map(f=>f.ref))===identity(prev.declarations.map(f=>f.ref))&&
@@ -67,7 +68,7 @@ export function stageSupplement(task:TaskContext,candidate:PendingSupplement,lim
   if(reviewRef!==review_ref) throw new ValidationError('补充范围与当前草稿不符，请重看待核内容。',[
     problem('supplement_reference','review_ref',undefined,[review_ref,...outstanding])],'revision_conflict');
   const ref=task.messageRef;
-  const staged=task.stage({intent:'audit'},issue);
+  const staged=task.stage({intent:prev.intent},issue);
   if(selection) staged.state.selections.set(issue,structuredClone(selection));
   const h=captureHandoff(staged.state,issue,prev.selection,limits);
   // Keep the exact observations used by the draft. A newly opened view is
@@ -98,6 +99,6 @@ export function validateSupplement(before:DraftInput,after:DraftInput) {
   const signature=(input:DraftInput,h:TaskHandoff)=>wireIdentity([input.scope,input.target,input.metadata,input.date,input.retryOf,
     h.issue,h.constraints,h.available,h.retired,h.effective_date,h.goal,h.requested_scope,h.selection,
     h.declarations.map(d=>[d.ref,d.key,d.value,d.unit,d.quantity]),h.interpretations.map(r=>r.ref),h.observations]);
-  if(signature(before,a)!==signature(after,b)||b.intent!=='audit'||b.questions.length||b.hypotheses.length) return reject();
+  if(signature(before,a)!==signature(after,b)||b.intent!==a.intent||!['audit','preview'].includes(b.intent??'')||b.questions.length||b.hypotheses.length) return reject();
   return a.requests.join('\n\n');
 }

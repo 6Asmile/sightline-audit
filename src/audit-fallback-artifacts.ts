@@ -63,7 +63,7 @@ export async function build(cfg: Config, source: string, settingsFile: string, o
   }
   const executor = settings.executor ?? currentExecutor;
   if (!buildExecutors.includes(executor)) {
-    throw new AuditError('invalid_build_input', '无法解析此规则，请使用O2 审核 Agent 支持的规则配置。');
+    throw new AuditError('invalid_build_input', '无法解析此规则，请使用 sightline-audit 支持的规则配置。');
   }
   const structured = executor !== 'pi-visual-4';
   const root = resolve(output);

@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import {verifyChecks} from '../src/agent/check-identity.ts';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
@@ -111,6 +112,49 @@ test('OCR and visual facts get local IDs; computed inputs come exclusively from 
   assert.equal((await registry.dispatch('write_audit_plan', { items: [{ id: 'model', description: 'Check model.', status: 'done' }] })).ok, true);
   assert.equal(state.plan[0].status, 'done');
   assert.equal((await registry.dispatch('analyze_image_geometry', { mode: 'spatial_relation', relation: 'height_ratio', source_ids: ['O1', 'V1'] })).value, 1);
+});
+test('page review does not pair a different line, another page or the identical text',officialTest,async()=>{
+  const {registry,state,deps,task}=fixture();
+  const page=task.materials[0],text=randomUUID();
+  task.materials.push({...page,page_index:2});
+  const ocr=state.evidence.addOcr([
+    {text,bbox:[.1,.1,.4,.2],material_id:page.material_id,page_index:1},
+    {text:randomUUID(),bbox:[.1,.5,.4,.6],material_id:page.material_id,page_index:1},
+    {text:randomUUID(),bbox:[.1,.1,.4,.2],material_id:page.material_id,page_index:2}
+  ],page.role);
+  const visual=state.evidence.addVision({facts:[{fact:text,state:'readable',bbox_2d:[102,103,398,201]}]},page)[0];
+  const sizes:number[]=[];
+  deps.confirm=async(_cfg,_img,rows)=>{sizes.push(rows.length);return rows.map(()=>true);};
+  const response=await registry.dispatch('submit_verdict',{label:'pass',applicability:'applicable',
+    reason_code:'observed',reason:'材料内容已核实。',evidence_refs:[visual,...ocr].map(s=>({source_id:s.id,quote_id:'Q1'}))});
+  assert.equal(response.accepted,true,JSON.stringify(response));
+  assert.deepEqual(sizes,[1]);
+});
+test('two readings of one area are verified together, with the original index preserved',officialTest,async()=>{
+  for(const keep of ['ocr','vision']) {
+    const {registry,state,deps,task}=fixture();
+    const page=task.materials[0],good=randomUUID(),bad=randomUUID();
+    const read=state.evidence.addOcr([{text:keep==='ocr'?good:bad,bbox:[.2,.1,.6,.3],
+      material_id:page.material_id,page_index:1}],page.role)[0];
+    const look=state.evidence.addVision({facts:[{fact:keep==='vision'?good:bad,state:'readable',
+      bbox_2d:[205,105,595,298]}]},page)[0];
+    const observed:string[][]=[];
+    deps.confirm=async(_cfg,_image,rows)=>{
+      observed.push(rows.map(r=>r.fact));
+      return rows.map(r=>r.fact===good);
+    };
+    const refs=[read,look].map(source=>({source_id:source.id,quote_id:'Q1'}));
+    const initial={applicability:'applicable',label:'pass',reason_code:'observed',reason:'核对图文。',evidence_refs:refs};
+    const rejected=await registry.dispatch('submit_verdict',initial);
+    assert.equal(rejected.error_code,'evidence_not_supported');
+    assert.deepEqual(observed,[[read.fact,look.fact]]);
+    assert.ok(!state.verdict);
+    const corrected={...initial,reason:'原图支持复核后的记录。',evidence_refs:[refs[keep==='ocr'?0:1]]};
+    assert.equal((await registry.dispatch('submit_verdict',corrected)).error_code,'claim_revision_required');
+    assert.equal((await registry.dispatch('submit_verdict',{...corrected,review:{revision_reason:'按原页舍弃错误读数。'}})).accepted,true);
+    assert.deepEqual(state.findings?.evidence,corrected.evidence_refs);
+    assert.equal(state.evidence.index().length,2);
+  }
 });
 test('submit validates applicability, Q IDs, image grounding and repairs in the same state', officialTest, async () => {
   const { registry, state, deps } = fixture();
@@ -1432,4 +1476,50 @@ test('an invalid comparison identifies the failing link and never creates a decl
   const hints=(bad.repair as {fixes:{path:string;repair:string}[]}).fixes;
   assert.ok(hints.some(h=>h.path==='comparison_refs'&&h.repair.includes('comparison_refs[0]')&&h.repair.includes('declaration')));
   assert.equal(state.verdict,undefined);
+});
+
+test('verdict | local failures never manufacture a rejected page claim, grouped citations keep exact identity',officialTest,async()=>{
+  const {registry,state,deps}=fixture({general:'另有完整条款。'});
+  const add=(x:number)=>state.evidence.addVision({facts:[{fact:randomUUID(),state:'readable',bbox_2d:[x,60,x+120,160]}]},deps.task.materials[0])[0].id;
+  const ids=[add(70),add(450)];
+  const refs=[{source_ids:ids,quote_id:'Q1'},{source_id:ids[0],quote_id:'Q2'}];
+  const base={applicability:'applicable',label:'pass',reason:'已核对原图。',reason_code:'verified',evidence_refs:refs};
+  const submit=(fields:Record<string,unknown>)=>registry.dispatch('submit_verdict',{...base,...fields});
+  let verified=0;
+  deps.confirm=async(_cfg,_img,rows)=>{verified++;return rows.map(()=>true);};
+  assert.equal((await submit({evidence_refs:[{...refs[0],source_id:ids[0]}]})).error_code,'invalid_tool_arguments');
+  assert.equal((await submit({evidence_refs:[{source_ids:[...ids,'V99999'],quote_id:'Q1'}]})).error_code,'evidence_invalid');
+  assert.equal((await submit({evidence_refs:Array(51).fill(refs[0])})).error_code,'evidence_invalid');
+  const unsupported={kind:'consistent',subject:'关系',source_ids:[ids[0]],extent:'page'};
+  const bad=await submit({claims:[unsupported]});
+  assert.equal(bad.error_code,'evidence_scope_mismatch');
+  assert.deepEqual((bad.repair as {obligations:unknown[]}).obligations,[]);
+  assert.equal(verified,0);
+  const before=structuredClone(base);
+  const good=await submit({claims:ids.map(id=>({kind:'observed',subject:'文字',source_ids:[id]}))});
+  assert.equal(good.ok,true,JSON.stringify(good));
+  assert.deepEqual(base,before);
+  assert.equal(verified,1);
+  assert.deepEqual(state.findings?.evidence,[...ids.map(source_id=>({source_id,quote_id:'Q1'})),refs[1]]);
+});
+
+test('calendar | preserve labelled operand spans and reject ambiguous or unrelated corrections',officialTest,async()=>{
+ const {registry,state,deps}=fixture();
+ const material=deps.task.materials[0];
+ const add=(text:string)=>state.evidence.addOcr([{text,bbox:[.1,.1,.9,.2],material_id:material.material_id,page_index:1}],material.role)[0].id;
+ const use=(id:string,options:Record<string,unknown>={})=>registry.dispatch('check_date_calendar',
+   {operation:'valid_gregorian',quote_id:'Q1',source_ids:[id],...options});
+ const day='2032-02-29',label='发放日：  ';
+ const good=add(label+day);
+ assert.equal((await use(good)).passed,true);
+ assert.deepEqual(state.checks[0].binding?.slots[0].span,[label.length,label.length+day.length]);
+ const two=add(label+day+' / 2034-05-09');
+ assert.equal((await use(two)).error_code,'selector_ambiguous');
+ assert.equal((await use(add(day+' / 2035-12-09'))).error_code,'selector_ambiguous');
+ assert.equal(state.checks.length,1);
+ assert.equal((await use(two,{selectors:[{source_id:two,quote:day}]})).passed,true);
+ const bad=await use(add('签收日：2031-02-29'));
+ assert.equal(bad.passed,false);
+ assert.equal((await use(good,{replaces_check_id:bad.check_id})).error_code,'check_replacement_invalid');
+ assert.equal(state.checks.find(c=>c.id===bad.check_id)?.active,true);
 });

@@ -14,7 +14,7 @@ const fail=(text:string):never=>{throw new AuditError('evidence_scope_mismatch',
 const key=(p:Page)=>JSON.stringify([p.material_id,p.page_index]);
 const same=(a:Page,b:Page)=>key(a)===key(b);
 const full=[0,0,1,1];
-function covers(view:number[]|undefined,required:number[]) {
+export function covers(view:number[]|undefined,required:number[]=full) {
   const b=view??full;
   return b[0]<=required[0]&&b[1]<=required[1]&&b[2]>=required[2]&&b[3]>=required[3];
 }
@@ -93,8 +93,9 @@ export function coverageGaps(task:Task,cited:ImageSource[],claims:EvidenceClaim[
     }
     const unsupported=pages.filter(p=>!test(sources.filter(s=>same(s,p)),c.bbox??full,sources))
       .map(({material_id,page_index})=>({material_id,page_index}));
+    if(!unsupported.length&&!missing.length) return [];
     return [{claim:index,kind:c.kind,area:c.bbox??full,extent:c.extent,unsupported:unsupported.slice(0,24),
-      unavailable:missing,observed:sources.slice(0,12).map(s=>({ref:s.id,area:s.observed_region??full,state:s.state}))}];
+      unavailable:missing,observed:sources.slice(0,12).map(s=>({ref:s.id,kind:s.kind,area:s.observed_region??full,state:s.state}))}];
   }).slice(0,12);
 }
 
@@ -127,7 +128,8 @@ export function validateClaims(task:Task,cited:ImageSource[],claims:EvidenceClai
       if(!task.materials.some(m=>same(m,p))) fail('Page outside this task: '+key(p));
       const local=rows.filter(s=>same(s,p));
       if(!evidenceTests.get(kind)!(local,area,rows)) fail('Insufficient '+kind+' evidence on '+key(p)+
-        '. Required '+JSON.stringify(area)+'; observed '+local.map(s=>s.id+':'+JSON.stringify(s.observed_region??full)).join(', ')+'. Check visibility or inspect the missing area.');
+        (kind==='absent'?'. Visual absence requires an absent observation covering the area. For file inventory, cite visible facts and compare the materials in the task.':
+        '. Check visibility and coverage of the requested area.'));
     }
     return {...claim,covered:required.map(({material_id,page_index})=>({material_id,page_index}))};
   });
@@ -140,6 +142,12 @@ export function validateClaims(task:Task,cited:ImageSource[],claims:EvidenceClai
 }
 export type VerifiedClaim=ReturnType<typeof validateClaims>[number];
 export function localClaimView(source:ImageSource,claims:VerifiedClaim[]) {
-  const scopes=claims.filter(c=>c.source_ids.includes(source.id)).map(({kind,extent,subject,bbox})=>({kind,extent,subject,bbox}));
+  const scopes=claims.filter(c=>c.source_ids.includes(source.id)).map(({kind,extent,subject,bbox,covered})=>{
+    // Cross-page consistency stays a claim over all sources. One page
+    // can attest only to its own reading, never to the other pages.
+    if(kind==='consistent'&&covered.length>1)
+      return {kind,extent:'page' as const,subject,local_fact:source.fact,comparison_extent:extent,bbox};
+    return {kind,extent,subject,bbox};
+  });
   return {observed_region:source.observed_region,visibility:source.state,scopes};
 }

@@ -1,15 +1,16 @@
-import {revisionDigest} from './agent/draft-review.ts';
+import {fieldRefs} from './agent/audit-dependencies.ts';
+import {problem,ValidationError} from './agent/tool-problems.ts';
 import {incrementalVerification,calculationSources,type Refresh} from './agent/incremental-verification.ts';
 import type { MaterialCache } from './agent/material-cache.ts';
 import type {AuditHandoff} from './agent/audit-handoff.ts';
-import {checkNote,type Findings,type ReviewNote} from './agent/draft-review.ts';
+import {checkNote,revisionDigest,type Findings,type ReviewNote} from './agent/draft-review.ts';
 import {RangeRepairs} from './agent/range-repairs.ts';
 import {SpecialistProgress} from './agent/specialist-progress.ts';
 import {availableReferences,textSpan,withReferences,type TextSelector} from './agent/tool-references.ts';
 import {resolveNumbers,numericOptions,parameterRefs,constantsFor,measuredInputs} from './agent/number-operands.ts';
 import {approveWithdrawals,withdrawalSchema} from './agent/check-withdrawal.ts';
 import {checkState,registerCheck,type RegisteredCheck} from './agent/check-identity.ts';
-import {checkUse,comparisonSchema,linkComparisons,type ComparisonRef} from './agent/comparison-links.ts';
+import {checkUse,comparisonOptions,resolveCitations,comparisonSchema,linkComparisons,type ComparisonRef} from './agent/comparison-links.ts';
 import {VerdictRepair} from './agent/verdict-repair.ts';
 import {coverageGaps,claimSchema,validateClaims,type EvidenceClaim} from './agent/evidence-scope.ts';
 import { execFile } from 'node:child_process';
@@ -66,7 +67,7 @@ const enumString = (values: string[]) => ({ type: 'string', enum: values });
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const textSelection={row:{type:'integer',minimum:1},column:{type:'integer',minimum:1},quote:{type:'string',minLength:1,maxLength:1500},start:{type:'integer',minimum:0},end:{type:'integer',minimum:1}};
 const selectors = { type: 'array', maxItems: 200, items: obj({ source_id: str, pattern: { type: 'string', maxLength: 160 }, group: { type: 'integer', minimum: 0, maximum: 20 } }, ['source_id']) };
-const index={type:'integer',minimum:1,description:'One-based position of the complete number within the cited row.'};
+const index={type:'integer',minimum:1,description:'1-based number in the row.'};
 const measurement=obj({source_id:str,index},['source_id']);
 const boundary={anyOf:[{type:['number','string']},measurement]};
 const measurements={...selectors,description:'Ordered readings. For multiple numbers use index alone. Omit source_ids with selectors.',
@@ -75,11 +76,28 @@ function readings<T extends {fact:string;state?:string}>(row:T){
   const numbers=row.state==='readable'?numericOptions(row.fact):[];
   return numbers.length>1?{...row,numbers}:row;
 }
+function calendarSpan(text:string,batch:boolean):[number,number]|undefined {
+  const field=/^([^:：=\r\n|\t]{1,64})[:：=][ \t]*([^\r\n]+)$/u.exec(text);
+  const value=field?.[2].trim();
+  if(!field||!value) {
+    if((text.match(/\d{4}(?:-\d{2}-\d{2}|\d{4})/gu)?.length??0)>1)
+      throw new AuditError('selector_ambiguous','Select one complete date per operand. No check was recorded.');
+    return;
+  }
+  const literal=batch?/^\d{8}(?:-\d+)?$/:/^\d{4}-\d{2}-\d{2}$/;
+  if(!literal.test(value)||/\d{4}[-/.年]?\d{2}/.test(field[1])){
+    if(/\d{4}[-/.年]?\d{2}/.test(text))
+      throw new AuditError('selector_ambiguous','Select the complete date or batch value from this field using selectors. No calendar check was recorded.');
+    return;
+  }
+  const start=text.lastIndexOf(value);
+  return [start,start+value.length];
+}
 const calculation = {
-  source_ids: strings, selectors:{...selectors,description:'Select an exact quote, start/end (zero-based, exclusive end), row and column (one-based, tabs or vertical bars), or capture group.',
+  source_ids: strings, selectors:{...selectors,description:'Use source_id + unique quote, [start,end), 1-based row/column or capture group. Omit source_ids.',
     items:{...selectors.items,properties:{...selectors.items.properties,...textSelection}}}, metadata_field: str, quote_id: str,
-  replaces_check_id: { type: 'string', description: 'Revise the reading of the same check. Keep its operation, clause, parameters and ordered locations. Use a new check for other objects.' },
-  expected: {}, threshold: { type: ['string', 'number'] }, minimum: { type: ['string', 'number'] }, maximum: { type: ['string', 'number'] },
+  replaces_check_id: { type: 'string', description: 'Same operation, clause, parameters and locations only.' },
+  expected: {description:'Frozen rule literals only. For declared values use metadata_field.'}, threshold: { type: ['string', 'number'] }, minimum: { type: ['string', 'number'] }, maximum: { type: ['string', 'number'] },
 };
 function field(root: unknown, path: string): unknown {
   return path.split('.').reduce<unknown>((value, key) => value && typeof value === 'object' && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined, root);
@@ -118,16 +136,19 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     if (!Object.hasOwn(quotes, id)) throw new AuditError('quote_not_found', 'Select a frozen Q* clause.');
     return quotes[id];
   };
+  const isLiteral = (value:unknown) => {
+    const token=String(value).normalize('NFKC');
+    return !!token&&(typeof value==='number'?constantsFor(state.evidence.context().quotes,[value]).length>0:frozenText.includes(token));
+  };
   const requireLiteral = (args: ToolArgs, value: unknown) => {
     if (value === undefined) return;
     quote(args);
-    const token = String(value).normalize('NFKC');
-    const numeric=typeof value==='number';
-    const present=numeric?constantsFor(state.evidence.context().quotes,[value]).length>0:frozenText.includes(token);
-    if (!token || !present) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + token);
+    if (!isLiteral(value)) throw new AuditError('rule_parameter_unbound', 'Parameter must occur verbatim in the frozen rule documents: ' + String(value).normalize('NFKC'));
   };
   const selections=new WeakMap<ToolArgs,{source_id:string;span?:[number,number]}[]>();
-  const sourceValues = (args: ToolArgs) => {
+  const sourceValues = (args: ToolArgs, calendar=false) => {
+    const explicit=args.selectors as TextSelector[]|undefined;
+    if(args.source_ids===undefined&&explicit) args.source_ids=[...new Set(explicit.map(s=>s.source_id))];
     const ids = (args.source_ids ?? []) as string[];
     const requests = (args.selectors ?? ids.map(source_id => ({ source_id }))) as TextSelector[];
     if (!ids.length || requests.some(row => !ids.includes(row.source_id))) throw new AuditError('source_required', 'Every operand must refer to an explicit source_ids entry.');
@@ -140,13 +161,13 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       if (source.state !== 'readable') throw new AuditError('source_unreadable', row.source_id + ' is not readable. Inspect another region.');
       const source_id=row.source_id;
       const literal=textSpan(source.fact,row);
-      if(literal) {
-        selectedRows.push(literal[0]===0&&literal[1]===source.fact.length?{source_id}:{source_id,span:literal});
-        return source.fact.slice(...literal);
-      }
-      if (!row.pattern) {
-        selectedRows.push({source_id});
-        return source.fact;
+      if(literal||!row.pattern) {
+        const [start,end]=literal??[0,source.fact.length];
+        const text=source.fact.slice(start,end);
+        const value=calendar&&calendarSpan(text,args.operation==='batch_code_date');
+        const span:[number,number]=value?[start+value[0],start+value[1]]:[start,end];
+        selectedRows.push(span[0]===0&&span[1]===source.fact.length?{source_id}:{source_id,span});
+        return source.fact.slice(...span);
       }
       // Bounded regex over a bounded source string, never user-supplied observation text.
       if (/[+*}]\s*[+*{]|\([^)]*[+*][^)]*\)[+*{]/u.test(row.pattern)) throw new AuditError('invalid_selector', 'Nested repetitions are not allowed.');
@@ -174,8 +195,17 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       return value;
     }
     if (args.expected !== undefined) {
-      if (Array.isArray(args.expected)) args.expected.forEach(value => requireLiteral(args, value));
-      else requireLiteral(args, args.expected);
+      quote(args);
+      const values=Array.isArray(args.expected)?args.expected:[args.expected];
+      const invalid=values.flatMap((v,i)=>isLiteral(v)?[]:[Array.isArray(args.expected)?'expected.'+i:'expected']);
+      if(invalid.length){
+        // Offer only names from this task. The model must bind its own target;
+        // a value copied into a literal never becomes a declaration.
+        const fields=[...new Set([...(deps.handoff?.declarations??[]).map(d=>d.key),...Object.keys(task.metadata)])]
+          .filter(key=>field(task.metadata,key)!=null);
+        throw new ValidationError('expected requires a frozen literal. For a declared target use metadata_field instead.',
+          invalid.slice(0,8).map(path=>problem('unbound_literal',path,undefined,fields)),'rule_parameter_unbound');
+      }
     }
     return args.expected;
   };
@@ -217,7 +247,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
           const id = 'C' + (state.checks.length + 1);
           if(ctx.signal.aborted) throw new AuditError('cancelled','审核已中止。');
           const check=registerCheck({task,image:ref=>state.evidence.image(ref),issue:deps.handoff?.issue.id,
-            origins:deps.handoff?.declarations.filter(f=>fields.has(f.key)).map(f=>f.ref).sort(),
+            origins:deps.handoff?[...new Set([...fields].flatMap(key=>fieldRefs(key,deps.handoff!.declarations)))].sort():undefined,
             artifact:deps.artifactHash,quote:state.evidence.context().quotes[String(args.quote_id)]},
             {id,active:true,name,source_ids:calculationSources(args),quote_id:args.quote_id as string|undefined,
               ...(typeof args.operation==='string'&&{operation:args.operation}),
@@ -354,9 +384,9 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       return { ok: true, applicability: mismatch.length ? 'not_applicable' : missing.length ? parameters('applicability').missing : 'applicable', mismatch, missing,
         ...(conditions !== supplied && { frozen_conditions: conditions }) };
     });
-  register('check_text_and_id', 'Compare sourced text/IDs, normalized models, formats, mapped components, uniqueness or coverage. Use selectors to extract literal substrings from source facts.',
+  register('check_text_and_id', 'Check text, IDs, models or sets. Use source_ids for full readings or selectors for fields.',
     { ...calculation, operation: enumString(['exact_equals', 'contains', 'model_norm_equals', 'model_set_contains', 'model_prefix', 'identifier_prefix_digits', 'positive_integer_unit', 'https_url', 'mapping_pairs_match', 'unique_values', 'covered_set', 'ordered_sequence']),
-      case_sensitive: { type: 'boolean' }, nfkc: { type: 'boolean' }, digits: { type: 'integer', minimum: 1, maximum: 128 }, key_field: str, value_field: str }, ['operation', 'source_ids', 'quote_id'], async args => {
+      case_sensitive: { type: 'boolean' }, nfkc: { type: 'boolean' }, digits: { type: 'integer', minimum: 1, maximum: 128 }, key_field: str, value_field: str }, ['operation', 'quote_id'], async args => {
       quote(args); if (args.digits !== undefined) requireLiteral(args, args.digits);
       const values=sourceValues(args),target=expected(args);
       return reuse.checked(args,['text',values,target],()=>textOperator(String(args.operation),values,target,args,
@@ -366,7 +396,7 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
     { ...calculation, operation: enumString(['valid_gregorian', 'batch_code_date', 'date_order', 'in_closed_interval', 'elapsed_days', 'cutoff_date_compare']), use_review_date: { type: 'boolean' }, cutoff: {...str,description:'Literal rule constant only. For a declared date use metadata_field and compare with the task clock.'}, inclusive: { type: 'boolean' } }, ['operation', 'quote_id'], async args => {
       quote(args); requireLiteral(args, args.threshold); requireLiteral(args, args.cutoff);
       const clock=args.metadata_field==='review_date'||!args.metadata_field&&args.use_review_date===true;
-      const values=args.source_ids?sourceValues(args):clock?[task.review_date]:
+      const values=args.source_ids||args.selectors?sourceValues(args,true):clock?[task.review_date]:
         typeof args.metadata_field==='string'?[String(expected(args))]:[];
       if(!args.source_ids&&clock) usedFields.get(args)?.add('review_date');
       if (!values.length) throw new AuditError('source_required', 'Select source_ids, metadata_field or use_review_date.');
@@ -459,26 +489,36 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
   // A validated selection belongs only to this specialist and its exact sources.
   // Reuse the model's input, never the verification result.
   let selected:{ref:string;claims:EvidenceClaim[]}|undefined;
-  const imageRef={...str,pattern:'^[OV][1-9][0-9]*$',description:'An O or V source registered on this task.'};
-  register('submit_verdict', 'Only terminal tool. Submit a verdict backed by registered O*/V* and exact Q* IDs. Invalid evidence returns actionable errors for same-session repair.',
+  const imageRef={...str,pattern:'^[OV][1-9][0-9]*$',description:'本单图文观察。'};
+  const citation={...str,pattern:'^Q[1-9][0-9]*$'};
+  register('submit_verdict', '提交有原图和原文支持的结论。计算结果无需重述为视觉主张。',
     { label: enumString(['pass', 'reject', 'ambiguous']), applicability: enumString(['applicable', 'not_applicable', 'unknown']), reason_code: str, reason: str,
       check_withdrawals:withdrawalSchema,
-      range_withdrawals:{type:'array',maxItems:32,description:'Withdraw only redundant incomplete attempts using a listed active alternative. Cite each source under both applicable clauses and explain why the check suffices.',
+      range_withdrawals:{type:'array',maxItems:32,description:'仅撤回有已验证替代项的冗余尝试，引用两处条文和原始依据。',
         items:obj({pending_id:{...str,pattern:'^P[1-9][0-9]*$'},check_id:{...str,pattern:'^C[1-9][0-9]*$'},reason:brief},['pending_id','check_id','reason'])},
-      review:obj({examined:brief,revision_reason:{...brief,description:'If revising a rejected claim, explain the change of evidence or conclusion.'},
-        fact_refs:{type:'array',items:str,maxItems:64,uniqueItems:true,description:'Only refs from assignment.declarations or assignment.interpretations. Omit when unused.'},questions:notes,conflicts:notes}),
+      review:obj({examined:brief,revision_reason:{...brief,description:'说明修改了哪些依据或结论。'},
+        fact_refs:{type:'array',items:str,maxItems:64,uniqueItems:true,description:'只填已核对的声明或解释编号，覆盖本次选用的解释。'},questions:notes,conflicts:notes}),
       comparison_refs:comparisonSchema,
-      reuse_claims:{type:'string',description:'Reuse unchanged claims by the reference returned on a failed submission. Keep evidence_refs unchanged and omit claims.'},
-      claims:{type:'array',maxItems:32,description:'For one observed reading give kind, subject and source_ids only; its registered box is used. For other claims specify extent. region adds bbox, pages adds pages, role adds role. Cite calculations in comparison_refs.',
+      reuse_claims:{type:'string',description:'复用退回的声明时保持证据不变，省略 claims。'},
+      claims:{type:'array',maxItems:32,description:'仅补充视觉主张。单项 observed 沿用原框，其他明确范围。consistent 需多个来源。',
         items:claimSchema({kind:enumString(['observed','absent','exclusive','consistent','attribution','uncertain']),
           subject:brief,source_ids:{...strings,items:imageRef,uniqueItems:true}},{role:str,bbox:box,
           pages:{type:'array',items:obj(page,['material_id','page_index']),minItems:1,maxItems:100,uniqueItems:true}})},
-      evidence_refs:{type:'array',maxItems:100,items:obj({source_id:imageRef,quote_id:{...str,pattern:'^Q[1-9][0-9]*$'}},['source_id','quote_id'])} }, ['label', 'applicability', 'reason_code', 'reason', 'evidence_refs'], async (args, signal) => {
+      evidence_refs:{type:'array',maxItems:100,description:'填本单检查编号或观察编号@条文编号。',items:{anyOf:[
+        {type:'string',pattern:'^(C[1-9][0-9]*|[OV][1-9][0-9]*(@Q[1-9][0-9]*)?)$'},
+        ...[obj({check_id:{type:'string',pattern:'^C[1-9][0-9]*$'}},['check_id']),
+          obj({source_id:imageRef,quote_id:citation},['source_id','quote_id']),
+          obj({source_ids:{...strings,items:imageRef,maxItems:100,uniqueItems:true},quote_id:citation},['source_ids','quote_id'])]
+          .map(schema=>({...schema,deprecated:true}))
+      ]}} }, ['label', 'applicability', 'reason_code', 'reason', 'evidence_refs'], async (args, signal) => {
       const generation=state.checks.length;
       const failures = [...state.ocrFailures];
       const blocked = failures.filter(([index, code]) =>
         !((code === 'ocr_response_invalid' || code === 'ocr_no_coordinates') && visualWitnesses.has(index)));
       if (blocked.length) throw new AuditError('ocr_execution_failed', 'Resolve actual OCR errors before submitting: ' + JSON.stringify(blocked));
+      const {refs,comparisonsRequested,cited}=resolveCitations(state,args.evidence_refs as Parameters<typeof resolveCitations>[1],args.comparison_refs as ComparisonRef[]|undefined);
+      if(comparisonsRequested.length) args.comparison_refs=comparisonsRequested;
+      args.evidence_refs=refs;
       reuse.verifyRequested();
       if (args.applicability === 'not_applicable' && (args.label !== 'pass' || args.reason_code !== 'rule_not_applicable') ||
         args.applicability === 'unknown' && (args.label !== 'ambiguous' || args.reason_code !== 'applicability_unknown'))
@@ -486,15 +526,16 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       const applicability = [...state.checks].reverse().find(check => check.active && check.name === 'check_applicability');
       if (!applicability && (args.applicability !== 'applicable' || Boolean(plan?.applicability.length)) || applicability && applicability.result.applicability !== args.applicability)
         throw new AuditError('applicability_unchecked', 'Run check_applicability for not_applicable/unknown and use the active result when present.');
-      const refs = [...new Map((args.evidence_refs as EvidenceRef[]).map(ref =>
-        [JSON.stringify([ref.source_id,ref.quote_id]),ref])).values()];
       const note=(args.review??{}) as ReviewNote;
       checkNote(deps.handoff,note);
       const retire=approveWithdrawals(args,state.checks,refs,state.evidence.context().quotes,policy.rule.rule_text,id=>state.evidence.image(id));
+      if(retire.some(r=>cited.has(r.check_id)||comparisonsRequested.some(c=>c.check_id===r.check_id)))
+        throw new AuditError('comparison_invalid','不能引用本次撤销的检查。');
       const failed=state.checks.filter(c=>c.active&&c.result.passed===false&&!retire.some(w=>w.check_id===c.id));
       if(args.label==='pass'&&args.applicability==='applicable'&&failed.length)
         return {ok:false,error_code:'check_conflict',message:'Review the failed conditions. Revise the same object or cite an applicable verified alternative.',
-          failed_checks:failed.map(c=>({id:c.id,operation:c.operation,quote_id:c.quote_id,field:c.target,positions:c.binding?.slots})).slice(-8)};
+          failed_checks:failed.slice(-8).map(c=>({id:c.id,operation:c.operation,quote_id:c.quote_id,field:c.target,positions:c.binding?.slots,
+            correction:{tool:c.name,replaces_check_id:c.id,source_ids:c.source_ids}}))};
       const finalizeRanges=rangeRepairs.prepare(args,refs);
       if(args.applicability==='applicable'&&args.label!=='ambiguous') {
         const omitted=state.checks.filter(c=>c.active&&c.operation==='value_in_range')
@@ -520,10 +561,14 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
       try {verified=validateClaims(task,observations,claims,deps.handoff);}
       catch(error){
         if(!(error instanceof AuditError)||error.code!=='evidence_scope_mismatch') throw error;
-        return {ok:false,error_code:error.code,message:error.message,coverage:coverageGaps(task,observations,claims,deps.handoff)};
+        const coverage=coverageGaps(task,observations,claims,deps.handoff);
+        const options=comparisonOptions(state.checks,refs);
+        const issues=coverage.map(g=>problem('evidence_scope_mismatch','claims.'+g.claim,undefined,
+          options.filter(c=>c.source_ids.some(id=>g.observed.some(o=>o.ref===id))).map(c=>c.check_id)));
+        return {ok:false,error_code:error.code,message:error.message,coverage,issues};
       }
       selected=claims.length?{ref:claimKey(claims),claims:structuredClone(claims)}:undefined;
-      const comparisons=linkComparisons(state.checks,refs,(args.comparison_refs??[]) as ComparisonRef[]);
+      const comparisons=linkComparisons(state.checks,refs,comparisonsRequested);
       repair.verifyRevision(args,verified,resolved.map(r=>r.source),note,comparisons);
       const limit = plan?.structured_checks?.carrier;
       if (limit && args.applicability === 'applicable' && args.label !== 'reject' && Number(field(task.metadata, limit.size_field)) >= limit.min_outer_mm) {
@@ -544,9 +589,10 @@ export function createReactTools(deps: ReactToolDependencies, registry = new Too
           throw new AuditError('carrier_verdict_conflict', `${violation.id} confirms the cited attached tag fails the frozen carrier threshold. Resolve disputed evidence or the rule's priority conflict before submitting this label.`);
       }
       const pages = new Map<string, typeof resolved>();
+      const reviewSources=repair.pageSources(observations,verified);
       for (const row of resolved) {
         if (!row.evidence.rule_quote) throw new AuditError('evidence_invalid', 'Every cited source needs a Q* quote.');
-        if (row.source.kind === 'vision') {
+        if (reviewSources.has(row.source.id)) {
           const key = row.source.material_id + ':' + row.source.page_index;
           pages.set(key, [...pages.get(key) ?? [], row]);
         }

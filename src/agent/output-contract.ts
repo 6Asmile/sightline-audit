@@ -32,19 +32,20 @@ export const outputSchema={type:'object',additionalProperties:false,required:['f
       properties:{ref:{type:'string',minLength:1,maxLength:180},quote:{type:'string',minLength:1,maxLength:4000},
         start:{type:'integer',minimum:0},end:{type:'integer',minimum:1}}}}},
   description:'按用户要求交付。value 仅值，fields 带名称，verbatim 原文。parts 按顺序引用已读来源或观察，指定 quote 或起止位置，结束位置不含。'};
-export const readOutputSchema={type:'string',enum:formats,description:'临时读取格式。咨询原文可指定交付范围。'};
+export const readOutputSchema={type:'string',enum:formats,description:'摘录原文用 verbatim，取值用 value，可指定字段与顺序。'};
 // Locators are derived from the delivered source. Rebuild offsets on use instead
 // of keeping a second copy of the text or trusting positions from the model.
 function lines(ref:string,text:string){
-  const digest=sha256(text).slice(0,16);
+  const digest='L'+sha256(JSON.stringify([ref,text])).slice(0,14);
   return Array.from(text.matchAll(/[^\r\n]+/gu),({0:line,index})=>{
     const field=/^([^:：=\t]{1,120})[:：=\t][ \t]*(.+)$/u.exec(line);
-    return {ref:ref+'~'+digest+'~'+index,start:index!,end:index!+line.length,field:field?.[1],value:field?.[2]};
+    return {ref:digest+index!.toString(36),start:index!,end:index!+line.length,field:field?.[1],value:field?.[2]};
   });
 }
 // Use already delivered OCR only. Never infer a rule, rewrite text or authorize a read.
-export function readingHints(task:TaskContext) {
+export function readingHints(task:TaskContext,withLines=task.intent==='consult') {
   const labels=new Set<string>();
+  const locators:{file:string;page?:number;field:string;ref:string}[]=[];
   const groups=new Map<string,Map<string,string>>();
   for(const ref of [...task.observations.keys()].slice(-12)){
     const src=task.textSource(ref);
@@ -54,13 +55,14 @@ export function readingHints(task:TaskContext) {
       const field=row.field?.trim();
       if(!field||!row.value||field.length>40) continue;
       labels.add(field);
+      locators.push({file:src.file,page:src.page,field,ref:row.ref});
       const key=JSON.stringify([field,row.value.trim()]);
       const seen=groups.get(key)??new Map<string,string>();
       seen.set(page,row.ref);
       groups.set(key,seen);
     }
   }
-  return {fields:[...labels].slice(-16),repeated:[...groups.values()].filter(g=>g.size>1)
+  return {fields:[...labels].slice(-16),...(withLines&&{locators:locators.slice(-12)}),repeated:[...groups.values()].filter(g=>g.size>1)
     .slice(0,6).map(g=>[...g.values()])};
 }
 export function excerpts(ref:string,text:string,offset=0){
@@ -70,9 +72,19 @@ export function excerpts(ref:string,text:string,offset=0){
 }
 // Resolve a line only against the current page. Its identity cannot confer declaration rights.
 export function selectedLine(task:TaskContext,id:string){
-  const ref=id.split('~')[0],source=task.textSource(ref);
+  // A handle is a locator, never a grant. Resolve it against live, visible sources only.
+  const compact=/^L[0-9a-f]{14}[0-9a-z]+$/.test(id);
+  const [prior,digest,offset]=id.split('~');
+  const refs=compact?[...task.lineSources()]
+    .filter(key=>{
+      const src=task.textSource(key);
+      return src?.text&&src.kind!=='message'&&id.startsWith('L'+sha256(JSON.stringify([key,src.text])).slice(0,14));
+    }):[prior];
+  if(refs.length!==1) return;
+  const ref=refs[0],source=task.textSource(ref);
   if(!source?.text||source.kind==='message') return;
-  const row=lines(ref,source.text).find(r=>r.ref===id);
+  if(!compact&&(digest!==sha256(source.text).slice(0,16)||id!==ref+'~'+digest+'~'+offset)) return;
+  const row=lines(ref,source.text).find(r=>compact?r.ref===id:String(r.start)===offset);
   if(row) return {...row,source:ref,text:source.text.slice(row.start,row.end)};
 }
 // Resolve before requesting access, then bind the same row again after approval.
@@ -251,7 +263,12 @@ function checkSelection(task:TaskContext,request:OutputRequest,limit:DeliveryReq
 export function recordRead(task:TaskContext,issue:string,ref:string,intent?:Intent,format?:DeliveryFormat,
   selection?:ExcerptSelection,requirement?:DeliveryRequirement) {
   const previous=task.outputs.get(issue);
-  if(intent!=='consult') format=undefined;
+  const current=task.forIssue(issue).intent;
+  // A temporary display format is not a request to change the final output.
+  if(format&&intent!=='consult') return bindDelivery(task,issue,ref,undefined,selection);
+  if(current&&current!=='consult') return;
+  intent=task.initialIntent(issue,intent);
+  if(current!=='consult'&&intent!=='consult') format=undefined;
   if(requirement&&format&&previous?.parts?.length&&previous.format===format&&
     (previous.requirement||previous.parts.every(p=>p.scope))&&!previous.parts.some(bounded)){
     const parts=previous.parts.map(p=>({...p,scope:p.scope??previous.requirement}));

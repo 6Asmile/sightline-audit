@@ -52,6 +52,17 @@ test('cost projection accounts for pages without treating local commit as an ext
     ['remaining_tokens','agent_token_budget'],['remaining_ms','session_timeout'],['remaining_turns','agent_turn_limit']])
     assert.equal(admission('incremental',work,{...s,[field]:0}).error,code);
 });
+test('the action budget reports the admission floor including its reserve, without offering a commit',async()=>{
+  const b=new RunBudget({...limits,pool:new RequestPool(2,2)});
+  const cached={...work,stable:false,repair:false};
+  const plan=admission('audit',cached,b.snapshot());
+  assert.ok(plan.cost.requests+plan.reserve.requests>plan.minimum_requests);
+  assert.ok(!('options' in plan));
+  await b.run(()=>assert.rejects(protectReview('audit',cached,()=>{},async()=>assert.fail()),{
+    code:'agent_request_budget',message:new RegExp('至少需要 '+plan.minimum_requests+' 次.*剩余 2 次'),
+  }));
+  assert.equal(b.meter.available,2);
+});
 test('the first draft needs a read, a specialist decision and a separate parent review',()=>{
   const state=new RunBudget({...limits,pool:new RequestPool(3,3)}).snapshot();
   const cold={pages:4,uncovered:4,cached:0,review:4,stable:false};
@@ -190,5 +201,21 @@ test('decision ledger | child tracks the real parent without charging another tu
     assert.deepEqual(child.snapshot().rounds.specialist,{used:3,remaining:47});
     assert.equal(p.snapshot().remaining_calls,3);
     assert.equal(p.snapshot().requests.sent,0);
+  });
+});
+
+test('finish capacity separates protected parent, next request, and coalesced pending pages',async()=>{
+  const policy=await import('../src/agent/budget-policy.ts');
+  const parent=new RunBudget({...limits,pool:new RequestPool(4,4),reserveReview:true});
+  await parent.run(async()=>{
+    const child=new RunBudget({...limits,kind:'audit_react'});
+    const s=child.snapshot();
+    assert.equal(s.requests.remaining,3);
+    const cost=policy.finishCapacity(s,2);
+    assert.equal(cost.explore,0);
+    assert.equal(cost.shortfall,0);
+    assert.equal(policy.finishCapacity(s,3).shortfall,1);
+    assert.equal(policy.finishCapacity(s,0).explore,2);
+    assert.equal(policy.finishCapacity({...s,requests:{...s.requests,remaining:0}},1).shortfall,2);
   });
 });

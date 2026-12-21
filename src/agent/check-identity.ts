@@ -69,7 +69,18 @@ function sameRegion(old:Slot,current:Slot,image:Image) {
   // A better crop needs both a stable field label and a contained footprint.
   // A shared page or one intersecting pixel cannot establish continuity.
   const x=a.box,y=b.box;
-  if(!a.label||!b.label||!x||!y||!y.every((v,i)=>i<2?v>=x[i]:v<=x[i])) return false;
+  if(!a.label||!b.label||!x||!y) return false;
+  // Two readers may bound the very same labelled line a little differently.
+  // Require the entire text, field, page and role, not just a nearby box.
+  const l=image(old.source_id),r=image(current.source_id);
+  if(l.kind!==r.kind&&l.state==='readable'&&r.state==='readable'&&
+      l.fact.normalize('NFKC').trim()===r.fact.normalize('NFKC').trim()){
+    const area=(b:number[])=>(b[2]-b[0])*(b[3]-b[1]);
+    const overlap=Math.max(0,Math.min(x[2],y[2])-Math.max(x[0],y[0]))*
+      Math.max(0,Math.min(x[3],y[3])-Math.max(x[1],y[1]));
+    if(overlap>0&&overlap>=.85*(area(x)+area(y)-overlap))return true;
+  }
+  if(!y.every((v,i)=>i<2?v>=x[i]:v<=x[i])) return false;
   return (y[2]-y[0])*(y[3]-y[1])>=(x[2]-x[0])*(x[3]-x[1])*0.5;
 }
 
@@ -79,10 +90,13 @@ export function checkState(check:RegisteredCheck,withdrawn=false) {
     satisfied:typeof check.result.passed==='boolean'?check.result.passed:null};
 }
 
+function declared(task:Task,path:string) {
+  return path.split('.').reduce<unknown>((v,k)=>v&&typeof v==='object'&&Object.hasOwn(v,k)?(v as ToolArgs)[k]:undefined,task.metadata);
+}
+
 function revision(task:Task,c:RegisteredCheck,b:Omit<Binding,'revision'>,image:Image) {
   const {binding,active,...data}=c;
-  const fields=c.fields?.map(path=>[path,path==='review_date'?task.review_date:
-    path.split('.').reduce<unknown>((v,k)=>v&&typeof v==='object'&&Object.hasOwn(v,k)?(v as ToolArgs)[k]:undefined,task.metadata)]);
+  const fields=c.fields?.map(path=>[path,path==='review_date'?task.review_date:declared(task,path)]);
   return digest([task.audit_unit_id,task.sample_id,task.rule_id,task.rule_version,data,b,fields,c.source_ids.map(image)]);
 }
 
@@ -104,6 +118,9 @@ export function registerCheck(scope:CheckScope,check:RegisteredCheck,args:ToolAr
   const {task,image}=scope;
   const slots=slotsFor(args,check.result,selected);
   const {source_ids,selectors,replaces_check_id,repairs_range,carrier_source_id,records,...fixed}=args;
+  // A duplicate of the bound field is not an additional literal constraint.
+  if(check.target&&check.fields?.includes(check.target)&&fixed.expected!==undefined&&
+     fixed.expected===declared(task,check.target)) delete fixed.expected;
   for(const key of ['minimum','maximum']) if(typeof fixed[key]==='object') delete fixed[key];
   const groups=(records as {group:string}[]|undefined)?.map(row=>row.group);
   const requirement=digest([scope.issue,task.rule_id,task.rule_version,scope.artifact,scope.quote,check.name,
@@ -112,7 +129,7 @@ export function registerCheck(scope:CheckScope,check:RegisteredCheck,args:ToolAr
     const {fingerprint,area}=anchor(slot,image);
     return [fingerprint,area];
   })]);
-  const binding:Omit<Binding,'revision'>={requirement,subject,slots,...args.expected!==undefined&&{constrained:true},...scope.origins?.length&&{origins:scope.origins},...parent&&{replaces:parent.id}};
+  const binding:Omit<Binding,'revision'>={requirement,subject,slots,...fixed.expected!==undefined&&{constrained:true},...scope.origins?.length&&{origins:scope.origins},...parent&&{replaces:parent.id}};
   check.binding={...binding,revision:revision(task,check,binding,image)};
   if(parent) {
     if(!parent.binding) return invalid(moved);

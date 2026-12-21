@@ -5,6 +5,7 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { ImageContent, TextContent, Usage } from '@earendil-works/pi-ai';
 import { estimateTokens } from '@earendil-works/pi-coding-agent';
 import { AuditError } from '../config.ts';
+import {durationFloor} from './action-cost.ts';
 import { modelCost } from '../costs.ts';
 
 type Part = ImageContent | TextContent;
@@ -255,6 +256,12 @@ export class RunBudget {
     return Math.max(next+Math.min(next,Math.floor(slack/4)),...[...this.holds.values()].map(r=>r.tokens));
   }
   get turnLimit(){return this.limits.maxTurns??4;}
+  // An accepted correction starts a new decision, not a new allowance.
+  // Drop the initial exploration cutoff. The same meter, wall clock, tool
+  // counter and hard turn ceiling still apply, even after repeated updates.
+  acceptUpdate(ceiling:number) {
+    if(ceiling>this.turnLimit) this.limits.maxTurns=ceiling;
+  }
   // Only the local decision window changes. Never replenish requests or tokens.
   allowContinuation(ceiling:number) {
     if(this.turnLimit-this.turns>2||ceiling<=this.turnLimit||!this.canReconsider()) return;
@@ -332,7 +339,7 @@ export function assertActionBudget(kind:'audit'|'commit') {
     throw new AuditError(budget.meter.available<2?'agent_request_budget':'agent_turn_limit','剩余次数不足以审核并查看草稿。');
   if (state.remaining_calls !== null && state.remaining_calls < reserveCall)
     throw new AuditError('agent_tool_budget','剩余操作次数不足以完成审核和提交。');
-  if (state.remaining_ms < (kind==='audit' ? 5000 : 1000))
+  if (state.remaining_ms < durationFloor[kind])
     throw new AuditError('session_timeout','剩余时间不足以完成这次操作。');
   if (kind==='audit'&&budget.remaining < budget.continuationReserve + budget.reserve*reserveCall)
     throw new AuditError('agent_token_budget','剩余用量不足以完成这次操作和回复。');

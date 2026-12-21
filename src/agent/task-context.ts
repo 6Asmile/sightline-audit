@@ -4,7 +4,7 @@ import { ValidationError, invalid, issuesOf, problem, type Problem } from './too
 import { AuditError } from '../config.ts';
 import { bboxOk, sha256 } from '../protocol.ts';
 import {fieldUnit, getUnit, measurement, unitPattern, readDeclaration, type QuantityFact} from './quantity.ts';
-import { catalogRequirement, fieldNames } from '../chat-materials.ts';
+import { catalogRequirement, fieldNames, type Selection } from '../chat-materials.ts';
 import { userLimits } from '../chat-intent.ts';
 import type { ChatFile } from '../chat-store.ts';
 
@@ -20,7 +20,7 @@ export type Interpretation = {
 };
 export type Gap = {missing:string; impact:string; checked?:string[]; can_investigate?:boolean; user_required?:boolean};
 export type Intent = 'audit'|'preview'|'consult';
-type IntentOrigin={message:string;previous?:Intent;reason:string;offset:number;length:number};
+type IntentOrigin={message:string;previous?:Intent;revision:number;reason:string;offset:number;length:number};
 export type Amendment = {
   intent_basis?:Citation & {reason:string};
   /** Server-resolved fact ids. Not a public tool parameter. */
@@ -161,29 +161,25 @@ export class TaskContext {
   }
   addMessage(prompt:string,files:ChatFile[]) {
     if(this.revision) {
+      // Keep preview ceilings on the relevant matter. Do not carry a
+      // registration intent, an approval or a previous excerpt selection.
+      const policy=userLimits([...this.requests,prompt].join('\n\n'));
       this.retireReviews();
       const ref='turn:'+this.turn+':'+this.revision;
       this.sources.set(ref,this.sources.get('message')!);
       for(const [alias,id] of this.aliases) if(id==='message') this.aliases.set(alias,ref);
-      for(const fact of this.facts) if(fact.source==='message') fact.source=ref;
-      for(const row of [...this.facts,...this.readings]) {
-        for(const span of row.spans) if(span.source==='message') span.source=ref;
-      }
       this.outputs.clear();
       this.explorations.clear();
-      for(const frame of this.frames.values()){
+      const reset=(issue:string,frame:IssueFrame)=>{
         for(const fact of frame.facts) if(fact.source==='message') fact.source=ref;
         for(const row of [...frame.facts,...frame.readings])
           for(const span of row.spans) if(span.source==='message') span.source=ref;
-        Object.assign(frame,{intent:undefined,intentOrigin:undefined,clarification:undefined,gap:undefined,plan:[],hypotheses:[],unresolved:[]});
-      }
-      this.intent=undefined;
-      this.intentOrigin=undefined;
-      this.clarification=undefined;
-      this.gap=undefined;
-      this.hypotheses=[];
-      this.unresolved=[];
-      this.plan=[];
+        const preview=frame.intent==='preview'&&this.drafts.has(issue)&&!policy.noTrial&&!policy.noFiles;
+        return Object.assign(frame,{intent:preview?'preview' as const:undefined,intentOrigin:undefined,
+          clarification:undefined,gap:undefined,plan:[],hypotheses:[],unresolved:[]});
+      };
+      Object.assign(this,reset(this.focus,this.frame()));
+      for(const [issue,frame] of this.frames) reset(issue,frame);
     }
     this.revision++;
     this.epoch++;
@@ -261,6 +257,11 @@ export class TaskContext {
       partial:new Map(saved.partial??[]),
       selections:new Map(saved.selections),drafts:new Map(saved.drafts),frames:new Map(saved.frames??[]),outputs:new Map(saved.outputs??[]),explorations:new Map(saved.explorations??[])});
     this.epoch++;
+  }
+  // Include raw file offsets as well as the public aliases. textSource
+  // still checks retirement, file scope and secret filtering on every lookup.
+  lineSources() {
+    return new Set([...this.observations.keys(),...this.sources.keys(),...this.aliases.keys()]);
   }
   textSource(ref:string):TextSource|undefined {
     const o=this.observations.get(ref);
@@ -342,6 +343,24 @@ export class TaskContext {
         attachmentRef(row.id)+(row.pages?' 共 '+row.pages+' 页':'')).join('、'));
     }
     return f;
+  }
+  // A page the model actually read can stand in for its file + page pair.
+  // It cannot grant access to another page or decide a material role.
+  auditPages(selection:Selection[]) {
+    if(!selection.length) throw new ValidationError('请选择材料及用途。',[
+      problem('material_selection','files',undefined,this.snapshot().attachments.map(f=>f.ref))
+    ],'chat_file_missing');
+    return selection.map(({id,role,page},i)=>{
+      const view=this.observations.get(id);
+      if(view){
+        if(typeof view.file!=='string'||typeof view.page!=='number'||!Number.isSafeInteger(view.page)||view.page<1||
+          page!==undefined&&page!==view.page)
+          return invalid('observation_mismatch','请核对观察所属页码。','files.'+i+'.page',id);
+        page=view.page;
+        id=view.file;
+      }
+      return {id:this.file(id).id,role,page};
+    });
   }
   include(file:ChatFile) {
     this.epoch++;
@@ -428,7 +447,7 @@ export class TaskContext {
         ? [{ref,role:row.role,interpretation:row.ref}] : []));
   }
   /** An OCR line or a tool response is never a declaration source. */
-  private locate({source,quote}:Citation,retired:string[],numeric=false):Span {
+  private locate({source,quote}:Citation,retired:string[],numeric=false,neighbors:string[]=[]):Span {
     source=this.aliases.get(source)??source;
     if(typeof source!=='string'||typeof quote!=='string'||!quote||quote.length>1500||secret.test(quote))
       return invalid('quote_mismatch','请只引用对应的申报内容。');
@@ -444,14 +463,43 @@ export class TaskContext {
     }
     const literal=normalize(quote);
     // A digit inside an unrelated longer number is not an occurrence of a typed quantity.
-    const offset=numeric&&/^[+-]?\d+(?:\.\d+)?$/.test(literal)
-      ? [...normalize(text).matchAll(/(?<![\d.+-])[+-]?\d+(?:\.\d+)?(?![\d.])/gu)].find(m=>m[0]===literal)?.index??-1
-      : normalize(text).indexOf(literal);
+    const original=normalize(text);
+    const offsets:number[]=[];
+    if(numeric&&/^[+-]?\d+(?:\.\d+)?$/.test(literal)) {
+      for(const m of original.matchAll(/(?<![\d.+-])[+-]?\d+(?:\.\d+)?(?![\d.])/gu)) {
+        if(m[0]===literal) offsets.push(m.index);
+        if(offsets.length===8) break;
+      }
+    } else if(literal) {
+      for(let at=original.indexOf(literal);at>=0&&offsets.length<8;at=original.indexOf(literal,at+1)) offsets.push(at);
+    }
+    // A structured row can identify a repeated cell by an adjacent,
+    // independently supplied scalar. Never pick an arbitrary occurrence.
+    if(offsets.length>1&&offsets.length<8&&neighbors.length) {
+      const linked=offsets.filter(i=>{
+        const left=original.slice(0,i).match(/(\S+)[\t ]+$/u)?.[1];
+        const right=original.slice(i+literal.length).match(/^[\t ]+(\S+)/u)?.[1];
+        return neighbors.some(s=>s===left||s===right);
+      });
+      if(linked.length===1) return {source,quote,offset:linked[0]};
+    }
+    if(offsets.length>1) throw new ValidationError('原话中有多处匹配。请连同字段名或相邻文字一起引用。',
+      [{...problem('quote_ambiguous','',ref),offsets}]);
+    const offset=offsets[0]??-1;
     if(!normalize(quote)||offset<0) {
       const alternatives=this.alternatives(quote);
       return invalid(alternatives.length?'wrong_message':'quote_mismatch','找不到对应原文，分散在多处的值可以分别引用。','',ref,alternatives);
     }
     return {source,quote,offset};
+  }
+  // Match the value to its single original spelling in the current message.
+  // Explicit citations are checked separately, without guessing replacements.
+  private locateDate(value:string,retired:string[]) {
+    const day=calendarDay(value);
+    const matches=[...normalize(this.sources.get('message')??'').matchAll(dates)]
+      .filter(m=>{try{return calendarDay(m[0])===day;}catch{return false;}});
+    if(matches.length>1) return invalid('date_unresolved','同一天出现多次，请在 sources.review_date 引用包含用途的原话。','review_date',this.messageRef);
+    return this.locate({source:'message',quote:matches[0]?.[0]??value},retired);
   }
   /** Active ids grouped by their actual origin. Never infer the type from a
    * hash length or substitute a nearby id for a mistyped reference. */
@@ -524,26 +572,42 @@ export class TaskContext {
   }
   // Only the model's tentative reading may change here. Role, mode, user
   // constraints, revocations and approval records live outside this projection.
+  // A read can introduce an initial objective. Only an explicit task edit can
+  // revise an established one, and the normal evidence checks still apply.
+  initialIntent(issue:string,purpose?:Intent) {
+    const current=this.forIssue(issue);
+    if(!purpose||current.intent||current.outputs.has(issue)||current.drafts.has(issue)||current.committed.has(issue)) return;
+    if(purpose!=='consult') {
+      const policy=userLimits(this.messages.join('\n\n'));
+      if(policy.noTrial||policy.noFiles||purpose==='audit'&&(policy.noChanges||policy.previewOnly)) return;
+    }
+    return purpose;
+  }
   private reviewIntent(patch:Amendment) {
     const proof=patch.intent_basis;
     const upward=patch.intent&&patch.intent!==this.intent&&(this.intent==='consult'||this.intent==='preview'&&patch.intent==='audit');
-    if(!upward&&!proof) return;
+    if(!proof&&(!this.intent||!patch.intent||patch.intent===this.intent)) return;
     const request=this.requests.at(-1)!;
     const offset=proof?request.indexOf(proof.quote):-1;
     const policy=userLimits(this.messages.join('\n\n'));
-    if(!proof||!patch.intent||!proof.quote.trim()||!proof.reason.trim()||
+    // update() retains the existing intent on an omitted field. A citation
+    // cannot create a new intent or upgrade the existing permission.
+    if(!patch.intent&&!this.intent)
+      throw new ValidationError('首次说明操作依据时请一并指定操作。',[
+        problem('argument_invalid','intent')],'permission_denied');
+    if(!proof||!proof.quote.trim()||!proof.reason.trim()||
        !['message',this.messageRef].includes(proof.source)||offset<0||request.lastIndexOf(proof.quote)!==offset||
        upward&&(strictOutput(this.outputs.get(this.focus))||policy.noTrial||policy.noFiles||
           policy.noChanges&&!(patch.intent==='preview'&&policy.previewOnly)))
       throw new ValidationError('请核对用户原话和当前允许的操作。',[
         problem('intent_revision','intent_basis',undefined,[this.messageRef])],'permission_denied');
-    return {previous:this.intent,message:this.messageRef,offset,length:proof.quote.length,reason:proof.reason.trim()};
+    return {previous:this.intent,message:this.messageRef,revision:this.version,offset,length:proof.quote.length,reason:proof.reason.trim()};
   }
   update(patch:Amendment) {
     const basis=this.reviewIntent(patch);
     const delivery=patch.output&&requestOutput(this,patch.output,this.focus,patch.intent??this.intent);
     const withdrawn=new Set(patch.withdraw_readings);
-    for(const ref of withdrawn) if(!this.readings.some(r=>r.ref===ref)) return invalid('source_retired','请核对要撤销的解释。','withdraw_readings');
+    for(const ref of withdrawn) if(!this.readings.some(r=>r.ref===ref)) return invalid('source_retired','该解释已失效或不属于此事项。请核对仍有效的引用。','withdraw_readings',undefined,this.readings.map(r=>r.ref));
     if(patch.remove?.includes('review_date')) return fail('更改审核日期时请提供新的日期。');
     const updates=fields(patch.declarations??{});
     if(updates.some(([key])=>key==='review_date'))
@@ -572,7 +636,14 @@ export class TaskContext {
     const removed=patch.remove?.map(canonical)??[];
     if(patch.use_default_date && (this.dateLocked||this.dateCandidates.length||this.declared.some(f=>f.key==='review_date')||updates.some(([key])=>key==='review_date')))
       return invalid('date_unresolved','请先确认用户指定的审核日期。','review_date');
-    const spansFor=(s:FactSource)=>[s,...s.fragments??[]].map(c=>this.locate(c,retired));
+    const spansFor=(s:FactSource,path:string)=>[s,...s.fragments??[]].map((c,index)=>{
+      try {return this.locate(c,retired);}
+      catch(error) {
+        if(!index||!(error instanceof AuditError)) throw error;
+        const field=path+'.fragments.'+(index-1);
+        throw new ValidationError(error.message,issuesOf(error,field).map(i=>({...i,field_path:field})),error.code);
+      }
+    });
     const errors:Problem[]=[];
     let first:AuditError|undefined;
     const collect=(err:unknown,path:string)=>{
@@ -595,14 +666,16 @@ export class TaskContext {
         return invalid('source_retired','该申报的依据即将停用，请指定有效来源。',path);
       if(!cited&&previous&&(isDeepStrictEqual(previous.raw,raw)||isDeepStrictEqual(previous.value,raw))&&
           (key!=='review_date'||!this.dateProblem)) return previous;
-      const supplied=ref?spansFor(ref):[];
+      const supplied=ref?key==='review_date'&&!ref.fragments?.length&&
+        (ref.source==='message'||ref.source===this.messageRef)&&ref.quote===raw
+        ?[this.locateDate(ref.quote,retired)]:spansFor(ref,path):[];
       let quantity:QuantityFact|undefined;
       const spans=supplied.slice();
       if(key==='review_date'&&spans.some(s=>s.source!=='message'&&!s.source.startsWith('turn:'))) return invalid('date_role_conflict','审核日期应来自用户要求。');
       if(key==='review_date'&&spans.length>1) return invalid('date_unresolved','请引用一个明确的审核日期。');
       if(catalogRequirement(key).type==='list'&&!Array.isArray(raw)) return invalid('type_mismatch','请按清单提供多项申报。');
-      const verify=(k:string,part:unknown,at:string,depth=0):unknown=>{
-        try {return check(k,part,at,depth);}
+      const verify=(k:string,part:unknown,at:string,depth=0,neighbors?:string[]):unknown=>{
+        try {return check(k,part,at,depth,neighbors);}
         catch(e) {
           if(e instanceof ValidationError) {
             const issues=issuesOf(e,at).map(i=>Object.assign({},i,{source_ref:i.source_ref??(spans[0]&&this.aliasOf(spans[0].source))}));
@@ -611,22 +684,26 @@ export class TaskContext {
           throw e;
         }
       };
-      const check=(k:string,part:unknown,at:string,depth:number):unknown=>{
+      const check=(k:string,part:unknown,at:string,depth:number,neighbors?:string[]):unknown=>{
         if(depth>5) return fail('请简化申报字段层级。');
         if(Array.isArray(part)) {
           if(!part.length||part.length>250) return fail('请核对清单内容。');
           return part.map((item,i)=>verify('item',item,at+'.'+i,depth+1));
         }
         if(part&&typeof part==='object') {
-          return Object.fromEntries(Object.entries(part).map(([name,v])=>{
+          const cells=Object.entries(part);
+          return Object.fromEntries(cells.map(([name,v])=>{
             if(Object.hasOwn(Object.prototype,name)||name==='prototype') return fail('请检查字段名称。');
-            return [name,verify(name,v,at+'.'+name,depth+1)];
+            const adjacent=cells.flatMap(([field,value])=>field!==name&&!refs[at+'.'+field]&&
+              ['string','number'].includes(typeof value)?[normalize(String(value))]:[]);
+            return [name,verify(name,v,at+'.'+name,depth+1,adjacent)];
           }));
         }
         if(k==='material_id') return this.file(String(part)).id;
         const leaf=refs[at];
         if(leaf) usedSources.add(at);
-        const available=leaf&&at!==path?spansFor(leaf):ref?supplied:[this.locate({source:'message',quote:String(part)},retired,typeof part==='number'||catalogRequirement(k).type==='number')];
+        const available=leaf&&at!==path?spansFor(leaf,at):ref?supplied:
+          k==='review_date'?[this.locateDate(String(part),retired)]:[this.locate({source:'message',quote:String(part)},retired,typeof part==='number'||catalogRequirement(k).type==='number',neighbors)];
         for(const s of available) {
           try {
             const verified=valueFor(k,part,s.quote,normalize(this.sources.get(s.source)!),s.offset,
@@ -676,7 +753,7 @@ export class TaskContext {
       if(previous&&isDeepStrictEqual(previous.value,value)&&isDeepStrictEqual(previous.quantity,quantity)&&isDeepStrictEqual(previous.spans,spans)) return previous;
       if(this.facts.some(f=>!f.active&&f.key===key&&isDeepStrictEqual(f.value,value)&&
         f.spans.some(s=>spans.some(t=>t.source===s.source&&t.offset<s.offset+s.quote.length&&s.offset<t.offset+t.quote.length))))
-        return invalid('source_retired','该值已被更正或撤销，请引用新的申报。');
+        return invalid('source_retired','该值已被更正或撤销，请引用有效的申报。',path,this.aliasOf(source),previous?[previous.ref]:[]);
       if(previous&&isDeepStrictEqual(previous.value,value)&&isDeepStrictEqual(previous.quantity,quantity)&&previous.source===source&&
         previous.spans.length===1&&spans.length===1&&previous.offset<offset+quote.length&&offset<previous.offset+previous.quote.length)
         return previous;
@@ -698,15 +775,19 @@ export class TaskContext {
     for(const [path,source] of Object.entries(refs)) if(!usedSources.has(path)){
       // A goal may cite the request. An unpaired field citation must never look
       // like a successful update. Do not invent a value by parsing the quote.
-      try {spansFor(source);}
+      try {spansFor(source,path);}
       catch(e) {collect(e,path);if(path!=='review_date'||!this.sources.has(this.aliases.get(source.source)??source.source)) continue;}
-      if(belongs(path)) {
+      if(['authorization','confirm_each','wait_for_user'].includes(path)) {
+        errors.push(problem('control_as_fact','sources.'+path));
+      } else if(belongs(path)) {
         if(!errors.some(e=>e.field_path===path)) errors.push(problem('fact_conflict',path));
       } else if(!standalone.has(path)||Object.hasOwn(patch.sources??{},'declarations.'+path)||
           Object.hasOwn(patch.sources??{},'metadata.'+path)) {
         errors.push(problem('declaration_missing',path,this.aliasOf(source.source)));
       }
     }
+    for(const e of errors) if(e.field_path==='review_date'&&e.cause==='quote_mismatch')
+      e.repair_options=['只引用用户指定的审核日期，出处键用 sources.review_date；日期值可用公历标准格式。'];
     if(errors.length) throw new ValidationError(first?.message??(errors.some(e=>e.cause==='declaration_missing')?'申报有出处但缺少值，请同时提供字段值和原话。':'请核对字段对应的来源。'),errors,first?.code);
     // Semantics are hypotheses grounded in literal spans, never a shortcut into declared metadata.
     const readingErrors:Problem[]=[];
@@ -793,7 +874,7 @@ export class TaskContext {
       const identity=[key,meaning,spans,attachment?.id,page,role,observation_refs?.slice().sort(),related?.slice().sort(),uncertain];
       return {...row,ref:'I'+digest([this.turn,this.revision,identity,...observedText])};
     };
-    const interpretations=patch.interpretations?.flatMap((r,i)=>{
+    const parsed=patch.interpretations?.flatMap((r,i)=>{
       try{return [parseReading(r,i)];}
       catch(e){
         if(!(e instanceof ValidationError)) throw e;
@@ -801,6 +882,7 @@ export class TaskContext {
         return [];
       }
     });
+    const interpretations=parsed&&[...new Map(parsed.map(r=>[r.ref,r])).values()];
     if(readingErrors.length) throw new ValidationError('请核对标出的材料引用。',readingErrors);
     if(patch.gap?.checked) this.resolveRefs(patch.gap.checked,false,'gap.checked');
     patch.hypotheses?.forEach((item,i)=>this.resolveRefs(item.refs,false,'hypotheses.'+i+'.refs'));

@@ -54,7 +54,7 @@ export function installAccount(loadWorkbench, onPortalChange) {
   function syncPortal() {
     entry = isAdminPath() ? '/admin' : '';
     const selected = admin();
-    document.title = selected ? 'O2 Agent 管理' : 'O2 审核 Agent';
+    document.title = selected ? 'sightline-audit 管理' : 'sightline-audit';
     $('auth-brand-name').textContent = document.title;
     document.documentElement.toggleAttribute('data-admin-portal',selected);
     for (const link of document.querySelectorAll('[data-product-link]')) link.href = entry + '/product';
@@ -314,7 +314,7 @@ export function installAccount(loadWorkbench, onPortalChange) {
       let startWorkbench;
       try { startWorkbench = await loadWorkbench(); }
       catch {
-        if (current()) authError(new Error('暂时无法打开 O2 Agent。'), () => location.reload());
+        if (current()) authError(new Error('暂时无法打开 sightline-audit。'), () => location.reload());
         return;
       }
       if (!current()) return;
@@ -328,7 +328,7 @@ export function installAccount(loadWorkbench, onPortalChange) {
       catch {
         screen.hidden = false;
         document.body.classList.add('locked');
-        authError(new Error('暂时无法打开 O2 Agent。'), () => location.reload());
+        authError(new Error('暂时无法打开 sightline-audit。'), () => location.reload());
       }
     } catch (error) {
       if (current() && !submitting && !feedback.childElementCount) authError(error, check);

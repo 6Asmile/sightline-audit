@@ -29,6 +29,19 @@ test('intent | a mistaken read can be corrected with the current user source wit
   assert.equal(accessDecision(capabilities.get('commit_audit'),'employee','manual',userLimits('请先确认'),'propose'),'confirm');
   assert.equal(accessDecision(capabilities.get('commit_audit'),'employee','dialogue',userLimits(message),'propose'),'denied');
 });
+test('intent | citing the current request without changing the intent cannot grant a new action',()=>{
+  const {task}=fixture();
+  const missing=(e:any)=>e.code==='permission_denied'&&e.issues?.[0].field_path==='intent';
+  assert.throws(()=>task.update({intent_basis:basis}),missing);
+  task.update({intent:'preview'});
+  assert.throws(()=>task.update({intent_basis:{...basis,source:randomUUID()}}),{code:'permission_denied'});
+  assert.throws(()=>task.update({intent_basis:{...basis,quote:randomUUID()}}),{code:'permission_denied'});
+  task.update({intent_basis:basis,clarification:'有新的材料吗？'});
+  assert.equal(task.intent,'preview');
+  assert.equal(task.clarification,'有新的材料吗？');
+  assert.ok(restrictEffect(task,'write'));
+  assert.throws(()=>task.update({intent:'audit'}),{code:'permission_denied'});
+});
 test('intent | an explicit prohibition, preview or exact output cannot be upgraded by an interpretation',()=>{
   for(const prompt of ['仅查看。','先预览，不要提交。','撤销授权。']){
     const {task}=fixture(prompt);

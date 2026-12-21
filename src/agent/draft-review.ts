@@ -1,6 +1,7 @@
 import {assertDeclarationUnit} from './quantity.ts';
 import {AuditError} from '../config.ts';
-import type {AuditHandoff} from './audit-handoff.ts';
+import {selectedReadings,type AuditHandoff} from './audit-handoff.ts';
+import {problem,ValidationError} from './tool-problems.ts';
 import type {AuditDraft} from './audit-draft.ts';
 import type {EvidenceRef} from '../audit-evidence-registry.ts';
 import {sha256,type Task} from '../protocol.ts';
@@ -21,8 +22,11 @@ export function noteReferences(h?:AuditHandoff) {
 }
 export function checkNote(h:AuditHandoff|undefined,note:ReviewNote) {
   const valid=noteReferences(h);
-  for(const ref of note.fact_refs??[]) if(!valid.has(ref))
-    throw new AuditError('fact_reference_invalid','Use a current declaration or interpretation reference from the assignment.');
+  const issues=(note.fact_refs??[]).flatMap((ref,i)=>valid.has(ref)?[]:[
+    problem('fact_reference_invalid','review.fact_refs.'+i,undefined,[...valid])]);
+  const missing=h?selectedReadings(h).filter(ref=>!note.fact_refs?.includes(ref)):[];
+  if(missing.length) issues.push(problem('scope_incomplete','review.fact_refs',undefined,missing));
+  if(issues.length) throw new ValidationError('请只引用当前声明或材料解释，并核对选中的解释。',issues,'fact_reference_invalid');
 }
 
 type Previous={id:string;revision:number;rule:string;version:string;examined?:string;citations:number;pages:string[]};

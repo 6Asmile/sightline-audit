@@ -11,12 +11,18 @@ export const inputType=(v:unknown)=>v===undefined?'missing':v===null?'null':Arra
 export type Problem = {
   specialist?:import('./specialist-summary.ts').IncompleteReview;
   cause:string; field_path:string; received?:string; source_ref?:string; expected:string;
-  available_refs?:string[];reuse_readings?:string;reusable_fields?:string[];reusable_indices?:number[]; repair_options:string[]; retryable:boolean;
+  offsets?:number[];available_refs?:string[];reuse_readings?:string;reusable_fields?:string[];reusable_indices?:number[]; repair_options:string[]; retryable:boolean;
 };
 type Remedy = [expected:string, options:string[], retryable?:boolean];
 const remedies=new Map<string,Remedy>([
   ['intent_revision',['本次用户要求的准确原话',['核对操作对象与权限，修正初步理解时用 intent_basis 引用当前用户消息。用户限定的范围仍有效。']]],
-  ['case_unavailable',['本人可访问的现有补拍单',['核对当前业务对象。需要办理已有补拍单时使用其真实引用。']]],
+  ['case_unavailable',['本人可访问的现有补拍单',['核对操作对象和已有资料。查无对象时不要沿用空引用。']]],
+  ['unbound_literal',['规则原文中出现的常量',['申报值请用 metadata_field 引用当前字段，图片文字请引用观察。']]],
+  ['scope_incomplete',['此次交付中已核对的材料解释',['核对缺少的引用和原图。注明存疑或不适用的部分，解释不能替代图证。']]],
+  ['open_question',['当前事项已核实的范围',['核对当前未决项，更新 unresolved 或 clarification。仅在问题已解决时清空。']]],
+  ['rule_binding_mismatch',['与已读条文一致的引用',['沿用已读版本时只传 ref，去掉重复的 rule、version 和 artifact。若需其他版本，先读相应正文。']]],
+  ['material_selection',['本次选择的材料及用途',['files 中的 id 可用附件或已读观察编号，role 选材料用途。']]],
+  ['approval_required',['操作审批或需用户提供的业务事实',['提出实际操作，由系统请求批准。仅缺少事实时说明 gap.missing、impact 和 user_required。']]],
   ['issue_missing',['已有事项编号',['单项省略 issue。多项从 issues 选择编号，不能填事项描述。']]],
   ['observation_missing',['当前可用的原话或同页观察',['引用已读观察编号或逐字引文','未查看该页时先读材料']]],
   ['observation_mismatch',['与观察引用一致的附件和页码',['每页分别记录理解','同页观察可以省略附件和页码']]],
@@ -26,6 +32,7 @@ const remedies=new Map<string,Remedy>([
   ['reference_kind',['当前有效的事实引用',['从 fact_options 中选择对应的原话、申报或已读观察','把规则引用用于选规或比较，附件引用用于选页']]],
   ['source_missing',['本任务已登记的来源',['查看来源目录','选择有效引用']]],
   ['source_retired',['未撤销的事实或资料',['查阅现有资料','引用新的更正']]],
+  ['quote_ambiguous',['唯一的连续原文',['从列出的位置核对上下文，扩大引文范围']]],
   ['quote_mismatch',['逐字匹配来源的连续片段',['缩小引文','分段引用']]],
   ['wrong_message',['该字段实际出现的消息',['选择对应消息引用','沿用已登记事实']]],
   ['environment_as_fact',['平台信息只读',['省略未改动的字段','引用真实的用户指定值']]],
@@ -37,12 +44,16 @@ const remedies=new Map<string,Remedy>([
   ['unit_ambiguous',['单一的原始量值',['缩小引用到对应字段和单位','分开引用不同对象']]],
   ['unit_missing',['可核实的计量单位',['引用带单位的申报原话','确认字段定义及单位']]],
   ['unit_mismatch',['同一量纲且换算后数值相等',['连同原单位引用','检查数值和单位']]],
-  ['declaration_missing',['同名申报字段的实际值和对应出处',['在 declarations 或 metadata 中给出字段值和匹配的来源','非申报项可用 remove 撤销，理解可写入 interpretations']]],
+  ['control_as_fact',['权限和交付要求属于任务设置',['移除误填的申报来源。需要审批时提出具体操作。']]],
+  ['declaration_missing',['同名申报字段的实际值和对应出处',['将值和对应出处成对提交','非申报项可用 remove 撤销，理解可写入 interpretations']]],
   ['fact_conflict',['同一字段只保留一份有效事实',['仅提交变更项','撤销失效事实']]],
   ['material_changed',['当前有效的材料与实际页码',['核对可用材料','按新范围重新查看']]],
   ['comparison_invalid',['其他已读候选及其真实差异',['省略重复或已选版本','核对不同候选的原文']]],
-  ['rule_read_incomplete',['完整读过的当前规则引用',['核对未读条款','读取剩余内容']]],
+  ['rule_read_incomplete',['完整读过的当前规则引用',['核对出错项的版本和已读正文','未读完时查阅剩余条款，或移除没有依据的对比项']]],
   ['version_unresolved',['版本与审核日期有依据',['查看版本依据','确认适用时间']]],
+  ['fact_reference_invalid',['当前核验的声明或解释',['使用当前事实引用，消息和规则仅作出处。']]],
+  ['evidence_scope_mismatch',['覆盖所述范围的原图观察',['核对实际范围。计算关系引用对应检查，视觉主张须有独立证据。']]],
+  ['incompatible_edit',['一项明确的变更',['保留原稿时只传 retain 和有效复核引用。更新事实时移除保留字段，只用一种事实格式。']]],
   ['stale_draft',['当前事项的最新有效草稿',['检查任务与草稿的变化']]],
   ['scope_mismatch',['草稿与当前任务的核验范围一致',['对照缺失事实和材料','确认核验目标']]],
   ['wrong_subject',['同一要求下的原始检查对象和位置',['核对材料、页码、字段和每个操作数的位置','其他对象单独核验']]],
@@ -63,10 +74,12 @@ const remedies=new Map<string,Remedy>([
 const categories=new Map<string,string>();
 for(const [category,list] of [
   ['schema','argument_invalid type_mismatch invalid_tool_arguments'],
-  ['reference','reference_kind observation_as_text source_missing source_required fact_reference_invalid binding_unknown case_unavailable'],
-  ['selection','selector_no_match selector_ambiguous invalid_selector partial_quantity'],
+  ['reference','reference_kind observation_as_text source_missing source_required fact_reference_invalid binding_unknown'],
+  ['object','case_unavailable unknown_product product_scope'],['approval','approval_required'],
+  ['date','date_unresolved invalid_calendar date_role_conflict'],
+  ['selection','quote_ambiguous selector_no_match selector_ambiguous invalid_selector partial_quantity'],
   ['measurement','unit_missing unit_mismatch unit_ambiguous invalid_quantity'],
-  ['rule_constant','rule_parameter_unbound quote_not_found'],
+  ['rule_constant','rule_parameter_unbound quote_not_found unbound_literal'],
   ['comparison','comparison_invalid wrong_subject'],
   ['evidence','evidence_gap evidence_scope_mismatch recheck_incomplete claim_revision_required'],
   ['unsupported','evidence_not_supported'],
@@ -75,7 +88,7 @@ for(const [category,list] of [
   ['source','source_incomplete'],
   ['quota','agent_request_budget agent_turn_limit agent_context_budget agent_token_budget agent_tool_budget'],
   ['cancelled','cancelled user_cancelled chat_cancelled'],
-  ['consistency','stale_draft supplementary supplement_reference supplement_sequence material_changed version_unresolved source_retired'],
+  ['consistency','incompatible_edit stale_draft supplementary supplement_reference supplement_sequence material_changed version_unresolved source_retired'],
   ['permission','permission_denied intent_revision'],['transport','transport timeout service_failure'],
   ['stop','stopped budget_exhausted'],['progress','unchanged specialist_stalled'],
 ]) for(const name of list.split(' ')) categories.set(name,category);
@@ -90,7 +103,7 @@ for(const [cause,codes] of [
   ['source_missing','source_required source_unreadable metadata_missing quote_not_found rule_parameter_unbound'],
   ['type_mismatch','invalid_quantity partial_quantity selector_no_match selector_ambiguous invalid_selector operator_arguments'],
   ['evidence_gap','calculation_source_missing evidence_invalid evidence_scope_mismatch claim_revision_required evidence_not_supported'],
-  ['transport','ocr_transport_error model_transport_error model_network_error'],
+  ['transport','ocr_transport_error model_transport_error model_network_error model_connection_failed'],
   ['material_changed','chat_file_missing material_changed chat_file_invalid chat_page_invalid invalid_page'],
   ['comparison_invalid','rule_comparison_invalid'],
   ['rule_read_incomplete','rule_reference_missing rule_clause_invalid rule_not_built'],

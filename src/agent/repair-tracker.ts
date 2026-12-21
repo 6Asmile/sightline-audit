@@ -19,6 +19,8 @@ const at=(o:unknown,path:string):unknown=>{
 };
 const fields=new Map([['update_audit_task','declarations'],['audit_uploaded_product','metadata']]);
 const taskField=(a:ToolArgs,tool:string,path:string)=>{
+  const row=Array.isArray(a.facts)?a.facts.find(v=>v?.key===path):undefined;
+  if(row) return {value:row.value,source:row,defaultDate:false,removed:false};
   const base=a[fields.get(tool)??''];
   const value=path==='review_date'?a.review_date:at(base,path);
   const source=at(a.sources,path)??at(a.sources,'declarations.'+path)??at(a.sources,'metadata.'+path);
@@ -84,11 +86,16 @@ export class RepairTracker {
     });
   }
   get stalled() {return this.idle>=this.policy.review||this.unresolved.some(f=>f.attempts>=this.policy.review&&f.blocked);}
+  get repairKey() {
+    // No message text, counters, timestamps or invocation ids in the retry identity.
+    return [...new Set(this.unresolved.filter(e=>e.retryable&&!doNotRepeat.has(e.cause))
+      .map(e=>e.signature+':'+e.cause))].sort().join('|')||undefined;
+  }
   get lastCode() {return this.unresolved.at(-1)?.code;}
   summary() {
     const errors=this.unresolved;
-    return {...(errors.length&&{problems:errors.slice(-5).map(({error_id,issue,field_path,cause,repair_options,attempts,source_ref,available_refs,category,blocked})=>
-        ({error_id,issue,field_path,cause,category,blocked,repair_options,attempts,source_ref,available_refs})),problem_count:errors.length}),
+    return {...(errors.length&&{problems:errors.slice(-5).map(({error_id,issue,field_path,cause,repair_options,attempts,source_ref,available_refs,offsets,category,blocked})=>
+        ({error_id,issue,field_path,cause,category,blocked,repair_options,attempts,source_ref,available_refs,offsets})),problem_count:errors.length}),
       ...(this.stalled&&{no_progress:{count:this.idle,tools:this.last.slice(-5)}})};
   }
   private resolve(entry:Entry,tool:string,reason:string,proof?:unknown,origin?:ProblemOrigin) {
@@ -124,6 +131,10 @@ export class RepairTracker {
     if(entry.module==='interpretation') return fields.has(tool)&&Array.isArray(args.interpretations);
     if(entry.module!=='fact') {
       if(entry.module!==tool||entry.subject!==subjectFor(tool,args)) return false;
+      // A successful draft uses the validated binding even when a
+      // redundant legacy version argument was removed on retry.
+      if(entry.issue.cause==='incompatible_edit') return !!(args.retain||args.facts||args.declarations||args.review_date);
+      if(entry.issue.cause==='rule_binding_mismatch') return true;
       // A state read or a successful edit to a different field did not repair a malformed value.
       if(['invalid_tool_arguments','revision_conflict','permission_denied','output_mismatch'].includes(entry.issue.code)&&entry.issue.field_path!==tool)
         return at(args,entry.issue.field_path)!==undefined;
